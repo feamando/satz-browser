@@ -1089,6 +1089,8 @@ export interface CommandBarRoute {
   escalation_reason?: string;
 }
 
+export type EffortLevel = "minimal" | "low" | "medium" | "high";
+
 export interface RoutingDecisionInfo {
   query_type: string;
   model: LocalModelId;
@@ -1096,6 +1098,12 @@ export interface RoutingDecisionInfo {
   mail_enabled: boolean;
   escalated: boolean;
   reason?: string;
+  effort_level?: EffortLevel;
+  effort_reason?: string;
+  effort_factors?: string[];
+  ttft_ms?: number;
+  llm_rounds?: number;
+  t_presearch_ms?: number;
 }
 
 export interface RoutingPolicyRule {
@@ -1134,11 +1142,13 @@ export interface HarnessSignalPayload {
     | "citation_flagged_click"
     | "manual_model_override"
     | "manual_context_override"
+    | "manual_effort_override"
     | "error"
     | "success";
   web_enabled?: boolean;
   mail_enabled?: boolean;
   target_model?: string;
+  effort_level?: EffortLevel;
 }
 
 export interface TaskStep {

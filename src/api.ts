@@ -1679,7 +1679,8 @@ export async function sidecarStreamChat(
   onTabListUpdated?: () => void,
   origin?: ConversationOrigin,
   stagedFiles?: StagedSettingsFile[],
-  drives?: boolean
+  drives?: boolean,
+  effortOpts?: { effortOverride?: string; minEffort?: string }
 ): Promise<{
   source_ids: string[];
   cited_sources?: CitedSourcePreview[];
@@ -1719,6 +1720,8 @@ export async function sidecarStreamChat(
       open_tabs: openTabs ?? [],
       origin: origin ?? "chat",
       staged_files: stagedFiles ?? [],
+      ...(effortOpts?.effortOverride ? { effort_override: effortOpts.effortOverride } : {}),
+      ...(effortOpts?.minEffort ? { min_effort: effortOpts.minEffort } : {}),
     }),
   });
   if (!res.ok || !res.body) {
@@ -2244,6 +2247,26 @@ export async function sidecarUndoMailSend(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ outbox_id: outboxId }),
     });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarGetMailOutboxStatus(
+  outboxId: string
+): Promise<{
+  ok: boolean;
+  outbox_id?: string;
+  status?: string;
+  error?: string;
+  from_email?: string;
+  smtp_host?: string;
+  send_after?: number;
+  sent_at?: number;
+}> {
+  try {
+    const res = await sidecarFetch(`/mail/outbox/${encodeURIComponent(outboxId)}`);
     return await res.json();
   } catch (e) {
     return { ok: false, error: String(e) };

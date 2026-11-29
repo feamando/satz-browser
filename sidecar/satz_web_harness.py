@@ -253,6 +253,20 @@ def log_gemini_slug_event(
 
 _EFFORT_ORDER: tuple[str, ...] = ("minimal", "low", "medium", "high")
 
+_EFFORT_DEFAULT_MAX_TOKENS: dict[str, int] = {
+    "minimal": 1200,
+    "low": 1800,
+    "medium": 3072,
+    "high": 6144,
+}
+
+
+def _default_max_tokens_for_effort(effort_level: str | None, fallback: int = 1800) -> int:
+    norm = str(effort_level or "").strip().lower()
+    if norm in _EFFORT_DEFAULT_MAX_TOKENS:
+        return _EFFORT_DEFAULT_MAX_TOKENS[norm]
+    return int(fallback)
+
 
 def _cap_effort_level(effort_level: str | None, max_level: str = "low") -> str | None:
     if not effort_level:
@@ -264,6 +278,23 @@ def _cap_effort_level(effort_level: str | None, max_level: str = "low") -> str |
     return _EFFORT_ORDER[min(_EFFORT_ORDER.index(norm), _EFFORT_ORDER.index(cap_norm))]
 
 
+def _round_effort_level(
+    effort_level: str | None,
+    *,
+    round_idx: int,
+    use_tools_now: bool,
+    allow_web_tools: bool,
+    presearched: bool,
+) -> str | None:
+    """Caps only Round 0 web-search planning to `low` when web sources are not yet pre-hydrated."""
+    if not effort_level:
+        return None
+    norm = str(effort_level).strip().lower()
+    if round_idx == 0 and use_tools_now and allow_web_tools and not presearched and norm != "high":
+        return _cap_effort_level(norm, "low")
+    return norm
+
+
 def _default_gemini_thinking_mode(try_slug: str) -> str:
     low_s = (try_slug or "").lower()
     if "2.5" in low_s:
@@ -271,6 +302,24 @@ def _default_gemini_thinking_mode(try_slug: str) -> str:
     if any(k in low_s for k in ("gemini-3", "gemini-4", "hydrogen")):
         return "level"
     return "budget"
+
+
+def next_gemini_thinking_cap(
+    cur_mode: str,
+    cur_min_level: str = "minimal",
+    sent_level: str = "",
+) -> tuple[str, str] | None:
+    """Returns next `(mode, min_level)` fallback step: MINIMAL -> LOW -> budget -> none."""
+    m = str(cur_mode or "budget").strip().lower()
+    ml = str(cur_min_level or "minimal").strip().lower()
+    sl = str(sent_level or "").strip().lower()
+    if m == "level":
+        if sl == "minimal" and ml == "minimal":
+            return ("level", "low")
+        return ("budget", "minimal")
+    if m == "budget":
+        return ("none", "minimal")
+    return None
 
 
 def build_gemini_generation_config(
@@ -282,6 +331,7 @@ def build_gemini_generation_config(
     thinking_budget: int | None = None,
     effort_level: str | None = None,
     thinking_mode: str = "auto",
+    min_level: str = "minimal",
     prefer_thinking: bool = True,
     is_followup_round: bool = False,
 ) -> dict[str, Any]:
@@ -302,6 +352,9 @@ def build_gemini_generation_config(
     low_s = (try_slug or "").lower()
     is_lite = "lite" in low_s
     can_zero = ("flash" in low_s or is_lite) and "pro" not in low_s
+    eff_min_lvl = str(min_level or "minimal").strip().lower()
+    if eff_min_lvl not in ("minimal", "low"):
+        eff_min_lvl = "minimal"
 
     norm_effort = str(effort_level or "").strip().lower()
     if norm_effort not in _EFFORT_ORDER:
@@ -319,9 +372,10 @@ def build_gemini_generation_config(
 
     if mode == "level":
         if norm_effort:
-            gen_cfg["thinkingConfig"] = {"thinkingLevel": norm_effort.upper()}
+            lvl_to_send = "low" if (eff_min_lvl == "low" and norm_effort == "minimal") else norm_effort
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl_to_send.upper()}
         elif is_lite and can_zero:
-            gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW" if eff_min_lvl == "low" else "MINIMAL"}
         elif prefer_thinking and (not is_followup_round or can_zero):
             gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
         return gen_cfg
@@ -342,6 +396,12 @@ def build_gemini_generation_config(
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
     elif prefer_thinking and (not is_followup_round or can_zero):
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 256}
+
+    tc = gen_cfg.get("thinkingConfig")
+    if isinstance(tc, dict) and "thinkingBudget" in tc:
+        tb_val = int(tc["thinkingBudget"])
+        if tb_val > 0 and gen_cfg["maxOutputTokens"] <= tb_val + 512:
+            gen_cfg["maxOutputTokens"] = max(gen_cfg["maxOutputTokens"], tb_val + 1024)
     return gen_cfg
 
 
@@ -1493,6 +1553,7 @@ class WebSearchSessionHarness:
         query_type: str = "",
         mail_enabled: bool = False,
         is_bare_url_summary: bool = False,
+        presearched: bool = False,
     ) -> None:
         self.runtime = runtime
         self.combined_sources = combined_sources
@@ -1508,6 +1569,7 @@ class WebSearchSessionHarness:
         self.query_type = str(query_type or "")
         self.mail_enabled = bool(mail_enabled)
         self.is_bare_url_summary = bool(is_bare_url_summary)
+        self.presearched = bool(presearched)
         self.ui_cards: list[dict[str, Any]] = []
         self.brain_sources: list[dict[str, Any]] = brain_sources if brain_sources is not None else []
         self.open_tabs: list[dict[str, Any]] = list(open_tabs or [])
@@ -3774,6 +3836,40 @@ class WebSearchSessionHarness:
         if isinstance(modes, dict):
             modes[try_slug] = "none"
 
+    def _gemini_thinking_cap_for_slug(self, try_slug: str) -> tuple[str, str]:
+        getter = getattr(self.runtime, "get_gemini_thinking_cap", None)
+        if callable(getter):
+            try:
+                cap = getter(try_slug)
+                if isinstance(cap, dict):
+                    mode = str(cap.get("mode") or "").strip().lower()
+                    min_lvl = str(cap.get("min_level") or "minimal").strip().lower()
+                    if min_lvl not in ("minimal", "low"):
+                        min_lvl = "minimal"
+                    if mode in ("level", "budget", "none"):
+                        return mode, min_lvl
+            except Exception:
+                pass
+        mode = self._gemini_thinking_mode_for_slug(try_slug)
+        return mode, "minimal"
+
+    def _set_gemini_thinking_cap(
+        self,
+        try_slug: str,
+        *,
+        mode: str | None = None,
+        min_level: str | None = None,
+    ) -> None:
+        setter = getattr(self.runtime, "set_gemini_thinking_cap", None)
+        if callable(setter):
+            try:
+                setter(try_slug, mode=mode, min_level=min_level)
+                return
+            except Exception:
+                pass
+        if mode:
+            self._set_gemini_thinking_mode(try_slug, mode)
+
     def _gemini_thinking_mode_for_slug(self, try_slug: str) -> str:
         blocked = getattr(self.runtime, "_gemini_no_thinking_slugs", None)
         if isinstance(blocked, set) and try_slug in blocked:
@@ -3814,6 +3910,20 @@ class WebSearchSessionHarness:
             blocked = set()
             try:
                 setattr(self.runtime, "_openai_no_reasoning_effort_slugs", blocked)
+            except Exception:
+                return
+        blocked.add(slug)
+
+    def _anthropic_thinking_blocked(self, slug: str) -> bool:
+        blocked = getattr(self.runtime, "_anthropic_no_thinking_slugs", None)
+        return isinstance(blocked, set) and slug in blocked
+
+    def _mark_anthropic_no_thinking(self, slug: str) -> None:
+        blocked = getattr(self.runtime, "_anthropic_no_thinking_slugs", None)
+        if not isinstance(blocked, set):
+            blocked = set()
+            try:
+                setattr(self.runtime, "_anthropic_no_thinking_slugs", blocked)
             except Exception:
                 return
         blocked.add(slug)
@@ -3956,6 +4066,10 @@ class WebSearchSessionHarness:
                         txt = str(delta.get("text") or "")
                         blk["text"] = str(blk.get("text") or "") + txt
                         self._emit_delta(txt)
+                    elif dtype == "thinking_delta":
+                        blk["thinking"] = str(blk.get("thinking") or "") + str(delta.get("thinking") or "")
+                    elif dtype == "signature_delta":
+                        blk["signature"] = str(blk.get("signature") or "") + str(delta.get("signature") or "")
                     elif dtype == "input_json_delta":
                         input_buf_by_idx.setdefault(idx, []).append(str(delta.get("partial_json") or ""))
                 elif etype == "content_block_stop":
@@ -4155,7 +4269,7 @@ class WebSearchSessionHarness:
             allow_model_fallback=allow_model_fallback,
         )
 
-        sent_thinking_state: dict[str, Any] = {"used": False, "mode": "auto"}
+        sent_thinking_state: dict[str, Any] = {"used": False, "mode": "auto", "level": ""}
 
         def _post_gemini(
             try_slug: str,
@@ -4164,9 +4278,14 @@ class WebSearchSessionHarness:
             is_followup_round: bool = False,
             round_effort: str | None = None,
             thinking_mode: str = "auto",
+            min_level: str = "minimal",
         ) -> dict[str, Any]:
             eff_temp = float(temperature) if temperature is not None else 0.2
-            eff_max = int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else 1800
+            eff_max = (
+                int(max_tokens)
+                if (max_tokens is not None and int(max_tokens) > 0)
+                else _default_max_tokens_for_effort(round_effort or effort_level, fallback=1800)
+            )
             allow_think = not _using_patched_urlopen() and self._gemini_thinking_allowed(try_slug)
             gen_cfg = build_gemini_generation_config(
                 try_slug,
@@ -4176,11 +4295,14 @@ class WebSearchSessionHarness:
                 thinking_budget=thinking_budget,
                 effort_level=round_effort,
                 thinking_mode=thinking_mode,
+                min_level=min_level,
                 prefer_thinking=True,
                 is_followup_round=is_followup_round,
             )
-            sent_thinking_state["used"] = "thinkingConfig" in gen_cfg
-            sent_thinking_state["mode"] = thinking_mode if "thinkingConfig" in gen_cfg else "none"
+            tc = gen_cfg.get("thinkingConfig")
+            sent_thinking_state["used"] = isinstance(tc, dict)
+            sent_thinking_state["mode"] = thinking_mode if isinstance(tc, dict) else "none"
+            sent_thinking_state["level"] = str(tc.get("thinkingLevel") or "") if isinstance(tc, dict) else ""
             payload: dict[str, Any] = {
                 "contents": cur_contents,
                 "generationConfig": gen_cfg,
@@ -4214,10 +4336,12 @@ class WebSearchSessionHarness:
         for _round in range(1 if disable_tools else eff_max_rounds + 1):
             is_final_forced = disable_tools or (_round >= eff_max_rounds)
             use_tools_now = tools_enabled_here and not is_final_forced
-            round_effort = (
-                _cap_effort_level(effort_level, "low")
-                if (use_tools_now and _round < eff_max_rounds and effort_level)
-                else effort_level
+            round_effort = _round_effort_level(
+                effort_level,
+                round_idx=_round,
+                use_tools_now=use_tools_now,
+                allow_web_tools=allow_web_tools,
+                presearched=bool(getattr(self, "presearched", False)),
             )
 
             raw: dict[str, Any] | None = None
@@ -4228,9 +4352,10 @@ class WebSearchSessionHarness:
             log_scope = "gemini_fallback" if allow_model_fallback else "gemini_chat"
             for idx_s, try_slug in enumerate(slugs_to_try):
                 next_slug = slugs_to_try[idx_s + 1] if (idx_s + 1) < len(slugs_to_try) else None
-                cur_think_mode = self._gemini_thinking_mode_for_slug(try_slug)
+                cur_think_mode, cur_min_level = self._gemini_thinking_cap_for_slug(try_slug)
                 while True:
                     sent_thinking_state["used"] = False
+                    sent_thinking_state["level"] = ""
                     try:
                         raw = _post_gemini(
                             try_slug,
@@ -4239,6 +4364,7 @@ class WebSearchSessionHarness:
                             is_followup_round=(_round > 0),
                             round_effort=round_effort,
                             thinking_mode=cur_think_mode,
+                            min_level=cur_min_level,
                         )
                         active_slug = try_slug
                         self.thinking_mode_used = str(sent_thinking_state.get("mode") or cur_think_mode)
@@ -4255,15 +4381,16 @@ class WebSearchSessionHarness:
 
                         explicit_tool_err = any(k in err_body.lower() for k in ("tool", "function", "declaration"))
                         if he.code == 400 and sent_thinking_state["used"] and not explicit_tool_err:
-                            # Downgrade per-slug thinking capability cleanly: level -> budget -> none.
-                            next_mode = (
-                                "budget"
-                                if cur_think_mode == "level"
-                                else ("none" if cur_think_mode == "budget" else "")
+                            # Downgrade per-slug thinking capability cleanly: MINIMAL->LOW -> budget -> none.
+                            nxt_cap = next_gemini_thinking_cap(
+                                cur_think_mode,
+                                cur_min_level,
+                                str(sent_thinking_state.get("level") or ""),
                             )
-                            if next_mode:
-                                self._set_gemini_thinking_mode(try_slug, next_mode)
-                                cur_think_mode = next_mode
+                            if nxt_cap is not None:
+                                next_mode, next_min = nxt_cap
+                                self._set_gemini_thinking_cap(try_slug, mode=next_mode, min_level=next_min)
+                                cur_think_mode, cur_min_level = next_mode, next_min
                                 continue
 
                         if he.code == 400 and use_tools_now and not is_gemini_auth_error(err_body):
@@ -4281,6 +4408,7 @@ class WebSearchSessionHarness:
                                     is_followup_round=(_round > 0),
                                     round_effort=effort_level,
                                     thinking_mode=cur_think_mode,
+                                    min_level=cur_min_level,
                                 )
                                 active_slug = try_slug
                                 self.thinking_mode_used = str(sent_thinking_state.get("mode") or cur_think_mode)
@@ -4446,46 +4574,102 @@ class WebSearchSessionHarness:
             if max_tool_rounds is not None
             else MAX_CLOUD_TOOL_ROUNDS
         )
-        # Keep Anthropic thinking disabled on standard minimal/low/medium turns for lowest TTFT.
-        _ = effort_level
+        low_slug = (slug or "").lower()
+        is_anth_thinking = any(
+            k in low_slug for k in ("claude-3-7", "claude-3.7", "claude-sonnet-4", "claude-opus-4", "claude-4")
+        )
+        norm_eff = str(effort_level or "").strip().lower()
+        eff_temp_normal = float(temperature) if temperature is not None else 0.2
         self.thinking_mode_used = "none"
+
+        def _post_anth(cur_payload: dict[str, Any], stream_now: bool) -> dict[str, Any]:
+            if stream_now:
+                return self._stream_anthropic_sse(
+                    "https://api.anthropic.com/v1/messages", cur_payload, headers, timeout=req_timeout
+                )
+            return self._json_post(
+                "https://api.anthropic.com/v1/messages", cur_payload, headers, timeout=req_timeout
+            )
 
         for _round in range(1 if disable_tools else eff_max_rounds + 1):
             is_final_forced = disable_tools or (_round >= eff_max_rounds)
+            use_tools_now = tools_enabled_here and not is_final_forced
+            round_effort = _round_effort_level(
+                norm_eff,
+                round_idx=_round,
+                use_tools_now=use_tools_now,
+                allow_web_tools=allow_web_tools,
+                presearched=bool(getattr(self, "presearched", False)),
+            )
+            use_anth_thinking = bool(
+                str(round_effort or "").strip().lower() == "high"
+                and is_anth_thinking
+                and not self._anthropic_thinking_blocked(slug)
+                and not _using_patched_urlopen()
+            )
+            eff_max_anth = (
+                int(max_tokens)
+                if (max_tokens is not None and int(max_tokens) > 0)
+                else _default_max_tokens_for_effort(round_effort or norm_eff, fallback=1800)
+            )
+            if use_anth_thinking:
+                eff_max_anth = max(eff_max_anth, 6144)
             payload: dict[str, Any] = {
                 "model": slug,
-                "max_tokens": int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else 1800,
-                "temperature": float(temperature) if temperature is not None else 0.2,
+                "max_tokens": eff_max_anth,
+                "temperature": 1.0 if use_anth_thinking else eff_temp_normal,
                 "system": sys_text,
                 "messages": anth_msgs,
             }
-            if tools_enabled_here and not is_final_forced:
+            if use_anth_thinking:
+                payload["thinking"] = {"type": "enabled", "budget_tokens": 2048}
+            if use_tools_now:
                 payload["tools"] = anth_tools
 
             use_sse = self.delta_cb is not None and not _using_patched_urlopen()
             try:
-                if use_sse:
-                    raw = self._stream_anthropic_sse("https://api.anthropic.com/v1/messages", payload, headers, timeout=req_timeout)
-                else:
-                    raw = self._json_post("https://api.anthropic.com/v1/messages", payload, headers, timeout=req_timeout)
+                raw = _post_anth(payload, use_sse)
             except urllib.error.HTTPError as he:
                 err_body = ""
                 try:
                     err_body = he.read().decode("utf-8", errors="replace")[:320]
                 except Exception:
                     pass
-                if he.code == 400 and "tools" in payload:
+                if he.code == 400 and "thinking" in payload:
+                    self._mark_anthropic_no_thinking(slug)
+                    payload.pop("thinking", None)
+                    payload["temperature"] = eff_temp_normal
+                    try:
+                        raw = _post_anth(payload, use_sse)
+                    except urllib.error.HTTPError as he_th:
+                        he = he_th
+                        try:
+                            err_body = he_th.read().decode("utf-8", errors="replace")[:320]
+                        except Exception:
+                            pass
+                        if he.code == 400 and "tools" in payload:
+                            tools_enabled_here = False
+                            payload.pop("tools", None)
+                            fallback_block = self._fallback_presearch_note(user_prompt)
+                            if fallback_block:
+                                anth_msgs.append({"role": "user", "content": fallback_block})
+                            raw = _post_anth(payload, use_sse)
+                        else:
+                            raise RuntimeError(f"Anthropic API error ({he.code}): {err_body or he}") from he_th
+                elif he.code == 400 and "tools" in payload:
                     tools_enabled_here = False
                     payload.pop("tools", None)
                     fallback_block = self._fallback_presearch_note(user_prompt)
                     if fallback_block:
                         anth_msgs.append({"role": "user", "content": fallback_block})
-                    if use_sse:
-                        raw = self._stream_anthropic_sse("https://api.anthropic.com/v1/messages", payload, headers, timeout=req_timeout)
-                    else:
-                        raw = self._json_post("https://api.anthropic.com/v1/messages", payload, headers, timeout=req_timeout)
+                    raw = _post_anth(payload, use_sse)
                 else:
                     raise RuntimeError(f"Anthropic API error ({he.code}): {err_body or he}") from he
+
+            if "thinking" in payload:
+                self.thinking_mode_used = "anthropic_thinking"
+            elif not self.thinking_mode_used:
+                self.thinking_mode_used = "none"
 
             self.llm_rounds += 1
             blocks = raw.get("content") or []
@@ -4568,17 +4752,23 @@ class WebSearchSessionHarness:
         for _round in range(1 if disable_tools else eff_max_rounds + 1):
             is_final_forced = disable_tools or (_round >= eff_max_rounds)
             use_tools_now = tools_enabled_here and not is_final_forced
-            round_effort = (
-                _cap_effort_level(effort_level, "low")
-                if (use_tools_now and _round < eff_max_rounds and effort_level)
-                else effort_level
+            round_effort = _round_effort_level(
+                effort_level,
+                round_idx=_round,
+                use_tools_now=use_tools_now,
+                allow_web_tools=allow_web_tools,
+                presearched=bool(getattr(self, "presearched", False)),
+            )
+            eff_max = (
+                int(max_tokens)
+                if (max_tokens is not None and int(max_tokens) > 0)
+                else _default_max_tokens_for_effort(round_effort or effort_level, fallback=1800)
             )
             payload: dict[str, Any] = {
                 "model": slug,
                 "messages": oa_msgs,
+                "max_tokens": eff_max,
             }
-            if max_tokens is not None and int(max_tokens) > 0:
-                payload["max_tokens"] = int(max_tokens)
             if not low_slug.startswith(("o1", "o3", "o4")):
                 payload["temperature"] = float(temperature) if temperature is not None else 0.2
             if is_oa_reasoning and round_effort and not self._openai_reasoning_effort_blocked(slug):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -160,6 +161,26 @@ def pull_latest(
     return {"ok": True, "dry_run": dry_run, "branch": target_branch, "actions": actions}
 
 
+def _find_dirty_wip_plans(root: Path) -> list[str]:
+    """Return modified/untracked dev/plans/*/tasks.md marked 'In Progress' with unchecked '- [ ]' items."""
+    res = _git(["status", "--porcelain", "-uall", "--", "dev/plans"], cwd=root, check=False)
+    if res.returncode != 0:
+        return []
+    wip: list[str] = []
+    for raw in res.stdout.splitlines():
+        if not raw.strip():
+            continue
+        rel = raw[3:].strip().split(" -> ")[-1].replace("\\", "/")
+        if not rel.endswith("/tasks.md") or "/_template/" in rel:
+            continue
+        fp = root / rel
+        if fp.is_file():
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+            if "- [ ]" in txt and re.search(r"status\*{0,2}:\*{0,2}\s*in progress", txt, re.I):
+                wip.append(rel)
+    return sorted(set(wip))
+
+
 def sync_and_push(
     *,
     repo_root: Path | None = None,
@@ -172,6 +193,7 @@ def sync_and_push(
     release_notes: str = "",
     skip_gate: bool = False,
     full_gate: bool = False,
+    allow_wip_plans: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     root = (repo_root or REPO_ROOT).resolve()
@@ -183,6 +205,14 @@ def sync_and_push(
     steps: list[str] = []
     effective_tag = tag.strip()
     effective_message = message.strip()
+
+    if effective_tag and not allow_wip_plans and not dry_run:
+        wip_plans = _find_dirty_wip_plans(root)
+        if wip_plans:
+            raise RuntimeError(
+                f"Blocked release tag {effective_tag!r}: unfinished dirty plan checklist(s) in {wip_plans}. "
+                "Complete/stash WIP work, isolate with --branch, or pass --allow-wip-plans."
+            )
 
     # 1. Ensure Git security hooks exist on this clone
     if not (root / ".git" / "hooks" / "pre-push").is_file() or not (root / ".git" / "hooks" / "pre-commit").is_file():
@@ -338,6 +368,7 @@ def main() -> int:
     p_sync.add_argument("--release-notes", default="", help="Changelog note when --bump is used")
     p_sync.add_argument("--skip-gate", action="store_true", help="Skip repo-specific manifest/Brain reindex (for isolated tests)")
     p_sync.add_argument("--full-gate", action="store_true", help="Run full release_gate.py before commit/push")
+    p_sync.add_argument("--allow-wip-plans", action="store_true", help="Allow tagging even when dirty dev/plans/*/tasks.md have unchecked items")
     p_sync.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args()
@@ -360,6 +391,7 @@ def main() -> int:
                     release_notes=args.release_notes,
                     skip_gate=args.skip_gate,
                     full_gate=args.full_gate,
+                    allow_wip_plans=args.allow_wip_plans,
                     dry_run=args.dry_run,
                 ),
                 indent=2,

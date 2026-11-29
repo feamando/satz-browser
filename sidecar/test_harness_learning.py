@@ -551,6 +551,110 @@ class TestHarnessLearning(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_6_model_scoped_decayed_effort_learning_and_eval_suite(self):
+        # 6a. Model-scoped isolation + noisy citations_flagged non-ratcheting + success decay
+        self.runtime.reset_routing_telemetry()
+        for _ in range(2):
+            self.runtime.record_harness_signal(
+                query_type="coding_technical",
+                prompt="debug async handler",
+                model_id="gemma-4-e4b",
+                outcome_signal="retry",
+                effort_level="medium",
+            )
+        # Noisy regex citations_flagged on gemini-4-hydrogen must NOT ratchet without explicit failures
+        for _ in range(2):
+            self.runtime.record_harness_signal(
+                query_type="coding_technical",
+                prompt="debug async handler",
+                model_id="gemini:gemini-4-hydrogen (cloud)",
+                outcome_signal="citations_flagged",
+                effort_level="medium",
+            )
+        pol1 = self.runtime.get_routing_policy()
+        self.assertEqual(pol1["by_model_query_type"]["gemma-4-e4b::coding_technical"]["effort_bump"], 1)
+        self.assertEqual(pol1["by_model_query_type"]["gemini:gemini-4-hydrogen (cloud)::coding_technical"]["effort_bump"], 0)
+        # Resolving route for gemini-4-hydrogen must NOT be contaminated by gemma-4-e4b failures
+        r_gem = self.runtime.resolve_chat_route(
+            prompt="Write a Python function to parse CSV",
+            selected_model="gemini:gemini-4-hydrogen (cloud)",
+        )
+        self.assertEqual(r_gem["effort_level"], "medium")
+
+        # 5 consecutive clean successes decay gemma-4-e4b's 2 retries below fail_score < 2.0 (4.0 - 2.5 = 1.5)
+        for _ in range(5):
+            self.runtime.record_harness_signal(
+                query_type="coding_technical",
+                prompt="debug async handler",
+                model_id="gemma-4-e4b",
+                outcome_signal="success",
+                effort_level="high",
+                ttft_ms=900,
+            )
+        pol2 = self.runtime.get_routing_policy()
+        self.assertEqual(pol2["by_model_query_type"]["gemma-4-e4b::coding_technical"]["effort_bump"], 0)
+
+        # 6b. Latency-aware de-escalation when avg_ttft_ms > 8000 and last 5 are clean successes
+        for _ in range(5):
+            self.runtime.record_harness_signal(
+                query_type="comparison_research",
+                prompt="compare options",
+                model_id="gemini:gemini-4-hydrogen (cloud)",
+                outcome_signal="success",
+                effort_level="medium",
+                ttft_ms=9500,
+            )
+        pol3 = self.runtime.get_routing_policy()
+        cmp_bucket = pol3["by_model_query_type"]["gemini:gemini-4-hydrogen (cloud)::comparison_research"]
+        self.assertEqual(cmp_bucket["effort_bump"], -1)
+        self.assertEqual(cmp_bucket["recommended_effort"], "low")
+
+        # manual_effort_override signal accepted
+        res_man = self.runtime.record_harness_signal(
+            query_type="general_chat",
+            prompt="hello",
+            model_id="gemini:gemini-4-hydrogen (cloud)",
+            outcome_signal="manual_effort_override",
+            effort_level="low",
+        )
+        self.assertTrue(res_man["ok"])
+        self.assertTrue(res_man["recorded"])
+
+        # 6c. Deterministic Effort-Routing Eval Suite (`dev/agents/evals/effort_routing_eval_cases.json`)
+        eval_path = Path(SIDECAR_DIR).parent / "dev" / "agents" / "evals" / "effort_routing_eval_cases.json"
+        cases = json.loads(eval_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cases), 24)
+        exact_hits = 0
+        for case in cases:
+            qt = (
+                "settings"
+                if case["origin"] in ("settings", "news_settings")
+                else self.runtime.classify_query_type(
+                    case["prompt"],
+                    sources=case.get("sources") or [],
+                    web_enabled=bool(case.get("web_enabled")),
+                    mail_enabled=bool(case.get("mail_enabled")),
+                )
+            )
+            eff, _reason, _factors = self.runtime.resolve_effort_level(
+                query_type=qt,
+                prompt=case["prompt"],
+                sources=case.get("sources") or [],
+                origin=case.get("origin") or "chat",
+                context_chars=int(case.get("context_chars") or 0),
+                image_count=int(case.get("image_count") or 0),
+                prior_messages=case.get("prior_messages") or [],
+                min_effort=str(case.get("min_effort") or ""),
+                effort_override=str(case.get("effort_override") or ""),
+                return_details=True,
+            )
+            allowed = case.get("allowed_efforts") or [case["expected_effort"]]
+            self.assertIn(eff, allowed, f"Case {case['id']} returned {eff}, allowed={allowed}")
+            if eff == case["expected_effort"]:
+                exact_hits += 1
+        accuracy = exact_hits / len(cases)
+        self.assertGreaterEqual(accuracy, 0.92, f"Eval accuracy {accuracy:.2%} < 92% ({exact_hits}/{len(cases)})")
+
 
 if __name__ == "__main__":
     unittest.main()

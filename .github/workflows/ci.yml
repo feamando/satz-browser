@@ -93,4 +93,4 @@ jobs:
           "$PY_BIN" scripts/release_version.py status
           "$PY_BIN" scripts/security_audit.py scan --mode all
           "$PY_BIN" dev/agents/hooks/pre_commit_dev_sync.py --check-only
-          "$PY_BIN" -m unittest sidecar.test_local_models sidecar.test_i18n sidecar.test_m16 sidecar.test_m18 sidecar.test_satz_models sidecar.test_settings_tools sidecar.test_web_harness sidecar.test_satz_news sidecar.test_telemetry sidecar.test_translation sidecar.test_profile_transfer sidecar.test_speedups_and_skills sidecar.test_dev_brain -v
+          "$PY_BIN" -m unittest sidecar.test_local_models sidecar.test_i18n sidecar.test_m16 sidecar.test_m18 sidecar.test_satz_models sidecar.test_settings_tools sidecar.test_web_harness sidecar.test_satz_news sidecar.test_telemetry sidecar.test_translation sidecar.test_profile_transfer sidecar.test_speedups_and_skills sidecar.test_harness_learning sidecar.test_unsubscribe_actor sidecar.test_providers sidecar.test_evals_and_redteam sidecar.test_dev_brain -v

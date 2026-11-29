@@ -21,6 +21,21 @@ DEFAULT_RAW_DB_PATH = REPO_ROOT / "dev" / "agents" / "behavior" / "raw_events.sq
 DEFAULT_WORKER_LOG_PATH = REPO_ROOT / "dev" / "agents" / "behavior" / "worker.log"
 WORKER_SCRIPT = REPO_ROOT / "scripts" / "agent_background_worker.py"
 
+TRANSIENT_EDIT_RETRY_MARKERS = (
+    "target content not found in the file",
+    "target must exactly match existing file text",
+    "the requested operation cannot be performed on a file with a user-mapped section open",
+    "denied by pre-tool hook",
+)
+
+
+def is_transient_edit_retry(error_text: str) -> bool:
+    """Return True for routine edit target mismatches or file-lock retries that should not pollute error_log."""
+    low = (error_text or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in TRANSIENT_EDIT_RETRY_MARKERS)
+
 
 def get_raw_db_path() -> Path:
     override = os.environ.get("SATZ_BEHAVIOR_DB_PATH", "").strip()

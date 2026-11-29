@@ -195,6 +195,81 @@ class TestSatzTelemetry(unittest.TestCase):
                 self.assertNotIn("someone@gmail.com", ctx_res["formatted_text"])
                 self.assertNotIn("actualperson", ctx_res["formatted_text"])
                 self.assertNotIn(leak_tok, ctx_res["formatted_text"])
+
+                # 6. GET /mail/outbox/<outbox_id> enforces lock state and reports live status
+                ob_locked_code, ob_locked_res = _req("/mail/outbox/out-nonexistent")
+                self.assertEqual(ob_locked_code, 404)
+                self.assertFalse(ob_locked_res["ok"])
+
+                rt.passwords.create_profile("OutboxTester", "123456")
+                rt._refresh_active_profile_brain()
+                rt.mail.pipeline.stop_worker()
+
+                class _RouteSMTP:
+                    def __init__(self, *args):
+                        pass
+
+                    def login(self, *args):
+                        pass
+
+                    def send_message(self, *args, **kwargs):
+                        pass
+
+                    def quit(self):
+                        pass
+
+                class _RouteIMAP:
+                    def __init__(self, *args):
+                        pass
+
+                    def login(self, *args):
+                        return ("OK", [b"ok"])
+
+                    def append(self, *args):
+                        return ("OK", [b"ok"])
+
+                    def logout(self):
+                        return ("BYE", [b""])
+
+                rt.mail.smtp_factory = _RouteSMTP
+                rt.mail.imap_factory = _RouteIMAP
+                acct_res = rt.mail.add_account(
+                    {
+                        "preset": "gmx",
+                        "label": "Route Mail",
+                        "email": "route@example.test",
+                        "password": "secret-app-password",
+                        "vault_prefix": "ROUTE_TEST",
+                        "start_sync": False,
+                    }
+                )
+                self.assertTrue(acct_res["ok"])
+                _, prep_http = _req(
+                    "/mail/send/prepare",
+                    {
+                        "account_id": acct_res["account_id"],
+                        "to": "ngorshkov@proton.me",
+                        "subject": "[Satz Bug] HTTP route test",
+                        "body": "Body text",
+                    },
+                )
+                self.assertTrue(prep_http["ok"])
+                ob_id = prep_http["outbox_id"]
+                c1, r1 = _req(f"/mail/outbox/{ob_id}")
+                self.assertEqual(c1, 200)
+                self.assertEqual(r1["status"], "confirm")
+                _, send_http = _req(
+                    "/mail/send",
+                    {
+                        "outbox_id": ob_id,
+                        "confirm_token": prep_http["confirm_token"],
+                        "immediate_for_test": True,
+                    },
+                )
+                self.assertTrue(send_http["ok"])
+                c2, r2 = _req(f"/mail/outbox/{ob_id}")
+                self.assertEqual(c2, 200)
+                self.assertEqual(r2["status"], "sent")
             finally:
                 server.shutdown()
                 server.server_close()
@@ -318,12 +393,21 @@ class TestSatzTelemetry(unittest.TestCase):
                 self.assertTrue(prep["ok"])
                 self.assertIn(ctx["feedback_email"], prep["confirm_line"])
 
+                st_confirm = rt.mail.get_outbox_status(prep["outbox_id"])
+                self.assertTrue(st_confirm["ok"])
+                self.assertEqual(st_confirm["status"], "confirm")
+
                 # Queued + undone within 10s
                 q_res = rt.mail.confirm_and_queue_send(prep["outbox_id"], prep["confirm_token"], immediate_for_test=False)
                 self.assertTrue(q_res["ok"])
+                st_queued = rt.mail.get_outbox_status(prep["outbox_id"])
+                self.assertEqual(st_queued["status"], "queued")
                 undo_res = rt.mail.undo_send(prep["outbox_id"])
                 self.assertTrue(undo_res["ok"])
                 self.assertEqual(len(smtp_sent), 0)
+                st_undone = rt.mail.get_outbox_status(prep["outbox_id"])
+                self.assertEqual(st_undone["status"], "draft")
+                self.assertEqual(st_undone["error"], "")
 
                 # Confirmed immediate send delivers scrubbed pre-bug report to configured support address
                 prep2 = rt.mail.prepare_send(
@@ -341,6 +425,55 @@ class TestSatzTelemetry(unittest.TestCase):
                 self.assertIn("[Satz Bug]", smtp_sent[0]["subject"])
                 self.assertIn("chat_stream", smtp_sent[0]["body"])
                 self.assertNotIn("actualperson", smtp_sent[0]["body"])
+                st_sent = rt.mail.get_outbox_status(prep2["outbox_id"])
+                self.assertTrue(st_sent["ok"])
+                self.assertEqual(st_sent["status"], "sent")
+                self.assertGreater(st_sent["sent_at"], 0.0)
+
+                # SMTP failure preserves error message for outbox status polling & records mail_send error
+                class _FailingSMTP(_FakeSMTP):
+                    def send_message(self, msg, from_addr: str = "", to_addrs=None):
+                        raise RuntimeError("535 5.7.8 Authentication Credentials Invalid")
+
+                rt.mail.smtp_factory = _FailingSMTP
+                prep3 = rt.mail.prepare_send(
+                    {
+                        "account_id": acct_id,
+                        "to": ctx["feedback_email"],
+                        "subject": "[Satz Bug] SMTP error test",
+                        "body": "Body",
+                    }
+                )
+                fail_res = rt.mail.confirm_and_queue_send(prep3["outbox_id"], prep3["confirm_token"], immediate_for_test=True)
+                self.assertFalse(fail_res["ok"])
+                st_failed = rt.mail.get_outbox_status(prep3["outbox_id"])
+                self.assertTrue(st_failed["ok"])
+                self.assertEqual(st_failed["status"], "draft")
+                self.assertIn("535 5.7.8", st_failed["error"])
+            finally:
+                rt.close()
+
+    def test_xoauth2_smtp_challenge_ack_returns_empty_on_challenge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpd:
+            sgs_root = REPO_ROOT.parent / "sgs"
+            rt = SatzSidecarRuntime(sgs_root=sgs_root, store_path=Path(tmpd) / "planck_store.sqlite")
+            try:
+                seen_responses: list[tuple[str, str | None]] = []
+
+                class _FakeChallengeSMTP:
+                    def auth(self, mech, authobject):
+                        init_resp = authobject()
+                        seen_responses.append(("init", init_resp))
+                        challenge_resp = authobject(b'{"status":"400","scope":"https://mail.google.com/"}')
+                        seen_responses.append(("challenge", challenge_resp))
+
+                rt.mail._smtp_authenticate(
+                    _FakeChallengeSMTP(),
+                    {"mode": "oauth2", "username": "u@example.test", "access_token": "tok123"},
+                )
+                self.assertEqual(seen_responses[0][0], "init")
+                self.assertIn("auth=Bearer tok123", seen_responses[0][1] or "")
+                self.assertEqual(seen_responses[1], ("challenge", ""))
             finally:
                 rt.close()
 

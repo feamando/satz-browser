@@ -275,6 +275,7 @@ import {
 import type {
   ChatImageAttachment,
   CommandBarRoute,
+  EffortLevel,
   FeedbackKind,
   LocalModelId,
   MailComposeDraft,
@@ -535,13 +536,21 @@ function getLastTurnTelemetryContext(
   return { prompt, model, sourceCount, charsCut };
 }
 
+function nextEffortTier(prev?: EffortLevel | string): EffortLevel {
+  if (prev === "minimal") return "low";
+  if (prev === "low") return "medium";
+  if (prev === "medium" || prev === "high") return "high";
+  return "low";
+}
+
 function recordHarnessOutcomeSignal(
   outcomeSignal:
     | "retry"
     | "use_planck_instead"
     | "citation_flagged_click"
     | "manual_model_override"
-    | "manual_context_override",
+    | "manual_context_override"
+    | "manual_effort_override",
   opts: {
     prompt?: string;
     modelId?: string;
@@ -550,9 +559,17 @@ function recordHarnessOutcomeSignal(
     webEnabled?: boolean;
     mailEnabled?: boolean;
     targetModel?: string;
+    effortLevel?: EffortLevel | string;
   }
 ): void {
   if (!state.sidecar.online) return;
+  const eff =
+    opts.effortLevel === "minimal" ||
+    opts.effortLevel === "low" ||
+    opts.effortLevel === "medium" ||
+    opts.effortLevel === "high"
+      ? opts.effortLevel
+      : undefined;
   void sidecarRecordHarnessSignal({
     prompt: opts.prompt ?? "",
     model_id: opts.modelId ?? state.selectedModel,
@@ -562,6 +579,7 @@ function recordHarnessOutcomeSignal(
     web_enabled: Boolean(opts.webEnabled ?? state.webSearchEnabled),
     mail_enabled: Boolean(opts.mailEnabled ?? state.mailContextEnabled),
     target_model: opts.targetModel ?? "",
+    ...(eff ? { effort_level: eff } : {}),
   }).then((res) => {
     if (res.ok && res.policy) {
       state.routingPolicy = res.policy;
@@ -3411,17 +3429,23 @@ function renderFeedbackModalRegion(): void {
     },
     onClose: () => {
       closeFeedbackModal();
+      renderFeedbackModalRegion();
       renderRailRegion();
     },
     onToast: (msg, tone) => {
       showAppToast(msg, tone);
     },
     onOpenProfileUnlock: () => {
+      closeFeedbackModal();
+      renderFeedbackModalRegion();
       state.profilePromptDismissed = false;
       openProfileGateOrOnboarding();
       renderRailRegion();
     },
     onOpenMailSettings: () => {
+      closeFeedbackModal();
+      renderFeedbackModalRegion();
+      renderRailRegion();
       void openAddMailAccountSettings();
     },
     onOpenWebmailTab: async (url, title) => {
@@ -5880,13 +5904,16 @@ function getChatActions() {
     onRetryMessage: (text: string, images?: ChatImageAttachment[], msgId?: string) => {
       const convId = state.activeDetail?.conversation.id ?? "";
       const ctx = getLastTurnTelemetryContext(convId, msgId);
+      const prevEffort = state.lastEffortByConv[convId] ?? "minimal";
+      const nextEffort = nextEffortTier(prevEffort);
       recordHarnessOutcomeSignal("retry", {
         prompt: text || ctx.prompt,
         modelId: ctx.model,
         sourceCount: ctx.sourceCount,
         charsCut: ctx.charsCut,
+        effortLevel: prevEffort,
       });
-      void handleSendChatMessage(text, images);
+      void handleSendChatMessage(text, images, { minEffort: nextEffort });
     },
     onChangeModel: (model: LocalModelId) => {
       const prevModel = state.selectedModel;
@@ -8031,6 +8058,8 @@ async function handleSendChatMessage(
     stagedFiles?: StagedSettingsFile[];
     preopenedTabId?: string;
     preopenedUrl?: string;
+    effortOverride?: EffortLevel | string;
+    minEffort?: EffortLevel | string;
   }
 ): Promise<void> {
   const detailSnap = state.activeDetail;
@@ -8541,8 +8570,16 @@ async function handleSendChatMessage(
       },
       convOrigin,
       stagedFiles,
-      useDrivesContext
+      useDrivesContext,
+      {
+        effortOverride: sendOpts?.effortOverride,
+        minEffort: sendOpts?.minEffort,
+      }
     );
+
+    if (streamRes.routing_info?.effort_level) {
+      state.lastEffortByConv[convId] = streamRes.routing_info.effort_level;
+    }
 
     if (streamRes.tab_list_updated && state.activeDetail?.conversation.id === convId) {
       await refreshTabsAndActivateAdded(convId);

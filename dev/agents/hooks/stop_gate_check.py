@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,7 @@ def _capture_turn_telemetry(payload: dict[str, Any]) -> None:
 
     combined_err = stop_error or transcript_err or (term_reason if term_reason in ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS") else "")
     has_err = bool(combined_err)
+    is_transient = behavior_eval_store.is_transient_edit_retry(combined_err)
     try:
         behavior_eval_store.record_event(
             harness="claude" if is_claude_payload(payload) else "antigravity",
@@ -75,7 +77,7 @@ def _capture_turn_telemetry(payload: dict[str, Any]) -> None:
             termination_reason=term_reason,
             transcript_path=transcript_path,
         )
-        if combined_err and term_reason != "USER_CANCELED":
+        if combined_err and term_reason != "USER_CANCELED" and not is_transient:
             behavior_eval_store.record_error_incident(
                 scope=f"agent:{term_reason or 'stop'}",
                 summary=f"Agent turn ended with error ({term_reason or 'ERROR'}): {combined_err[:220]}",
@@ -83,7 +85,7 @@ def _capture_turn_telemetry(payload: dict[str, Any]) -> None:
                 fix_ref="dev/agents/evals/error_log.jsonl",
                 severity="high" if term_reason == "ERROR" else "medium",
             )
-        if behavior_eval_store.should_spawn_worker(has_errors=has_err):
+        if behavior_eval_store.should_spawn_worker(has_errors=(has_err and not is_transient)):
             behavior_eval_store.spawn_background_worker()
     except Exception:
         pass
@@ -125,6 +127,24 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
     except Exception:
         pass
 
+    dirty_sidecar_py = [
+        p for p in _git_dirty_paths(["sidecar"]) if p.endswith(".py") and (REPO_ROOT / p).is_file()
+    ]
+    if dirty_sidecar_py:
+        try:
+            py_res = subprocess.run(
+                [sys.executable, "-m", "py_compile", *dirty_sidecar_py[:20]],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if py_res.returncode != 0:
+                detail = (py_res.stderr or py_res.stdout or "syntax error").strip().splitlines()
+                issues.append(f"Python syntax check failed (`py_compile`): {' '.join(detail[-2:])}")
+        except Exception:
+            pass
+
     if _git_dirty_paths(["src"]):
         try:
             i18n_res = subprocess.run(
@@ -140,6 +160,22 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
                 issues.append(f"i18n check failed (`node scripts/i18n_extract.mjs --check`): {msg}")
         except Exception:
             pass
+
+        tsc_bin = REPO_ROOT / "node_modules" / ".bin" / ("tsc.cmd" if sys.platform == "win32" else "tsc")
+        if tsc_bin.is_file():
+            try:
+                tsc_res = subprocess.run(
+                    [str(tsc_bin), "--noEmit"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                )
+                if tsc_res.returncode != 0:
+                    detail = (tsc_res.stdout or tsc_res.stderr or "").strip().splitlines()
+                    issues.append(f"TypeScript check failed (`tsc --noEmit`): {detail[0] if detail else 'errors'}")
+            except Exception:
+                pass
 
     if _git_dirty_paths(["package.json", "src-tauri/Cargo.toml", "src-tauri/tauri.conf.json"]):
         try:

@@ -37,6 +37,7 @@ import type {
   DriveOwnerFacet,
   DriveProviderFilter,
   DrivesStatusResponse,
+  EffortLevel,
   EvalSuiteRunSummary,
   FeedbackDraftState,
   FindingItem,
@@ -303,6 +304,7 @@ export interface AppState {
   drivesContextEnabled: boolean;
   streamsByConv: Record<string, ConvStreamState>;
   lastPromptByConv: Record<string, string>;
+  lastEffortByConv: Record<string, EffortLevel>;
   lastImagesByConv: Record<string, ChatImageAttachment[]>;
   pendingChatImagesByConv: Record<string, ChatImageAttachment[]>;
   pendingStagedFilesByConv: Record<string, StagedSettingsFile[]>;
@@ -579,6 +581,7 @@ export const state: AppState = {
   drivesContextEnabled: false,
   streamsByConv: {},
   lastPromptByConv: {},
+  lastEffortByConv: {},
   lastImagesByConv: {},
   pendingChatImagesByConv: {},
   pendingStagedFilesByConv: {},

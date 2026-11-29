@@ -78,6 +78,9 @@ class TestDevPipelineAndBrain(unittest.TestCase):
             "satz-tools-safety-boundary",
             "satz-feature-planner",
             "satz-git-sync",
+            "satz-llm-routing-eval",
+            "satz-privacy-telemetry",
+            "satz-profile-portable-state",
         )
         for skill_name in expected_skills:
             self.assertTrue(
@@ -645,6 +648,110 @@ class TestDevPipelineAndBrain(unittest.TestCase):
         self.assertTrue(dry["dry_run"])
         self.assertEqual(dry["tag"], f"v{dry['bumped_version']}")
         self.assertEqual(check_version_parity(), aligned)
+
+    def test_pipeline_hardening_denoising_syntax_stop_and_wip_tag_guard(self) -> None:
+        # 1. Transient edit_file target mismatches must not pollute error_log.jsonl
+        self.assertTrue(
+            behavior_eval_store.is_transient_edit_retry(
+                "edit_file failed: target content not found in the file; Target must match"
+            )
+        )
+        self.assertFalse(behavior_eval_store.is_transient_edit_retry("cargo test failed: exit 101"))
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            tmp_root = Path(tmpd)
+            raw_db = tmp_root / "raw.sqlite"
+            err_log = tmp_root / "error_log.jsonl"
+            env_patch = {
+                "SATZ_BEHAVIOR_DB_PATH": str(raw_db),
+                "SATZ_ERROR_LOG_PATH": str(err_log),
+                "SATZ_DISABLE_BG_WORKER": "1",
+            }
+            with mock.patch.dict(os.environ, env_patch), \
+                 mock.patch.object(post_edit_brain_sync, "append_behavior_log"):
+                post_edit_brain_sync.handle_post_tool({
+                    "hookEventName": "PostToolUse",
+                    "toolCall": {"name": "edit_file", "args": {"Path": "src/main.ts"}},
+                    "error": "edit_file failed: target content not found in the file",
+                })
+                self.assertFalse(err_log.exists())
+
+                stop_gate_check._capture_turn_telemetry({
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "error": "Encountered error in step execution: target content not found in the file",
+                })
+                self.assertFalse(err_log.exists())
+
+                # 2. Worker filters noisy feature specs, classifies check_type accurately, and skips no-op writes
+                (tmp_root / "dev" / "agents" / "skills").mkdir(parents=True)
+                (tmp_root / "dev" / "agents" / "evals").mkdir(parents=True)
+                behavior_eval_store.record_event(
+                    harness="antigravity",
+                    conv_id="c-noise",
+                    event_type="prompt",
+                    prompt_text="We need to figure out a way to add feedback reporting in settings.",
+                    db_path=raw_db,
+                )
+                behavior_eval_store.record_event(
+                    harness="antigravity",
+                    conv_id="c-real",
+                    event_type="pre_tool_deny",
+                    tool_name="write_file",
+                    ok=False,
+                    error_text="Blocked security/privacy leak (url_secret_param)",
+                    db_path=raw_db,
+                )
+                with mock.patch.object(agent_background_worker, "append_behavior_log"), \
+                     mock.patch.object(dev_brain.DevBrain, "monitor", return_value={"broken_edge_count": 0}):
+                    res1 = agent_background_worker.run_cycle(repo_root=tmp_root, db_path=raw_db)
+                self.assertEqual(res1["rules_added"], 1)  # only pre_tool_deny rule, not long feature spec
+                auto_txt = (tmp_root / "dev" / "agents" / "evals" / "auto_eval_cases.yaml").read_text(encoding="utf-8")
+                self.assertIn("check_type: security_audit", auto_txt)
+                self.assertNotIn("target content not found", auto_txt)
+
+                hist_file = tmp_root / "dev" / "agents" / "evals" / "eval_history.jsonl"
+                before_hist = hist_file.read_text(encoding="utf-8")
+                with mock.patch.object(agent_background_worker, "append_behavior_log"), \
+                     mock.patch.object(dev_brain.DevBrain, "monitor", return_value={"broken_edge_count": 0}):
+                    agent_background_worker.run_cycle(repo_root=tmp_root, db_path=raw_db)
+                self.assertEqual(hist_file.read_text(encoding="utf-8"), before_hist)
+
+        # 3. security_audit permits lowercase [redacted] placeholders in url_secret_param
+        self.assertEqual(
+            security_audit.scan_text_content("dev/docs/note.md", "GET https://example.test/auth?code=[redacted].\n"),
+            [],
+        )
+
+        # 4. stop_gate_check catches dirty Python syntax errors under sidecar/
+        bad_py = REPO_ROOT / "sidecar" / "__tmp_syntax_probe__.py"
+        try:
+            bad_py.write_text("def broken(:\n    pass\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"SATZ_DISABLE_BG_WORKER": "1"}), \
+                 mock.patch("dev_brain.DevBrain.monitor", return_value={"stale_count": 0, "broken_edge_count": 0}), \
+                 mock.patch.object(stop_gate_check, "_git_dirty_paths", side_effect=lambda specs: ["sidecar/__tmp_syntax_probe__.py"] if specs == ["sidecar"] else []):
+                reason = stop_gate_check.evaluate_stop({"continuationActive": False, "terminationReason": "NO_TOOL_CALL"})
+            self.assertIsNotNone(reason)
+            self.assertIn("py_compile", reason)
+        finally:
+            bad_py.unlink(missing_ok=True)
+
+        # 5. git_sync blocks release tags when dirty WIP plan tasks exist unless allow_wip_plans=True
+        with tempfile.TemporaryDirectory() as tmpd:
+            work = Path(tmpd)
+            subprocess.run(["git", "init"], cwd=str(work), check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.name", "Satz Test"], check=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.email", "tester@example.test"], check=True)
+            (work / "README.md").write_text("# Init\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True)
+
+            wip_dir = work / "dev" / "plans" / "v99-demo"
+            wip_dir.mkdir(parents=True)
+            (wip_dir / "tasks.md").write_text("- **Status:** In Progress\n- [ ] unfinished task\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                git_sync.sync_and_push(repo_root=work, push=True, tag="v0.5.4", skip_gate=True)
+            self.assertIn("unfinished dirty plan checklist", str(ctx.exception))
 
 
 if __name__ == "__main__":

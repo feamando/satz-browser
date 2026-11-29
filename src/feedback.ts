@@ -2,6 +2,7 @@ import {
   openExternalMailtoViaTauri,
   sidecarConfirmMailSend,
   sidecarFetchTelemetryBugContext,
+  sidecarGetMailOutboxStatus,
   sidecarPrepareMailSend,
   sidecarUndoMailSend,
 } from "./api";
@@ -31,6 +32,90 @@ export interface FeedbackModalActions {
   onOpenMailSettings?: () => void;
   onOpenWebmailTab?: (url: string, title: string) => Promise<void> | void;
   onSaveReportTxt?: (filename: string, content: string) => Promise<void> | void;
+}
+
+let outboxPollTimer: number | null = null;
+let outboxPollToken = 0;
+
+function stopOutboxPolling(): void {
+  outboxPollToken += 1;
+  if (outboxPollTimer !== null) {
+    window.clearTimeout(outboxPollTimer);
+    outboxPollTimer = null;
+  }
+}
+
+function startOutboxPolling(
+  outboxId: string,
+  recipient: string,
+  actions: FeedbackModalActions
+): void {
+  stopOutboxPolling();
+  const myToken = outboxPollToken;
+  let attempts = 0;
+  const poll = async () => {
+    if (myToken !== outboxPollToken) return;
+    attempts += 1;
+    const res = await sidecarGetMailOutboxStatus(outboxId);
+    if (myToken !== outboxPollToken) return;
+    const draft = state.feedbackDraft;
+
+    if (res.ok) {
+      if (res.status === "sent") {
+        stopOutboxPolling();
+        if (draft.queuedOutboxId === outboxId) {
+          draft.queuedOutboxId = undefined;
+        }
+        const okMsg = t("feedback.sent_delivered_ok", { to: recipient });
+        draft.statusMsg = okMsg;
+        draft.statusTone = "info";
+        actions.onToast?.(okMsg, "info");
+        if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+        return;
+      }
+      if (res.status === "failed" || (res.status === "draft" && res.error)) {
+        stopOutboxPolling();
+        if (draft.queuedOutboxId === outboxId) {
+          draft.queuedOutboxId = undefined;
+        }
+        const detail = res.error || t("mail.err_failed");
+        const errMsg = t("feedback.send_failed_detail", { error: detail });
+        draft.statusMsg = errMsg;
+        draft.statusTone = "danger";
+        draft.externalPanelOpen = true;
+        actions.onToast?.(errMsg, "danger");
+        if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+        return;
+      }
+      if (res.status === "draft") {
+        stopOutboxPolling();
+        if (draft.queuedOutboxId === outboxId) {
+          draft.queuedOutboxId = undefined;
+        }
+        if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+        return;
+      }
+      if (res.status === "queued" && state.feedbackModalOpen) {
+        const rem = Math.max(0, Math.ceil((res.send_after ?? 0) - Date.now() / 1000));
+        const countdownEl = document.getElementById("feedback-undo-countdown");
+        if (countdownEl) {
+          countdownEl.textContent = t("feedback.sent_queued_countdown", { seconds: rem });
+        }
+      }
+    }
+
+    if (attempts >= 35) {
+      stopOutboxPolling();
+      return;
+    }
+    outboxPollTimer = window.setTimeout(() => {
+      void poll();
+    }, 1000);
+  };
+
+  outboxPollTimer = window.setTimeout(() => {
+    void poll();
+  }, 1000);
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -87,6 +172,7 @@ export function openFeedbackModal(
     draft.externalPanelOpen = opts.openExternal;
   }
 
+  draft.sending = false;
   draft.confirmOutboxId = undefined;
   draft.confirmToken = undefined;
   draft.confirmLine = undefined;
@@ -107,6 +193,29 @@ export function openFeedbackModal(
   });
   scheduleWebviewLayoutSync();
 
+  if (draft.queuedOutboxId && state.sidecar.online) {
+    const prevQueuedId = draft.queuedOutboxId;
+    void sidecarGetMailOutboxStatus(prevQueuedId).then((st) => {
+      if (draft.queuedOutboxId !== prevQueuedId) return;
+      if (!st.ok || st.status !== "queued") {
+        draft.queuedOutboxId = undefined;
+        if (st.ok && st.status === "sent") {
+          draft.statusMsg = t("feedback.sent_delivered_ok", { to: resolveFeedbackRecipient() });
+          draft.statusTone = "info";
+        } else if (st.ok && (st.status === "failed" || (st.status === "draft" && st.error))) {
+          draft.statusMsg = t("feedback.send_failed_detail", { error: st.error || t("mail.err_failed") });
+          draft.statusTone = "danger";
+          draft.externalPanelOpen = true;
+        }
+        if (state.feedbackModalOpen) {
+          onLoaded?.();
+        }
+      }
+    });
+  } else if (draft.queuedOutboxId && !state.sidecar.online) {
+    draft.queuedOutboxId = undefined;
+  }
+
   if (state.sidecar.online) {
     void sidecarFetchTelemetryBugContext(30, 40).then((ctx) => {
       if (ctx && ctx.ok) {
@@ -123,8 +232,11 @@ export function openFeedbackModal(
 }
 
 export function closeFeedbackModal(): void {
-  if (!state.feedbackModalOpen) return;
   state.feedbackModalOpen = false;
+  const overlay = document.getElementById("feedback-modal-overlay");
+  if (overlay) {
+    overlay.remove();
+  }
   scheduleWebviewLayoutSync();
 }
 
@@ -140,6 +252,24 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
   const prevDetailsOpen = Boolean(
     (overlay?.querySelector("#feedback-tel-preview-details") as HTMLDetailsElement | null)?.open
   );
+  const existingModal = overlay?.querySelector(".feedback-modal") as HTMLElement | null;
+  const prevScrollTop = existingModal ? existingModal.scrollTop : 0;
+  const hadConfirmBox = Boolean(overlay?.querySelector(".feedback-confirm-box"));
+  const hadQueuedBanner = Boolean(overlay?.querySelector("#feedback-undo-send-btn"));
+  const hadDangerBanner = Boolean(overlay?.querySelector(".banner.danger"));
+
+  const existingSubjInput = overlay?.querySelector("#feedback-subject-input") as HTMLInputElement | null;
+  const existingDescInput = overlay?.querySelector("#feedback-description-input") as HTMLTextAreaElement | null;
+  if (existingSubjInput) state.feedbackDraft.subject = existingSubjInput.value;
+  if (existingDescInput) state.feedbackDraft.description = existingDescInput.value;
+
+  const activeEl = document.activeElement as (HTMLInputElement | HTMLTextAreaElement | null);
+  const prevActiveId =
+    overlay && activeEl && overlay.contains(activeEl) && activeEl.id ? activeEl.id : "";
+  const prevSelStart =
+    prevActiveId && "selectionStart" in activeEl! ? activeEl.selectionStart : null;
+  const prevSelEnd =
+    prevActiveId && "selectionEnd" in activeEl! ? activeEl.selectionEnd : null;
 
   if (!overlay) {
     overlay = document.createElement("div");
@@ -242,7 +372,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
   const undoBannerHtml = draft.queuedOutboxId
     ? `<div class="banner">
          ${icon("mail", "ico-sm")}
-         <span>${escapeHtml(t("mail.status_sending_10s"))}</span>
+         <span id="feedback-undo-countdown">${escapeHtml(t("mail.status_sending_10s"))}</span>
          <button id="feedback-undo-send-btn" type="button" class="btn">${escapeHtml(t("mail.undo_send_btn"))}</button>
        </div>`
     : "";
@@ -350,20 +480,26 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
           ? `<div class="banner ${draft.statusTone === "danger" ? "danger" : ""}">${escapeHtml(draft.statusMsg)}</div>`
           : ""
       }
-      ${confirmGateHtml}
-      ${undoBannerHtml}
 
       <div class="feedback-footer">
+        ${confirmGateHtml}
+        ${undoBannerHtml}
         <div class="feedback-footer-primary">
           ${accountPickerHtml}
           <button
             id="feedback-send-satz-btn"
             type="button"
-            class="btn ${hasSatzMail ? "primary" : ""}"
-            ${!hasSatzMail || draft.sending || Boolean(draft.queuedOutboxId) ? "disabled" : ""}
+            class="btn ${hasSatzMail && !draft.confirmOutboxId ? "primary" : ""}"
+            ${!hasSatzMail || draft.sending || Boolean(draft.confirmOutboxId) || Boolean(draft.queuedOutboxId) ? "disabled" : ""}
           >
             ${icon("mail", "ico-sm")}
-            <span>${escapeHtml(draft.sending ? t("feedback.preparing_send") : t("feedback.send_satz_btn"))}</span>
+            <span>${escapeHtml(
+              draft.sending
+                ? t("feedback.preparing_send")
+                : draft.confirmOutboxId
+                  ? t("feedback.awaiting_confirm")
+                  : t("feedback.send_satz_btn")
+            )}</span>
           </button>
           <button
             id="feedback-send-other-btn"
@@ -382,8 +518,50 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
     </div>
   `;
 
+  const modalEl = overlay.querySelector(".feedback-modal") as HTMLElement | null;
+  if (modalEl) {
+    modalEl.scrollTop = prevScrollTop;
+  }
+
+  const confirmBoxEl = overlay.querySelector(".feedback-confirm-box") as HTMLElement | null;
+  const confirmBtnEl = overlay.querySelector("#feedback-confirm-send-btn") as HTMLElement | null;
+  const undoBtnEl = overlay.querySelector("#feedback-undo-send-btn") as HTMLElement | null;
+  const dangerBannerEl = overlay.querySelector(".banner.danger") as HTMLElement | null;
+
+  if (!hadConfirmBox && confirmBoxEl) {
+    confirmBoxEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    confirmBtnEl?.focus();
+  } else if (!hadQueuedBanner && undoBtnEl) {
+    undoBtnEl.closest(".banner")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  } else if (!hadDangerBanner && dangerBannerEl) {
+    dangerBannerEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  } else if (prevActiveId && (prevActiveId === "feedback-subject-input" || prevActiveId === "feedback-description-input")) {
+    const restoreEl = overlay.querySelector(`#${prevActiveId}`) as (HTMLInputElement | HTMLTextAreaElement | null);
+    if (restoreEl) {
+      restoreEl.focus();
+      if (prevSelStart !== null && prevSelEnd !== null && typeof restoreEl.setSelectionRange === "function") {
+        try {
+          restoreEl.setSelectionRange(prevSelStart, prevSelEnd);
+        } catch {
+          // ignore selection restoration errors
+        }
+      }
+    }
+  }
+
+  if (draft.queuedOutboxId && outboxPollTimer === null) {
+    startOutboxPolling(draft.queuedOutboxId, recipient, actions);
+  }
+
+  let pointerDownInsideModal = false;
+  overlay.onmousedown = (e) => {
+    pointerDownInsideModal = e.target !== overlay;
+  };
   overlay.onclick = (e) => {
-    if (e.target === overlay) {
+    const startedInside = pointerDownInsideModal;
+    pointerDownInsideModal = false;
+    if (e.target === overlay && !startedInside) {
+      syncTextInputs();
       closeFeedbackModal();
       actions.onClose();
     }
@@ -408,8 +586,27 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
     }
   };
 
-  subjInput?.addEventListener("input", syncTextInputs);
-  descInput?.addEventListener("input", syncTextInputs);
+  const invalidatePendingConfirm = () => {
+    if (!draft.confirmOutboxId) return;
+    draft.confirmOutboxId = undefined;
+    draft.confirmToken = undefined;
+    draft.confirmLine = undefined;
+  };
+
+  subjInput?.addEventListener("input", () => {
+    syncTextInputs();
+    if (draft.confirmOutboxId) {
+      invalidatePendingConfirm();
+      renderFeedbackModalOverlay(actions);
+    }
+  });
+  descInput?.addEventListener("input", () => {
+    syncTextInputs();
+    if (draft.confirmOutboxId) {
+      invalidatePendingConfirm();
+      renderFeedbackModalOverlay(actions);
+    }
+  });
 
   overlay.querySelector("#feedback-close-btn")?.addEventListener("click", () => {
     syncTextInputs();
@@ -424,9 +621,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
       if (!nextKind || nextKind === draft.kind) return;
       draft.kind = nextKind;
       draft.includeTelemetry = nextKind === "bug";
-      draft.confirmOutboxId = undefined;
-      draft.confirmToken = undefined;
-      draft.confirmLine = undefined;
+      invalidatePendingConfirm();
       draft.statusMsg = "";
       renderFeedbackModalOverlay(actions);
     });
@@ -435,17 +630,23 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
   overlay.querySelector("#feedback-include-tel")?.addEventListener("change", (ev) => {
     syncTextInputs();
     draft.includeTelemetry = (ev.currentTarget as HTMLInputElement).checked;
+    invalidatePendingConfirm();
     renderFeedbackModalOverlay(actions);
   });
 
   overlay.querySelector("#feedback-include-domain")?.addEventListener("change", (ev) => {
     syncTextInputs();
     draft.includeCurrentDomain = (ev.currentTarget as HTMLInputElement).checked;
+    invalidatePendingConfirm();
     renderFeedbackModalOverlay(actions);
   });
 
   overlay.querySelector("#feedback-from-account")?.addEventListener("change", (ev) => {
     draft.selectedAccountId = (ev.currentTarget as HTMLSelectElement).value;
+    if (draft.confirmOutboxId) {
+      invalidatePendingConfirm();
+      renderFeedbackModalOverlay(actions);
+    }
   });
 
   overlay.querySelector("#feedback-unlock-btn")?.addEventListener("click", () => {
@@ -488,7 +689,8 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
         draft.confirmOutboxId = res.outbox_id;
         draft.confirmToken = res.confirm_token;
         draft.confirmLine = res.confirm_line;
-        draft.statusMsg = "";
+        draft.statusMsg = t("feedback.confirm_step_hint");
+        draft.statusTone = "info";
       } else {
         draft.statusMsg = t("mail.err_send_prepare", {
           error: res.error ?? t("mail.err_failed"),
@@ -505,8 +707,10 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
     void handlePrepareSatzSend();
   });
 
-  overlay.querySelector("#feedback-confirm-send-btn")?.addEventListener("click", async () => {
+  overlay.querySelector("#feedback-confirm-send-btn")?.addEventListener("click", async (ev) => {
     if (!draft.confirmOutboxId || !draft.confirmToken) return;
+    const btnEl = ev.currentTarget as HTMLButtonElement | null;
+    if (btnEl) btnEl.disabled = true;
     const outboxId = draft.confirmOutboxId;
     const tok = draft.confirmToken;
     draft.confirmOutboxId = undefined;
@@ -521,11 +725,13 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
         metrics: { kind: draft.kind, include_telemetry: draft.includeTelemetry },
       });
       actions.onToast?.(t("feedback.sent_queued_ok"));
+      startOutboxPolling(outboxId, recipient, actions);
     } else {
       draft.statusMsg = t("mail.err_send_rejected", {
         error: res.error ?? t("mail.err_failed"),
       });
       draft.statusTone = "danger";
+      draft.externalPanelOpen = true;
     }
     renderFeedbackModalOverlay(actions);
   });
@@ -541,16 +747,25 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
 
   overlay.querySelector("#feedback-undo-send-btn")?.addEventListener("click", async () => {
     if (!draft.queuedOutboxId) return;
+    stopOutboxPolling();
     const res = await sidecarUndoMailSend(draft.queuedOutboxId);
     if (res.ok) {
       draft.queuedOutboxId = undefined;
       draft.statusMsg = t("mail.status_send_undone");
       draft.statusTone = "info";
     } else {
-      draft.statusMsg = t("mail.err_undo_failed", {
-        error: res.error ?? t("mail.err_already_sent"),
-      });
-      draft.statusTone = "danger";
+      const st = await sidecarGetMailOutboxStatus(draft.queuedOutboxId);
+      if (st.ok && st.status === "sent") {
+        draft.queuedOutboxId = undefined;
+        draft.statusMsg = t("feedback.sent_delivered_ok", { to: recipient });
+        draft.statusTone = "info";
+      } else {
+        draft.queuedOutboxId = undefined;
+        draft.statusMsg = t("mail.err_undo_failed", {
+          error: (st.ok && st.error) || res.error || t("mail.err_already_sent"),
+        });
+        draft.statusTone = "danger";
+      }
     }
     renderFeedbackModalOverlay(actions);
   });

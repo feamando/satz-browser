@@ -1363,13 +1363,14 @@ class TestCloudWebSearchHarness(unittest.TestCase):
             self.assertEqual(ans, "Hydrogen answer OK.")
             self.assertEqual(self.rt._gemini_thinking_mode.get("gemini-4-hydrogen"), "budget")
             self.assertEqual(h.thinking_mode_used, "budget")
-            # Round 0 (planning) capped to low (256); Round 1 (final forced synthesis) got full high (2048)
+            # v0.19 E1: high effort with allow_web_tools=False runs both rounds at full high (2048) & scaled maxOutputTokens (6144)
             budgets = [
                 ((p.get("generationConfig") or {}).get("thinkingConfig") or {}).get("thinkingBudget")
                 for p in seen_payloads
                 if "thinkingBudget" in ((p.get("generationConfig") or {}).get("thinkingConfig") or {})
             ]
-            self.assertEqual(budgets, [256, 2048])
+            self.assertEqual(budgets, [2048, 2048])
+            self.assertGreaterEqual(int(seen_payloads[-1]["generationConfig"]["maxOutputTokens"]), 6144)
 
             # Second turn starts directly in cached `budget` mode with zero level 400 retries
             seen_payloads.clear()
@@ -1522,6 +1523,257 @@ class TestCloudWebSearchHarness(unittest.TestCase):
         with mock.patch.object(self.rt.web.session, "get", side_effect=fake_robots_get):
             ok_rb = WebSearchSessionHarness._check_robots_fast(self.rt.web, "https://fast.robots.example/page", _TrackedLock(), timeout=1.5)
         self.assertTrue(ok_rb)
+
+    def test_v019_e1_round_effort_scaling_persisted_caps_bg_isolation_and_anthropic_thinking(self) -> None:
+        # 1. _default_max_tokens_for_effort & thinkingBudget + maxOutputTokens headroom guarantee
+        self.assertEqual(swh._default_max_tokens_for_effort("minimal"), 1200)
+        self.assertEqual(swh._default_max_tokens_for_effort("low"), 1800)
+        self.assertEqual(swh._default_max_tokens_for_effort("medium"), 3072)
+        self.assertEqual(swh._default_max_tokens_for_effort("high"), 6144)
+
+        cfg_small_max = swh.build_gemini_generation_config(
+            "gemini-2.5-pro",
+            temperature=0.2,
+            max_tokens=1800,
+            allow_thinking=True,
+            effort_level="high",
+            thinking_mode="budget",
+        )
+        self.assertEqual(cfg_small_max["thinkingConfig"], {"thinkingBudget": 2048})
+        self.assertGreaterEqual(int(cfg_small_max["maxOutputTokens"]), 2048 + 1024)
+
+        # 2. Targeted Round 0 capping: web+!presearched+medium caps R0 to low (256), unlocks R1 medium (1024);
+        # presearched=True leaves both rounds at medium (1024, 1024).
+        for presearched_flag, expected_budgets in [(False, [256, 1024]), (True, [1024, 1024])]:
+            self.rt._gemini_thinking_caps.clear()
+            self.rt._gemini_thinking_mode.clear()
+            self.rt._gemini_no_thinking_slugs.clear()
+            self.rt.set_gemini_thinking_cap("gemini-2.5-flash", mode="budget")
+            seen_round_budgets: list[int] = []
+
+            def fake_post_med(self_h, url, payload, headers, timeout=20.0):
+                seen_round_budgets.append(
+                    int(((payload.get("generationConfig") or {}).get("thinkingConfig") or {}).get("thinkingBudget") or 0)
+                )
+                if len(seen_round_budgets) == 1 and payload.get("tools"):
+                    return {
+                        "candidates": [
+                            {"content": {"role": "model", "parts": [{"functionCall": {"name": "get_default_providers", "args": {"category": "search.general"}}}]}}
+                        ]
+                    }
+                return {"candidates": [{"content": {"role": "model", "parts": [{"text": "Done medium"}]}}]}
+
+            with mock.patch.object(swh, "_using_patched_urlopen", return_value=False), mock.patch.object(
+                swh.WebSearchSessionHarness, "_json_post", new=fake_post_med
+            ):
+                h_med = self._new_harness(allow_web_tools=True, presearched=presearched_flag)
+                ans_med = h_med._run_gemini_with_tools(
+                    "gemini-2.5-flash",
+                    "fake-key",
+                    "System",
+                    "analyze options",
+                    allow_web_tools=True,
+                    effort_level="medium",
+                    max_tool_rounds=1,
+                )
+            self.assertEqual(ans_med, "Done medium")
+            self.assertEqual(seen_round_budgets, expected_budgets)
+
+        # 3. MINIMAL -> LOW floor negotiation + persistence/reload via satz_meta["gemini_thinking_caps_json"]
+        self.rt._gemini_thinking_caps.clear()
+        self.rt._gemini_thinking_mode.clear()
+        self.rt._gemini_no_thinking_slugs.clear()
+        sent_levels: list[str] = []
+
+        def fake_post_min_to_low(self_h, url, payload, headers, timeout=20.0):
+            tc = (payload.get("generationConfig") or {}).get("thinkingConfig") or {}
+            lvl = str(tc.get("thinkingLevel") or "")
+            sent_levels.append(lvl)
+            if lvl == "MINIMAL":
+                raise swh._CloudHttpError(
+                    url,
+                    400,
+                    "Bad Request",
+                    b'{"error": {"code": 400, "message": "MINIMAL unsupported", "status": "INVALID_ARGUMENT"}}',
+                )
+            return {"candidates": [{"content": {"role": "model", "parts": [{"text": "LOW floor OK"}]}}]}
+
+        with mock.patch.object(swh, "_using_patched_urlopen", return_value=False), mock.patch.object(
+            swh.WebSearchSessionHarness, "_json_post", new=fake_post_min_to_low
+        ):
+            h_lvl = self._new_harness()
+            ans_lvl = h_lvl._run_gemini_with_tools(
+                "gemini-4-hydrogen",
+                "fake-key",
+                "System",
+                "hi",
+                allow_web_tools=False,
+                effort_level="minimal",
+                disable_tools=True,
+            )
+        self.assertEqual(ans_lvl, "LOW floor OK")
+        self.assertEqual(sent_levels, ["MINIMAL", "LOW"])
+        self.assertNotIn("gemini-4-hydrogen", self.rt._gemini_no_thinking_slugs)
+
+        # Reload fresh runtime & unlock same profile -> must remember min_level="low" from satz_meta with ZERO 400 retry!
+        from satz_models import SatzSidecarRuntime  # noqa: E402
+
+        rt_reloaded = SatzSidecarRuntime(
+            sgs_root=self.rt.sgs_root,
+            store_path=self.rt.legacy_store_path,
+        )
+        try:
+            rt_reloaded.mail.pipeline.stop_worker()
+            rt_reloaded.stop_news_sync_worker()
+            pid_active = self.rt.passwords.active_profile_id
+            self.assertTrue(pid_active)
+            rt_reloaded.passwords.unlock_profile(pid_active, "123456")
+            rt_reloaded._refresh_active_profile_brain()
+            cap_reloaded = rt_reloaded.get_gemini_thinking_cap("gemini-4-hydrogen")
+            self.assertEqual(cap_reloaded["mode"], "level")
+            self.assertEqual(cap_reloaded["min_level"], "low")
+            cfg_reloaded = swh.build_gemini_generation_config(
+                "gemini-4-hydrogen",
+                temperature=0.2,
+                max_tokens=1200,
+                allow_thinking=True,
+                effort_level="minimal",
+                thinking_mode=cap_reloaded["mode"],
+                min_level=cap_reloaded["min_level"],
+            )
+            self.assertEqual(cfg_reloaded["thinkingConfig"], {"thinkingLevel": "LOW"})
+        finally:
+            rt_reloaded.close()
+
+        # 4. _generate_with_cloud_provider defaults background context to minimal and downgrades level -> budget WITHOUT poisoning _gemini_no_thinking_slugs
+        self.rt._gemini_thinking_caps.clear()
+        self.rt._gemini_thinking_mode.clear()
+        self.rt._gemini_no_thinking_slugs.clear()
+        bg_payloads: list[dict] = []
+
+        def fake_bg_post(url, payload, headers, timeout=20.0):
+            bg_payloads.append(payload)
+            tc = (payload.get("generationConfig") or {}).get("thinkingConfig") or {}
+            if "thinkingLevel" in tc:
+                raise swh._CloudHttpError(url, 400, "Bad Request", b'{"error": {"message": "level unsupported"}}')
+            return {"candidates": [{"content": {"role": "model", "parts": [{"text": "BG budget OK"}]}}]}
+
+        with mock.patch.object(self.rt, "_resolve_provider_api_key", return_value=("fake-gem", "vault")), \
+             mock.patch.object(swh, "_using_patched_urlopen", return_value=False), \
+             mock.patch.object(swh, "shared_http_post_json", new=fake_bg_post):
+            with self.rt.background_cloud_scope():
+                out_bg = self.rt._generate_with_cloud_provider(
+                    "gemini:gemini-4-hydrogen (cloud)",
+                    [{"role": "user", "content": "classify email"}],
+                )
+        self.assertEqual(out_bg, "BG budget OK")
+        # Attempt 0: MINIMAL -> 400, Attempt 1: LOW -> 400, Attempt 2: budget(128) -> 200
+        self.assertEqual(len(bg_payloads), 3)
+        self.assertEqual(bg_payloads[0]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "MINIMAL"})
+        self.assertEqual(bg_payloads[2]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 128})
+        self.assertNotIn("gemini-4-hydrogen", self.rt._gemini_no_thinking_slugs)
+        self.assertEqual(self.rt._gemini_thinking_mode.get("gemini-4-hydrogen"), "budget")
+
+        # 5. Anthropic high-effort thinking + SSE filtering + 400 cache vs medium (no thinking)
+        self.rt._anthropic_no_thinking_slugs.clear()
+        anth_payloads: list[dict] = []
+
+        def fake_anth_post(self_h, url, payload, headers, timeout=20.0):
+            anth_payloads.append(dict(payload))
+            if "thinking" in payload and payload.get("model") == "claude-3-7-sonnet-unsupported":
+                raise swh._CloudHttpError(url, 400, "Bad Request", b'{"error": {"message": "thinking unsupported"}}')
+            return {
+                "content": [
+                    {"type": "thinking", "thinking": "Internal secret chain of thought", "signature": "sig1"},
+                    {"type": "text", "text": "Visible Anthropic answer."},
+                ]
+            }
+
+        with mock.patch.object(swh, "_using_patched_urlopen", return_value=False), mock.patch.object(
+            swh.WebSearchSessionHarness, "_json_post", new=fake_anth_post
+        ):
+            h_anth = self._new_harness()
+            out_med = h_anth._run_anthropic_with_tools(
+                "claude-sonnet-4-5",
+                "sk-ant",
+                "System",
+                "compare x vs y",
+                allow_web_tools=False,
+                effort_level="medium",
+                disable_tools=True,
+            )
+            self.assertEqual(out_med, "Visible Anthropic answer.")
+            self.assertNotIn("thinking", anth_payloads[-1])
+            self.assertEqual(h_anth.thinking_mode_used, "none")
+
+            out_hi = h_anth._run_anthropic_with_tools(
+                "claude-sonnet-4-5",
+                "sk-ant",
+                "System",
+                "deep dive thoroughly",
+                allow_web_tools=False,
+                effort_level="high",
+                disable_tools=True,
+            )
+            self.assertEqual(out_hi, "Visible Anthropic answer.")
+            self.assertNotIn("Internal secret", out_hi)
+            self.assertEqual(anth_payloads[-1].get("thinking"), {"type": "enabled", "budget_tokens": 2048})
+            self.assertEqual(anth_payloads[-1].get("temperature"), 1.0)
+            self.assertGreaterEqual(int(anth_payloads[-1].get("max_tokens") or 0), 6144)
+            self.assertEqual(h_anth.thinking_mode_used, "anthropic_thinking")
+
+            # 400 thinking fallback caches slug
+            out_fb = h_anth._run_anthropic_with_tools(
+                "claude-3-7-sonnet-unsupported",
+                "sk-ant",
+                "System",
+                "deep dive",
+                allow_web_tools=False,
+                effort_level="high",
+                disable_tools=True,
+            )
+            self.assertEqual(out_fb, "Visible Anthropic answer.")
+            self.assertIn("claude-3-7-sonnet-unsupported", self.rt._anthropic_no_thinking_slugs)
+
+        # SSE thinking_delta must NOT leak into streamed delta chunks
+        class _FakeAnthStreamResp:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_lines(self):
+                lines = [
+                    'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+                    'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"HIDDEN_THOUGHT"}}',
+                    'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG123"}}',
+                    'data: {"type":"content_block_stop","index":0}',
+                    'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
+                    'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Shown delta"}}',
+                    'data: {"type":"content_block_stop","index":1}',
+                ]
+                for ln in lines:
+                    yield ln
+
+        class _FakeAnthClient:
+            def stream(self, *args, **kwargs):
+                return _FakeAnthStreamResp()
+
+        streamed_deltas: list[str] = []
+        h_sse = self._new_harness(delta_cb=lambda c: streamed_deltas.append(c))
+        with mock.patch.object(swh, "get_shared_http_client", return_value=_FakeAnthClient()):
+            res_sse = h_sse._stream_anthropic_sse(
+                "https://api.anthropic.com/v1/messages",
+                {"model": "claude-sonnet-4-5", "messages": []},
+                {},
+                timeout=10.0,
+            )
+        self.assertEqual("".join(streamed_deltas), "Shown delta")
+        self.assertEqual(res_sse["content"][0]["signature"], "SIG123")
 
 
 if __name__ == "__main__":

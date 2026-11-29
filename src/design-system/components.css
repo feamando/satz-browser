@@ -2945,6 +2945,8 @@ html, body, #app {
 }
 .feedback-confirm-box {
   margin: 0;
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--sunk));
 }
 .feedback-external-panel {
   gap: var(--sp-3);

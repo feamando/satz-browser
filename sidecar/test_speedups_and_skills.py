@@ -1050,12 +1050,99 @@ class TestSpeedupsAndSkills(unittest.TestCase):
             outcome_signal="citations_flagged",
             effort_level="minimal",
         )
+        # Single retry + 1 noisy regex citations_flagged must NOT ratchet effort_bump prematurely
+        pol_pre = self.rt.get_routing_policy()
+        self.assertEqual(pol_pre["by_model_query_type"]["gemini:gemini-4-hydrogen (cloud)::general_chat"]["effort_bump"], 0)
+
+        # A second explicit retry promotes (model_id, query_type) effort_bump to +1
+        self.rt.record_harness_signal(
+            query_type="general_chat",
+            prompt="explain it",
+            model_id="gemini:gemini-4-hydrogen (cloud)",
+            outcome_signal="retry",
+            effort_level="minimal",
+        )
         pol = self.rt.get_routing_policy()
-        rule_gc = pol["by_query_type"]["general_chat"]
+        rule_gc = pol["by_model_query_type"]["gemini:gemini-4-hydrogen (cloud)::general_chat"]
         self.assertEqual(rule_gc["effort_bump"], 1)
         self.assertEqual(rule_gc["recommended_effort"], "low")
         promoted = self.rt.resolve_chat_route(prompt="corridor digital", selected_model="gemini:gemini-4-hydrogen (cloud)")
         self.assertEqual(promoted["effort_level"], "low")
+
+    def test_v019_post_context_refinement_and_effort_override_in_stream_chat(self) -> None:
+        from unittest import mock
+        import satz_web_harness as swh
+
+        heavy_txt = ("Detailed technical documentation section covering authentication tokens, rotation windows, and cluster failover procedures. " * 220)
+        tab_sources = [
+            {
+                "id": "tab-heavy",
+                "url": "https://docs.example.org/arch",
+                "title": "Arch Docs",
+                "domain": "docs.example.org",
+                "is_open_tab": True,
+                "text": heavy_txt,
+            },
+            {
+                "id": "tab-heavy-2",
+                "url": "https://docs.example.org/api",
+                "title": "API Docs",
+                "domain": "docs.example.org",
+                "is_open_tab": True,
+                "text": "API endpoints overview",
+            },
+        ]
+        # Before context assembly: 2-source tab_qa starts at "low"; after assembling heavy context (>24k chars) -> refined to "medium"!
+        # Plus min_effort="high" overrides upward cleanly without touching bare-URL single-turn path.
+        seen_efforts: list[str] = []
+
+        def fake_run_gem(self_h, *_a, **kw):
+            seen_efforts.append(str(kw.get("effort_level") or ""))
+            self_h.thinking_mode_used = "level"
+            return "Refined answer."
+
+        with mock.patch.object(self.rt, "_resolve_provider_api_key", return_value=("fake-key", "vault")), mock.patch.object(
+            swh.WebSearchSessionHarness,
+            "_run_gemini_with_tools",
+            new=fake_run_gem,
+        ), mock.patch.object(
+            self.rt,
+            "assemble_chat_context",
+            return_value=(
+                heavy_txt[:25000],
+                ["tab-heavy", "tab-heavy-2"],
+                [
+                    {"id": "tab-heavy", "url": "https://docs.example.org/arch", "title": "Arch Docs", "domain": "docs.example.org", "text": heavy_txt[:24000]},
+                    {"id": "tab-heavy-2", "url": "https://docs.example.org/api", "title": "API Docs", "domain": "docs.example.org", "text": "API docs"},
+                ],
+            ),
+        ):
+            evs = list(
+                self.rt.stream_chat(
+                    [{"role": "user", "content": "summarize these tabs"}],
+                    tab_sources,
+                    web_enabled=False,
+                    model_id="gemini:gemini-4-hydrogen (cloud)",
+                    conversation_id="conv-refine",
+                )
+            )
+            done = next(e for e in evs if e.get("done"))
+            self.assertEqual(done["routing_info"]["effort_level"], "medium")
+            self.assertIn("heavy_context", done["routing_info"].get("effort_factors") or [])
+
+            evs_ov = list(
+                self.rt.stream_chat(
+                    [{"role": "user", "content": "summarize these tabs"}],
+                    tab_sources,
+                    web_enabled=False,
+                    model_id="gemini:gemini-4-hydrogen (cloud)",
+                    conversation_id="conv-refine-ov",
+                    min_effort="high",
+                )
+            )
+            done_ov = next(e for e in evs_ov if e.get("done"))
+            self.assertEqual(done_ov["routing_info"]["effort_level"], "high")
+            self.assertEqual(seen_efforts, ["medium", "high"])
 
 
 if __name__ == "__main__":

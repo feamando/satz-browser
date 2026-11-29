@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from typing import Any
 
@@ -18,6 +19,24 @@ from hook_common import (
     read_payload,
     to_repo_relative,
 )
+
+
+def _ensure_shell_executable_bit(rel_paths: list[str]) -> None:
+    """Ensure edited POSIX shell scripts keep git mode 100755 across Windows edits."""
+    sh_paths = [p for p in rel_paths if p.startswith("scripts/") and p.endswith(".sh")]
+    if not sh_paths or not (REPO_ROOT / ".git").exists():
+        return
+    for sp in sh_paths:
+        if (REPO_ROOT / sp).is_file():
+            try:
+                subprocess.run(
+                    ["git", "update-index", "--add", "--chmod=+x", sp],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    timeout=3,
+                )
+            except Exception:
+                pass
 
 VERSION_MANIFESTS = {
     "package.json",
@@ -60,7 +79,7 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
             prompt_text=str(payload.get("lastUserInput") or "")[:300],
             transcript_path=str(payload.get("transcriptPath") or payload.get("transcript_path") or ""),
         )
-        if err_text and "denied by pre-tool hook" not in err_text.lower():
+        if err_text and not behavior_eval_store.is_transient_edit_retry(err_text):
             behavior_eval_store.record_error_incident(
                 scope=f"tool:{tool_name}" if tool_name else "tool:unknown",
                 summary=f"{cmd_label} failed: {err_text[:200]}",
@@ -73,6 +92,8 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
 
     if not raw_paths or (tool_name and tool_name not in WRITE_TOOL_NAMES):
         return {"action": "noop", "reason": "non_write_or_no_paths"}
+
+    _ensure_shell_executable_bit(rel_paths)
 
     touches_dev = any(
         (rel == "dev" or rel.startswith("dev/"))

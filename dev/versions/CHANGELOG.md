@@ -1,6 +1,14 @@
 # Changelog
 
-All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.18.md`.
+All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.19.md`.
+
+## [0.5.4] - 2026-11-29
+### Added
+- **Complexity Scoring, Model-Scoped Learning & Provider Parity (`v0.19`):** Added `SatzSidecarRuntime.score_turn_complexity(...)` (structural, multilingual EN/DE/FR/ES/JA, context/image, and friction cues), URL precedence fix, post-context refinement in `stream_chat`, persisted `satz_meta["gemini_thinking_caps_json"]` with `MINIMAL->LOW->budget->none` floor negotiation, unified background `_generate_with_cloud_provider` negotiation, Anthropic `high`-effort extended thinking + SSE delta filtering + `_anthropic_no_thinking_slugs`, model-scoped 20-signal decayed effort policy (`by_model_query_type` + latency de-escalation), `effort_override`/`min_effort` + `state.lastEffortByConv` Smart Retry Escalation in `onRetryMessage`, and 29-case `dev/agents/evals/effort_routing_eval_cases.json` eval suite.
+- **Dev Pipeline Hardening & Domain Skills (`v0.20`):** Added transient edit/hook noise filtering (`is_transient_edit_retry`), dirty-file Python/TypeScript stop-gate checks, Windows `.sh` executable bit index guard (`_ensure_shell_executable_bit`), dirty WIP plan release-tag guard in `scripts/git_sync.py`, idle worker optimization in `scripts/agent_background_worker.py`, 3 domain skills (`satz-llm-routing-eval`, `satz-privacy-telemetry`, `satz-profile-portable-state`), and expanded CI / `release_gate.py` sidecar test coverage (`test_harness_learning`, `test_unsubscribe_actor`, `test_providers`, `test_evals_and_redteam`).
+### Fixed
+- Eliminated silent Round 0/synthesis over-capping on `medium`/`high` turns (`_round_effort_level` with `presearched`), scaled default `maxOutputTokens`/`max_tokens` per effort tier above `thinkingBudget`, and prevented local model failures from leaking into cloud model effort bumps.
+- Fixed feedback modal close (`X`/backdrop DOM removal), 2-step Send Gate visibility/scroll/focus, XOAUTH2 SMTP challenge ack, and live `GET /mail/outbox/<id>` delivery/error polling (`src/feedback.ts`, `sidecar/satz_mail.py`, `src/i18n/catalog.ts`).
 
 ## [0.5.3] - 2026-11-29
 ### Added

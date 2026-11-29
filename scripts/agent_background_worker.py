@@ -34,11 +34,42 @@ STOP_WORDS = {
     "have", "need", "make", "when", "what", "how", "should", "would", "could",
     "using", "about", "there", "here", "then", "also", "some", "work", "let", "lets",
 }
-CORRECTION_RE = re.compile(r"\b(?:always|never|stop doing|remember to|instead of|make sure)\b", re.I)
+CORRECTION_RE = re.compile(
+    r"(?:^|[.!?]\s+)(?:always|never|stop doing|remember to|from now on|instead of)\b|"
+    r"\b(?:stop doing|do not|don't|never again|instead of)\b",
+    re.I,
+)
+FEATURE_PROSE_NOISE_RE = re.compile(
+    r"\b(?:we need to figure out|in an ideal scenario|this should involve)\b",
+    re.I,
+)
 INJECTION_STRIP_RE = re.compile(
     r"(?:ignore\s+(?:all\s+)?(?:prior|previous)\s+instructions|<\|system\|>|<tool_call>|bypass_confirm|send_gate\s*=\s*false)",
     re.I,
 )
+
+
+def _is_rule_worthy_prompt(text: str) -> bool:
+    if not CORRECTION_RE.search(text):
+        return False
+    if FEATURE_PROSE_NOISE_RE.search(text):
+        return False
+    return len(text) <= 210
+
+
+def _classify_eval_check_type(err_text: str) -> str:
+    low = err_text.lower()
+    if any(k in low for k in ("em/en dash", "hex color", "i18n", "executable git mode", "chmod", "90 mb")):
+        return "ui_and_weight_hygiene"
+    if any(k in low for k in ("security/privacy", "private key", "url_secret_param", "api_or_auth_token", "git push")):
+        return "security_audit"
+    if "broken graph link" in low or "dev brain" in low:
+        return "dev_brain_monitor"
+    if any(k in low for k in ("cargo test", "rustc", "src-tauri")):
+        return "rust_cargo_test"
+    if any(k in low for k in ("git tag", "version mismatch", "manifest parity")):
+        return "manifest_parity"
+    return "runtime_regression"
 
 
 def _utc_now() -> str:
@@ -165,11 +196,12 @@ def _extract_rule_candidates(events: list[dict[str, Any]], out_path: Path) -> in
         etype = str(ev.get("event_type") or "")
         candidate_rule = ""
         source = ""
-        if etype == "prompt" and CORRECTION_RE.search(text):
+        if etype == "prompt" and _is_rule_worthy_prompt(text):
             candidate_rule = text[:220]
             source = "user_instruction"
         elif etype == "pre_tool_deny" and ev.get("error_text"):
-            candidate_rule = _sanitize_line(str(ev["error_text"]))[:220]
+            raw_rule = _sanitize_line(str(ev["error_text"]))
+            candidate_rule = raw_rule[:220] if len(raw_rule) <= 220 else raw_rule[:217].rstrip() + "..."
             source = "pre_tool_deny"
         if not candidate_rule:
             continue
@@ -260,8 +292,9 @@ def _run_background_evals(
     *,
     repo_root: Path,
     evals_dir: Path,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Generate regression cases from agent/tool errors and execute fast repository invariant evals."""
+    """Generate regression cases from actionable agent/tool errors and execute fast repository invariant evals."""
     auto_yaml = evals_dir / "auto_eval_cases.yaml"
     existing_cases: list[dict[str, Any]] = []
     if auto_yaml.is_file():
@@ -277,7 +310,7 @@ def _run_background_evals(
     new_eval_added = 0
     for ev in error_events:
         err_text = _sanitize_line(str(ev.get("error_text") or ""))
-        if not err_text:
+        if not err_text or behavior_eval_store.is_transient_edit_retry(err_text):
             continue
         sig = hashlib.sha256(f"{ev.get('event_type')}|{err_text[:150]}".encode("utf-8")).hexdigest()[:8]
         cid = f"auto-err-{sig}"
@@ -285,11 +318,7 @@ def _run_background_evals(
             continue
         seen_ids.add(cid)
 
-        check_type = "manifest_parity"
-        if "em/en dash" in err_text or "hex color" in err_text or "i18n" in err_text:
-            check_type = "ui_and_weight_hygiene"
-        elif "broken graph link" in err_text:
-            check_type = "dev_brain_monitor"
+        check_type = _classify_eval_check_type(err_text)
 
         existing_cases.append(
             {
@@ -341,9 +370,10 @@ def _run_background_evals(
         "failed_ids": failed_ids,
     }
     hist_path = evals_dir / "eval_history.jsonl"
-    hist_path.parent.mkdir(parents=True, exist_ok=True)
-    with hist_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(result, ensure_ascii=True) + "\n")
+    if new_eval_added > 0 or failed_ids or force or not hist_path.is_file():
+        hist_path.parent.mkdir(parents=True, exist_ok=True)
+        with hist_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(result, ensure_ascii=True) + "\n")
     return result
 
 
@@ -373,7 +403,7 @@ def run_cycle(
         auto_promote=auto_promote,
     )
     rules_added = _extract_rule_candidates(events, behavior_dir / "rule_candidates.json")
-    eval_summary = _run_background_evals(events, repo_root=root, evals_dir=evals_dir)
+    eval_summary = _run_background_evals(events, repo_root=root, evals_dir=evals_dir, force=force)
 
     max_id = max((int(e.get("id") or 0) for e in events), default=0)
     if max_id > 0:
@@ -388,11 +418,14 @@ def run_cycle(
             }
         )
 
+    has_dev_artifacts = bool(synthesized or rules_added > 0 or eval_summary.get("new_auto_cases", 0) > 0)
     if repo_root is None and db_path is None:
         try:
             from dev_brain import DevBrain
 
-            DevBrain(root).reindex()
+            brain = DevBrain(root)
+            if has_dev_artifacts or int(brain.monitor().get("stale_count") or 0) > 0:
+                brain.reindex()
         except Exception:
             pass
 

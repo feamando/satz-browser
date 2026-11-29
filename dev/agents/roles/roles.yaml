@@ -42,8 +42,26 @@ roles:
     owns:
       - "dev/agents/evals/*"
       - "sidecar/satz_evals.py"
+      - "sidecar/satz_telemetry.py"
+      - "scripts/security_audit.py"
       - "docs/evals/*"
     required_gates:
-      - "unittest sidecar.test_evals_and_redteam"
+      - "unittest sidecar.test_evals_and_redteam sidecar.test_telemetry"
+      - "python scripts/security_audit.py scan --mode all"
       - "dev_brain.py eval"
     skill: satz-eval-auditor
+    related_skills:
+      - satz-privacy-telemetry
+
+  - id: llm-routing-engineer
+    title: LLM Routing & Harness Speedups Engineer
+    owns:
+      - "sidecar/satz_models.py"
+      - "sidecar/satz_web_harness.py"
+      - "sidecar/satz_passwords.py"
+      - "sidecar/satz_profile_bundle.py"
+    required_gates:
+      - "unittest sidecar.test_web_harness sidecar.test_speedups_and_skills sidecar.test_harness_learning sidecar.test_profile_transfer"
+    skill: satz-llm-routing-eval
+    related_skills:
+      - satz-profile-portable-state

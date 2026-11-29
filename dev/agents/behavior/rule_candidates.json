@@ -6,27 +6,9 @@
     "rule": "Blocked writing inline private key or TAURI_SIGNING_PRIVATE_KEY secret into workspace file. Keep secrets in GitHub Actions Secrets or external keystore paths."
   },
   {
-    "sig": "a9fb44eaa614",
-    "ts": "2026-11-27T10:00:41Z",
-    "source": "user_instruction",
-    "rule": "I want to introduce onboarding into the browser when there is no existing profile set up for the user. This should involve a pretty simple setup in an ideal scenario because most of the things are optional and should be "
-  },
-  {
-    "sig": "98f9db300f6f",
-    "ts": "2026-11-27T20:54:19Z",
-    "source": "user_instruction",
-    "rule": "On less powerful machines loading up gemma really kills it. Let's make sure that the default launcher (during onboarding, until the user themselves add gemma to the config or use cloud services) is planck. It should be s"
-  },
-  {
-    "sig": "fc1b9686f50c",
-    "ts": "2026-11-29T09:48:40Z",
-    "source": "user_instruction",
-    "rule": "We need to figure out a simple way to get users to submit bug reports and the telemetry of what was happening before the bug happened and send them over email to a specific email address. This should be a feedback icon a"
-  },
-  {
     "sig": "a76448b66ebd",
     "ts": "2026-11-29T09:57:52Z",
     "source": "pre_tool_deny",
-    "rule": "Blocked security/privacy leak (url_secret_param) when writing dev/plans/v0.18-support-bug-feedback/v1.md:68 (?code=[REDACTED] Anonymize PII/user paths and scrub keys before writing."
+    "rule": "Blocked writing unredacted secret URL query parameters into workspace files; always anonymize tokens, PII, and user paths before writing."
   }
 ]

@@ -543,7 +543,9 @@ class SatzSidecarRuntime:
         self._resolved_cloud_slugs: dict[tuple[str, str], str] = {}
         self._gemini_no_thinking_slugs: set[str] = set()
         self._gemini_thinking_mode: dict[str, str] = {}
+        self._gemini_thinking_caps: dict[str, dict[str, Any]] = {}
         self._openai_no_reasoning_effort_slugs: set[str] = set()
+        self._anthropic_no_thinking_slugs: set[str] = set()
         self._search_provider_cooldown: dict[str, float] = {}
         self._preview_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=2,
@@ -587,6 +589,7 @@ class SatzSidecarRuntime:
         self.i18n = SatzI18nManager(self)
         self.evals = EvalManager(self, evals_dir=evals_dir)
         self._init_satz_tables()
+        self._load_gemini_thinking_caps()
         self.telemetry.record("sidecar", "runtime_boot", metrics={"evals_dir": str(self.evals.evals_dir)})
 
         sgs_cache_dir = self.sgs_root / "data" / "planck3_cache"
@@ -1160,6 +1163,7 @@ class SatzSidecarRuntime:
                         )
                         self.store.db.commit()
                 self.pause_learning = self._load_pause_learning()
+                self._load_gemini_thinking_caps(clear_missing=True)
 
             self.brain = SatzBrain(
                 self.passwords.get_profile_brain_dir(pid),
@@ -2376,6 +2380,169 @@ class SatzSidecarRuntime:
 
         return _ctx()
 
+    _GEMINI_THINKING_CAP_TTL_S = 7 * 86400
+
+    def _sync_gemini_cap_mirrors(self) -> None:
+        modes = getattr(self, "_gemini_thinking_mode", None)
+        if not isinstance(modes, dict):
+            modes = {}
+            self._gemini_thinking_mode = modes
+        blocked = getattr(self, "_gemini_no_thinking_slugs", None)
+        if not isinstance(blocked, set):
+            blocked = set()
+            self._gemini_no_thinking_slugs = blocked
+        caps = getattr(self, "_gemini_thinking_caps", None)
+        if not isinstance(caps, dict):
+            caps = {}
+            self._gemini_thinking_caps = caps
+        for s, rec in caps.items():
+            if not isinstance(rec, dict):
+                continue
+            m = str(rec.get("mode") or "").strip().lower()
+            if m in ("level", "budget", "none"):
+                modes[s] = m
+                if m == "none":
+                    blocked.add(s)
+                else:
+                    blocked.discard(s)
+
+    def _persist_gemini_thinking_caps(self) -> None:
+        try:
+            payload = json.dumps(self._gemini_thinking_caps, ensure_ascii=False)
+            with self.store_lock:
+                self.store.db.execute(
+                    "INSERT OR REPLACE INTO satz_meta (key, value) VALUES ('gemini_thinking_caps_json', ?)",
+                    (payload,),
+                )
+                self.store.db.commit()
+        except Exception:
+            pass
+
+    def _load_gemini_thinking_caps(self, *, clear_missing: bool = False) -> None:
+        now = time.time()
+        if clear_missing:
+            self._gemini_thinking_caps.clear()
+            self._gemini_thinking_mode.clear()
+            self._gemini_no_thinking_slugs.clear()
+        raw_json = ""
+        try:
+            with self.store_lock:
+                row = self.store.db.execute(
+                    "SELECT value FROM satz_meta WHERE key = 'gemini_thinking_caps_json'"
+                ).fetchone()
+                if row and row["value"]:
+                    raw_json = str(row["value"])
+        except Exception:
+            raw_json = ""
+        if not raw_json:
+            return
+        try:
+            parsed = json.loads(raw_json)
+        except Exception:
+            return
+        if not isinstance(parsed, dict):
+            return
+        pruned = False
+        for slug_k, rec in parsed.items():
+            if not isinstance(rec, dict) or not slug_k:
+                continue
+            upd = float(rec.get("updated_at") or 0.0)
+            if upd <= 0 or (now - upd) > self._GEMINI_THINKING_CAP_TTL_S:
+                pruned = True
+                continue
+            m = str(rec.get("mode") or "").strip().lower()
+            ml = str(rec.get("min_level") or "minimal").strip().lower()
+            if m not in ("level", "budget", "none"):
+                continue
+            if ml not in ("minimal", "low"):
+                ml = "minimal"
+            self._gemini_thinking_caps[str(slug_k)] = {
+                "mode": m,
+                "min_level": ml,
+                "updated_at": upd,
+            }
+        self._sync_gemini_cap_mirrors()
+        if pruned:
+            self._persist_gemini_thinking_caps()
+
+    def get_gemini_thinking_cap(self, slug: str) -> dict[str, Any]:
+        """Returns persisted Gemini thinking capability `{mode, min_level, updated_at}`, synced with RAM sets/dicts."""
+        from satz_web_harness import _default_gemini_thinking_mode
+
+        s = str(slug or "").strip()
+        now = time.time()
+        if s in self._gemini_no_thinking_slugs:
+            rec = self._gemini_thinking_caps.get(s)
+            if not isinstance(rec, dict) or rec.get("mode") != "none":
+                self._gemini_thinking_mode[s] = "none"
+                return {"mode": "none", "min_level": "minimal", "updated_at": now}
+        elif s in self._gemini_thinking_caps and s not in self._gemini_thinking_mode:
+            # External `.clear()` on `_gemini_thinking_mode` (e.g., tests) invalidates cached cap.
+            self._gemini_thinking_caps.pop(s, None)
+
+        rec = self._gemini_thinking_caps.get(s)
+        if isinstance(rec, dict):
+            upd = float(rec.get("updated_at") or 0.0)
+            if upd > 0 and (now - upd) > self._GEMINI_THINKING_CAP_TTL_S:
+                self._gemini_thinking_caps.pop(s, None)
+                self._gemini_thinking_mode.pop(s, None)
+                self._gemini_no_thinking_slugs.discard(s)
+                self._persist_gemini_thinking_caps()
+                rec = None
+            elif str(rec.get("mode") or "") == "none" and s not in self._gemini_no_thinking_slugs:
+                self._gemini_thinking_caps.pop(s, None)
+                self._gemini_thinking_mode.pop(s, None)
+                rec = None
+
+        if isinstance(rec, dict):
+            m = str(rec.get("mode") or "").strip().lower()
+            ml = str(rec.get("min_level") or "minimal").strip().lower()
+            if m in ("level", "budget", "none"):
+                if ml not in ("minimal", "low"):
+                    ml = "minimal"
+                self._gemini_thinking_mode[s] = m
+                return {"mode": m, "min_level": ml, "updated_at": float(rec.get("updated_at") or 0.0)}
+
+        m_direct = str(self._gemini_thinking_mode.get(s) or "").strip().lower()
+        if m_direct in ("level", "budget"):
+            return {"mode": m_direct, "min_level": "minimal", "updated_at": 0.0}
+        if m_direct == "none":
+            self._gemini_thinking_mode.pop(s, None)
+
+        return {"mode": _default_gemini_thinking_mode(s), "min_level": "minimal", "updated_at": 0.0}
+
+    def set_gemini_thinking_cap(
+        self,
+        slug: str,
+        *,
+        mode: str | None = None,
+        min_level: str | None = None,
+    ) -> dict[str, Any]:
+        """Updates and persists per-slug Gemini thinking capability into `satz_meta`."""
+        s = str(slug or "").strip()
+        if not s:
+            return {"mode": "budget", "min_level": "minimal", "updated_at": 0.0}
+        cur = self.get_gemini_thinking_cap(s)
+        eff_mode = str(mode if mode is not None else cur.get("mode") or "budget").strip().lower()
+        if eff_mode not in ("level", "budget", "none"):
+            eff_mode = str(cur.get("mode") or "budget")
+        eff_min = str(min_level if min_level is not None else cur.get("min_level") or "minimal").strip().lower()
+        if eff_min not in ("minimal", "low"):
+            eff_min = "minimal"
+        rec = {
+            "mode": eff_mode,
+            "min_level": eff_min,
+            "updated_at": time.time(),
+        }
+        self._gemini_thinking_caps[s] = rec
+        self._gemini_thinking_mode[s] = eff_mode
+        if eff_mode == "none":
+            self._gemini_no_thinking_slugs.add(s)
+        else:
+            self._gemini_no_thinking_slugs.discard(s)
+        self._persist_gemini_thinking_caps()
+        return dict(rec)
+
     def _generate_with_cloud_provider(
         self,
         model_id: str,
@@ -2385,6 +2552,7 @@ class SatzSidecarRuntime:
         max_tokens: int | None = None,
         temperature: float | None = None,
         thinking_budget: int | None = None,
+        effort_level: str | None = None,
     ) -> str:
         eff_max_tokens = int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else 1536
         eff_temp = float(temperature) if temperature is not None else 0.2
@@ -2409,6 +2577,7 @@ class SatzSidecarRuntime:
                 format_http_error_summary,
                 is_gemini_auth_error,
                 log_gemini_slug_event,
+                next_gemini_thinking_cap,
                 parse_retry_after_secs,
                 read_http_error_body,
                 shared_http_post_json,
@@ -2419,6 +2588,10 @@ class SatzSidecarRuntime:
                 rem_cd = self.cloud_cooldown_remaining("gemini")
                 if rem_cd > 0:
                     raise RuntimeError(f"HTTP Error 429: Gemini background cooldown ({int(rem_cd)}s remaining)")
+
+            eff_effort = str(effort_level).strip().lower() if effort_level else (
+                "minimal" if (thinking_budget is None and is_bg) else None
+            )
 
             sys_parts: list[dict[str, str]] = []
             contents: list[dict[str, Any]] = []
@@ -2454,120 +2627,113 @@ class SatzSidecarRuntime:
                 for idx_s, try_slug in enumerate(candidate_slugs):
                     next_slug = candidate_slugs[idx_s + 1] if (idx_s + 1) < len(candidate_slugs) else None
                     low_slug = try_slug.lower()
-                    allow_think = (
-                        not _using_patched_urlopen()
-                        and try_slug not in self._gemini_no_thinking_slugs
-                        and any(k in low_slug for k in ("flash", "pro", "2.5", "3", "4"))
-                    )
-                    gen_cfg = build_gemini_generation_config(
-                        try_slug,
-                        temperature=eff_temp,
-                        max_tokens=eff_max_tokens,
-                        allow_thinking=allow_think,
-                        thinking_budget=thinking_budget,
-                        prefer_thinking=(eff_temp > 0.08),
-                    )
-                    payload: dict[str, Any] = {
-                        "contents": contents,
-                        "generationConfig": gen_cfg,
-                    }
-                    if sys_parts:
-                        payload["systemInstruction"] = {"parts": sys_parts}
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(try_slug)}:generateContent?key={urllib.parse.quote(api_key)}"
-                    try:
-                        raw = shared_http_post_json(
-                            url,
-                            payload,
-                            {"Content-Type": "application/json"},
-                            timeout=(60.0 if norm_images else 14.0),
+                    cap = self.get_gemini_thinking_cap(try_slug)
+                    cur_mode = str(cap.get("mode") or "budget")
+                    cur_min_level = str(cap.get("min_level") or "minimal")
+                    while True:
+                        allow_think = (
+                            not _using_patched_urlopen()
+                            and try_slug not in self._gemini_no_thinking_slugs
+                            and any(k in low_slug for k in ("flash", "pro", "2.5", "3", "4"))
                         )
-                        if try_slug == slug or slug_perm_404:
-                            self._resolved_cloud_slugs[("gemini", slug)] = try_slug
-                        cands = raw.get("candidates") or []
-                        if not cands:
-                            raise RuntimeError(f"Gemini ({try_slug}) returned no candidates: {raw}")
-                        parts = ((cands[0].get("content") or {}).get("parts")) or []
-                        return "".join(
-                            str(p.get("text") or "")
-                            for p in parts
-                            if isinstance(p, dict) and p.get("text") and not p.get("thought")
-                        ).strip() or "".join(str(p.get("text") or "") for p in parts).strip()
-                    except urllib.error.HTTPError as he:
-                        last_err = he
-                        err_detail = read_http_error_body(he, 320)
-                        if he.code == 400 and is_gemini_auth_error(err_detail):
+                        gen_cfg = build_gemini_generation_config(
+                            try_slug,
+                            temperature=eff_temp,
+                            max_tokens=eff_max_tokens,
+                            allow_thinking=allow_think,
+                            thinking_budget=thinking_budget,
+                            effort_level=eff_effort,
+                            thinking_mode=cur_mode,
+                            min_level=cur_min_level,
+                            prefer_thinking=(eff_temp > 0.08),
+                        )
+                        tc = gen_cfg.get("thinkingConfig")
+                        sent_level = str(tc.get("thinkingLevel") or "") if isinstance(tc, dict) else ""
+                        payload: dict[str, Any] = {
+                            "contents": contents,
+                            "generationConfig": gen_cfg,
+                        }
+                        if sys_parts:
+                            payload["systemInstruction"] = {"parts": sys_parts}
+                        try:
+                            raw = shared_http_post_json(
+                                url,
+                                payload,
+                                {"Content-Type": "application/json"},
+                                timeout=(60.0 if norm_images else 14.0),
+                            )
+                            if try_slug == slug or slug_perm_404:
+                                self._resolved_cloud_slugs[("gemini", slug)] = try_slug
+                            cands = raw.get("candidates") or []
+                            if not cands:
+                                raise RuntimeError(f"Gemini ({try_slug}) returned no candidates: {raw}")
+                            parts = ((cands[0].get("content") or {}).get("parts")) or []
+                            return "".join(
+                                str(p.get("text") or "")
+                                for p in parts
+                                if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                            ).strip() or "".join(str(p.get("text") or "") for p in parts).strip()
+                        except urllib.error.HTTPError as he:
+                            last_err = he
+                            err_detail = read_http_error_body(he, 320)
+                            if he.code == 400 and is_gemini_auth_error(err_detail):
+                                reason_txt = format_http_error_summary(he, err_detail)
+                                log_gemini_slug_event(self, "gemini_fallback", try_slug, reason_txt)
+                                raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_detail or he}") from he
+                            if he.code == 400 and isinstance(tc, dict):
+                                nxt_cap = next_gemini_thinking_cap(cur_mode, cur_min_level, sent_level)
+                                if nxt_cap is not None:
+                                    cur_mode, cur_min_level = nxt_cap
+                                    self.set_gemini_thinking_cap(try_slug, mode=cur_mode, min_level=cur_min_level)
+                                    continue
+
                             reason_txt = format_http_error_summary(he, err_detail)
-                            log_gemini_slug_event(self, "gemini_fallback", try_slug, reason_txt)
-                            raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_detail or he}") from he
-                        if he.code == 400 and "thinkingConfig" in gen_cfg:
-                            # Gemini 3+/lite models may return generic INVALID_ARGUMENT without "thinking" in body.
-                            self._gemini_no_thinking_slugs.add(try_slug)
-                            gen_cfg.pop("thinkingConfig", None)
-                            try:
-                                raw = shared_http_post_json(
-                                    url,
-                                    payload,
-                                    {"Content-Type": "application/json"},
-                                    timeout=(60.0 if norm_images else 14.0),
+                            if he.code == 404 and try_slug == slug:
+                                slug_perm_404 = True
+                            if cached_slug and cached_slug != slug and cached_slug == try_slug:
+                                self._resolved_cloud_slugs.pop(("gemini", slug), None)
+
+                            if he.code == 429:
+                                ra = parse_retry_after_secs(he, default=35.0)
+                                self.trigger_cloud_cooldown("gemini", max(20.0, min(90.0, ra)))
+                                tried_429 += 1
+                                stop_after_429 = not _using_patched_urlopen() and (is_bg or tried_429 >= 2)
+                                attempt_reasons.append(f"{try_slug} -> {reason_txt}")
+                                log_gemini_slug_event(
+                                    self,
+                                    "gemini_fallback",
+                                    try_slug,
+                                    reason_txt,
+                                    None if stop_after_429 else next_slug,
                                 )
-                                if try_slug == slug or slug_perm_404:
-                                    self._resolved_cloud_slugs[("gemini", slug)] = try_slug
-                                cands = raw.get("candidates") or []
-                                if not cands:
-                                    raise RuntimeError(f"Gemini ({try_slug}) returned no candidates: {raw}")
-                                parts = ((cands[0].get("content") or {}).get("parts")) or []
-                                return "".join(str(p.get("text") or "") for p in parts if not p.get("thought")).strip()
-                            except urllib.error.HTTPError as he2:
-                                he = he2
-                                err_detail = read_http_error_body(he2, 320) or err_detail
-                                last_err = RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_detail or he}")
-                            except Exception as fb_ex:
-                                reason_txt = format_http_error_summary(fb_ex)
+                                if stop_after_429:
+                                    return_err = True
+                                else:
+                                    return_err = False
+                                if return_err:
+                                    break
+                                if not _using_patched_urlopen():
+                                    time.sleep(min(2.0, max(0.6, ra)))
+                                break
+
+                            if he.code in (400, 404, 500, 503):
                                 attempt_reasons.append(f"{try_slug} -> {reason_txt}")
                                 log_gemini_slug_event(self, "gemini_fallback", try_slug, reason_txt, next_slug)
-                                last_err = fb_ex
-                                continue
-
-                        reason_txt = format_http_error_summary(he, err_detail)
-                        if he.code == 404 and try_slug == slug:
-                            slug_perm_404 = True
-                        if cached_slug and cached_slug != slug and cached_slug == try_slug:
-                            self._resolved_cloud_slugs.pop(("gemini", slug), None)
-
-                        if he.code == 429:
-                            ra = parse_retry_after_secs(he, default=35.0)
-                            self.trigger_cloud_cooldown("gemini", max(20.0, min(90.0, ra)))
-                            tried_429 += 1
-                            stop_after_429 = not _using_patched_urlopen() and (is_bg or tried_429 >= 2)
-                            attempt_reasons.append(f"{try_slug} -> {reason_txt}")
-                            log_gemini_slug_event(
-                                self,
-                                "gemini_fallback",
-                                try_slug,
-                                reason_txt,
-                                None if stop_after_429 else next_slug,
-                            )
-                            if stop_after_429:
+                                last_err = RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_detail or he}")
                                 break
-                            if not _using_patched_urlopen():
-                                time.sleep(min(2.0, max(0.6, ra)))
-                            continue
-
-                        if he.code in (400, 404, 500, 503):
+                            log_gemini_slug_event(self, "gemini_fallback", try_slug, reason_txt)
+                            raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_detail or he}") from he
+                        except Exception as exc:
+                            if cached_slug and cached_slug != slug and cached_slug == try_slug:
+                                self._resolved_cloud_slugs.pop(("gemini", slug), None)
+                            reason_txt = format_http_error_summary(exc)
                             attempt_reasons.append(f"{try_slug} -> {reason_txt}")
                             log_gemini_slug_event(self, "gemini_fallback", try_slug, reason_txt, next_slug)
-                            last_err = RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_detail or he}")
-                            continue
-                        log_gemini_slug_event(self, "gemini_fallback", try_slug, reason_txt)
-                        raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_detail or he}") from he
-                    except Exception as exc:
-                        if cached_slug and cached_slug != slug and cached_slug == try_slug:
-                            self._resolved_cloud_slugs.pop(("gemini", slug), None)
-                        reason_txt = format_http_error_summary(exc)
-                        attempt_reasons.append(f"{try_slug} -> {reason_txt}")
-                        log_gemini_slug_event(self, "gemini_fallback", try_slug, reason_txt, next_slug)
-                        last_err = exc
-                        continue
+                            last_err = exc
+                            break
+                    if tried_429 >= 2 or (is_bg and tried_429 >= 1 and not _using_patched_urlopen()):
+                        break
             reasons_joined = "; ".join(attempt_reasons) if attempt_reasons else str(last_err)
             raise RuntimeError(f"Gemini request failed across candidate models ({candidate_slugs}): {reasons_joined}")
 
@@ -5895,6 +6061,8 @@ class SatzSidecarRuntime:
         origin: str = "chat",
         staged_files: list[dict[str, Any]] | None = None,
         drives_enabled: bool = False,
+        effort_override: str = "",
+        min_effort: str = "",
     ):
         """Generator yielding SSE dicts: {'delta': ...} then {'done': True, 'source_ids': [...], 'ms': ...}."""
         from src.planck3.candidates import main_entity
@@ -5939,6 +6107,8 @@ class SatzSidecarRuntime:
                 "reason": "",
                 "effort_level": "minimal",
                 "effort_reason": f"origin:{norm_origin}",
+                "effort_factors": [f"origin:{norm_origin}"],
+                "effort_bump": 0,
             }
         else:
             route_decision = self.resolve_chat_route(
@@ -5949,6 +6119,8 @@ class SatzSidecarRuntime:
                 sources=sources,
                 user_overrode_model=user_overrode_model,
                 origin=norm_origin,
+                min_effort=min_effort,
+                effort_override=effort_override,
             )
         effective_model_id = str(route_decision["model"] or model_id or "planck3 (web)")
         effective_web_enabled = bool(route_decision["web_enabled"])
@@ -6257,7 +6429,7 @@ class SatzSidecarRuntime:
             and len(str(hydrated_sources[0].get("text") or "").strip()) >= 120
         )
         is_bare_url_prompt = bool(
-            qt_eff == "url_or_navigation"
+            self._is_bare_url_nav_prompt(qt_eff, user_msg)
             or re.match(
                 r"^\s*Summarize what is on\b.+\(\[1\]\)\s+and highlight the main sections or links\.?\s*$",
                 user_msg or "",
@@ -6269,10 +6441,12 @@ class SatzSidecarRuntime:
             and not bool(web_enabled)
             and is_bare_url_prompt
             and has_captured_primary
+            and not active_images
         )
-        if is_bare_url_fast:
+        if is_bare_url_fast and not str(effort_override or "").strip() and not str(min_effort or "").strip():
             route_decision["effort_level"] = "minimal"
             route_decision["effort_reason"] = "bare_url_captured"
+            route_decision["effort_factors"] = ["bare_url_captured"]
 
         hydrated_by_id = {hs["id"]: hs for hs in hydrated_sources}
         source_stats_list: list[dict[str, Any]] = []
@@ -6383,6 +6557,7 @@ class SatzSidecarRuntime:
             t_presearch_ms = int((time.perf_counter() - t_pre_start) * 1000)
             session_harness.brain_sources = brain_sources
             if init_res.get("results"):
+                session_harness.presearched = True
                 extra_blocks = [
                     f"[{idx_i}] (WEB SOURCE) {hs['domain']} ({hs['title']}) - {hs['url']}\n{hs['text']}"
                     for idx_i, hs in enumerate(hydrated_sources, 1)
@@ -6412,6 +6587,24 @@ class SatzSidecarRuntime:
             except Exception:
                 pass
         t_context_ms = int((time.perf_counter() - t_ctx_start) * 1000)
+        if not is_any_settings_origin and (not is_bare_url_fast or str(effort_override or "").strip() or str(min_effort or "").strip()):
+            bump_val = int(route_decision.get("effort_bump") or 0)
+            ref_effort, ref_reason, ref_factors = self.resolve_effort_level(
+                query_type=qt_eff,
+                prompt=user_msg,
+                sources=hydrated_sources or combined_sources,
+                origin=norm_origin,
+                policy_rule={"effort_bump": bump_val} if bump_val else None,
+                context_chars=len(context_str),
+                image_count=len(active_images),
+                prior_messages=prior,
+                min_effort=min_effort,
+                effort_override=effort_override,
+                return_details=True,
+            )
+            route_decision["effort_level"] = ref_effort
+            route_decision["effort_reason"] = ref_reason
+            route_decision["effort_factors"] = ref_factors
 
         yield {
             "status": f"assembled {len(used_source_ids)} source(s) ({len(context_str):,} chars) + {len(brain_sources)} brain item(s)",
@@ -6524,7 +6717,11 @@ class SatzSidecarRuntime:
             emitted_text_parts: list[str] = []
             settings_cloud_fallback_handled = False
             try:
-                eff_effort = "minimal" if is_bare_url_fast else str(route_decision.get("effort_level") or "low")
+                eff_effort = (
+                    "minimal"
+                    if (is_bare_url_fast and not str(effort_override or "").strip() and not str(min_effort or "").strip())
+                    else str(route_decision.get("effort_level") or "low")
+                )
                 if is_bare_url_fast:
                     eff_max_rounds = 0
                 elif is_any_settings_origin or qt_eff in ("comparison_research", "coding_technical"):
@@ -8462,12 +8659,17 @@ class SatzSidecarRuntime:
             "citation_flagged_click",
             "manual_model_override",
             "manual_context_override",
+            "manual_effort_override",
             "error",
             "success",
         }
         if sig not in allowed:
             return {"ok": False, "error": f"Unknown outcome_signal: {outcome_signal}"}
-        if self.pause_learning and sig not in ("manual_model_override", "manual_context_override"):
+        if self.pause_learning and sig not in (
+            "manual_model_override",
+            "manual_context_override",
+            "manual_effort_override",
+        ):
             return {"ok": True, "paused": True, "recorded": False}
 
         qtype = str(query_type or "").strip() or self.classify_query_type(
@@ -8532,8 +8734,96 @@ class SatzSidecarRuntime:
             deleted = int(cur.rowcount or 0)
         return {"ok": True, "deleted": deleted, "policy": self.get_routing_policy()}
 
+    def _compute_effort_bucket_metrics(self, rows_desc: list[Any], *, qt: str) -> dict[str, Any]:
+        """Computes decayed weighted failure score & latency-aware effort_bump over newest 20 signals."""
+        recent_20 = rows_desc[:20]
+        window_chrono = list(reversed(recent_20))
+        fail_score = 0.0
+        neg_events = 0
+        flagged_cnt = 0
+        retries = 0
+        manual_overrides = 0
+        flagged_total = 0
+        errors = 0
+        successes = 0
+        ttft_sum = 0
+        ttft_count = 0
+        total_sum = 0
+        total_count = 0
+
+        for r in window_chrono:
+            sig = str(r["outcome_signal"] or "")
+            ttft_v = int(r["ttft_ms"] or 0)
+            total_v = int(r["total_ms"] or 0)
+            if ttft_v > 0:
+                ttft_sum += ttft_v
+                ttft_count += 1
+            if total_v > 0:
+                total_sum += total_v
+                total_count += 1
+
+            if sig == "retry":
+                retries += 1
+                fail_score += 2.0
+                neg_events += 1
+            elif sig == "manual_effort_override":
+                manual_overrides += 1
+                fail_score += 2.0
+                neg_events += 1
+            elif sig == "citation_flagged_click":
+                flagged_total += 1
+                fail_score += 1.5
+                neg_events += 1
+            elif sig == "citations_flagged":
+                flagged_total += 1
+                flagged_cnt += 1
+                fail_score += 0.35
+                if flagged_cnt >= 3:
+                    neg_events += 1
+            elif sig == "error":
+                errors += 1
+            elif sig == "success":
+                successes += 1
+                fail_score = max(0.0, fail_score - 0.50)
+
+        avg_ttft_ms = round(ttft_sum / ttft_count) if ttft_count else 0
+        avg_total_ms = round(total_sum / total_count) if total_count else 0
+        base_effort, _ = self.resolve_effort_level(query_type=qt, prompt="", sources=None, origin="chat")
+
+        effort_bump = 0
+        if fail_score >= 2.0 and neg_events >= 2:
+            effort_bump = 1
+        elif (
+            len(rows_desc[:5]) >= 5
+            and all(str(r["outcome_signal"] or "") == "success" for r in rows_desc[:5])
+            and avg_ttft_ms > 8000
+            and base_effort in ("medium", "high")
+        ):
+            effort_bump = -1
+
+        rec_effort, _ = self.resolve_effort_level(
+            query_type=qt,
+            prompt="",
+            sources=None,
+            origin="chat",
+            policy_rule={"effort_bump": effort_bump} if effort_bump else None,
+        )
+        return {
+            "effort_bump": effort_bump,
+            "recommended_effort": rec_effort,
+            "fail_score": round(fail_score, 2),
+            "avg_ttft_ms": avg_ttft_ms,
+            "avg_total_ms": avg_total_ms,
+            "window_signals": len(recent_20),
+            "retries": retries,
+            "manual_effort_overrides": manual_overrides,
+            "flagged_citations": flagged_total,
+            "errors": errors,
+            "successes": successes,
+        }
+
     def get_routing_policy(self) -> dict[str, Any]:
-        """Aggregates `satz_harness_signals` into per-`query_type` auto-escalation & auto-context rules."""
+        """Aggregates `satz_harness_signals` into per-`query_type` and model-scoped routing & effort rules."""
         cutoff = time.time() - (90 * 86400)
         with self.store_lock:
             rows = self.store.db.execute(
@@ -8553,8 +8843,15 @@ class SatzSidecarRuntime:
         local_models = {"gemma-4-e4b", "hertz (reader)", "hertz-1.2", "planck (reader)", "planck-r5"}
 
         buckets: dict[str, dict[str, Any]] = {}
+        mq_rows_desc: dict[tuple[str, str], list[Any]] = collections.defaultdict(list)
+        qt_rows_desc: dict[str, list[Any]] = collections.defaultdict(list)
+
         for r in rows:
             qt = str(r["query_type"] or "general_chat")
+            mod = str(r["model_id"] or "planck3 (web)")
+            qt_rows_desc[qt].append(r)
+            mq_rows_desc[(mod, qt)].append(r)
+
             b = buckets.setdefault(
                 qt,
                 {
@@ -8570,8 +8867,6 @@ class SatzSidecarRuntime:
                     "no_mail_failures": 0,
                     "manual_web_enables": 0,
                     "manual_mail_enables": 0,
-                    "low_effort_failures": 0,
-                    "med_effort_failures": 0,
                     "ttft_sum": 0,
                     "ttft_count": 0,
                     "total_sum": 0,
@@ -8583,9 +8878,7 @@ class SatzSidecarRuntime:
             b["signal_count"] += 1
             b["last_seen"] = max(b["last_seen"], float(r["created_at"] or 0.0))
             sig = str(r["outcome_signal"] or "")
-            mod = str(r["model_id"] or "")
             tgt = str(r["target_model"] or "").strip()
-            row_effort = str(r["effort_level"] or "").strip().lower()
             ttft_val = int(r["ttft_ms"] or 0)
             total_val = int(r["total_ms"] or 0)
             if ttft_val > 0:
@@ -8597,12 +8890,6 @@ class SatzSidecarRuntime:
             is_local = mod.startswith("local:") or (mod in local_models) or not (mod == "planck3 (web)" or self._parse_cloud_model_id(mod) is not None)
             w_on = bool(r["web_enabled"])
             m_on = bool(r["mail_enabled"])
-
-            if sig in ("retry", "citations_flagged", "citation_flagged_click"):
-                if row_effort in ("minimal", "low"):
-                    b["low_effort_failures"] += 1
-                elif row_effort == "medium":
-                    b["med_effort_failures"] += 1
 
             if sig == "retry":
                 b["retries"] += 1
@@ -8650,6 +8937,15 @@ class SatzSidecarRuntime:
                 if is_local:
                     b["local_fail_weight"] = max(0.0, b["local_fail_weight"] - 0.35)
 
+        by_model_query_type: dict[str, dict[str, Any]] = {}
+        for (mod_k, qt_k), r_list in mq_rows_desc.items():
+            eff_metrics = self._compute_effort_bucket_metrics(r_list, qt=qt_k)
+            by_model_query_type[f"{mod_k}::{qt_k}"] = {
+                "model_id": mod_k,
+                "query_type": qt_k,
+                **eff_metrics,
+            }
+
         rules: list[dict[str, Any]] = []
         by_query_type: dict[str, dict[str, Any]] = {}
         for qt, b in buckets.items():
@@ -8667,7 +8963,6 @@ class SatzSidecarRuntime:
             escalated = False
             reason_parts: list[str] = []
             if b["local_fail_weight"] >= 4.0:
-                # Pick best valid escalation target: explicit cloud/planck votes first, else ready cloud, else Planck
                 top_target = ""
                 for cand, _cnt in b["target_votes"].most_common():
                     if cand == "planck3 (web)":
@@ -8702,15 +8997,10 @@ class SatzSidecarRuntime:
             if auto_web:
                 reason_parts.append("auto-enabled Web context")
 
-            effort_bump = 1 if (b["low_effort_failures"] >= 2 or b["med_effort_failures"] >= 2) else 0
-            rec_effort, _ = self.resolve_effort_level(
-                query_type=qt,
-                prompt="",
-                sources=None,
-                origin="chat",
-                policy_rule={"effort_bump": effort_bump} if effort_bump else None,
-            )
-            if effort_bump > 0:
+            qt_eff_metrics = self._compute_effort_bucket_metrics(qt_rows_desc.get(qt, []), qt=qt)
+            effort_bump = int(qt_eff_metrics["effort_bump"])
+            rec_effort = str(qt_eff_metrics["recommended_effort"])
+            if effort_bump != 0:
                 reason_parts.append(f"effort->{rec_effort}")
             avg_ttft_ms = round(b["ttft_sum"] / b["ttft_count"]) if b["ttft_count"] else 0
             avg_total_ms = round(b["total_sum"] / b["total_count"]) if b["total_count"] else 0
@@ -8743,75 +9033,228 @@ class SatzSidecarRuntime:
             "ready_cloud_model": ready_cloud,
             "rules": rules,
             "by_query_type": by_query_type,
+            "by_model_query_type": by_model_query_type,
         }
 
     _EFFORT_ORDER: tuple[str, ...] = ("minimal", "low", "medium", "high")
     _DEEP_ANALYSIS_RE = re.compile(
-        r"\b(analy[sz]e|architect|trade-?offs?|explain\s+why|debug|refactor|plan\s+a|"
-        r"step\s+by\s+step|pros\s+and\s+cons|compare|evaluate|synthesize)\b",
+        r"(?:\b(?:analy[sz](?:e|ing|er)|analysier\w*|analyser|analizar|compar(?:e|ing)|"
+        r"vergleich\w*|comparer|comparar|comparaison|trade-?offs?|abw[aä]gung\w*|architect\w*|"
+        r"debug\w*|refactor\w*|pros\s+and\s+cons|vor-\s*und\s+nachteile|avantages\s+et\s+inconv[eé]nients|"
+        r"step\s+by\s+step|schritt\s+f[uü]r\s+schritt|[eé]tape\s+par\s+[eé]tape|paso\s+a\s+paso|"
+        r"explain\s+why|erkl[aä]re?\s+warum|expliqu(?:e|ez)\s+pourquoi|explica\s+por\s+qu[eé]|"
+        r"evaluat(?:e|ing)|synthesi[sz]e|plan\s+a)\b|"
+        r"分析|比較|原因|トレードオフ)",
         re.IGNORECASE,
     )
     _HIGH_EFFORT_RE = re.compile(
-        r"\b(deep\s+dive|thorough(?:ly)?|comprehensive|think\s+carefully|in\s+depth|exhaustive|first\s+principles)\b",
+        r"(?:\b(?:deep\s+dive|thorough(?:ly)?|ausf[uü]hrlich\w*|gr[uü]ndlich\w*|approfondi\w*|"
+        r"exhaustiv(?:e|o|a)?|comprehensive(?:ly)?|umfassend\w*|think\s+carefully|"
+        r"in\s+depth|im\s+detail|first\s+principles)\b|"
+        r"詳細に|徹底的|詳しく分析)",
+        re.IGNORECASE,
+    )
+    _CODE_OR_TRACE_RE = re.compile(
+        r"```|\b(?:Traceback|Exception)\b|\bError:\s*|\bat line \d+\b|"
+        r"\b(?:def|fn)\s+[A-Za-z_]|\bSELECT\s+[A-Za-z_*]",
+    )
+    _STRUCTURED_STEP_RE = re.compile(r"(?:^|\n)\s*(?:\d+[.)]|[-*\u2022])\s+\S")
+    _CORRECTION_FRICTION_RE = re.compile(
+        r"(?:^\s*|\b)(?:no,?\s+that'?s\s+wrong|wrong|incorrect|try\s+again|you\s+missed|"
+        r"not\s+what\s+i\s+asked|still\s+wrong|actually,?\s+no|falsch|stimmt\s+nicht|nochmal)\b",
         re.IGNORECASE,
     )
 
-    @staticmethod
+    @classmethod
+    def _is_bare_url_nav_prompt(cls, query_type: str, prompt: str) -> bool:
+        if str(query_type or "").strip().lower() != "url_or_navigation":
+            return False
+        raw = str(prompt or "").strip()
+        if not raw:
+            return True
+        if len(raw.split()) > 8:
+            return False
+        if (raw.count("?") + raw.count("\uff1f")) >= 2:
+            return False
+        if cls._CODE_OR_TRACE_RE.search(raw):
+            return False
+        if cls._DEEP_ANALYSIS_RE.search(raw) or cls._HIGH_EFFORT_RE.search(raw):
+            return False
+        return True
+
+    @classmethod
+    def score_turn_complexity(
+        cls,
+        *,
+        query_type: str,
+        prompt: str,
+        sources: list[dict[str, Any]] | None = None,
+        origin: str = "chat",
+        context_chars: int = 0,
+        image_count: int = 0,
+        prior_messages: list[dict[str, Any]] | None = None,
+    ) -> tuple[float, list[str]]:
+        """Computes continuous language-agnostic turn complexity score `[0.0 .. 1.0]` and factors."""
+        _ = origin
+        qt = str(query_type or "general_chat").strip().lower()
+        raw = str(prompt or "").strip()
+        srcs = sources or []
+        words = raw.split()
+        word_count = len(words)
+        factors: list[str] = []
+
+        if qt == "coding_technical":
+            score = 0.55
+            factors.append("prior:coding_technical")
+        elif qt == "comparison_research":
+            score = 0.58
+            factors.append("prior:comparison_research")
+        elif qt in ("mail_query", "factual_web"):
+            score = 0.28
+            factors.append(f"prior:{qt}")
+        elif qt == "url_or_navigation":
+            score = 0.25
+            factors.append("prior:url_with_task")
+        elif qt == "tab_qa":
+            if len(srcs) <= 1:
+                score = 0.15
+                factors.append("prior:single_tab_qa")
+            elif len(srcs) <= 3:
+                score = 0.32
+                factors.append("prior:multi_tab_qa")
+            else:
+                score = 0.48
+                factors.append("prior:many_tab_qa")
+        else:
+            if word_count <= 20 and len(raw) < 120:
+                score = 0.10
+                factors.append("prior:short_general_chat")
+            else:
+                score = 0.28
+                factors.append("prior:general_chat")
+
+        if raw:
+            if cls._CODE_OR_TRACE_RE.search(raw):
+                score += 0.25
+                factors.append("code_or_trace")
+            if (raw.count("?") + raw.count("\uff1f")) >= 2:
+                score += 0.18
+                factors.append("multi_question")
+            if len(cls._STRUCTURED_STEP_RE.findall(raw)) >= 2:
+                score += 0.18
+                factors.append("structured_multistep")
+            if word_count >= 50 or len(raw) >= 280:
+                score += 0.15
+                factors.append("long_prompt")
+            if qt not in ("coding_technical", "comparison_research") and cls._DEEP_ANALYSIS_RE.search(raw):
+                score += 0.28
+                factors.append("analysis_cue")
+            if cls._HIGH_EFFORT_RE.search(raw):
+                score += 0.48
+                factors.append("high_effort_cue")
+            if prior_messages and any(
+                isinstance(pm, dict) and pm.get("role") == "assistant" and str(pm.get("content") or "").strip()
+                for pm in prior_messages[-4:]
+            ):
+                if cls._CORRECTION_FRICTION_RE.search(raw):
+                    score += 0.25
+                    factors.append("user_correction")
+
+        if int(context_chars or 0) >= 24000:
+            score += 0.20
+            factors.append("heavy_context")
+        elif int(context_chars or 0) >= 12000:
+            score += 0.12
+            factors.append("medium_context")
+
+        if int(image_count or 0) >= 2:
+            score += 0.20
+            factors.append("multi_image")
+        elif int(image_count or 0) == 1:
+            score += 0.12
+            factors.append("single_image")
+
+        clamped = min(1.0, max(0.0, round(score, 4)))
+        return clamped, factors
+
+    @classmethod
     def resolve_effort_level(
+        cls,
         *,
         query_type: str,
         prompt: str,
         sources: list[dict[str, Any]] | None = None,
         origin: str = "chat",
         policy_rule: dict[str, Any] | None = None,
-    ) -> tuple[str, str]:
+        context_chars: int = 0,
+        image_count: int = 0,
+        prior_messages: list[dict[str, Any]] | None = None,
+        min_effort: str = "",
+        effort_override: str = "",
+        return_details: bool = False,
+    ):
         """Deterministically selects reasoning effort (`minimal` | `low` | `medium` | `high`) for a turn."""
         norm_origin = str(origin or "chat").strip().lower()
         qt = str(query_type or "general_chat").strip().lower()
         raw = str(prompt or "").strip()
-        srcs = sources or []
+        order = cls._EFFORT_ORDER
+
+        ov = str(effort_override or "").strip().lower()
+        if ov in order:
+            res = (ov, f"user_override:{ov}")
+            return (*res, ["user_override"]) if return_details else res
 
         if norm_origin in ("settings", "news_settings"):
-            return ("minimal", f"origin:{norm_origin}")
+            res = ("minimal", f"origin:{norm_origin}")
+            return (*res, [f"origin:{norm_origin}"]) if return_details else res
 
-        if SatzSidecarRuntime._HIGH_EFFORT_RE.search(raw):
-            effort = "high"
-            reason = "high_effort_cue"
-        elif qt == "url_or_navigation":
+        if cls._is_bare_url_nav_prompt(qt, raw) and int(image_count or 0) == 0:
             effort = "minimal"
-            reason = "url_or_navigation"
-        elif qt in ("coding_technical", "comparison_research") or SatzSidecarRuntime._DEEP_ANALYSIS_RE.search(raw):
-            effort = "medium"
-            reason = f"deep_query:{qt}"
-        elif qt == "tab_qa":
-            if len(srcs) <= 1:
-                effort = "minimal"
-                reason = "single_tab_qa"
-            else:
-                effort = "low"
-                reason = "multi_tab_qa"
-        elif qt in ("mail_query", "factual_web"):
-            effort = "low"
-            reason = qt
+            reason = "bare_url_or_nav"
+            factors = ["bare_url_or_nav"]
         else:
-            word_count = len(raw.split())
-            if word_count <= 25:
-                effort = "minimal"
-                reason = "short_general_chat"
-            else:
+            score, factors = cls.score_turn_complexity(
+                query_type=qt,
+                prompt=raw,
+                sources=sources,
+                origin=norm_origin,
+                context_chars=context_chars,
+                image_count=image_count,
+                prior_messages=prior_messages,
+            )
+            if score >= 0.78:
+                effort = "high"
+            elif score >= 0.50:
+                effort = "medium"
+            elif score >= 0.25:
                 effort = "low"
-                reason = "long_general_chat"
+            else:
+                effort = "minimal"
+            reason = "+".join(factors[:3]) if factors else f"score:{score:.2f}"
 
-        if isinstance(policy_rule, dict):
-            bump = int(policy_rule.get("effort_bump") or 0)
-            if bump > 0:
-                order = SatzSidecarRuntime._EFFORT_ORDER
-                idx = order.index(effort) if effort in order else 0
-                new_idx = min(len(order) - 1, idx + bump)
-                if new_idx != idx:
-                    effort = order[new_idx]
-                    reason = f"{reason}+learned_bump({bump})"
+            if isinstance(policy_rule, dict):
+                bump = int(policy_rule.get("effort_bump") or 0)
+                if bump != 0:
+                    idx = order.index(effort)
+                    new_idx = max(0, min(len(order) - 1, idx + bump))
+                    if bump < 0 and qt in ("coding_technical", "comparison_research"):
+                        new_idx = max(1, new_idx)
+                    if new_idx != idx:
+                        effort = order[new_idx]
+                        reason = f"{reason}+learned_bump({bump:+d})"
+                        factors.append(f"learned_bump:{bump:+d}")
 
+        me = str(min_effort or "").strip().lower()
+        if me in order:
+            idx = order.index(effort)
+            me_idx = order.index(me)
+            if idx < me_idx:
+                effort = me
+                reason = f"{reason}+min_effort:{me}"
+                factors.append(f"min_effort:{me}")
+
+        if return_details:
+            return (effort, reason, factors)
         return (effort, reason)
 
     def resolve_chat_route(
@@ -8824,6 +9267,8 @@ class SatzSidecarRuntime:
         sources: list[dict[str, Any]] | None = None,
         user_overrode_model: bool = False,
         origin: str = "chat",
+        min_effort: str = "",
+        effort_override: str = "",
     ) -> dict[str, Any]:
         """Resolves effective `(model, web_enabled, mail_enabled, effort_level)` using learned `satz_harness_signals`."""
         qtype = self.classify_query_type(prompt, sources=sources, web_enabled=web_enabled, mail_enabled=mail_enabled)
@@ -8859,12 +9304,18 @@ class SatzSidecarRuntime:
             if escalated:
                 reason = str(rule.get("reason") or f"learned policy for {qtype}")
 
-        eff_effort, eff_effort_reason = self.resolve_effort_level(
+        by_mq = policy.get("by_model_query_type") or {}
+        has_mq_for_qt = any(str(k).endswith(f"::{qtype}") for k in by_mq)
+        eff_rule = by_mq.get(f"{eff_model}::{qtype}") or (None if has_mq_for_qt else rule)
+        eff_effort, eff_effort_reason, eff_factors = self.resolve_effort_level(
             query_type=qtype,
             prompt=prompt,
             sources=sources,
             origin=origin,
-            policy_rule=rule,
+            policy_rule=eff_rule,
+            min_effort=min_effort,
+            effort_override=effort_override,
+            return_details=True,
         )
 
         return {
@@ -8876,6 +9327,8 @@ class SatzSidecarRuntime:
             "reason": reason,
             "effort_level": eff_effort,
             "effort_reason": eff_effort_reason,
+            "effort_factors": eff_factors,
+            "effort_bump": int((eff_rule or {}).get("effort_bump") or 0),
         }
 
     def rank_command_bar_routes(
@@ -11345,6 +11798,11 @@ def make_sidecar_server(
                         "evals_dir": str(runtime.evals.evals_dir),
                     }
                 )
+            if route_path.startswith("/mail/outbox/"):
+                parts = [p for p in route_path.split("/") if p]
+                if len(parts) == 3 and parts[0] == "mail" and parts[1] == "outbox":
+                    res = runtime.mail.get_outbox_status(parts[2])
+                    return self._json(res, 200 if res.get("ok") else 404)
             if route_path.startswith("/mail/message/"):
                 parts = [p for p in route_path.split("/") if p]
                 if len(parts) == 3 and parts[0] == "mail" and parts[1] == "message":
@@ -13107,6 +13565,8 @@ def make_sidecar_server(
                 user_overrode_model = bool(data.get("user_overrode_model", False))
                 origin = str(data.get("origin") or "chat")
                 staged_files = data.get("staged_files") if isinstance(data.get("staged_files"), list) else None
+                effort_override = str(data.get("effort_override") or "").strip().lower()
+                min_effort = str(data.get("min_effort") or "").strip().lower()
 
                 self.send_response(200)
                 self._send_cors_headers()
@@ -13130,6 +13590,8 @@ def make_sidecar_server(
                         origin=origin,
                         staged_files=staged_files,
                         drives_enabled=drives_enabled,
+                        effort_override=effort_override,
+                        min_effort=min_effort,
                     ):
                         line = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                         self.wfile.write(line.encode("utf-8"))

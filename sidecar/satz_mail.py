@@ -1285,7 +1285,10 @@ class SatzMailManager:
         tok = auth_info["access_token"]
         user = auth_info["username"]
         try:
-            smtp.auth("XOAUTH2", lambda _challenge=None: f"user={user}\x01auth=Bearer {tok}\x01\x01")
+            smtp.auth(
+                "XOAUTH2",
+                lambda challenge=None: "" if challenge is not None else f"user={user}\x01auth=Bearer {tok}\x01\x01",
+            )
         except Exception:
             if vault_prefix:
                 refreshed = self._resolve_auth_for_prefix(
@@ -1293,7 +1296,10 @@ class SatzMailManager:
                 )
                 tok2 = refreshed["access_token"]
                 auth_info["access_token"] = tok2
-                smtp.auth("XOAUTH2", lambda _challenge=None: f"user={user}\x01auth=Bearer {tok2}\x01\x01")
+                smtp.auth(
+                    "XOAUTH2",
+                    lambda challenge=None: "" if challenge is not None else f"user={user}\x01auth=Bearer {tok2}\x01\x01",
+                )
                 return
             raise
 
@@ -4777,6 +4783,41 @@ class SatzMailManager:
             conn.commit()
         return {"ok": True, "outbox_id": outbox_id, "status": "draft", "undone": True}
 
+    def get_outbox_status(self, outbox_id: str) -> dict[str, Any]:
+        """Returns current status and delivery error (if any) for an outbox item."""
+        self.passwords._check_autolock()
+        if not self.passwords.unlocked:
+            return {"ok": False, "error": "Profile is locked."}
+        oid = (outbox_id or "").strip()
+        if not oid:
+            return {"ok": False, "error": "outbox_id is required."}
+        with self.db_lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                """
+                SELECT o.id, o.account_id, o.status, o.error, o.created_at, o.send_after, o.sent_at,
+                       o.subject, a.email AS from_email, a.smtp_host AS smtp_host
+                FROM outbox o
+                LEFT JOIN accounts a ON a.id = o.account_id
+                WHERE o.id = ?
+                """,
+                (oid,),
+            ).fetchone()
+        if not row:
+            return {"ok": False, "error": "Outbox item not found."}
+        return {
+            "ok": True,
+            "outbox_id": str(row["id"]),
+            "account_id": str(row["account_id"] or ""),
+            "from_email": str(row["from_email"] or ""),
+            "smtp_host": str(row["smtp_host"] or ""),
+            "status": str(row["status"] or ""),
+            "error": str(row["error"] or ""),
+            "created_at": float(row["created_at"] or 0.0),
+            "send_after": float(row["send_after"] or 0.0),
+            "sent_at": float(row["sent_at"] or 0.0),
+        }
+
     def _execute_outbox_send(self, outbox_id: str, reply_to_message_id: str = "") -> dict[str, Any]:
         self._send_timers.pop(outbox_id, None)
         with self.db_lock:
@@ -4796,6 +4837,7 @@ class SatzMailManager:
             auth_info = self._resolve_auth_for_prefix(acct_dict["vault_prefix"], acct_email=acct_dict["email"])
         except Exception as ae:
             err = f"OAuth / vault credential error: {ae}"
+            self.runtime.record_error("mail_send", f"{outbox_id}: {err}")
             with self.db_lock:
                 conn = self._ensure_connection()
                 conn.execute("UPDATE outbox SET status = 'failed', error = ? WHERE id = ?", (err, outbox_id))
@@ -4804,8 +4846,13 @@ class SatzMailManager:
 
         username = auth_info["username"] or acct_dict["email"]
         password = auth_info["password"]
-        if not username or (auth_info.get("mode") != "oauth2" and not password):
+        if not username or (
+            auth_info.get("mode") == "oauth2" and not auth_info.get("access_token")
+        ) or (
+            auth_info.get("mode") != "oauth2" and not password
+        ):
             err = "Missing SMTP credentials in vault"
+            self.runtime.record_error("mail_send", f"{outbox_id}: {err}")
             with self.db_lock:
                 conn = self._ensure_connection()
                 conn.execute("UPDATE outbox SET status = 'failed', error = ? WHERE id = ?", (err, outbox_id))
