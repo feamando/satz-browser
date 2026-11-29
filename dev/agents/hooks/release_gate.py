@@ -106,6 +106,7 @@ def main() -> int:
                 "sidecar.test_telemetry",
                 "sidecar.test_translation",
                 "sidecar.test_profile_transfer",
+                "sidecar.test_speedups_and_skills",
                 "sidecar.test_dev_brain",
             ],
             "Sidecar unittest regression suite",
@@ -117,6 +118,9 @@ def main() -> int:
         )
         staged_py = _staged_python_path()
         if staged_py is not None:
+            import prepare_sidecar_bundle
+
+            prepare_sidecar_bundle.stage_sidecar(REPO_ROOT / "src-tauri" / "target" / "staged-resources")
             staged_sidecar = REPO_ROOT / "src-tauri" / "target" / "staged-resources" / "sidecar"
             smoke_code = (
                 "import pathlib, sys, tempfile; "

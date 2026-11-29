@@ -4919,6 +4919,18 @@ class SatzMailManager:
                 except Exception:
                     pass
 
+            tel = getattr(self.runtime, "telemetry", None)
+            if tel is not None:
+                try:
+                    tel.record(
+                        "mail",
+                        "outbox_send",
+                        ok=True,
+                        metrics={"rcpt_count": len(all_rcpts)},
+                    )
+                except Exception:
+                    pass
+
             return {"ok": True, "outbox_id": outbox_id, "status": "sent", "sent_message_id": sent_local_id}
 
         except Exception as exc:

@@ -12,11 +12,8 @@ use std::sync::Mutex;
 
 static SIDE_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
-use tauri::{
-    menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder},
-    Emitter,
-};
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use webview_manager::{
     apply_tab_translation_segments_impl, autofill_tab_credentials_impl,
     capture_open_tabs_for_conversation, close_tab_webview, control_tab_webview_impl,
@@ -503,6 +500,593 @@ fn get_db_path(db: State<'_, DbState>) -> String {
     db.db_path.to_string_lossy().to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveExportedFileResult {
+    pub ok: bool,
+    pub saved: bool,
+    pub cancelled: bool,
+    pub path: Option<String>,
+    pub bytes_written: usize,
+    pub error: Option<String>,
+}
+
+fn decode_base64_bytes(raw: &str) -> Result<Vec<u8>, String> {
+    let mut clean: Vec<u8> = Vec::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if !matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            clean.push(b);
+        }
+    }
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return Err("Invalid base64 export payload.".to_string());
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (chunk_idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &ch) in chunk.iter().enumerate() {
+            if ch == b'=' {
+                if chunk_idx + 1 != clean.len() / 4 || i < 2 {
+                    return Err("Invalid base64 padding.".to_string());
+                }
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                if pad > 0 {
+                    return Err("Invalid base64 padding sequence.".to_string());
+                }
+                vals[i] = match ch {
+                    b'A'..=b'Z' => ch - b'A',
+                    b'a'..=b'z' => ch - b'a' + 26,
+                    b'0'..=b'9' => ch - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err("Invalid character in base64 export payload.".to_string()),
+                };
+            }
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_export_extension(ext: &str) -> String {
+    ext.trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn sanitize_export_filename(name: &str, ext: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim_matches([' ', '.']).to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        cleaned = "export".to_string();
+    }
+    let norm_ext = normalize_export_extension(ext);
+    if !norm_ext.is_empty() {
+        let expected_suffix = format!(".{}", norm_ext);
+        if !cleaned.to_ascii_lowercase().ends_with(&expected_suffix) {
+            cleaned.push_str(&expected_suffix);
+        }
+    }
+    cleaned
+}
+
+fn default_downloads_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home_opt = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home_opt = std::env::var_os("HOME");
+    let home = PathBuf::from(home_opt?);
+    let dl = home.join("Downloads");
+    if dl.is_dir() {
+        Some(dl)
+    } else if home.is_dir() {
+        Some(home)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[allow(non_snake_case)]
+struct OpenFileNameW {
+    lStructSize: u32,
+    hwndOwner: isize,
+    hInstance: isize,
+    lpstrFilter: *const u16,
+    lpstrCustomFilter: *mut u16,
+    nMaxCustFilter: u32,
+    nFilterIndex: u32,
+    lpstrFile: *mut u16,
+    nMaxFile: u32,
+    lpstrFileTitle: *mut u16,
+    nMaxFileTitle: u32,
+    lpstrInitialDir: *const u16,
+    lpstrTitle: *const u16,
+    Flags: u32,
+    nFileOffset: u16,
+    nFileExtension: u16,
+    lpstrDefExt: *const u16,
+    lCustData: isize,
+    lpfnHook: isize,
+    lpTemplateName: *const u16,
+    pvReserved: isize,
+    dwReserved: u32,
+    FlagsEx: u32,
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.chars()
+        .filter(|&c| c != '\0')
+        .flat_map(|c| {
+            let mut buf = [0u16; 2];
+            c.encode_utf16(&mut buf).to_vec()
+        })
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+unsafe fn open_windows_save_dialog(
+    hwnd_owner: isize,
+    default_filename: &str,
+    filter_name: &str,
+    extension: &str,
+    initial_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let clean_label = filter_name.replace('\0', "").trim().to_string();
+    let label = if clean_label.is_empty() {
+        "Exported File".to_string()
+    } else {
+        clean_label
+    };
+    let norm_ext = normalize_export_extension(extension);
+    let mut filter_w: Vec<u16> = Vec::new();
+    if !norm_ext.is_empty() {
+        filter_w.extend(format!("{} (*.{})", label, norm_ext).encode_utf16());
+        filter_w.push(0);
+        filter_w.extend(format!("*.{}", norm_ext).encode_utf16());
+        filter_w.push(0);
+    }
+    filter_w.extend("All Files (*.*)".encode_utf16());
+    filter_w.push(0);
+    filter_w.extend("*.*".encode_utf16());
+    filter_w.push(0);
+    filter_w.push(0);
+
+    let mut file_buf = vec![0u16; 4096];
+    let fname_w: Vec<u16> = default_filename.encode_utf16().collect();
+    let copy_len = fname_w.len().min(file_buf.len().saturating_sub(1));
+    file_buf[..copy_len].copy_from_slice(&fname_w[..copy_len]);
+
+    let initial_dir_w = initial_dir.map(|p| to_wide_null(&p.to_string_lossy()));
+    let title_w = to_wide_null(&format!("Save {}", label));
+    let def_ext_w = if norm_ext.is_empty() {
+        None
+    } else {
+        Some(to_wide_null(&norm_ext))
+    };
+
+    let mut ofn = OpenFileNameW {
+        lStructSize: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwndOwner: hwnd_owner,
+        hInstance: 0,
+        lpstrFilter: filter_w.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: file_buf.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: initial_dir_w
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v.as_ptr()),
+        lpstrTitle: title_w.as_ptr(),
+        Flags: OFN_EXPLORER
+            | OFN_OVERWRITEPROMPT
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: def_ext_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+        lCustData: 0,
+        lpfnHook: 0,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: 0,
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+
+    if GetSaveFileNameW(&mut ofn) != 0 {
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let selected = String::from_utf16_lossy(&file_buf[..end]).trim().to_string();
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(PathBuf::from(selected)));
+    }
+
+    let err_code = CommDlgExtendedError();
+    if err_code == 0 {
+        Ok(None)
+    } else {
+        Err(format!("Windows save dialog error: 0x{:04x}", err_code))
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn open_macos_save_dialog(
+    default_filename: &str,
+    filter_name: &str,
+    initial_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+
+    let Some(panel_cls) = AnyClass::get(c"NSSavePanel") else {
+        return Err("NSSavePanel unavailable.".to_string());
+    };
+    let panel: *mut AnyObject = msg_send![panel_cls, savePanel];
+    if panel.is_null() {
+        return Err("Failed to allocate NSSavePanel.".to_string());
+    }
+    let panel_ref: &AnyObject = &*panel;
+    let _: () = msg_send![panel_ref, setCanCreateDirectories: true];
+    let _: () = msg_send![panel_ref, setExtensionHidden: false];
+
+    let ns_name = NSString::from_str(default_filename);
+    let _: () = msg_send![panel_ref, setNameFieldStringValue: &*ns_name];
+
+    let title_str = if filter_name.trim().is_empty() {
+        "Save Exported File".to_string()
+    } else {
+        format!("Save {}", filter_name.trim())
+    };
+    let ns_title = NSString::from_str(&title_str);
+    let _: () = msg_send![panel_ref, setTitle: &*ns_title];
+
+    if let Some(dir) = initial_dir {
+        if let Some(url_cls) = AnyClass::get(c"NSURL") {
+            let ns_dir = NSString::from_str(&dir.to_string_lossy());
+            let dir_url: *mut AnyObject = msg_send![url_cls, fileURLWithPath: &*ns_dir, isDirectory: true];
+            if !dir_url.is_null() {
+                let _: () = msg_send![panel_ref, setDirectoryURL: &*dir_url];
+            }
+        }
+    }
+
+    let response: isize = msg_send![panel_ref, runModal];
+    if response != 1 {
+        return Ok(None);
+    }
+    let url_ptr: *mut AnyObject = msg_send![panel_ref, URL];
+    if url_ptr.is_null() {
+        return Ok(None);
+    }
+    let path_ptr: *const NSString = msg_send![&*url_ptr, path];
+    if path_ptr.is_null() {
+        return Ok(None);
+    }
+    let selected = (&*path_ptr).to_string();
+    if selected.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(selected)))
+    }
+}
+
+async fn pick_save_destination_native(
+    app: &AppHandle,
+    default_filename: String,
+    filter_name: String,
+    extension: String,
+    initial_dir: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Option<PathBuf>, String>>();
+        let app_for_dialog = app.clone();
+        app.run_on_main_thread(move || {
+            #[cfg(windows)]
+            let res = {
+                let hwnd_owner = app_for_dialog
+                    .get_window("main")
+                    .and_then(|w| w.hwnd().ok())
+                    .map(|h| h.0 as isize)
+                    .unwrap_or(0);
+                unsafe {
+                    open_windows_save_dialog(
+                        hwnd_owner,
+                        &default_filename,
+                        &filter_name,
+                        &extension,
+                        initial_dir.as_deref(),
+                    )
+                }
+            };
+            #[cfg(target_os = "macos")]
+            let res = {
+                let _ = (&app_for_dialog, &extension);
+                unsafe {
+                    open_macos_save_dialog(
+                        &default_filename,
+                        &filter_name,
+                        initial_dir.as_deref(),
+                    )
+                }
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Could not schedule save dialog on UI thread: {}", e))?;
+
+        return tauri::async_runtime::spawn_blocking(move || {
+            rx.recv()
+                .map_err(|_| "Save dialog closed unexpectedly.".to_string())?
+        })
+        .await
+        .map_err(|e| format!("Save dialog task failed: {}", e))?;
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = app;
+        let _ = (filter_name, extension);
+        let suggested = initial_dir
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(&default_filename);
+        return tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(out) = Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    &format!("--filename={}", suggested.to_string_lossy()),
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        return Ok(Some(PathBuf::from(chosen)));
+                    }
+                } else if out.status.code() == Some(1) {
+                    return Ok(None);
+                }
+            }
+            if let Ok(out) = Command::new("kdialog")
+                .args([
+                    "--getsavefilename",
+                    &suggested.to_string_lossy(),
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        return Ok(Some(PathBuf::from(chosen)));
+                    }
+                } else if out.status.code() == Some(1) {
+                    return Ok(None);
+                }
+            }
+            Err("Native save dialog unavailable on this desktop environment.".to_string())
+        })
+        .await
+        .map_err(|e| format!("Save dialog task failed: {}", e))?;
+    }
+}
+
+#[tauri::command]
+async fn save_exported_file(
+    app: AppHandle,
+    default_filename: String,
+    filter_name: String,
+    extension: String,
+    content_b64: String,
+) -> Result<SaveExportedFileResult, String> {
+    let raw_bytes = decode_base64_bytes(&content_b64)?;
+    if raw_bytes.is_empty() {
+        return Err("Export payload is empty.".to_string());
+    }
+    let clean_name = sanitize_export_filename(&default_filename, &extension);
+    let initial_dir = default_downloads_dir();
+    let chosen = pick_save_destination_native(
+        &app,
+        clean_name,
+        filter_name,
+        extension,
+        initial_dir,
+    )
+    .await?;
+
+    let Some(dest_path) = chosen else {
+        return Ok(SaveExportedFileResult {
+            ok: true,
+            saved: false,
+            cancelled: true,
+            path: None,
+            bytes_written: 0,
+            error: None,
+        });
+    };
+
+    let bytes_len = raw_bytes.len();
+    let write_path = dest_path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        if let Some(parent) = write_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Could not create target directory: {}", e))?;
+            }
+        }
+        std::fs::write(&write_path, &raw_bytes)
+            .map_err(|e| format!("Could not write exported file: {}", e))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("File write task failed: {}", e))??;
+
+    Ok(SaveExportedFileResult {
+        ok: true,
+        saved: true,
+        cancelled: false,
+        path: Some(dest_path.to_string_lossy().to_string()),
+        bytes_written: bytes_len,
+        error: None,
+    })
+}
+
+fn validate_mailto_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("Mailto URI is empty or exceeds maximum length.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Mailto URI contains disallowed control characters.".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid mailto URI: {}", e))?;
+    if !parsed.scheme().eq_ignore_ascii_case("mailto") {
+        return Err("Only mailto: URIs are permitted.".to_string());
+    }
+    let recipient = parsed.path().trim();
+    if recipient.is_empty() || !recipient.contains('@') {
+        return Err("Mailto URI must include a valid recipient address.".to_string());
+    }
+    Ok(parsed.as_str().to_string())
+}
+
+#[tauri::command]
+fn open_external_mailto(uri: String) -> Result<(), String> {
+    let validated = validate_mailto_uri(&uri)?;
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> isize;
+        }
+        let op_wide: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let uri_wide: Vec<u16> = OsStr::new(&validated).encode_wide().chain(Some(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_wide.as_ptr(),
+                uri_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!(
+                "No default mail app could open this link (ShellExecuteW code {}).",
+                rc
+            ));
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("Could not launch macOS mail app: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("Could not launch mail app via xdg-open: {}", e))?;
+        return Ok(());
+    }
+}
+
+fn rotate_sidecar_log_if_needed(log_path: &Path, max_bytes: u64) {
+    if let Ok(meta) = std::fs::metadata(log_path) {
+        if meta.len() > max_bytes {
+            let prev_path = log_path.with_extension("log.prev");
+            let _ = std::fs::remove_file(&prev_path);
+            let _ = std::fs::rename(log_path, prev_path);
+        }
+    }
+}
+
+fn record_shell_crash_event(app_data_dir: &Path, exit_code: Option<i32>) {
+    let analytics_dir = app_data_dir.join("dev").join("analytics");
+    if std::fs::create_dir_all(&analytics_dir).is_err() {
+        return;
+    }
+    let shell_log = analytics_dir.join("shell_events.jsonl");
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = serde_json::json!({
+        "ts_unix": ts_unix,
+        "event": "sidecar_exit",
+        "code": exit_code,
+    });
+    if let Ok(mut fh) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&shell_log)
+    {
+        use std::io::Write;
+        let _ = writeln!(fh, "{}", entry);
+    }
+}
+
 fn load_or_create_settings(app_data_dir: &PathBuf) -> SatzSettings {
     let settings_path = app_data_dir.join("settings.json");
     if let Ok(raw) = std::fs::read_to_string(&settings_path) {
@@ -786,6 +1370,7 @@ fn spawn_sidecar(
         cmd.arg("--preload-gemma");
     }
     let log_path = app_data_dir.join("sidecar.log");
+    rotate_sidecar_log_if_needed(&log_path, 2 * 1024 * 1024);
     let stdout_cfg = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1118,11 +1703,19 @@ pub fn run() {
                 }
                 if let Some(sc) = app_handle_watchdog.try_state::<SidecarState>() {
                     if let Ok(mut guard) = sc.child.lock() {
-                        let exited = match guard.as_mut() {
-                            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
-                            None => false,
+                        let exited_code = match guard.as_mut() {
+                            Some(c) => match c.try_wait() {
+                                Ok(Some(status)) => Some(status.code()),
+                                _ => None,
+                            },
+                            None => None,
                         };
-                        if exited {
+                        if let Some(code_opt) = exited_code {
+                            record_shell_crash_event(&watchdog_data_dir, code_opt);
+                            let _ = app_handle_watchdog.emit(
+                                "sidecar-crashed",
+                                serde_json::json!({ "code": code_opt }),
+                            );
                             *guard = spawn_sidecar(
                                 &sc.settings,
                                 &watchdog_data_dir,
@@ -1194,6 +1787,8 @@ pub fn run() {
             set_bookmark_favicon,
             remove_bookmark,
             get_db_path,
+            save_exported_file,
+            open_external_mailto,
             get_sidecar_config,
             prepare_for_update,
         ])
@@ -1287,6 +1882,76 @@ mod tests {
             None,
         );
         assert_eq!(custom_root, res_dir);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_export_helpers_base64_and_filename_sanitization() {
+        assert_eq!(decode_base64_bytes("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64_bytes("aGVs\nbG8h\n").unwrap(), b"hello!");
+        assert_eq!(decode_base64_bytes("TWE=").unwrap(), b"Ma");
+        assert!(decode_base64_bytes("").is_err());
+        assert!(decode_base64_bytes("!!!").is_err());
+        assert!(decode_base64_bytes("a=aa").is_err());
+
+        assert_eq!(
+            sanitize_export_filename("alice", "satzprofile"),
+            "alice.satzprofile"
+        );
+        assert_eq!(
+            sanitize_export_filename("../../bad:name?.satzprofile", ".satzprofile"),
+            "bad_name_.satzprofile"
+        );
+        assert_eq!(
+            sanitize_export_filename("  ...  ", "json"),
+            "export.json"
+        );
+        #[cfg(windows)]
+        {
+            #[cfg(target_pointer_width = "64")]
+            {
+                assert_eq!(std::mem::size_of::<OpenFileNameW>(), 152);
+                assert_eq!(std::mem::offset_of!(OpenFileNameW, hwndOwner), 8);
+                assert_eq!(std::mem::offset_of!(OpenFileNameW, lpstrFilter), 24);
+                assert_eq!(std::mem::offset_of!(OpenFileNameW, lpstrFile), 48);
+                assert_eq!(std::mem::offset_of!(OpenFileNameW, lpstrInitialDir), 80);
+                assert_eq!(std::mem::offset_of!(OpenFileNameW, Flags), 96);
+                assert_eq!(std::mem::offset_of!(OpenFileNameW, lpstrDefExt), 104);
+                assert_eq!(std::mem::offset_of!(OpenFileNameW, FlagsEx), 148);
+            }
+            #[cfg(target_pointer_width = "32")]
+            assert_eq!(std::mem::size_of::<OpenFileNameW>(), 88);
+        }
+    }
+
+    #[test]
+    fn test_mailto_uri_validation_and_shell_crash_logging() {
+        let ok_uri = validate_mailto_uri("mailto:support@satz.example?subject=Bug&body=Details")
+            .expect("valid mailto URI should pass");
+        assert!(ok_uri.starts_with("mailto:support@satz.example"));
+
+        assert!(validate_mailto_uri("https://satz.example").is_err());
+        assert!(validate_mailto_uri("javascript:alert(1)").is_err());
+        assert!(validate_mailto_uri("mailto:").is_err());
+        assert!(validate_mailto_uri("mailto:support@satz.example\r\ncc:evil").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("satz_shell_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log_p = tmp.join("sidecar.log");
+        std::fs::write(&log_p, vec![b'a'; 128]).unwrap();
+        rotate_sidecar_log_if_needed(&log_p, 64);
+        assert!(!log_p.exists());
+        assert!(tmp.join("sidecar.log.prev").exists());
+
+        record_shell_crash_event(&tmp, Some(1));
+        let crash_log = std::fs::read_to_string(
+            tmp.join("dev").join("analytics").join("shell_events.jsonl"),
+        )
+        .unwrap();
+        assert!(crash_log.contains("\"event\":\"sidecar_exit\""));
+        assert!(crash_log.contains("\"code\":1"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

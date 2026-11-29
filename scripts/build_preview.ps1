@@ -27,7 +27,7 @@ if ((Test-Path $KeyPath) -and -not $env:TAURI_SIGNING_PRIVATE_KEY) {
   }
 }
 
-$TauriArgs = @("--no-install", "tauri", "build", "--config", "src-tauri/tauri.bundle.conf.json")
+$TauriArgs = @("build", "--config", "src-tauri/tauri.bundle.conf.json")
 if ($NoUpdater -or -not $env:TAURI_SIGNING_PRIVATE_KEY) {
   if (-not $NoUpdater) {
     Write-Host "[satz-build] No %USERPROFILE%\.tauri\satz.key or TAURI_SIGNING_PRIVATE_KEY found; disabling updater artifact signing (-NoUpdater)."
@@ -36,6 +36,11 @@ if ($NoUpdater -or -not $env:TAURI_SIGNING_PRIVATE_KEY) {
 }
 
 Write-Host "[satz-build] Running Tauri release bundle..."
-& npx @TauriArgs
+$LocalTauri = Join-Path $RepoRoot "node_modules\.bin\tauri.cmd"
+if (Test-Path $LocalTauri) {
+  & $LocalTauri @TauriArgs
+} else {
+  & npm run tauri -- @TauriArgs
+}
 if ($LASTEXITCODE -ne 0) { throw "tauri build failed ($LASTEXITCODE)" }
 Write-Host "[satz-build] Done. Installers are under src-tauri/target/release/bundle/"

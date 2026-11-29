@@ -35,6 +35,7 @@ export interface RailActions {
   onOpenProfileUnlock?: () => void;
   onLockProfile?: () => void;
   onReplayOnboardingTour?: () => void;
+  onOpenFeedbackModal?: () => void;
 }
 
 function paintWordmark(): void {
@@ -330,6 +331,16 @@ export function renderRail(actions: RailActions): void {
           ${icon("pulse")}
           <i id="rail-telemetry-dot" class="dot"></i>
         </button>
+        <button
+          id="rail-feedback-btn"
+          class="icon-btn ${state.feedbackModalOpen ? "active on" : ""}"
+          type="button"
+          title="${escapeHtml(t("rail.feedback_title"))}"
+          aria-label="${escapeHtml(t("rail.feedback_title"))}"
+          aria-expanded="${state.feedbackModalOpen ? "true" : "false"}"
+        >
+          ${icon("feedback")}
+        </button>
       </div>
       <button
         id="rail-profile-btn"
@@ -578,6 +589,15 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       state.profileMenuOpen = false;
       state.telemetryOpen = !state.telemetryOpen;
       renderRail(actions);
+    });
+
+  container
+    .querySelector("#rail-feedback-btn")
+    ?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.profileMenuOpen = false;
+      state.telemetryOpen = false;
+      actions.onOpenFeedbackModal?.();
     });
 
   container

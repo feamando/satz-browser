@@ -38,6 +38,7 @@ import type {
   DriveProviderFilter,
   DrivesStatusResponse,
   EvalSuiteRunSummary,
+  FeedbackDraftState,
   FindingItem,
   GoogleOAuthStatus,
   HfDownloadJob,
@@ -512,6 +513,8 @@ export interface AppState {
   telemetryBusy: boolean;
   telemetryEndpointDraft: string;
   telemetryEnabledDraft: boolean | null;
+  feedbackModalOpen: boolean;
+  feedbackDraft: FeedbackDraftState;
   i18nStatus: I18nStatusResponse | null;
   i18nTranslating: boolean;
   i18nTranslateCompleted: number;
@@ -771,6 +774,21 @@ export const state: AppState = {
   telemetryBusy: false,
   telemetryEndpointDraft: "",
   telemetryEnabledDraft: null,
+  feedbackModalOpen: false,
+  feedbackDraft: {
+    kind: "bug",
+    subject: "",
+    description: "",
+    includeTelemetry: true,
+    includeCurrentDomain: false,
+    selectedAccountId: "",
+    telemetryContext: null,
+    telemetryLoading: false,
+    externalPanelOpen: false,
+    sending: false,
+    statusMsg: "",
+    statusTone: "info",
+  },
   i18nStatus: null,
   i18nTranslating: false,
   i18nTranslateCompleted: 0,
@@ -815,23 +833,196 @@ export function extractDomain(rawUrl: string): string {
   }
 }
 
+const NON_URL_FILE_EXTS = new Set([
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "py",
+  "rs",
+  "json",
+  "yaml",
+  "yml",
+  "toml",
+  "md",
+  "txt",
+  "css",
+  "scss",
+  "sqlite",
+  "db",
+  "lock",
+  "env",
+  "log",
+  "csv",
+  "png",
+  "jpg",
+  "jpeg",
+  "svg",
+  "webp",
+  "gif",
+  "pdf",
+  "zip",
+  "gz",
+  "exe",
+  "dmg",
+  "msi",
+]);
+
+function trimUrlTrailingPunctuation(raw: string): string {
+  let out = raw.trim();
+  while (out.length > 0 && /[.,;:!?'"\]}>]/.test(out[out.length - 1])) {
+    out = out.slice(0, -1);
+  }
+  while (out.endsWith(")")) {
+    const opens = (out.match(/\(/g) ?? []).length;
+    const closes = (out.match(/\)/g) ?? []).length;
+    if (closes > opens) {
+      out = out.slice(0, -1);
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
 export function isLikelyUrlToken(token: string): boolean {
   const t = token.trim();
-  if (!t || t.includes(" ") || t.startsWith("?")) return false;
+  if (!t || t.includes(" ") || t.includes("@") || t.startsWith("?")) return false;
   if (
     t.startsWith("http://") ||
     t.startsWith("https://") ||
     t.startsWith("about:")
   ) {
-    return true;
+    if (t.startsWith("about:")) return true;
+    try {
+      const parsed = new URL(t);
+      const host = parsed.hostname.toLowerCase();
+      return Boolean(host && (host === "localhost" || host.includes(".")));
+    } catch {
+      return false;
+    }
   }
   if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i.test(t)) {
     return true;
   }
-  if (/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(:\d+)?(\/.*)?$/.test(t)) {
-    return true;
+  const m = t.match(/^([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(:\d+)?(\/.*)?$/);
+  if (!m) return false;
+  const host = m[1].toLowerCase();
+  const hasPort = Boolean(m[2]);
+  const hasPath = Boolean(m[3]);
+  const labels = host.split(".");
+  const tld = labels[labels.length - 1] ?? "";
+  if (/^\d+$/.test(tld)) {
+    return labels.length === 4 && labels.every((seg) => /^\d+$/.test(seg) && Number(seg) <= 255);
   }
-  return false;
+  if (tld.length < 2) return false;
+  if (!hasPort && !hasPath && !host.startsWith("www.") && NON_URL_FILE_EXTS.has(tld)) {
+    return false;
+  }
+  return true;
+}
+
+export interface ExtractedPromptUrl {
+  url: string;
+  domain: string;
+  remainingPrompt: string;
+}
+
+export function extractExplicitUrlFromPrompt(
+  raw: string
+): ExtractedPromptUrl | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed.startsWith("/") ||
+    /^[A-Z0-9_]+=/m.test(trimmed) ||
+    trimmed.startsWith("{")
+  ) {
+    return null;
+  }
+
+  let matchedRaw = "";
+  let matchStart = -1;
+  let matchEnd = -1;
+
+  // 1. Explicit http:// or https:// URL anywhere in message
+  const httpRe = /(?:^|[\s(<'"])(https?:\/\/[^\s<>"{}|\\^`[\]]+)/i;
+  const httpMatch = trimmed.match(httpRe);
+  if (httpMatch && httpMatch.index !== undefined) {
+    const candidate = trimUrlTrailingPunctuation(httpMatch[1]);
+    if (isLikelyUrlToken(candidate)) {
+      matchedRaw = candidate;
+      matchStart = trimmed.indexOf(httpMatch[1], httpMatch.index);
+      matchEnd = matchStart + candidate.length;
+    }
+  }
+
+  // 2. Explicit www.domain.tld anywhere in message (not preceded by @ or /)
+  if (!matchedRaw) {
+    const wwwRe = /(?:^|[\s(<'"])(www\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d+)?(?:\/[^\s<>"{}|\\^`[\]]*)?)/i;
+    const wwwMatch = trimmed.match(wwwRe);
+    if (wwwMatch && wwwMatch.index !== undefined) {
+      const candidate = trimUrlTrailingPunctuation(wwwMatch[1]);
+      if (isLikelyUrlToken(candidate)) {
+        matchedRaw = candidate;
+        matchStart = trimmed.indexOf(wwwMatch[1], wwwMatch.index);
+        matchEnd = matchStart + candidate.length;
+      }
+    }
+  }
+
+  // 3. Leading bare domain / localhost token ("corridordigital.com" or "corridordigital.com summarize")
+  if (!matchedRaw) {
+    const firstTokenMatch = trimmed.match(/^([^\s]+)/);
+    if (firstTokenMatch) {
+      const candidate = trimUrlTrailingPunctuation(firstTokenMatch[1]);
+      if (isLikelyUrlToken(candidate)) {
+        matchedRaw = candidate;
+        matchStart = 0;
+        matchEnd = candidate.length;
+      }
+    }
+  }
+
+  // 4. Explicit navigation verb + bare domain ("open corridordigital.com", "go to corridor.digital and check")
+  if (!matchedRaw) {
+    const navMatch = trimmed.match(
+      /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:open|go\s+to|visit|navigate\s+to|load|browse(?:\s+to)?|pull\s+up|check(?:\s+out)?|show(?:\s+me)?)\s+(?:the\s+(?:site|website|page|url|link)\s+)?([^\s]+)/i
+    );
+    if (navMatch && navMatch.index !== undefined) {
+      const candidate = trimUrlTrailingPunctuation(navMatch[1]);
+      if (isLikelyUrlToken(candidate)) {
+        matchedRaw = candidate;
+        matchStart = trimmed.indexOf(navMatch[1], navMatch.index);
+        matchEnd = matchStart + candidate.length;
+      }
+    }
+  }
+
+  if (!matchedRaw || matchStart < 0) return null;
+
+  const url = normalizeUrl(matchedRaw);
+  const domain = extractDomain(url);
+  const before = trimmed.slice(0, matchStart).trim();
+  const after = trimmed.slice(matchEnd).trim();
+  let remaining = `${before} ${after}`.replace(/\s+/g, " ").trim();
+
+  // Strip orphan navigation wrapper words if that was the entire request
+  remaining = remaining
+    .replace(
+      /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:open|go\s+to|visit|navigate\s+to|load|browse(?:\s+to)?|pull\s+up|check(?:\s+out)?|show(?:\s+me)?)(?:\s+(?:the\s+)?(?:site|website|page|url|link))?\s*[.,;:!?]*$/i,
+      ""
+    )
+    .replace(/^(?:and|then)\s+/i, "")
+    .trim();
+
+  return {
+    url,
+    domain,
+    remainingPrompt: remaining,
+  };
 }
 
 export function normalizeUrl(raw: string): string {

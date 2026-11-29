@@ -33,6 +33,10 @@ if [[ "$NO_UPDATER" -eq 1 || -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
 fi
 
 echo "[satz-build] Running Tauri release bundle..."
-npx --no-install tauri build "${TAURI_ARGS[@]}"
+if [[ -x "${REPO_ROOT}/node_modules/.bin/tauri" ]]; then
+  "${REPO_ROOT}/node_modules/.bin/tauri" build "${TAURI_ARGS[@]}"
+else
+  npm run tauri -- build "${TAURI_ARGS[@]}"
+fi
 echo "[satz-build] Done. .app / .dmg outputs are under src-tauri/target/release/bundle/"
 echo "[satz-build] For downloaded unsigned .app previews on another Mac, run: xattr -cr /Applications/satz.app"

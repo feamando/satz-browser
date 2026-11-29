@@ -1,6 +1,16 @@
 # Changelog
 
-All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.9.md`.
+All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.18.md`.
+
+## [0.5.3] - 2026-11-29
+### Added
+- **Support & Bug Feedback (`v0.18`):** Added Feedback / Bug Report modal (`src/feedback.ts`, Send Gate + Undo, `mailto:` / webmail / `.txt` export via `open_external_mailto`), frontend breadcrumb/error ring (`src/telemetry_client.ts`), `GET /telemetry/bug-context`, enhanced secret/PII scrubbing, `sidecar.log` rotation, and watchdog crash capture.
+- **5-Tier Effort Routing & Latency Optimization (`v0.18`):** Added `SatzSidecarRuntime.resolve_effort_level(...)` (`minimal`, `low`, `medium`, `high`, `max`), Gemini `thinkingLevel` vs `thinkingBudget` negotiation with per-slug cache and HTTP 400 fallback (`level -> budget -> none`), planning-round capping, OpenAI `reasoning_effort` handling, fixed swapped `call_webview_bridge` calls, intent-scoped `_active_tools_spec` pruning, bare-URL single-turn fast path, lock-free `_check_robots_fast`, `(2.5, 5.0)` fetch timeouts, `180s` search cooldowns, concurrent speculative pre-search, async background preview hydration, phase-level latency telemetry, and adaptive `satz_harness_signals` routing.
+- **Native File & Profile Export Saving:** Added OS-native save dialogs (`save_exported_file` in `src-tauri/src/lib.rs`) and `/files/save-export` Downloads fallback for `.satzprofile` backups and UI translation packs.
+- **Browser Popups & Redirect Parity:** Added `is_native_popup_request` (`window.opener` preserved for OAuth/checkout popups), prevented redundant WebView re-navigation across redirects, kept WebView2 evergreen UA on Windows, and added bare-domain chat URL routing.
+### Fixed
+- Restored missing `mail.confirm_send_heading` and `mail.undo_send_btn` keys in `src/i18n/catalog.ts` referenced by `src/feedback.ts`.
+- Invoked local `node_modules/.bin/tauri` in `scripts/build_preview.ps1`/`.sh` & `package.json`, restaged `sidecar/` inside `dev/agents/hooks/release_gate.py` before `-I` smoke checks, and synced SSE warmup / Windows SQLite close CI hardening.
 
 ## [0.5.2] - 2026-11-28
 ### Changed

@@ -181,6 +181,20 @@ class TestSatzTelemetry(unittest.TestCase):
                 _, res_sum2 = _req("/telemetry/summary")
                 self.assertEqual(res_sum2["totals"]["unexported_events"], 1)
                 self.assertIn("500", res_sum2["instance"].get("last_sync_error", ""))
+
+                # 5. record_error persists scrubbed errors and /telemetry/bug-context assembles timeline + log tail
+                leak_tok = "AIza" + "SyRealLeakToken9876543210abcd"
+                rt.record_error("mail_sync", f"Auth failed for someone@gmail.com at C:\\Users\\actualperson\\file {leak_tok}")
+                ctx_code, ctx_res = _req("/telemetry/bug-context?window_minutes=30&limit=30")
+                self.assertEqual(ctx_code, 200)
+                self.assertTrue(ctx_res["ok"])
+                self.assertGreaterEqual(ctx_res["timeline_count"], 2)
+                self.assertGreaterEqual(ctx_res["error_count"], 1)
+                self.assertIn("formatted_text", ctx_res)
+                self.assertIn("mail_sync", ctx_res["formatted_text"])
+                self.assertNotIn("someone@gmail.com", ctx_res["formatted_text"])
+                self.assertNotIn("actualperson", ctx_res["formatted_text"])
+                self.assertNotIn(leak_tok, ctx_res["formatted_text"])
             finally:
                 server.shutdown()
                 server.server_close()
@@ -188,7 +202,147 @@ class TestSatzTelemetry(unittest.TestCase):
                 self.assertIsNone(rt.mail._conn)
                 collector.shutdown()
                 collector.server_close()
-                collector.server_close()
+
+    def test_bug_report_context_includes_shell_events_and_scrubbed_log_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpd:
+            app_root = Path(tmpd)
+            mgr = SatzTelemetryManager(app_root, app_version="0.5.4")
+            mgr.record("chat_harness", "stream_chat", ok=True, duration_ms=340.0, metrics={"model": "planck3"})
+            mgr.record("error", "web_fetch", ok=False, error_code="timeout", metrics={"url": "https://shop.example/cart?token=secret999"})
+
+            mgr.shell_events_path.write_text(
+                json.dumps({"ts_unix": 1795770000, "event": "sidecar_exit", "code": 1}) + "\n",
+                encoding="utf-8",
+            )
+            fake_key = "sk-" + "proj-SecretKeyValue1234567890"
+            mgr.sidecar_log_path.write_text(
+                "\n".join(
+                    [
+                        "[satz-sidecar] listening on http://127.0.0.1:8020",
+                        f"[satz-sidecar] [error] failed C:\\Users\\realowner\\secret.txt {fake_key} user@gmail.com",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            ctx = mgr.build_bug_report_context(
+                window_minutes=30,
+                max_events=20,
+                include_log_tail=True,
+                runtime_meta={"unlocked": True, "mail_accounts_count": 1},
+            )
+            self.assertEqual(ctx["feedback_email"], "ngorshkov@proton.me")
+            self.assertEqual(len(ctx["shell_events"]), 1)
+            self.assertEqual(len(ctx["sidecar_log_tail"]), 2)
+            txt = ctx["formatted_text"]
+            self.assertIn("chat_harness.stream_chat", txt)
+            self.assertIn("sidecar_exit", txt)
+            self.assertIn("shop.example", txt)
+            self.assertNotIn("secret999", txt)
+            self.assertNotIn("realowner", txt)
+            self.assertNotIn(fake_key, txt)
+            self.assertNotIn("user@gmail.com", txt)
+
+    def test_send_with_satz_bug_report_send_gate_and_undo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpd:
+            sgs_root = REPO_ROOT.parent / "sgs"
+            rt = SatzSidecarRuntime(sgs_root=sgs_root, store_path=Path(tmpd) / "planck_store.sqlite")
+            try:
+                rt.passwords.create_profile("Tester", "123456")
+                rt._refresh_active_profile_brain()
+                rt.mail.pipeline.stop_worker()
+
+                smtp_sent: list[dict] = []
+
+                class _FakeSMTP:
+                    def __init__(self, host: str, port: int, security: str):
+                        pass
+
+                    def login(self, user: str, pwd: str):
+                        pass
+
+                    def send_message(self, msg, from_addr: str = "", to_addrs=None):
+                        smtp_sent.append(
+                            {
+                                "from": from_addr,
+                                "to": list(to_addrs or []),
+                                "subject": str(msg.get("Subject") or ""),
+                                "body": str(msg.get_content() or ""),
+                            }
+                        )
+
+                    def quit(self):
+                        pass
+
+                class _FakeIMAP:
+                    def __init__(self, host: str, port: int, security: str):
+                        pass
+
+                    def login(self, user: str, pwd: str):
+                        return ("OK", [b"ok"])
+
+                    def append(self, *args):
+                        return ("OK", [b"ok"])
+
+                    def logout(self):
+                        return ("BYE", [b""])
+
+                rt.mail.smtp_factory = _FakeSMTP
+                rt.mail.imap_factory = _FakeIMAP
+                add_res = rt.mail.add_account(
+                    {
+                        "preset": "gmx",
+                        "label": "Test Mail",
+                        "email": "sender@example.test",
+                        "password": "test-password",
+                        "vault_prefix": "TEST",
+                        "start_sync": False,
+                    }
+                )
+                self.assertTrue(add_res["ok"])
+                acct_id = add_res["account_id"]
+
+                rt.record_error("chat_stream", "Model stalled at C:\\Users\\actualperson\\repo")
+                ctx = rt.telemetry.build_bug_report_context(window_minutes=30, max_events=20)
+                body = "Steps: opened chat and clicked send.\n\n" + ctx["formatted_text"]
+
+                prep = rt.mail.prepare_send(
+                    {
+                        "account_id": acct_id,
+                        "to": ctx["feedback_email"],
+                        "subject": "[Satz Bug] Stream stalled",
+                        "body": body,
+                    }
+                )
+                self.assertTrue(prep["ok"])
+                self.assertIn(ctx["feedback_email"], prep["confirm_line"])
+
+                # Queued + undone within 10s
+                q_res = rt.mail.confirm_and_queue_send(prep["outbox_id"], prep["confirm_token"], immediate_for_test=False)
+                self.assertTrue(q_res["ok"])
+                undo_res = rt.mail.undo_send(prep["outbox_id"])
+                self.assertTrue(undo_res["ok"])
+                self.assertEqual(len(smtp_sent), 0)
+
+                # Confirmed immediate send delivers scrubbed pre-bug report to configured support address
+                prep2 = rt.mail.prepare_send(
+                    {
+                        "account_id": acct_id,
+                        "to": ctx["feedback_email"],
+                        "subject": "[Satz Bug] Stream stalled",
+                        "body": body,
+                    }
+                )
+                send_res = rt.mail.confirm_and_queue_send(prep2["outbox_id"], prep2["confirm_token"], immediate_for_test=True)
+                self.assertTrue(send_res["ok"])
+                self.assertEqual(len(smtp_sent), 1)
+                self.assertEqual(smtp_sent[0]["to"], ["ngorshkov@proton.me"])
+                self.assertIn("[Satz Bug]", smtp_sent[0]["subject"])
+                self.assertIn("chat_stream", smtp_sent[0]["body"])
+                self.assertNotIn("actualperson", smtp_sent[0]["body"])
+            finally:
+                rt.close()
 
 
 if __name__ == "__main__":

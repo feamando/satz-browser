@@ -456,6 +456,83 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
             finally:
                 rt_b.close()
 
+    def test_http_save_export_writes_downloads_and_sanitizes_filename(self) -> None:
+        with mock.patch.object(satz_passwords, "keyring", self.kr_a):
+            rt_a = self._new_runtime(self.temp_a, self.kr_a)
+            srv_a = make_sidecar_server(rt_a, host="127.0.0.1", port=0, auth_token="tok-dl")
+            threading.Thread(target=srv_a.serve_forever, daemon=True).start()
+            try:
+                port_a = srv_a.server_address[1]
+                rt_a.passwords.create_profile("DlUser", "445566")
+                req_exp = urllib.request.Request(
+                    f"http://127.0.0.1:{port_a}/profile/export",
+                    data=json.dumps({}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Satz-Token": "tok-dl"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_exp, timeout=10) as resp:
+                    exp_json = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(exp_json["ok"])
+                bundle_b64 = exp_json["bundle_b64"]
+
+                fake_home = Path(self.temp_a) / "fake_home"
+                with mock.patch.object(Path, "home", return_value=fake_home):
+                    req_save1 = urllib.request.Request(
+                        f"http://127.0.0.1:{port_a}/files/save-export",
+                        data=json.dumps(
+                            {
+                                "filename": "../evil/dir\\dluser.satzprofile",
+                                "content_b64": bundle_b64,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Satz-Token": "tok-dl"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_save1, timeout=10) as resp1:
+                        s1 = json.loads(resp1.read().decode("utf-8"))
+                    self.assertTrue(s1["ok"])
+                    saved_path = Path(s1["saved_to"])
+                    self.assertEqual(saved_path.parent, fake_home / "Downloads")
+                    self.assertEqual(saved_path.name, "dluser.satzprofile")
+                    self.assertEqual(saved_path.read_bytes(), base64.b64decode(bundle_b64))
+
+                    # Second save with identical filename avoids overwriting existing export
+                    req_save2 = urllib.request.Request(
+                        f"http://127.0.0.1:{port_a}/files/save-export",
+                        data=json.dumps(
+                            {
+                                "filename": "dluser.satzprofile",
+                                "content_b64": bundle_b64,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Satz-Token": "tok-dl"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_save2, timeout=10) as resp2:
+                        s2 = json.loads(resp2.read().decode("utf-8"))
+                    self.assertTrue(s2["ok"])
+                    self.assertEqual(Path(s2["saved_to"]).name, "dluser-1.satzprofile")
+
+                    # Disallowed file extension is rejected with 400
+                    req_bad = urllib.request.Request(
+                        f"http://127.0.0.1:{port_a}/files/save-export",
+                        data=json.dumps(
+                            {
+                                "filename": "script.exe",
+                                "content_b64": bundle_b64,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Satz-Token": "tok-dl"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req_bad, timeout=10)
+                    self.assertEqual(ctx.exception.code, 400)
+            finally:
+                srv_a.shutdown()
+                srv_a.server_close()
+                rt_a.close()
+
 
 if __name__ == "__main__":
     unittest.main()

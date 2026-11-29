@@ -4,6 +4,13 @@ import { escapeHtml, getActiveTabSources, state } from "./state";
 
 const CONTEXT_CHAR_BUDGET = 24000;
 
+export type ErrorReportHandler = (summary?: string) => void;
+let errorReportHandler: ErrorReportHandler | null = null;
+
+export function setErrorLogReportHandler(handler: ErrorReportHandler | null): void {
+  errorReportHandler = handler;
+}
+
 export function renderStatusLine(): void {
   const activeModel = state.selectedModel;
   const activeTabSources = getActiveTabSources(state.activeDetail);
@@ -144,6 +151,7 @@ export function renderErrorLogOverlay(): void {
     <div class="err-log-pop-head">
       <span class="label">${escapeHtml(t("status.diag_logs_n", { count: allErrors.length }))}</span>
       <div class="err-log-pop-actions">
+        <button id="error-log-report-btn" class="btn primary" type="button">${escapeHtml(t("status.report_bug_btn"))}</button>
         <button id="error-log-clear-btn" class="btn" type="button">${escapeHtml(t("common.clear"))}</button>
         <button id="error-log-close-btn" class="btn" type="button">${escapeHtml(t("common.close"))}</button>
       </div>
@@ -152,6 +160,17 @@ export function renderErrorLogOverlay(): void {
       ${itemsHtml}
     </div>
   `;
+
+  document
+    .getElementById("error-log-report-btn")
+    ?.addEventListener("click", () => {
+      const latest = allErrors[allErrors.length - 1];
+      const seed = latest ? `${latest.scope}: ${latest.message}`.slice(0, 120) : "";
+      state.showErrorLog = false;
+      state.telemetryOpen = false;
+      renderErrorLogOverlay();
+      errorReportHandler?.(seed);
+    });
 
   document
     .getElementById("error-log-clear-btn")

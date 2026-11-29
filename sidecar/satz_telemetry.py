@@ -22,9 +22,17 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+DEFAULT_FEEDBACK_EMAIL = "ngorshkov@proton.me"
+
+
+def get_feedback_email() -> str:
+    val = str(os.environ.get("SATZ_FEEDBACK_EMAIL") or "").strip()
+    return val or DEFAULT_FEEDBACK_EMAIL
+
 
 SENSITIVE_KEYS = {
     "prompt",
@@ -44,10 +52,43 @@ SENSITIVE_KEYS = {
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
 PATH_USER_RE = re.compile(r"(?:[A-Za-z]:\\Users\\|/Users/|/home/)[^\\/\s]+", re.I)
+API_SECRET_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z\-_]{20,}|sk-(?:ant-|proj-)?[0-9A-Za-z\-_]{16,}|"
+    r"hf_[0-9A-Za-z]{10,}|gh[pousr]_[0-9A-Za-z]{16,}|"
+    r"Bearer\s+[0-9A-Za-z\-._~+/]+=*)",
+    re.I,
+)
+URL_SECRET_PARAM_RE = re.compile(
+    r"([?&](?:token|tok|auth|secret|api_key|apikey|password|passwd|pwd|session|sid|sig|signature|key|code|u)=)"
+    r"([^&#\s\"'<>]+)",
+    re.I,
+)
+IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b")
 
 
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc_iso(ts_str: str) -> datetime | None:
+    try:
+        return datetime.strptime(ts_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _format_rel_offset(now_dt: datetime, event_dt: datetime | None) -> str:
+    if event_dt is None:
+        return "-?s"
+    delta = max(0, int((now_dt - event_dt).total_seconds()))
+    if delta < 60:
+        return f"-{delta:02d}s"
+    if delta < 3600:
+        mins, secs = divmod(delta, 60)
+        return f"-{mins:02d}m{secs:02d}s"
+    hours, rem = divmod(delta, 3600)
+    mins = rem // 60
+    return f"-{hours:d}h{mins:02d}m"
 
 
 def _scrub_value(key: str, value: Any) -> Any:
@@ -59,7 +100,10 @@ def _scrub_value(key: str, value: Any) -> Any:
     if isinstance(value, list):
         return [_scrub_value(key, v) for v in value[:20]]
     if isinstance(value, str):
-        cleaned = EMAIL_RE.sub("[email]", value)
+        cleaned = API_SECRET_RE.sub("[redacted-token]", value)
+        cleaned = URL_SECRET_PARAM_RE.sub(r"\1[redacted]", cleaned)
+        cleaned = IBAN_RE.sub("[redacted-iban]", cleaned)
+        cleaned = EMAIL_RE.sub("[email]", cleaned)
         cleaned = URL_RE.sub(lambda m: m.group(0).split("/", 3)[:3][-1] if len(m.group(0).split("/")) >= 3 else "[url]", cleaned)
         cleaned = PATH_USER_RE.sub("<user_home>", cleaned)
         return cleaned[:240]
@@ -80,6 +124,8 @@ class SatzTelemetryManager:
         self.instance_path = self.dev_root / "instance.json"
         self.db_path = self.analytics_dir / "telemetry.sqlite"
         self.events_jsonl_path = self.analytics_dir / "events.jsonl"
+        self.shell_events_path = self.analytics_dir / "shell_events.jsonl"
+        self.sidecar_log_path = self.app_data_dir / "sidecar.log"
         self._lock = threading.Lock()
         self._ensure_layout()
 
@@ -486,4 +532,206 @@ class SatzTelemetryManager:
             "through_seq": int(ack.get("through_seq") or 0),
             "remaining": remaining,
             "instance": meta,
+        }
+
+    def _read_shell_crash_events(self, *, limit: int = 8) -> list[dict[str, Any]]:
+        if not self.shell_events_path.is_file():
+            return []
+        try:
+            raw = self.shell_events_path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            return []
+        items: list[dict[str, Any]] = []
+        for ln in raw.splitlines()[-max(1, min(50, int(limit) * 2)) :]:
+            clean = ln.strip()
+            if not clean:
+                continue
+            try:
+                parsed = json.loads(clean)
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                items.append(_scrub_value("shell_event", parsed))
+        return items[-max(1, int(limit)) :]
+
+    def _read_sidecar_log_tail(self, *, max_lines: int = 20) -> list[str]:
+        if not self.sidecar_log_path.is_file():
+            return []
+        try:
+            size = self.sidecar_log_path.stat().st_size
+            with self.sidecar_log_path.open("rb") as fh:
+                if size > 32768:
+                    fh.seek(size - 32768)
+                chunk = fh.read().decode("utf-8", errors="ignore")
+        except Exception:
+            return []
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        interesting = [
+            ln
+            for ln in lines
+            if any(
+                kw in ln.lower()
+                for kw in ("error", "exception", "traceback", "failed", "warn", "critical", "[err]", "[satz-sidecar]")
+            )
+        ]
+        chosen = interesting[-max(1, int(max_lines)) :] if interesting else lines[-min(8, max(1, int(max_lines))) :]
+        return [str(_scrub_value("log_line", ln)) for ln in chosen if ln]
+
+    def build_bug_report_context(
+        self,
+        *,
+        window_minutes: int = 30,
+        max_events: int = 40,
+        include_log_tail: bool = True,
+        runtime_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Assemble a scrubbed chronological pre-bug timeline & log tail for bug reports."""
+        meta = self.get_instance_meta()
+        now_dt = datetime.now(timezone.utc)
+        lim = max(5, min(100, int(max_events)))
+        win_mins = max(1, min(1440, int(window_minutes)))
+        cutoff_iso = (now_dt - timedelta(minutes=win_mins)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT seq, event_id, ts, subsystem, event_name, ok, duration_ms, error_code, metrics_json
+                    FROM telemetry_events
+                    WHERE ts >= ?
+                    ORDER BY seq DESC
+                    LIMIT ?
+                    """,
+                    (cutoff_iso, lim),
+                ).fetchall()
+                if len(rows) < min(10, lim):
+                    rows = conn.execute(
+                        """
+                        SELECT seq, event_id, ts, subsystem, event_name, ok, duration_ms, error_code, metrics_json
+                        FROM telemetry_events
+                        ORDER BY seq DESC
+                        LIMIT ?
+                        """,
+                        (min(lim, 25),),
+                    ).fetchall()
+                err_rows = conn.execute(
+                    """
+                    SELECT ts, subsystem, event_name, error_code, metrics_json
+                    FROM telemetry_events
+                    WHERE ok = 0
+                    ORDER BY seq DESC
+                    LIMIT 10
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+
+        timeline: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            item = dict(r)
+            item["ok"] = bool(item.get("ok"))
+            try:
+                parsed_metrics = json.loads(item.pop("metrics_json") or "{}")
+            except Exception:
+                parsed_metrics = {}
+            item["metrics"] = _scrub_value("metrics", parsed_metrics)
+            item["error_code"] = _scrub_value("error", str(item.get("error_code") or ""))
+            ev_dt = _parse_utc_iso(str(item.get("ts") or ""))
+            item["rel_offset"] = _format_rel_offset(now_dt, ev_dt)
+            timeline.append(item)
+
+        recent_errors: list[dict[str, Any]] = []
+        for er in err_rows:
+            ed = dict(er)
+            try:
+                em = json.loads(ed.pop("metrics_json") or "{}")
+            except Exception:
+                em = {}
+            ed["metrics"] = _scrub_value("metrics", em)
+            ed["error_code"] = _scrub_value("error", str(ed.get("error_code") or ""))
+            recent_errors.append(ed)
+
+        shell_events = self._read_shell_crash_events(limit=8)
+        log_tail = self._read_sidecar_log_tail(max_lines=18) if include_log_tail else []
+
+        clean_runtime_meta = _scrub_value("runtime", runtime_meta or {})
+        env_info = {
+            "feedback_email": get_feedback_email(),
+            "instance_prefix": str(meta.get("instance_id") or "unknown")[:12],
+            "sidecar_version": self.app_version,
+            "os": str(meta.get("os") or platform.system().lower()),
+            "arch": str(meta.get("arch") or platform.machine().lower()),
+            **(clean_runtime_meta if isinstance(clean_runtime_meta, dict) else {}),
+        }
+
+        lines: list[str] = [
+            "--- Sidecar & Environment ---",
+            f"Generated UTC: {now_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            f"Instance: {env_info['instance_prefix']} | OS: {env_info['os']} ({env_info['arch']}) | Sidecar: {env_info['sidecar_version']}",
+        ]
+        if env_info.get("unlocked") is not None:
+            lines.append(
+                f"Profile unlocked: {bool(env_info.get('unlocked'))} | Mail accounts: {int(env_info.get('mail_accounts_count') or 0)}"
+            )
+        if isinstance(env_info.get("roles"), dict) and env_info["roles"]:
+            role_pairs = ", ".join(f"{k}={v}" for k, v in list(env_info["roles"].items())[:8])
+            lines.append(f"Model roles: {role_pairs}")
+
+        lines.append("")
+        lines.append(f"--- Recent Events Leading Up To Report ({len(timeline)}) ---")
+        if not timeline:
+            lines.append("(no recent telemetry events recorded)")
+        else:
+            for ev in timeline:
+                status_lbl = "OK" if ev.get("ok") else "ERR"
+                dur_part = f" {ev['duration_ms']}ms" if ev.get("duration_ms") is not None else ""
+                err_part = f" err={ev['error_code']}" if ev.get("error_code") else ""
+                m_dict = ev.get("metrics") or {}
+                m_str = ""
+                if isinstance(m_dict, dict) and m_dict:
+                    compact_items = [
+                        f"{k}={v}"
+                        for k, v in list(m_dict.items())[:5]
+                        if v is not None and v != ""
+                    ]
+                    if compact_items:
+                        m_str = " [" + ", ".join(compact_items) + "]"
+                lines.append(
+                    f"{ev['rel_offset']} | {ev['subsystem']}.{ev['event_name']} | {status_lbl}{dur_part}{err_part}{m_str}"
+                )
+
+        if recent_errors:
+            lines.append("")
+            lines.append(f"--- Recent Errors ({len(recent_errors)}) ---")
+            for re_item in recent_errors[:8]:
+                msg = ""
+                if isinstance(re_item.get("metrics"), dict):
+                    msg = str(re_item["metrics"].get("message") or "")
+                detail = msg or str(re_item.get("error_code") or "")
+                lines.append(f"{re_item.get('ts', '')} | {re_item.get('subsystem')}.{re_item.get('event_name')} | {detail}")
+
+        if shell_events:
+            lines.append("")
+            lines.append(f"--- Shell Process Events ({len(shell_events)}) ---")
+            for se in shell_events:
+                lines.append(json.dumps(se, ensure_ascii=True))
+
+        if log_tail:
+            lines.append("")
+            lines.append(f"--- Sidecar Log Tail ({len(log_tail)} lines, scrubbed) ---")
+            lines.extend(log_tail)
+
+        return {
+            "ok": True,
+            "generated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "feedback_email": get_feedback_email(),
+            "environment": env_info,
+            "timeline_count": len(timeline),
+            "error_count": len(recent_errors),
+            "timeline": timeline,
+            "recent_errors": recent_errors,
+            "shell_events": shell_events,
+            "sidecar_log_tail": log_tail,
+            "formatted_text": "\n".join(lines),
         }

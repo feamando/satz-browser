@@ -34,3 +34,30 @@ cases:
     Encountered error in step execution: target content not found in the file; the
     Target must exactly mat'
   check_type: manifest_parity
+- id: auto-err-876beb5b
+  captured_at: '2026-11-29T09:05:34Z'
+  source_event: stop_error
+  description: 'Created At: 2026-11-29T10:03:49+01:00 Completed At: 2026-11-29T10:04:03+01:00
+    Encountered error in step execution: target content not found in the file; the
+    Target must exactly mat'
+  check_type: manifest_parity
+- id: auto-err-22681731
+  captured_at: '2026-11-29T09:57:52Z'
+  source_event: pre_tool_deny
+  description: Blocked security/privacy leak (url_secret_param) when writing dev/plans/v0.18-support-bug-feedback/v1.md:68
+    (?code=[REDACTED] Anonymize PII/user paths and scrub keys before writing
+  check_type: manifest_parity
+- id: auto-err-f16f72d1
+  captured_at: '2026-11-29T10:01:01Z'
+  source_event: tool_error
+  description: 'open c:[LOCAL_USER_DIR]/satz-browser/src/design-system/components.css:
+    The requested operation cannot be performed on a file with a user-mapped section
+    open.'
+  check_type: manifest_parity
+- id: auto-err-913bd4fc
+  captured_at: '2026-11-29T10:04:44Z'
+  source_event: stop_error
+  description: 'Created At: 2026-11-29T11:02:51+01:00 Completed At: 2026-11-29T11:02:53+01:00
+    Encountered error in step execution: target content not found in the file; the
+    Target must exactly mat'
+  check_type: manifest_parity

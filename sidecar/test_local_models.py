@@ -59,6 +59,7 @@ class TestLocalModelsPackaging(unittest.TestCase):
         self.store_path = self.temp_dir / "planck_store.sqlite"
         self.rt = SatzSidecarRuntime(sgs_root=self.missing_sgs, store_path=self.store_path)
         self.rt.mail.pipeline.stop_worker()
+        self.rt.stop_news_sync_worker()
 
     def tearDown(self) -> None:
         try:

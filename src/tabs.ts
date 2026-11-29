@@ -726,6 +726,7 @@ export async function syncWebviewsNow(): Promise<void> {
     state.onboardingTourStep !== null ||
     state.postUnlockLoading ||
     state.mailComposeModalOpen ||
+    state.feedbackModalOpen ||
     state.chatImagePreview !== null ||
     (!state.compareMode &&
       (state.activeTabId === "chat" ||

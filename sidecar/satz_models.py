@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import contextlib
 import hashlib
 import hmac
@@ -39,6 +40,7 @@ import sqlite3
 import sys
 import threading
 import time
+import traceback
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("TQDM_DISABLE", "1")
@@ -48,6 +50,16 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+_MODULE_SIDECAR_DIR = str(Path(__file__).resolve().parent)
+_MODULE_VENDOR_PLANCK_DIR = str(Path(__file__).resolve().parent / "planck_vendor")
+if Path(_MODULE_VENDOR_PLANCK_DIR).is_dir():
+    if _MODULE_VENDOR_PLANCK_DIR in sys.path:
+        sys.path.remove(_MODULE_VENDOR_PLANCK_DIR)
+    sys.path.insert(0, _MODULE_VENDOR_PLANCK_DIR)
+if _MODULE_SIDECAR_DIR in sys.path:
+    sys.path.remove(_MODULE_SIDECAR_DIR)
+sys.path.insert(0, _MODULE_SIDECAR_DIR)
 
 SATZ_SIDECAR_VERSION = "0.5.0"
 ALLOWED_CORS_ORIGINS = {
@@ -477,13 +489,16 @@ class SatzSidecarRuntime:
 
         sidecar_dir = str(Path(__file__).resolve().parent)
         vendor_planck_dir = str(Path(__file__).resolve().parent / "planck_vendor")
-        if sidecar_dir not in sys.path:
-            sys.path.insert(0, sidecar_dir)
-        if Path(vendor_planck_dir).is_dir() and vendor_planck_dir not in sys.path:
-            # Prefer bundled planck_vendor so standalone & sharded shipped weights work consistently across OSes
-            sys.path.insert(1, vendor_planck_dir)
+        if Path(vendor_planck_dir).is_dir():
+            # Always keep bundled planck_vendor ahead of external sgs checkouts so sharded shipped weights work consistently
+            if vendor_planck_dir in sys.path:
+                sys.path.remove(vendor_planck_dir)
+            sys.path.insert(0, vendor_planck_dir)
+        if sidecar_dir in sys.path:
+            sys.path.remove(sidecar_dir)
+        sys.path.insert(0, sidecar_dir)
         if self.sgs_root.exists() and str(self.sgs_root) not in sys.path:
-            sys.path.insert(len(sys.path), str(self.sgs_root))
+            sys.path.append(str(self.sgs_root))
 
         from satz_brain import SatzBrain
         from satz_google_auth import GoogleOAuthManager
@@ -527,6 +542,13 @@ class SatzSidecarRuntime:
         self._warmup_gen: int = 0
         self._resolved_cloud_slugs: dict[tuple[str, str], str] = {}
         self._gemini_no_thinking_slugs: set[str] = set()
+        self._gemini_thinking_mode: dict[str, str] = {}
+        self._openai_no_reasoning_effort_slugs: set[str] = set()
+        self._search_provider_cooldown: dict[str, float] = {}
+        self._preview_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="satz-preview",
+        )
         self._cloud_bg_cooldown_until: dict[str, float] = {}
         self._cloud_bg_gate = threading.Semaphore(1)
         self._cloud_bg_tls = threading.local()
@@ -627,6 +649,18 @@ class SatzSidecarRuntime:
         with self.error_lock:
             self.error_log.append(entry)
         print(f"[satz-sidecar] [{scope}] {err}", flush=True)
+        tel = getattr(self, "telemetry", None)
+        if tel is not None:
+            try:
+                tel.record(
+                    "error",
+                    str(scope or "runtime")[:64],
+                    ok=False,
+                    error_code=str(err)[:96],
+                    metrics={"message": str(err)[:240]},
+                )
+            except Exception:
+                pass
         return entry
 
     def get_errors(self) -> list[dict[str, Any]]:
@@ -1040,7 +1074,7 @@ class SatzSidecarRuntime:
 
                 if getattr(self, "_closed", False) or gen != self._warmup_gen:
                     return
-                if hasattr(self, "news") and self.news is not None:
+                if not getattr(self, "_news_sync_disabled", False) and hasattr(self, "news") and self.news is not None:
                     try:
                         self.news.process_top_stories_to_brain(limit=12, force=False)
                     except Exception as ne:
@@ -1050,7 +1084,8 @@ class SatzSidecarRuntime:
                 if getattr(self, "_closed", False) or gen != self._warmup_gen:
                     return
                 self.bookmark_wake_event.set()
-                self.news_wake_event.set()
+                if not getattr(self, "_news_sync_disabled", False):
+                    self.news_wake_event.set()
                 if hasattr(self, "behavior") and self.behavior is not None:
                     try:
                         self.behavior.mine_proposals(min_interval_secs=900.0)
@@ -1062,6 +1097,9 @@ class SatzSidecarRuntime:
     def _refresh_active_profile_brain(self, defer_heavy: bool | None = None) -> None:
         from satz_brain import SatzBrain
         from src.planck3.store import Store
+
+        if isinstance(getattr(self, "_search_provider_cooldown", None), dict):
+            self._search_provider_cooldown.clear()
 
         use_defer = bool(self._unlock_defer_heavy if defer_heavy is None else defer_heavy)
         with self.store_lock:
@@ -1337,6 +1375,20 @@ class SatzSidecarRuntime:
                 db_conn.execute("ALTER TABLE satz_sources ADD COLUMN findings_json TEXT")
             if "affordances_json" not in existing_src_cols:
                 db_conn.execute("ALTER TABLE satz_sources ADD COLUMN affordances_json TEXT")
+            existing_sig_cols = {
+                r["name"]
+                for r in db_conn.execute("PRAGMA table_info('satz_harness_signals')").fetchall()
+            }
+            for col_name, col_def in (
+                ("effort_level", "TEXT NOT NULL DEFAULT ''"),
+                ("ttft_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("tool_rounds", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in existing_sig_cols:
+                    db_conn.execute(
+                        f"ALTER TABLE satz_harness_signals ADD COLUMN {col_name} {col_def}"
+                    )
             SatzNewsEngine.ensure_news_tables_on_conn(db_conn)
             from satz_skills import ensure_skills_tables_on_conn
             from satz_providers import ensure_provider_tables_on_conn
@@ -4678,6 +4730,12 @@ class SatzSidecarRuntime:
             except Exception:
                 pass
         try:
+            prev_exec = getattr(self, "_preview_executor", None)
+            if prev_exec is not None:
+                prev_exec.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        try:
             if getattr(self, "mail", None) is not None:
                 self.mail._close_active_connection()
         except Exception:
@@ -4865,6 +4923,7 @@ class SatzSidecarRuntime:
         from src.planck3.candidates import main_entity
         from src.planck3.chat import chat_answer
 
+        t0 = time.perf_counter()
         answerer = self.ensure_answerer()
         orig_cwd = os.getcwd()
         try:
@@ -4927,8 +4986,21 @@ class SatzSidecarRuntime:
             except Exception:
                 pass
 
+        answer_txt = res.get("answer_text") or chat_answer(turn)
+        if getattr(self, "telemetry", None) is not None:
+            try:
+                self.telemetry.record(
+                    "web_answer",
+                    "run_answer",
+                    ok=bool(answer_txt),
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    metrics={"band": str(band_label), "sources": len(sources_out)},
+                )
+            except Exception:
+                pass
+
         return {
-            "answer": res.get("answer_text") or chat_answer(turn),
+            "answer": answer_txt,
             "value": res.get("value"),
             "band": band_str,
             "confidence10": conf10,
@@ -4944,6 +5016,7 @@ class SatzSidecarRuntime:
         question: str,
         sources: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        t0 = time.perf_counter()
         short_name = "hertz" if "hertz" in model_id else "planck"
         if not is_factual_question(question):
             return {
@@ -5030,6 +5103,18 @@ class SatzSidecarRuntime:
         if context_snip:
             answer_str += f'\n"{context_snip}"'
         answer_str += f"\n\nconfidence: {conf:.1f}/10 ({band_label})"
+
+        if getattr(self, "telemetry", None) is not None:
+            try:
+                self.telemetry.record(
+                    "reader",
+                    "run_read",
+                    ok=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    metrics={"model": eff_reader_id, "sources": len(sources), "band": str(band_label)},
+                )
+            except Exception:
+                pass
 
         return {
             "answer": answer_str,
@@ -5852,6 +5937,8 @@ class SatzSidecarRuntime:
                 "mail_enabled": False,
                 "escalated": False,
                 "reason": "",
+                "effort_level": "minimal",
+                "effort_reason": f"origin:{norm_origin}",
             }
         else:
             route_decision = self.resolve_chat_route(
@@ -5861,6 +5948,7 @@ class SatzSidecarRuntime:
                 mail_enabled=mail_enabled,
                 sources=sources,
                 user_overrode_model=user_overrode_model,
+                origin=norm_origin,
             )
         effective_model_id = str(route_decision["model"] or model_id or "planck3 (web)")
         effective_web_enabled = bool(route_decision["web_enabled"])
@@ -6160,26 +6248,31 @@ class SatzSidecarRuntime:
                     "phase": "warning",
                 }
 
+        t_ctx_start = time.perf_counter()
         context_rank_q = resolved_search_q if (explicit_web_req and resolved_search_q) else user_msg
         context_str, used_source_ids, hydrated_sources = self.assemble_chat_context(context_rank_q, combined_sources)
-        if is_any_settings_origin:
-            brain_context, brain_sources = "", []
-        else:
-            brain_char_budget = 2400 if (cloud_parsed is not None and len(context_str) >= 1500) else 3400
-            brain_context, brain_sources = self.brain.build_model_context_with_citations(
-                context_rank_q,
-                hydrated_sources or combined_sources,
-                max_chars=brain_char_budget,
+        qt_eff = str(route_decision.get("query_type") or "general_chat").strip().lower()
+        has_captured_primary = bool(
+            hydrated_sources
+            and len(str(hydrated_sources[0].get("text") or "").strip()) >= 120
+        )
+        is_bare_url_prompt = bool(
+            qt_eff == "url_or_navigation"
+            or re.match(
+                r"^\s*Summarize what is on\b.+\(\[1\]\)\s+and highlight the main sections or links\.?\s*$",
+                user_msg or "",
+                re.IGNORECASE,
             )
-        if hasattr(self, "recipes") and self.recipes is not None and combined_sources:
-            try:
-                recipe_hints = self.recipes.format_prompt_hints(
-                    [str(s.get("url") or "") for s in combined_sources]
-                )
-                if recipe_hints:
-                    brain_context = f"{brain_context}\n\n{recipe_hints}" if brain_context else recipe_hints
-            except Exception:
-                pass
+        )
+        is_bare_url_fast = bool(
+            not is_any_settings_origin
+            and not bool(web_enabled)
+            and is_bare_url_prompt
+            and has_captured_primary
+        )
+        if is_bare_url_fast:
+            route_decision["effort_level"] = "minimal"
+            route_decision["effort_reason"] = "bare_url_captured"
 
         hydrated_by_id = {hs["id"]: hs for hs in hydrated_sources}
         source_stats_list: list[dict[str, Any]] = []
@@ -6229,7 +6322,7 @@ class SatzSidecarRuntime:
             cited_web_sources=cited_web_sources,
             source_stats_list=source_stats_list,
             conversation_id=conversation_id,
-            brain_sources=brain_sources,
+            brain_sources=[],
             open_tabs=open_tabs,
             allow_web_tools=bool(should_run_web),
             user_msg=user_msg,
@@ -6242,14 +6335,53 @@ class SatzSidecarRuntime:
                 else "chat"
             ),
             staged_files=staged_files,
+            query_type=qt_eff,
+            mail_enabled=bool(mail_enabled),
+            is_bare_url_summary=is_bare_url_fast,
         )
-        if cloud_parsed is not None and explicit_web_req and (resolved_search_q or user_msg):
+
+        should_spec_presearch = bool(
+            cloud_parsed is not None
+            and should_run_web
+            and not is_any_settings_origin
+            and not is_personal_or_tab_query
+            and (explicit_web_req or qt_eff in ("factual_web", "comparison_research"))
+            and (resolved_search_q or user_msg)
+        )
+        t_presearch_ms = 0
+        brain_char_budget = 2400 if (cloud_parsed is not None and len(context_str) >= 1500) else 3400
+
+        if should_spec_presearch:
             q_init = resolved_search_q or user_msg
             yield {
                 "status": f"searching web sources for '{q_init[:48]}'...",
                 "phase": "web_search",
             }
-            init_res = session_harness.execute_web_search(q_init, max_results=5)
+            auto_fetch_lim = 2 if qt_eff == "comparison_research" else 1
+            brain_src_snap = list(hydrated_sources or combined_sources)
+            t_pre_start = time.perf_counter()
+
+            def _build_brain_bg() -> tuple[str, list[dict[str, Any]]]:
+                if is_any_settings_origin:
+                    return "", []
+                return self.brain.build_model_context_with_citations(
+                    context_rank_q,
+                    brain_src_snap,
+                    max_chars=brain_char_budget,
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pre_pool:
+                fut_brain = pre_pool.submit(_build_brain_bg)
+                fut_web = pre_pool.submit(
+                    session_harness.execute_web_search,
+                    q_init,
+                    max_results=5,
+                    auto_fetch_limit=auto_fetch_lim,
+                )
+                brain_context, brain_sources = fut_brain.result()
+                init_res = fut_web.result()
+            t_presearch_ms = int((time.perf_counter() - t_pre_start) * 1000)
+            session_harness.brain_sources = brain_sources
             if init_res.get("results"):
                 extra_blocks = [
                     f"[{idx_i}] (WEB SOURCE) {hs['domain']} ({hs['title']}) - {hs['url']}\n{hs['text']}"
@@ -6259,6 +6391,27 @@ class SatzSidecarRuntime:
                 if extra_blocks:
                     joined_extra = "\n\n".join(extra_blocks)
                     context_str = f"{context_str}\n\n{joined_extra}".strip() if context_str else joined_extra
+        else:
+            if is_any_settings_origin:
+                brain_context, brain_sources = "", []
+            else:
+                brain_context, brain_sources = self.brain.build_model_context_with_citations(
+                    context_rank_q,
+                    hydrated_sources or combined_sources,
+                    max_chars=brain_char_budget,
+                )
+            session_harness.brain_sources = brain_sources
+
+        if hasattr(self, "recipes") and self.recipes is not None and combined_sources:
+            try:
+                recipe_hints = self.recipes.format_prompt_hints(
+                    [str(s.get("url") or "") for s in combined_sources]
+                )
+                if recipe_hints:
+                    brain_context = f"{brain_context}\n\n{recipe_hints}" if brain_context else recipe_hints
+            except Exception:
+                pass
+        t_context_ms = int((time.perf_counter() - t_ctx_start) * 1000)
 
         yield {
             "status": f"assembled {len(used_source_ids)} source(s) ({len(context_str):,} chars) + {len(brain_sources)} brain item(s)",
@@ -6282,6 +6435,7 @@ class SatzSidecarRuntime:
         full_raw = ""
         emitted_len = 0
         in_brain_tag = False
+        first_delta_ts = 0.0
 
         effective_local_model_id = model_id
         local_settings_skip = False
@@ -6310,6 +6464,7 @@ class SatzSidecarRuntime:
                 full_raw = planck_ans
                 in_brain_tag = True
                 if planck_ans:
+                    first_delta_ts = first_delta_ts or time.perf_counter()
                     yield {"status": "streaming response tokens...", "phase": "streaming"}
                     yield {"delta": planck_ans}
                     emitted_len = len(planck_ans)
@@ -6369,15 +6524,15 @@ class SatzSidecarRuntime:
             emitted_text_parts: list[str] = []
             settings_cloud_fallback_handled = False
             try:
-                cloud_tb = (
-                    0
-                    if (
-                        mail_enabled
-                        or route_decision.get("query_type")
-                        in ("mail_query", "url_or_navigation", "tab_qa", "general_chat")
-                    )
-                    else 256
-                )
+                eff_effort = "minimal" if is_bare_url_fast else str(route_decision.get("effort_level") or "low")
+                if is_bare_url_fast:
+                    eff_max_rounds = 0
+                elif is_any_settings_origin or qt_eff in ("comparison_research", "coding_technical"):
+                    eff_max_rounds = 4
+                elif qt_eff in ("factual_web", "mail_query", "tab_qa"):
+                    eff_max_rounds = 2
+                else:
+                    eff_max_rounds = 1
                 for ev in stream_cloud_chat(
                     session_harness,
                     model_id=model_id,
@@ -6385,7 +6540,9 @@ class SatzSidecarRuntime:
                     allow_web_tools=bool(should_run_web),
                     allow_actor_tools=True,
                     images=active_images or None,
-                    thinking_budget=cloud_tb,
+                    effort_level=eff_effort,
+                    max_tool_rounds=eff_max_rounds,
+                    single_turn=is_bare_url_fast,
                 ):
                     if "__full_raw" in ev:
                         full_raw = str(ev["__full_raw"] or "")
@@ -6401,6 +6558,9 @@ class SatzSidecarRuntime:
                         if partial_tag:
                             head = cloud_pending[: partial_tag.start()].rstrip()
                             if head:
+                                if first_delta_ts <= 0.0:
+                                    ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
+                                    first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
                                 if not streaming_phase_sent:
                                     yield {"status": "streaming response tokens...", "phase": "streaming"}
                                     streaming_phase_sent = True
@@ -6412,6 +6572,9 @@ class SatzSidecarRuntime:
                         elif len(cloud_pending) > 26:
                             flush = cloud_pending[:-26]
                             cloud_pending = cloud_pending[-26:]
+                            if first_delta_ts <= 0.0:
+                                ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
+                                first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
                             if not streaming_phase_sent:
                                 yield {"status": "streaming response tokens...", "phase": "streaming"}
                                 streaming_phase_sent = True
@@ -6539,6 +6702,9 @@ class SatzSidecarRuntime:
                     replaced_for_actor = True
                 if emitted_len == 0:
                     if visible_cloud:
+                        if first_delta_ts <= 0.0:
+                            ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
+                            first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
                         if not streaming_phase_sent:
                             yield {"status": "streaming response tokens...", "phase": "streaming"}
                         yield {"delta": visible_cloud}
@@ -6618,12 +6784,16 @@ class SatzSidecarRuntime:
                     emitted_len = int(ev.get("__emitted_len") or 0)
                     in_brain_tag = bool(ev.get("__in_brain_tag", True))
                 else:
+                    if "delta" in ev and first_delta_ts <= 0.0:
+                        ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
+                        first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
                     yield ev
 
             if session_harness.prepared_tasks:
                 prepared_tasks.extend(session_harness.prepared_tasks)
 
         # Flush any remaining text and execute any <brain_store> directives
+        t_post_start = time.perf_counter()
         primary_url = str(hydrated_sources[0].get("url") or "") if hydrated_sources else ""
         cleaned_final, stored_entities, proposals = self.brain.extract_and_execute_brain_directives(
             full_raw,
@@ -6862,17 +7032,66 @@ class SatzSidecarRuntime:
             )
         if all_preview_sources:
             try:
-                self.merge_previews_into_sources(
+                cached_previews = self.merge_previews_into_sources(
                     all_preview_sources,
                     collected_findings,
                     seen_finding_imgs,
                     max_items=8,
                     max_findings=8,
+                    fetch_missing=False,
                 )
+                missing_previews = [
+                    dict(ps)
+                    for ps in all_preview_sources[:8]
+                    if not (
+                        (cached_previews.get(ps["url"], {}).get("image_url") or ps.get("image_url"))
+                        and (cached_previews.get(ps["url"], {}).get("snippet") or ps.get("snippet"))
+                    )
+                ]
+                if (
+                    missing_previews
+                    and not getattr(self, "_closed", False)
+                    and bool(getattr(getattr(getattr(self, "web", None), "cache", None), "online", False))
+                    and getattr(self, "_preview_executor", None) is not None
+                ):
+                    def _bg_hydrate_previews(items_to_fetch: list[dict[str, str]]) -> None:
+                        if getattr(self, "_closed", False):
+                            return
+                        try:
+                            self.enrich_url_previews(items_to_fetch, fetch_missing=True, max_items=8)
+                        except Exception:
+                            pass
+
+                    self._preview_executor.submit(_bg_hydrate_previews, missing_previews)
             except Exception:
                 pass
 
         ms = int((time.perf_counter() - t0) * 1000)
+        t_post_ms = int((time.perf_counter() - t_post_start) * 1000)
+        if first_delta_ts <= 0.0:
+            ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
+            first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
+        t_first_token_ms = max(0, min(ms, int((first_delta_ts - t0) * 1000)))
+        t_tool_exec_ms = int(getattr(session_harness, "tool_exec_ms", 0) or 0)
+        llm_rounds_used = int(getattr(session_harness, "llm_rounds", 0) or 0)
+        eff_effort_final = str(
+            getattr(session_harness, "effort_level", "")
+            or route_decision.get("effort_level")
+            or "minimal"
+        )
+        thinking_mode_used = str(getattr(session_harness, "thinking_mode_used", "") or "")
+        routing_info_out = {
+            **route_decision,
+            "effort_level": eff_effort_final,
+            "ttft_ms": t_first_token_ms,
+            "llm_rounds": llm_rounds_used,
+            "t_presearch_ms": t_presearch_ms,
+        }
+        tools_used_list = [
+            str(t.get("name") or "")
+            for t in getattr(session_harness, "tool_trace", [])
+            if t.get("name")
+        ]
         chars_cut_total = sum(
             max(0, int(st.get("chars_captured") or 0) - int(st.get("chars_sent") or 0))
             for st in source_stats_list
@@ -6889,6 +7108,10 @@ class SatzSidecarRuntime:
                 outcome_signal="citations_flagged" if flagged_cnt > 0 else "success",
                 web_enabled=web_enabled,
                 mail_enabled=mail_enabled,
+                effort_level=eff_effort_final,
+                ttft_ms=t_first_token_ms,
+                total_ms=ms,
+                tool_rounds=llm_rounds_used,
             )
         except Exception:
             pass
@@ -6905,12 +7128,8 @@ class SatzSidecarRuntime:
             "effective_model": model_id,
             "effective_web": web_enabled,
             "effective_mail": mail_enabled,
-            "routing_info": route_decision,
-            "tools_used": [
-                str(t.get("name") or "")
-                for t in getattr(session_harness, "tool_trace", [])
-                if t.get("name")
-            ],
+            "routing_info": routing_info_out,
+            "tools_used": tools_used_list,
         }
         if collected_findings:
             done_payload["findings"] = collected_findings
@@ -6928,6 +7147,50 @@ class SatzSidecarRuntime:
             done_payload["ui_cards"] = session_harness.ui_cards
         if session_harness.tab_list_updated:
             done_payload["tab_list_updated"] = True
+        if getattr(self, "telemetry", None) is not None:
+            try:
+                self.telemetry.record(
+                    "chat",
+                    "turn_latency",
+                    ok=True,
+                    duration_ms=float(ms),
+                    metrics={
+                        "t_context_ms": t_context_ms,
+                        "t_presearch_ms": t_presearch_ms,
+                        "t_tool_exec_ms": t_tool_exec_ms,
+                        "t_first_token_ms": t_first_token_ms,
+                        "t_post_ms": t_post_ms,
+                        "t_total_ms": ms,
+                        "query_type": str(route_decision.get("query_type") or ""),
+                        "model_id": str(model_id or ""),
+                        "effort_level": eff_effort_final,
+                        "thinking_mode": thinking_mode_used,
+                        "llm_rounds": llm_rounds_used,
+                        "tool_count": len(tools_used_list),
+                        "source_count": len(used_source_ids),
+                        "web_enabled": bool(web_enabled),
+                        "mail_enabled": bool(mail_enabled),
+                        "citations_flagged": flagged_cnt,
+                    },
+                )
+                self.telemetry.record(
+                    "chat_harness",
+                    "stream_chat",
+                    ok=True,
+                    duration_ms=float(ms),
+                    metrics={
+                        "model": str(model_id or ""),
+                        "origin": norm_origin,
+                        "web_enabled": bool(web_enabled),
+                        "mail_enabled": bool(mail_enabled),
+                        "drives_enabled": bool(drives_enabled),
+                        "sources": len(used_source_ids),
+                        "citations_ok": int(cite_res.get("citations_ok") or 0),
+                        "citations_flagged": flagged_cnt,
+                    },
+                )
+            except Exception:
+                pass
         yield done_payload
 
     def get_conversation_source_previews(self, conversation_id: str) -> dict[str, Any]:
@@ -8185,6 +8448,10 @@ class SatzSidecarRuntime:
         web_enabled: bool = False,
         mail_enabled: bool = False,
         target_model: str = "",
+        effort_level: str = "",
+        ttft_ms: int = 0,
+        total_ms: int = 0,
+        tool_rounds: int = 0,
     ) -> dict[str, Any]:
         """Logs a local harness outcome/override signal to `satz_harness_signals`."""
         sig = str(outcome_signal or "").strip().lower()
@@ -8208,6 +8475,9 @@ class SatzSidecarRuntime:
         )
         mod = str(model_id or "planck3 (web)").strip() or "planck3 (web)"
         tgt = str(target_model or "").strip()
+        eff = str(effort_level or "").strip().lower()
+        if eff not in self._EFFORT_ORDER:
+            eff = ""
         preview = re.sub(r"\s+", " ", str(prompt or "").strip())[:120]
         now_ts = time.time()
 
@@ -8215,8 +8485,8 @@ class SatzSidecarRuntime:
             self.store.db.execute(
                 """
                 INSERT INTO satz_harness_signals
-                    (query_type, model_id, source_count, chars_cut, outcome_signal, web_enabled, mail_enabled, target_model, prompt_preview, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (query_type, model_id, source_count, chars_cut, outcome_signal, web_enabled, mail_enabled, target_model, prompt_preview, created_at, effort_level, ttft_ms, total_ms, tool_rounds)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     qtype,
@@ -8229,6 +8499,10 @@ class SatzSidecarRuntime:
                     tgt,
                     preview,
                     now_ts,
+                    eff,
+                    max(0, int(ttft_ms or 0)),
+                    max(0, int(total_ms or 0)),
+                    max(0, int(tool_rounds or 0)),
                 ),
             )
             self.store.db.commit()
@@ -8239,6 +8513,7 @@ class SatzSidecarRuntime:
             "query_type": qtype,
             "model_id": mod,
             "outcome_signal": sig,
+            "effort_level": eff,
             "policy": self.get_routing_policy(),
         }
 
@@ -8264,7 +8539,8 @@ class SatzSidecarRuntime:
             rows = self.store.db.execute(
                 """
                 SELECT query_type, model_id, source_count, chars_cut, outcome_signal,
-                       web_enabled, mail_enabled, target_model, created_at
+                       web_enabled, mail_enabled, target_model, created_at,
+                       effort_level, ttft_ms, total_ms, tool_rounds
                 FROM satz_harness_signals
                 WHERE created_at >= ?
                 ORDER BY signal_id DESC
@@ -8294,6 +8570,12 @@ class SatzSidecarRuntime:
                     "no_mail_failures": 0,
                     "manual_web_enables": 0,
                     "manual_mail_enables": 0,
+                    "low_effort_failures": 0,
+                    "med_effort_failures": 0,
+                    "ttft_sum": 0,
+                    "ttft_count": 0,
+                    "total_sum": 0,
+                    "total_count": 0,
                     "target_votes": collections.Counter(),
                     "last_seen": 0.0,
                 },
@@ -8303,9 +8585,24 @@ class SatzSidecarRuntime:
             sig = str(r["outcome_signal"] or "")
             mod = str(r["model_id"] or "")
             tgt = str(r["target_model"] or "").strip()
+            row_effort = str(r["effort_level"] or "").strip().lower()
+            ttft_val = int(r["ttft_ms"] or 0)
+            total_val = int(r["total_ms"] or 0)
+            if ttft_val > 0:
+                b["ttft_sum"] += ttft_val
+                b["ttft_count"] += 1
+            if total_val > 0:
+                b["total_sum"] += total_val
+                b["total_count"] += 1
             is_local = mod.startswith("local:") or (mod in local_models) or not (mod == "planck3 (web)" or self._parse_cloud_model_id(mod) is not None)
             w_on = bool(r["web_enabled"])
             m_on = bool(r["mail_enabled"])
+
+            if sig in ("retry", "citations_flagged", "citation_flagged_click"):
+                if row_effort in ("minimal", "low"):
+                    b["low_effort_failures"] += 1
+                elif row_effort == "medium":
+                    b["med_effort_failures"] += 1
 
             if sig == "retry":
                 b["retries"] += 1
@@ -8405,6 +8702,19 @@ class SatzSidecarRuntime:
             if auto_web:
                 reason_parts.append("auto-enabled Web context")
 
+            effort_bump = 1 if (b["low_effort_failures"] >= 2 or b["med_effort_failures"] >= 2) else 0
+            rec_effort, _ = self.resolve_effort_level(
+                query_type=qt,
+                prompt="",
+                sources=None,
+                origin="chat",
+                policy_rule={"effort_bump": effort_bump} if effort_bump else None,
+            )
+            if effort_bump > 0:
+                reason_parts.append(f"effort->{rec_effort}")
+            avg_ttft_ms = round(b["ttft_sum"] / b["ttft_count"]) if b["ttft_count"] else 0
+            avg_total_ms = round(b["total_sum"] / b["total_count"]) if b["total_count"] else 0
+
             rule = {
                 "query_type": qt,
                 "signal_count": b["signal_count"],
@@ -8417,6 +8727,10 @@ class SatzSidecarRuntime:
                 "escalated": escalated,
                 "auto_web": auto_web,
                 "auto_mail": auto_mail,
+                "effort_bump": effort_bump,
+                "recommended_effort": rec_effort,
+                "avg_ttft_ms": avg_ttft_ms,
+                "avg_total_ms": avg_total_ms,
                 "reason": ", ".join(reason_parts),
             }
             by_query_type[qt] = rule
@@ -8431,6 +8745,75 @@ class SatzSidecarRuntime:
             "by_query_type": by_query_type,
         }
 
+    _EFFORT_ORDER: tuple[str, ...] = ("minimal", "low", "medium", "high")
+    _DEEP_ANALYSIS_RE = re.compile(
+        r"\b(analy[sz]e|architect|trade-?offs?|explain\s+why|debug|refactor|plan\s+a|"
+        r"step\s+by\s+step|pros\s+and\s+cons|compare|evaluate|synthesize)\b",
+        re.IGNORECASE,
+    )
+    _HIGH_EFFORT_RE = re.compile(
+        r"\b(deep\s+dive|thorough(?:ly)?|comprehensive|think\s+carefully|in\s+depth|exhaustive|first\s+principles)\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def resolve_effort_level(
+        *,
+        query_type: str,
+        prompt: str,
+        sources: list[dict[str, Any]] | None = None,
+        origin: str = "chat",
+        policy_rule: dict[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        """Deterministically selects reasoning effort (`minimal` | `low` | `medium` | `high`) for a turn."""
+        norm_origin = str(origin or "chat").strip().lower()
+        qt = str(query_type or "general_chat").strip().lower()
+        raw = str(prompt or "").strip()
+        srcs = sources or []
+
+        if norm_origin in ("settings", "news_settings"):
+            return ("minimal", f"origin:{norm_origin}")
+
+        if SatzSidecarRuntime._HIGH_EFFORT_RE.search(raw):
+            effort = "high"
+            reason = "high_effort_cue"
+        elif qt == "url_or_navigation":
+            effort = "minimal"
+            reason = "url_or_navigation"
+        elif qt in ("coding_technical", "comparison_research") or SatzSidecarRuntime._DEEP_ANALYSIS_RE.search(raw):
+            effort = "medium"
+            reason = f"deep_query:{qt}"
+        elif qt == "tab_qa":
+            if len(srcs) <= 1:
+                effort = "minimal"
+                reason = "single_tab_qa"
+            else:
+                effort = "low"
+                reason = "multi_tab_qa"
+        elif qt in ("mail_query", "factual_web"):
+            effort = "low"
+            reason = qt
+        else:
+            word_count = len(raw.split())
+            if word_count <= 25:
+                effort = "minimal"
+                reason = "short_general_chat"
+            else:
+                effort = "low"
+                reason = "long_general_chat"
+
+        if isinstance(policy_rule, dict):
+            bump = int(policy_rule.get("effort_bump") or 0)
+            if bump > 0:
+                order = SatzSidecarRuntime._EFFORT_ORDER
+                idx = order.index(effort) if effort in order else 0
+                new_idx = min(len(order) - 1, idx + bump)
+                if new_idx != idx:
+                    effort = order[new_idx]
+                    reason = f"{reason}+learned_bump({bump})"
+
+        return (effort, reason)
+
     def resolve_chat_route(
         self,
         *,
@@ -8440,8 +8823,9 @@ class SatzSidecarRuntime:
         mail_enabled: bool = False,
         sources: list[dict[str, Any]] | None = None,
         user_overrode_model: bool = False,
+        origin: str = "chat",
     ) -> dict[str, Any]:
-        """Resolves effective `(model, web_enabled, mail_enabled)` using learned `satz_harness_signals`."""
+        """Resolves effective `(model, web_enabled, mail_enabled, effort_level)` using learned `satz_harness_signals`."""
         qtype = self.classify_query_type(prompt, sources=sources, web_enabled=web_enabled, mail_enabled=mail_enabled)
         policy = self.get_routing_policy()
         rule = (policy.get("by_query_type") or {}).get(qtype)
@@ -8475,6 +8859,14 @@ class SatzSidecarRuntime:
             if escalated:
                 reason = str(rule.get("reason") or f"learned policy for {qtype}")
 
+        eff_effort, eff_effort_reason = self.resolve_effort_level(
+            query_type=qtype,
+            prompt=prompt,
+            sources=sources,
+            origin=origin,
+            policy_rule=rule,
+        )
+
         return {
             "query_type": qtype,
             "model": eff_model,
@@ -8482,6 +8874,8 @@ class SatzSidecarRuntime:
             "mail_enabled": eff_mail,
             "escalated": escalated,
             "reason": reason,
+            "effort_level": eff_effort,
+            "effort_reason": eff_effort_reason,
         }
 
     def rank_command_bar_routes(
@@ -10752,6 +11146,37 @@ def make_sidecar_server(
                 return self._json(runtime.get_doctor())
             if route_path == "/telemetry/summary":
                 return self._json(runtime.telemetry.get_summary())
+            if route_path == "/telemetry/bug-context":
+                win_mins = int(query_params.get("window_minutes", "30") or 30)
+                lim = int(query_params.get("limit", "40") or 40)
+                try:
+                    mcfg = runtime.get_model_management_config()
+                    safe_roles = mcfg.get("roles") or {}
+                except Exception:
+                    safe_roles = {}
+                try:
+                    accts_cnt = len((runtime.mail.list_accounts() or {}).get("accounts") or [])
+                except Exception:
+                    accts_cnt = 0
+                r_meta = {
+                    "unlocked": bool(getattr(runtime.passwords, "unlocked", False)),
+                    "mail_accounts_count": accts_cnt,
+                    "gemma_ready": runtime.gemma_model is not None,
+                    "ingest_queue_len": runtime.ingest_queue.qsize() if hasattr(runtime, "ingest_queue") else 0,
+                    "roles": {
+                        k: safe_roles.get(k)
+                        for k in ("chat", "effective_chat", "web_answer", "reader")
+                        if safe_roles.get(k)
+                    },
+                }
+                return self._json(
+                    runtime.telemetry.build_bug_report_context(
+                        window_minutes=win_mins,
+                        max_events=lim,
+                        include_log_tail=True,
+                        runtime_meta=r_meta,
+                    )
+                )
             if route_path == "/telemetry/export":
                 lim = int(query_params.get("limit", "200") or 200)
                 return self._json(runtime.telemetry.export_pending_batch(limit=lim))
@@ -11349,6 +11774,48 @@ def make_sidecar_server(
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
+            if self.path == "/files/save-export":
+                try:
+                    raw_name = str(data.get("filename") or "").strip()
+                    raw_b64 = str(data.get("content_b64") or "").strip()
+                    if not raw_b64:
+                        raise ValueError("Missing export file content.")
+                    try:
+                        raw_bytes = base64.b64decode(raw_b64, validate=True)
+                    except Exception as exc:
+                        raise ValueError("Invalid base64 export payload.") from exc
+                    if not raw_bytes:
+                        raise ValueError("Export payload is empty.")
+                    base_only = raw_name.replace("\\", "/").split("/")[-1].strip()
+                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", base_only).strip(". ")
+                    if not safe_name:
+                        safe_name = "export.satzprofile"
+                    low_name = safe_name.lower()
+                    if not (low_name.endswith(".satzprofile") or low_name.endswith(".json")):
+                        raise ValueError("Only .satzprofile and .json export files may be saved.")
+                    downloads_dir = Path.home() / "Downloads"
+                    downloads_dir.mkdir(parents=True, exist_ok=True)
+                    candidate = downloads_dir / safe_name
+                    if candidate.exists():
+                        stem = candidate.stem
+                        suffix = candidate.suffix
+                        for idx in range(1, 1000):
+                            alt = downloads_dir / f"{stem}-{idx}{suffix}"
+                            if not alt.exists():
+                                candidate = alt
+                                break
+                    candidate.write_bytes(raw_bytes)
+                    return self._json(
+                        {
+                            "ok": True,
+                            "saved_to": str(candidate),
+                            "filename": candidate.name,
+                            "bytes_written": len(raw_bytes),
+                        }
+                    )
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
             if self.path == "/profile/import":
                 want_stream = bool(data.get("stream", False))
                 raw_b64 = str(data.get("bundle_b64") or "").strip()
@@ -11417,6 +11884,8 @@ def make_sidecar_server(
                         cookie=str(data.get("cookie") or ""),
                         url=str(data.get("url") or ""),
                     )
+                    if isinstance(getattr(runtime, "_search_provider_cooldown", None), dict):
+                        runtime._search_provider_cooldown.clear()
                     runtime.bookmark_wake_event.set()
                     return self._json({"ok": True, "vault": vault})
                 except Exception as e:
@@ -11731,6 +12200,10 @@ def make_sidecar_server(
                     web_enabled=bool(data.get("web_enabled", False)),
                     mail_enabled=bool(data.get("mail_enabled", False)),
                     target_model=str(data.get("target_model") or ""),
+                    effort_level=str(data.get("effort_level") or ""),
+                    ttft_ms=int(data.get("ttft_ms") or 0),
+                    total_ms=int(data.get("total_ms") or 0),
+                    tool_rounds=int(data.get("tool_rounds") or 0),
                 )
                 return self._json(res, 200 if res.get("ok") else 400)
 
@@ -12281,6 +12754,8 @@ def make_sidecar_server(
                         enabled=bool(data.get("enabled", True)),
                         credentials=creds,
                     )
+                    if isinstance(getattr(runtime, "_search_provider_cooldown", None), dict):
+                        runtime._search_provider_cooldown.clear()
                     return self._json(res)
                 except PermissionError as pe:
                     return self._json({"ok": False, "error": str(pe)}, 403)
@@ -12758,6 +13233,45 @@ def main():
         bookmark_interval_minutes=args.bookmark_interval_minutes,
         news_interval_minutes=args.news_interval_minutes,
     )
+
+    orig_excepthook = sys.excepthook
+    orig_threading_excepthook = getattr(threading, "excepthook", None)
+
+    def _telemetry_excepthook(exc_type, exc_val, exc_tb):
+        try:
+            tb_tail = "".join(traceback.format_exception_only(exc_type, exc_val)).strip()
+            runtime.telemetry.record(
+                "sidecar",
+                "unhandled_exception",
+                ok=False,
+                error_code=f"{getattr(exc_type, '__name__', 'Exception')}: {exc_val}"[:96],
+                metrics={"message": tb_tail[:240]},
+            )
+        except Exception:
+            pass
+        orig_excepthook(exc_type, exc_val, exc_tb)
+
+    def _telemetry_thread_excepthook(th_args):
+        try:
+            exc_type = getattr(th_args, "exc_type", Exception)
+            exc_val = getattr(th_args, "exc_value", "")
+            th_name = getattr(getattr(th_args, "thread", None), "name", "thread")
+            runtime.telemetry.record(
+                "sidecar",
+                "thread_exception",
+                ok=False,
+                error_code=f"{getattr(exc_type, '__name__', 'Exception')}: {exc_val}"[:96],
+                metrics={"thread": str(th_name)[:48]},
+            )
+        except Exception:
+            pass
+        if callable(orig_threading_excepthook):
+            orig_threading_excepthook(th_args)
+
+    sys.excepthook = _telemetry_excepthook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _telemetry_thread_excepthook
+
     server = make_sidecar_server(runtime, host=args.host, port=args.port)
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()

@@ -26,8 +26,8 @@ SIDECAR_DIR = Path(__file__).resolve().parent
 SGS_ROOT = SIDECAR_DIR.parent.parent / "sgs"
 if str(SIDECAR_DIR) not in sys.path:
     sys.path.insert(0, str(SIDECAR_DIR))
-if str(SGS_ROOT) not in sys.path:
-    sys.path.insert(0, str(SGS_ROOT))
+if SGS_ROOT.exists() and str(SGS_ROOT) not in sys.path:
+    sys.path.append(str(SGS_ROOT))
 
 from satz_models import SatzSidecarRuntime
 import satz_web_harness as swh
@@ -58,6 +58,7 @@ class TestCloudWebSearchHarness(unittest.TestCase):
         store_path = self.temp_dir / "planck_store.sqlite"
         self.rt = SatzSidecarRuntime(sgs_root=SGS_ROOT, store_path=store_path)
         self.rt.mail.pipeline.stop_worker()
+        self.rt.stop_news_sync_worker()
         self.rt.passwords.create_profile("Alice Web", "123456")
         self.rt._refresh_active_profile_brain()
 
@@ -1272,6 +1273,255 @@ class TestCloudWebSearchHarness(unittest.TestCase):
         self.assertTrue(res.get("slug"))
         self.assertEqual(res.get("type"), "document")
         self.assertNotEqual(res.get("slug"), "weekly-demo")
+
+    def test_effort_routing_and_gemini_thinking_negotiation(self) -> None:
+        # 1. Effort routing across query types and origins
+        r_nav = self.rt.resolve_chat_route(prompt="corridordigital.com", selected_model="gemini:gemini-4-hydrogen (cloud)")
+        self.assertEqual(r_nav["effort_level"], "minimal")
+        self.assertEqual(r_nav["model"], "gemini:gemini-4-hydrogen (cloud)")
+
+        r_short = self.rt.resolve_chat_route(prompt="corridor digital", selected_model="gemini:gemini-4-hydrogen (cloud)")
+        self.assertEqual(r_short["effort_level"], "minimal")
+
+        r_mail = self.rt.resolve_chat_route(prompt="summarize my unread mail", selected_model="gemini:gemini-4-hydrogen (cloud)", mail_enabled=True)
+        self.assertEqual(r_mail["effort_level"], "low")
+
+        r_cmp = self.rt.resolve_chat_route(prompt="compare architectures and trade-offs between Rust and Go", selected_model="gemini:gemini-4-hydrogen (cloud)")
+        self.assertEqual(r_cmp["effort_level"], "medium")
+
+        r_high = self.rt.resolve_chat_route(prompt="do a deep dive thoroughly into this topic", selected_model="gemini:gemini-4-hydrogen (cloud)")
+        self.assertEqual(r_high["effort_level"], "high")
+
+        self.assertEqual(
+            self.rt.resolve_effort_level(query_type="settings", prompt="deep dive thoroughly", origin="settings")[0],
+            "minimal",
+        )
+
+        # 2. gemini-4-hydrogen never silently drops thinkingConfig even at minimal effort
+        cfg_level = swh.build_gemini_generation_config(
+            "gemini-4-hydrogen",
+            temperature=0.2,
+            max_tokens=1800,
+            allow_thinking=True,
+            effort_level="minimal",
+            thinking_mode="auto",
+        )
+        self.assertEqual(cfg_level.get("thinkingConfig"), {"thinkingLevel": "MINIMAL"})
+
+        cfg_budget = swh.build_gemini_generation_config(
+            "gemini-4-hydrogen",
+            temperature=0.2,
+            max_tokens=1800,
+            allow_thinking=True,
+            effort_level="minimal",
+            thinking_mode="budget",
+        )
+        self.assertEqual(cfg_budget.get("thinkingConfig"), {"thinkingBudget": 128})
+
+        # 3. level -> budget HTTP 400 fallback + capability caching + intermediate tool-round capping
+        self.rt._gemini_thinking_mode.clear()
+        self.rt._gemini_no_thinking_slugs.clear()
+        seen_payloads: list[dict] = []
+
+        def fake_post_level_to_budget(self_harness, url, payload, headers, timeout=20.0):
+            seen_payloads.append(payload)
+            tc = (payload.get("generationConfig") or {}).get("thinkingConfig") or {}
+            if "thinkingLevel" in tc:
+                raise swh._CloudHttpError(
+                    url,
+                    400,
+                    "Bad Request",
+                    b'{"error": {"code": 400, "message": "thinkingLevel not supported", "status": "INVALID_ARGUMENT"}}',
+                )
+            # First budget attempt returns a tool call, second returns final text
+            if len([p for p in seen_payloads if "thinkingBudget" in ((p.get("generationConfig") or {}).get("thinkingConfig") or {})]) == 1 and payload.get("tools"):
+                return {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"functionCall": {"name": "get_default_providers", "args": {"category": "search.general"}}}],
+                            }
+                        }
+                    ]
+                }
+            return {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hydrogen answer OK."}]}}]}
+
+        with mock.patch.object(swh, "_using_patched_urlopen", return_value=False), mock.patch.object(
+            swh.WebSearchSessionHarness, "_json_post", new=fake_post_level_to_budget
+        ):
+            h = self._new_harness()
+            ans = h._run_gemini_with_tools(
+                "gemini-4-hydrogen",
+                "fake-key",
+                "System",
+                "deep dive",
+                allow_web_tools=False,
+                effort_level="high",
+                max_tool_rounds=1,
+            )
+            self.assertEqual(ans, "Hydrogen answer OK.")
+            self.assertEqual(self.rt._gemini_thinking_mode.get("gemini-4-hydrogen"), "budget")
+            self.assertEqual(h.thinking_mode_used, "budget")
+            # Round 0 (planning) capped to low (256); Round 1 (final forced synthesis) got full high (2048)
+            budgets = [
+                ((p.get("generationConfig") or {}).get("thinkingConfig") or {}).get("thinkingBudget")
+                for p in seen_payloads
+                if "thinkingBudget" in ((p.get("generationConfig") or {}).get("thinkingConfig") or {})
+            ]
+            self.assertEqual(budgets, [256, 2048])
+
+            # Second turn starts directly in cached `budget` mode with zero level 400 retries
+            seen_payloads.clear()
+            ans2 = h._run_gemini_with_tools(
+                "gemini-4-hydrogen",
+                "fake-key",
+                "System",
+                "hello",
+                allow_web_tools=False,
+                effort_level="minimal",
+                disable_tools=True,
+            )
+            self.assertEqual(ans2, "Hydrogen answer OK.")
+            self.assertEqual(len(seen_payloads), 1)
+            self.assertEqual(seen_payloads[0]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 128})
+
+        # 4. OpenAI reasoning_effort + 400 strip & slug cache
+        self.rt._openai_no_reasoning_effort_slugs.clear()
+        oa_seen: list[dict] = []
+
+        def fake_oa_post(self_harness, url, payload, headers, timeout=20.0):
+            oa_seen.append(dict(payload))
+            if "reasoning_effort" in payload:
+                raise swh._CloudHttpError(
+                    url,
+                    400,
+                    "Bad Request",
+                    b'{"error": {"message": "Unsupported parameter: reasoning_effort"}}',
+                )
+            return {"choices": [{"message": {"content": "OpenAI OK"}}]}
+
+        with mock.patch.object(swh, "_using_patched_urlopen", return_value=False), mock.patch.object(
+            swh.WebSearchSessionHarness, "_json_post", new=fake_oa_post
+        ):
+            h_oa = self._new_harness()
+            out_oa = h_oa._run_openai_compat_with_tools(
+                "openai",
+                "o3-mini",
+                "sk-test",
+                "System",
+                "Analyze this",
+                allow_web_tools=False,
+                effort_level="minimal",
+                disable_tools=True,
+            )
+            self.assertEqual(out_oa, "OpenAI OK")
+            self.assertEqual(oa_seen[0].get("reasoning_effort"), "low")
+            self.assertIn("o3-mini", self.rt._openai_no_reasoning_effort_slugs)
+
+    def test_bridge_arg_order_intent_pruning_and_bounded_search_fetch(self) -> None:
+        import os
+        import threading
+
+        # 1. call_webview_bridge argument order in all 3 harness sites
+        bridge_calls: list[tuple[str, str, object]] = []
+
+        def fake_bridge_hook(method: str, path: str, payload=None):
+            bridge_calls.append((method, path, payload))
+            if path == "/tabs":
+                return {"ok": True, "tabs": [{"tab_id": "t1", "url": "https://example.org", "title": "Ex"}]}
+            if path == "/tab/open_and_capture":
+                return {"ok": True, "tab_id": "t2", "url": payload["url"], "title": "Opened", "visible_text": "Hello page body"}
+            if path == "/tab/affordances":
+                return {"ok": True, "controls": [{"eid": "e1", "role": "button", "label": "Go", "type": "button"}]}
+            return {"ok": False}
+
+        h_br = self._new_harness(allow_web_tools=True, open_tabs=[{"tab_id": "t1", "url": "https://example.org", "title": "Ex"}])
+        with mock.patch.dict(os.environ, {"SATZ_WEBVIEW_BRIDGE_URL": "http://127.0.0.1:19999"}), mock.patch.object(
+            self.rt, "webview_bridge_hook", new=fake_bridge_hook, create=True
+        ):
+            h_br.execute_list_open_tabs()
+            h_br.execute_open_and_read_url("https://example.org/docs")
+            h_br.execute_get_page_controls("t1")
+        self.assertEqual(
+            [(m, p) for m, p, _ in bridge_calls],
+            [("GET", "/tabs"), ("POST", "/tab/open_and_capture"), ("GET", "/tabs"), ("POST", "/tab/affordances")],
+        )
+
+        # 2. Intent-scoped tool pruning vs empty user_msg compatibility vs settings isolation
+        self.rt.passwords.create_profile("ToolPrune", "123456")
+        h_corridor = self._new_harness(user_msg="corridor digital", query_type="general_chat", mail_enabled=False)
+        corridor_names = {t["name"] for t in h_corridor._active_tools_spec(allow_web_tools=False, allow_actor_tools=True)}
+        for banned in ("search_mail", "read_mail_message", "search_news", "search_brain", "list_open_tabs", "get_page_controls", "get_default_providers"):
+            self.assertNotIn(banned, corridor_names)
+
+        h_legacy_empty = self._new_harness(user_msg="", allow_web_tools=False)
+        empty_names = {t["name"] for t in h_legacy_empty._active_tools_spec(allow_web_tools=False)}
+        self.assertIn("search_mail", empty_names)
+        self.assertIn("list_open_tabs", empty_names)
+        self.assertIn("search_brain", empty_names)
+
+        h_settings = self._new_harness(conversation_origin="settings", user_msg="configure gemini")
+        settings_names = {t["name"] for t in h_settings._active_tools_spec(allow_web_tools=False)}
+        self.assertTrue(any(n.startswith("settings_") for n in settings_names))
+        self.assertNotIn("web_search", settings_names)
+
+        # 3. Boilerplate URL skip + 4.5s wall-clock auto-fetch budget + lock-free robots check
+        self.assertTrue(WebSearchSessionHarness._is_boilerplate_fetch_path("https://corridordigital.com/login"))
+        self.assertTrue(WebSearchSessionHarness._is_boilerplate_fetch_path("https://corridordigital.com/privacy-policy/"))
+        self.assertFalse(WebSearchSessionHarness._is_boilerplate_fetch_path("https://corridordigital.com/videos"))
+
+        stop_slow = threading.Event()
+        fetched_urls: list[str] = []
+
+        def fake_search_mix(q: str):
+            return [
+                {"url": "https://corridordigital.com/login", "title": "Login", "snippet": "Sign in", "domain": "corridordigital.com"},
+                {"url": "https://corridordigital.com/terms-and-conditions", "title": "Terms", "snippet": "Legal terms", "domain": "corridordigital.com"},
+                {"url": "https://corridordigital.com/videos", "title": "Videos", "snippet": "Latest studio episodes and VFX breakdowns.", "domain": "corridordigital.com"},
+            ]
+
+        def fake_polite_slow(url: str):
+            fetched_urls.append(url)
+            stop_slow.wait(6.0)
+            return ("Should have timed out", [], "Slow")
+
+        h_fast = self._new_harness(user_msg="corridor digital videos", query_type="factual_web", allow_web_tools=True)
+        try:
+            with mock.patch.object(self.rt.web, "search", side_effect=fake_search_mix), mock.patch.object(
+                h_fast, "_polite_fetch_url", side_effect=fake_polite_slow
+            ):
+                out_ws = h_fast.execute_web_search("corridor digital videos", max_results=3, auto_fetch_limit=1)
+        finally:
+            stop_slow.set()
+        self.assertTrue(out_ws["ok"])
+        self.assertEqual(fetched_urls, ["https://corridordigital.com/videos"])
+        vid_res = next(r for r in out_ws["results"] if r["url"] == "https://corridordigital.com/videos")
+        self.assertEqual(vid_res["capture_mode"], "snippet")
+
+        # Lock-free robots check: verify robots GET happens WITHOUT holding runtime.web_lock
+        lock_state = {"held": False}
+
+        class _MockResp:
+            status_code = 200
+            text = "User-agent: *\nAllow: /\n"
+
+        def fake_robots_get(u, timeout=1.5):
+            self.assertFalse(lock_state["held"], "robots.txt fetch must happen outside web_lock")
+            return _MockResp()
+
+        class _TrackedLock:
+            def __enter__(self):
+                lock_state["held"] = True
+                return self
+
+            def __exit__(self, *args):
+                lock_state["held"] = False
+
+        self.rt.web._robots.clear()
+        with mock.patch.object(self.rt.web.session, "get", side_effect=fake_robots_get):
+            ok_rb = WebSearchSessionHarness._check_robots_fast(self.rt.web, "https://fast.robots.example/page", _TrackedLock(), timeout=1.5)
+        self.assertTrue(ok_rb)
 
 
 if __name__ == "__main__":

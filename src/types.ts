@@ -1567,3 +1567,51 @@ export interface TelemetrySyncResponse {
   error?: string;
   instance?: TelemetryInstanceMeta;
 }
+
+export interface TelemetryTimelineEvent {
+  seq?: number;
+  event_id?: string;
+  ts: string;
+  rel_offset: string;
+  subsystem: string;
+  event_name: string;
+  ok: boolean;
+  duration_ms?: number | null;
+  error_code?: string;
+  metrics?: Record<string, unknown>;
+}
+
+export interface TelemetryBugContextResponse {
+  ok: boolean;
+  generated_at: string;
+  feedback_email: string;
+  environment: Record<string, unknown>;
+  timeline_count: number;
+  error_count: number;
+  timeline: TelemetryTimelineEvent[];
+  recent_errors: Array<Record<string, unknown>>;
+  shell_events: Array<Record<string, unknown>>;
+  sidecar_log_tail: string[];
+  formatted_text: string;
+}
+
+export type FeedbackKind = "bug" | "feature" | "support";
+
+export interface FeedbackDraftState {
+  kind: FeedbackKind;
+  subject: string;
+  description: string;
+  includeTelemetry: boolean;
+  includeCurrentDomain: boolean;
+  selectedAccountId: string;
+  telemetryContext: TelemetryBugContextResponse | null;
+  telemetryLoading: boolean;
+  externalPanelOpen: boolean;
+  confirmOutboxId?: string;
+  confirmToken?: string;
+  confirmLine?: string;
+  queuedOutboxId?: string;
+  sending: boolean;
+  statusMsg: string;
+  statusTone: "info" | "danger";
+}

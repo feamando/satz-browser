@@ -382,21 +382,8 @@ pub fn sync_tab_webviews_impl(
                 position: LogicalPosition::new(bx, by).into(),
                 size: LogicalSize::new(bw, bh).into(),
             });
-
-            let should_navigate = {
-                let mut map = state.tab_urls.lock().unwrap();
-                let prev = map.get(&spec.tab_id).cloned();
-                if prev.as_deref() != Some(normalized_str.as_str()) {
-                    map.insert(spec.tab_id.clone(), normalized_str.clone());
-                    true
-                } else {
-                    false
-                }
-            };
-
-            if should_navigate {
-                let _ = existing_wv.navigate(parsed_url);
-            }
+            // Sync updates geometry and visibility only; never re-navigate a live WebView
+            // whose in-flight redirects or OAuth steps may be ahead of frontend state.
             let _ = existing_wv.show();
         } else {
             enforce_lru_cap(app, state, &target_ids);
@@ -515,6 +502,56 @@ fn child_tab_bg_open_script() -> &'static str {
     }
 }
 
+/// Returns true when a new-window request should open natively with `window.opener`
+/// preserved (auth/OAuth/checkout popups, `about:blank` targets, or sized `window.open`
+/// dialogs) rather than being converted into an unlinked browser tab.
+pub fn is_native_popup_request(
+    url: &Url,
+    has_window_features: bool,
+    is_bg_gesture: bool,
+) -> bool {
+    if is_bg_gesture {
+        return false;
+    }
+    if url.scheme() == "about" || has_window_features {
+        return true;
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    let is_auth_host = matches!(
+        host.as_str(),
+        "accounts.google.com"
+            | "accounts.youtube.com"
+            | "appleid.apple.com"
+            | "login.microsoftonline.com"
+            | "login.live.com"
+            | "login.windows.net"
+            | "checkout.stripe.com"
+            | "connect.stripe.com"
+    ) || host.ends_with(".auth0.com")
+        || host.ends_with(".okta.com")
+        || host.ends_with(".oktapreview.com")
+        || host.ends_with(".amazoncognito.com")
+        || host.ends_with(".duosecurity.com")
+        || host.ends_with(".paypal.com")
+        || host.starts_with("auth.")
+        || host.starts_with("sso.")
+        || host.starts_with("login.")
+        || ((host.ends_with(".firebaseapp.com") || host.ends_with(".web.app"))
+            && path.starts_with("/__/auth"))
+        || (host == "github.com"
+            && (path.starts_with("/login/oauth") || path.starts_with("/sessions")));
+    if is_auth_host {
+        return true;
+    }
+    path.contains("/oauth")
+        || path.contains("/__/auth/")
+        || path.contains("/signin")
+        || path.contains("/authorize")
+        || path.contains("/saml")
+        || path.contains("/oidc")
+}
+
 fn build_child_tab_webview_builder(
     app: &AppHandle,
     tab_id: &str,
@@ -529,16 +566,26 @@ fn build_child_tab_webview_builder(
     let app_title = app.clone();
     let app_nw = app.clone();
 
-    WebviewBuilder::new(label, WebviewUrl::External(parsed_url))
-        .user_agent(default_browser_user_agent())
+    let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed_url));
+    // Keep WebView2's native evergreen UA on Windows so User-Agent stays aligned with Sec-CH-UA;
+    // WKWebView on macOS omits Version/Safari tokens by default and requires the desktop UA.
+    #[cfg(not(windows))]
+    let builder = builder.user_agent(default_browser_user_agent());
+
+    builder
         .initialization_script_for_all_frames(child_tab_bg_open_script())
-        .on_new_window(move |url, _features| {
+        .on_new_window(move |url, features| {
+            let has_window_features =
+                features.size().is_some() || features.position().is_some();
+            let url_str = url.to_string();
+            let is_bg = app_nw
+                .try_state::<WebviewManagerState>()
+                .map(|st| st.consume_bg_open_if_recent(&tid_nw, &url_str))
+                .unwrap_or(false);
+            if is_native_popup_request(&url, has_window_features, is_bg) {
+                return tauri::webview::NewWindowResponse::Allow;
+            }
             if url.scheme() == "http" || url.scheme() == "https" {
-                let url_str = url.to_string();
-                let is_bg = app_nw
-                    .try_state::<WebviewManagerState>()
-                    .map(|st| st.consume_bg_open_if_recent(&tid_nw, &url_str))
-                    .unwrap_or(false);
                 let _ = app_nw.emit(
                     "tab-new-window-requested",
                     TabNewWindowPayload {
@@ -1485,7 +1532,16 @@ pub fn navigate_and_capture_tab_impl(
 
     let label = tab_webview_label(tab_id);
     if let Some(existing_wv) = app.get_webview(&label) {
-        let _ = existing_wv.navigate(parsed_url);
+        let same_url = existing_wv
+            .url()
+            .ok()
+            .map(|u| {
+                u.as_str().trim_end_matches('/') == parsed_url.as_str().trim_end_matches('/')
+            })
+            .unwrap_or(false);
+        if !same_url {
+            let _ = existing_wv.navigate(parsed_url);
+        }
     } else if let Some(window) = app.get_window("main") {
         let builder = build_child_tab_webview_builder(
             app,
@@ -3501,5 +3557,50 @@ mod tests {
         let restore_js = build_translate_apply_js("restore", None);
         assert!(restore_js.contains("origTitle"));
         assert!(restore_js.contains("\"restore\""));
+    }
+
+    #[test]
+    fn test_is_native_popup_request_for_auth_and_popups() {
+        // OAuth/popup detection preserves native window.opener vs regular new-tab links
+        assert!(is_native_popup_request(
+            &Url::parse("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc").unwrap(),
+            true,
+            false
+        ));
+        assert!(is_native_popup_request(
+            &Url::parse("https://accounts.google.com/gsi/select?client_id=abc").unwrap(),
+            false,
+            false
+        ));
+        assert!(is_native_popup_request(
+            &Url::parse("about:blank").unwrap(),
+            false,
+            false
+        ));
+        assert!(is_native_popup_request(
+            &Url::parse("https://watch-corridor.firebaseapp.com/__/auth/handler").unwrap(),
+            false,
+            false
+        ));
+        assert!(is_native_popup_request(
+            &Url::parse("https://example.com/dialog").unwrap(),
+            true,
+            false
+        ));
+        assert!(!is_native_popup_request(
+            &Url::parse("https://www.corridordigital.com/videos").unwrap(),
+            false,
+            false
+        ));
+        assert!(!is_native_popup_request(
+            &Url::parse("https://github.com/feamando/satz-browser").unwrap(),
+            false,
+            false
+        ));
+        assert!(!is_native_popup_request(
+            &Url::parse("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc").unwrap(),
+            true,
+            true
+        ));
     }
 }

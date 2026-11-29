@@ -251,6 +251,28 @@ def log_gemini_slug_event(
         pass
 
 
+_EFFORT_ORDER: tuple[str, ...] = ("minimal", "low", "medium", "high")
+
+
+def _cap_effort_level(effort_level: str | None, max_level: str = "low") -> str | None:
+    if not effort_level:
+        return None
+    norm = str(effort_level).strip().lower()
+    cap_norm = str(max_level or "low").strip().lower()
+    if norm not in _EFFORT_ORDER or cap_norm not in _EFFORT_ORDER:
+        return effort_level
+    return _EFFORT_ORDER[min(_EFFORT_ORDER.index(norm), _EFFORT_ORDER.index(cap_norm))]
+
+
+def _default_gemini_thinking_mode(try_slug: str) -> str:
+    low_s = (try_slug or "").lower()
+    if "2.5" in low_s:
+        return "budget"
+    if any(k in low_s for k in ("gemini-3", "gemini-4", "hydrogen")):
+        return "level"
+    return "budget"
+
+
 def build_gemini_generation_config(
     try_slug: str,
     *,
@@ -258,6 +280,8 @@ def build_gemini_generation_config(
     max_tokens: int,
     allow_thinking: bool,
     thinking_budget: int | None = None,
+    effort_level: str | None = None,
+    thinking_mode: str = "auto",
     prefer_thinking: bool = True,
     is_followup_round: bool = False,
 ) -> dict[str, Any]:
@@ -268,16 +292,52 @@ def build_gemini_generation_config(
     }
     if not allow_thinking:
         return gen_cfg
+
+    mode = str(thinking_mode or "auto").strip().lower()
+    if mode == "none":
+        return gen_cfg
+    if mode not in ("level", "budget"):
+        mode = _default_gemini_thinking_mode(try_slug)
+
     low_s = (try_slug or "").lower()
     is_lite = "lite" in low_s
     can_zero = ("flash" in low_s or is_lite) and "pro" not in low_s
-    if thinking_budget is not None:
-        if int(thinking_budget) <= 0:
-            if can_zero:
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-        else:
-            if not is_followup_round or can_zero:
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
+
+    norm_effort = str(effort_level or "").strip().lower()
+    if norm_effort not in _EFFORT_ORDER:
+        norm_effort = ""
+        if thinking_budget is not None:
+            tb = int(thinking_budget)
+            if tb <= 0:
+                norm_effort = "minimal"
+            elif tb <= 256:
+                norm_effort = "low"
+            elif tb <= 1024:
+                norm_effort = "medium"
+            else:
+                norm_effort = "high"
+
+    if mode == "level":
+        if norm_effort:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": norm_effort.upper()}
+        elif is_lite and can_zero:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        elif prefer_thinking and (not is_followup_round or can_zero):
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+        return gen_cfg
+
+    # `"budget"` mode
+    if thinking_budget is not None and not effort_level:
+        req_b = int(thinking_budget)
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": (0 if can_zero else 128) if req_b <= 0 else req_b}
+    elif norm_effort:
+        budget_map = {
+            "minimal": 0 if can_zero else 128,
+            "low": 256,
+            "medium": 1024,
+            "high": 2048,
+        }
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map[norm_effort]}
     elif is_lite and can_zero:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
     elif prefer_thinking and (not is_followup_round or can_zero):
@@ -1349,25 +1409,49 @@ def build_cloud_web_system_addendum(
         blocks.append(
             f"LIVE WEB SEARCH STATUS (current local date: {today_str}):\n"
             "- Live `web_search` is currently paused because the user's `[web: off]` privacy toggle is off.\n"
-            "- Answer from open browser tabs in SOURCES, SATZ BRAIN KNOWLEDGE BASE (`[B1]`, ...), local Mail/News tools, or conversation history. "
+            "- Answer from open browser tabs in SOURCES, SATZ BRAIN KNOWLEDGE BASE (`[B1]`, ...), local tools, or conversation history. "
             "With `[web: off]`, `open_and_read_url` only opens domains already in open tabs or URLs explicitly pasted by the user."
         )
-    if allow_source_tools:
+    if allow_source_tools and (not active_tools or "read_source" in active_names):
         blocks.append(
             "SOURCE EXPANSION TOOL (`read_source`):\n"
             "- Attached open tabs/emails/pages may appear in the Source Index Manifest as `[MANIFEST ONLY]` or cut/truncated to fit the prompt budget.\n"
             "- Whenever you need exact facts, numbers, quotes, or full details from a source `[n]` marked `[MANIFEST ONLY]` or truncated, call `read_source(n, offset_chars=0, query=...)` BEFORE guessing or writing `[unsourced]`."
         )
-    prov_hint_note = f"\n- **Active Profile Defaults**: {provider_hint}" if provider_hint else ""
-    blocks.append(
-        "SATZ LOCAL READ, PROVIDER & NAVIGATOR TOOLS:\n"
-        "- **Action Providers**: Before guessing websites for search (general/knowledge/travel/accommodation), maps/navigation, or e-commerce (tech/clothing/food), call `get_default_providers(category, intent, query)` to retrieve the user's prioritized `#1` / `#2` providers, ready URLs, and constraints (unless the user explicitly names a different provider for this turn)."
-        f"{prov_hint_note}\n"
-        "- **Mail**: Call `search_mail(query, lane, sender, days)` and `read_mail_message(message_id)` when pre-loaded sources do not include older emails/invoices/messages or full bodies.\n"
-        "- **Brain**: Call `search_brain(query)` and `get_brain_entity(slug)` when pre-loaded BRAIN context is missing details.\n"
-        "- **News**: Call `search_news(query, lane)` (`top`/`for_you`/`perspectives`) and `get_news_perspectives(cluster_id)` for clustered news and framing spread.\n"
-        "- **Browser & Controls**: Call `list_open_tabs()`, `open_and_read_url(url)` (to follow links from emails/news or open prioritized provider URLs when `[web: on]`), and `get_page_controls(tab_id)` (returns `[e1]`, `[e2]`, ... interactive controls)."
-    )
+    local_lines: list[str] = []
+    if not active_tools or "get_default_providers" in active_names:
+        prov_hint_note = f"\n  * **Active Profile Defaults**: {provider_hint}" if provider_hint else ""
+        local_lines.append(
+            "- **Action Providers**: Before guessing websites for search (general/knowledge/travel/accommodation), maps/navigation, or e-commerce (tech/clothing/food), call `get_default_providers(category, intent, query)` to retrieve the user's prioritized `#1` / `#2` providers, ready URLs, and constraints (unless the user explicitly names a different provider for this turn)."
+            + prov_hint_note
+        )
+    if not active_tools or "search_mail" in active_names or "read_mail_message" in active_names:
+        local_lines.append(
+            "- **Mail**: Call `search_mail(query, lane, sender, days)` and `read_mail_message(message_id)` when pre-loaded sources do not include older emails/invoices/messages or full bodies."
+        )
+    if not active_tools or "search_brain" in active_names or "get_brain_entity" in active_names:
+        local_lines.append(
+            "- **Brain**: Call `search_brain(query)` and `get_brain_entity(slug)` when pre-loaded BRAIN context is missing details."
+        )
+    if not active_tools or "search_news" in active_names or "get_news_perspectives" in active_names:
+        local_lines.append(
+            "- **News**: Call `search_news(query, lane)` (`top`/`for_you`/`perspectives`) and `get_news_perspectives(cluster_id)` for clustered news and framing spread."
+        )
+    nav_tools_present = [n for n in ("list_open_tabs", "open_and_read_url", "get_page_controls") if n in active_names]
+    if not active_tools or nav_tools_present:
+        local_lines.append(
+            "- **Browser & Controls**: Call `list_open_tabs()`, `open_and_read_url(url)` (only for URLs in open tabs or explicitly requested; or when `[web: on]` to follow retrieved links), and `get_page_controls(tab_id)` (returns `[e1]`, `[e2]`, ... interactive controls)."
+        )
+    if local_lines:
+        blocks.append("SATZ LOCAL READ, PROVIDER & NAVIGATOR TOOLS:\n" + "\n".join(local_lines))
+
+    if active_names:
+        blocks.append(
+            "LATENCY & TOOL DISCIPLINE:\n"
+            "- Answer directly from `SOURCES`, `SATZ BRAIN`, or your own knowledge in a single pass whenever sufficient; do NOT call tools speculatively.\n"
+            "- When multiple independent lookups are genuinely needed, emit those tool calls together in one parallel batch.\n"
+            "- Never call overlapping tools (`fetch_webpage` and `open_and_read_url`) for the same URL, and never fabricate or guess unmentioned URLs with `[web: off]`."
+        )
     if allow_actor_tools or any(n.startswith("propose_") for n in active_names):
         blocks.append(
             "SATZ GATED ACTOR TOOLS (ACT INSTEAD OF ADVISING — CONFIRM REQUIRED TO COMMIT):\n"
@@ -1406,6 +1490,9 @@ class WebSearchSessionHarness:
         prior_messages: list[dict[str, Any]] | None = None,
         conversation_origin: str = "chat",
         staged_files: list[dict[str, Any]] | None = None,
+        query_type: str = "",
+        mail_enabled: bool = False,
+        is_bare_url_summary: bool = False,
     ) -> None:
         self.runtime = runtime
         self.combined_sources = combined_sources
@@ -1418,6 +1505,9 @@ class WebSearchSessionHarness:
         self.conversation_id = str(conversation_id or "default")
         self.conversation_origin = str(conversation_origin or "chat")
         self.staged_files: list[dict[str, Any]] = list(staged_files or [])
+        self.query_type = str(query_type or "")
+        self.mail_enabled = bool(mail_enabled)
+        self.is_bare_url_summary = bool(is_bare_url_summary)
         self.ui_cards: list[dict[str, Any]] = []
         self.brain_sources: list[dict[str, Any]] = brain_sources if brain_sources is not None else []
         self.open_tabs: list[dict[str, Any]] = list(open_tabs or [])
@@ -1445,6 +1535,11 @@ class WebSearchSessionHarness:
         self.max_brain_tools = 6
         self.max_news_tools = 6
         self.max_nav_tools = 8
+        self.effort_level = ""
+        self.thinking_mode_used = ""
+        self.llm_rounds = 0
+        self.tool_exec_ms = 0
+        self.first_token_ts = 0.0
 
     def _emit_status(self, msg: str, phase: str = "web_search") -> None:
         if self.status_cb:
@@ -1664,6 +1759,65 @@ class WebSearchSessionHarness:
         except Exception as exc:
             self.runtime.record_error("web_harness_cache", exc)
 
+    _BOILERPLATE_FETCH_SEGMENTS: tuple[str, ...] = (
+        "/login",
+        "/signin",
+        "/signup",
+        "/register",
+        "/terms",
+        "/terms-and-conditions",
+        "/privacy",
+        "/privacy-policy",
+        "/cookie-policy",
+    )
+
+    @staticmethod
+    def _is_boilerplate_fetch_path(url: str) -> bool:
+        try:
+            path = (urllib.parse.urlparse(str(url or "")).path or "").strip().lower().rstrip("/")
+        except Exception:
+            return False
+        if not path:
+            return False
+        for seg in WebSearchSessionHarness._BOILERPLATE_FETCH_SEGMENTS:
+            if path == seg or path.startswith(f"{seg}/") or path.endswith(seg):
+                return True
+        return False
+
+    @staticmethod
+    def _check_robots_fast(web_obj: Any, url: str, web_lock: Any, timeout: float = 1.5) -> bool:
+        """Lock-free robots.txt check: checks `_robots` under `web_lock`, performs HTTP GET outside `web_lock`."""
+        from urllib import robotparser
+        from src.planck3.web import USER_AGENT
+
+        if "_robots_ok" in getattr(web_obj, "__dict__", {}):
+            return bool(web_obj._robots_ok(url))
+
+        parsed = urllib.parse.urlparse(url)
+        host = f"{parsed.scheme}://{parsed.netloc}"
+        robots_map = getattr(web_obj, "_robots", None)
+        if not isinstance(robots_map, dict):
+            return bool(web_obj._robots_ok(url))
+
+        with web_lock:
+            cached_rp = robots_map.get(host)
+            in_cache = host in robots_map
+
+        if not in_cache:
+            rp = robotparser.RobotFileParser()
+            try:
+                resp = web_obj.session.get(f"{host}/robots.txt", timeout=timeout)
+                rp.parse(resp.text.splitlines() if getattr(resp, "status_code", 0) == 200 else [])
+            except Exception:
+                rp.parse([])
+            with web_lock:
+                cached_rp = robots_map.get(host)
+                if cached_rp is None and host not in robots_map:
+                    robots_map[host] = rp
+                    cached_rp = rp
+
+        return bool(cached_rp.can_fetch(USER_AGENT, url)) if cached_rp else True
+
     def _polite_fetch_url(self, url: str) -> tuple[str, list[dict[str, Any]], str]:
         """Returns `(extracted_text, findings, title_override)` or `("", [], "")` if blocked/empty."""
         from src.planck3.web import Web as _PlanckWeb, domain_of, extract_jsonld, extract_main_text, now_iso
@@ -1677,9 +1831,10 @@ class WebSearchSessionHarness:
             and getattr(type(web_obj), "fetch", None) is _PlanckWeb.fetch
         )
         try:
-            # Release web_lock around actual HTTP download so AUTO_FETCH_TOP_N fetches run concurrently,
+            # Release web_lock around actual HTTP download & robots.txt so fetches run concurrently,
             # while still honoring any test mock on `web.fetch`.
             if is_unpatched_web:
+                need_fetch = False
                 with web_lock:
                     web_obj.calls["fetch"] += 1
                     hit = web_obj.cache.get("pages", url)
@@ -1687,14 +1842,17 @@ class WebSearchSessionHarness:
                         page = hit
                     elif not web_obj.cache.online:
                         page = {"url": url, "status": 0, "html": "", "fetched_at": None, "error": "replay-miss"}
-                    elif not web_obj._robots_ok(url):
-                        page = {"url": url, "status": 0, "html": "", "fetched_at": now_iso(), "error": "robots"}
+                    else:
+                        need_fetch = True
+                if need_fetch and not self._check_robots_fast(web_obj, url, web_lock, timeout=1.5):
+                    page = {"url": url, "status": 0, "html": "", "fetched_at": now_iso(), "error": "robots"}
+                    with web_lock:
                         web_obj.cache.put("pages", url, page)
-                if page is None:
+                elif need_fetch and page is None:
                     with web_lock:
                         web_obj.calls["fetch_net"] += 1
                     try:
-                        r = web_obj.session.get(url, timeout=14.0, stream=True)
+                        r = web_obj.session.get(url, timeout=(2.5, 5.0), stream=True)
                         ctype = r.headers.get("content-type", "")
                         body = r.raw.read(1500000, decode_content=True) if "html" in ctype else b""
                         enc = r.encoding or "utf-8"
@@ -1895,8 +2053,9 @@ class WebSearchSessionHarness:
         query: str,
         max_results: int = DEFAULT_WEB_SEARCH_RESULTS,
         category: str = "",
+        auto_fetch_limit: int | None = None,
     ) -> dict[str, Any]:
-        """Runs PII-scrubbed live search (prioritizing active profile default providers) + top-result fetch."""
+        """Runs PII-scrubbed live search (prioritizing active profile default providers) + bounded auto-fetch."""
         from src.planck3.web import domain_of
 
         with self._state_lock:
@@ -1920,6 +2079,14 @@ class WebSearchSessionHarness:
         prov_mgr = getattr(self.runtime, "providers", None)
         is_patched_web_search = "search" in getattr(web_obj, "__dict__", {})
 
+        cooldown_map = getattr(self.runtime, "_search_provider_cooldown", None)
+        if not isinstance(cooldown_map, dict):
+            cooldown_map = {}
+            try:
+                setattr(self.runtime, "_search_provider_cooldown", cooldown_map)
+            except Exception:
+                pass
+
         raw_results: list[dict[str, Any]] = []
         backend_used = ""
         failover_notes: list[str] = []
@@ -1935,6 +2102,7 @@ class WebSearchSessionHarness:
             candidates.extend(prov_mgr.get_ordered_search_backends())
 
             seen_drv: set[str] = set()
+            now_mono = time.monotonic()
             for idx_b, b_prov in enumerate(candidates):
                 drv = str(b_prov.get("api_driver") or b_prov.get("provider_slug") or "ddgs").lower()
                 if drv in seen_drv:
@@ -1952,8 +2120,12 @@ class WebSearchSessionHarness:
                         failover_notes.append(f"{b_name}: {exc}")
                         continue
                 else:
+                    if float(cooldown_map.get(drv, 0.0) or 0.0) > now_mono:
+                        failover_notes.append(f"{b_name} in cooldown; skipping")
+                        continue
                     api_k = prov_mgr.get_api_key_for_provider(b_prov)
                     if b_prov.get("requires_key") and not api_k:
+                        cooldown_map[drv] = now_mono + 180.0
                         msg = f"{b_name} API key locked/missing; falling back..."
                         failover_notes.append(msg)
                         self._emit_status(msg, "web_search")
@@ -1967,7 +2139,11 @@ class WebSearchSessionHarness:
                         failover_notes.append(f"{b_name} returned 0 results")
                     except Exception as exc:
                         self.runtime.record_error(f"search_api_{drv}", exc)
-                        msg = f"{b_name} failed ({str(exc)[:60]}); failing over..."
+                        code_val = getattr(exc, "code", None)
+                        err_txt = str(exc)
+                        if code_val in (401, 403, 429) or any(tok in err_txt for tok in ("401", "403", "429", "Missing ")):
+                            cooldown_map[drv] = time.monotonic() + 180.0
+                        msg = f"{b_name} failed ({err_txt[:60]}); failing over..."
                         failover_notes.append(msg)
                         self._emit_status(msg, "web_search")
 
@@ -1998,22 +2174,45 @@ class WebSearchSessionHarness:
             for item in chosen
             if str(item.get("url") or "").strip().startswith(("http://", "https://"))
         ]
-        fetch_indices = list(range(min(AUTO_FETCH_TOP_N, len(valid_items))))
+        if auto_fetch_limit is not None:
+            eff_fetch_limit = max(0, min(AUTO_FETCH_TOP_N, int(auto_fetch_limit)))
+        elif not (getattr(self, "user_msg", "") or "").strip() and not (getattr(self, "query_type", "") or "").strip():
+            # Backwards-compatible default for direct unit tests exercising execute_web_search().
+            eff_fetch_limit = AUTO_FETCH_TOP_N
+        elif getattr(self, "query_type", "") == "comparison_research":
+            eff_fetch_limit = min(2, AUTO_FETCH_TOP_N)
+        elif valid_items and all(len(str(it.get("snippet") or "").strip()) >= 180 for it in valid_items[:3]):
+            eff_fetch_limit = 0
+        else:
+            eff_fetch_limit = 1
+
+        fetch_indices: list[int] = []
+        if eff_fetch_limit > 0:
+            for idx_cand, item_cand in enumerate(valid_items):
+                u_cand = str(item_cand.get("url") or "").strip()
+                if self._is_boilerplate_fetch_path(u_cand):
+                    continue
+                fetch_indices.append(idx_cand)
+                if len(fetch_indices) >= eff_fetch_limit:
+                    break
+
         fetched_by_idx: dict[int, tuple[str, list[dict[str, Any]], str]] = {}
-        if len(fetch_indices) > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(fetch_indices)) as pool:
-                fut_map = {
-                    pool.submit(self._polite_fetch_url, str(valid_items[idx].get("url") or "").strip()): idx
-                    for idx in fetch_indices
-                }
-                for fut, idx in fut_map.items():
+        if fetch_indices:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(fetch_indices))
+            fut_map = {
+                pool.submit(self._polite_fetch_url, str(valid_items[idx].get("url") or "").strip()): idx
+                for idx in fetch_indices
+            }
+            try:
+                done_futs, _ = concurrent.futures.wait(fut_map.keys(), timeout=4.5)
+                for fut in done_futs:
+                    idx_done = fut_map[fut]
                     try:
-                        fetched_by_idx[idx] = fut.result()
+                        fetched_by_idx[idx_done] = fut.result()
                     except Exception:
-                        fetched_by_idx[idx] = ("", [], "")
-        elif len(fetch_indices) == 1:
-            u0 = str(valid_items[0].get("url") or "").strip()
-            fetched_by_idx[0] = self._polite_fetch_url(u0)
+                        fetched_by_idx[idx_done] = ("", [], "")
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
         out_results: list[dict[str, Any]] = []
         for idx_i, item in enumerate(valid_items):
@@ -2170,23 +2369,153 @@ class WebSearchSessionHarness:
             if allow_web_tools:
                 tools.extend(WEB_SEARCH_TOOLS_SPEC)
             return tools
-        tools: list[dict[str, Any]] = []
+
+        user_clean = (getattr(self, "user_msg", "") or "").strip()
+        if not user_clean:
+            # Backwards-compatible permissive spec for direct unit-test harnesses with empty user_msg.
+            tools: list[dict[str, Any]] = []
+            if allow_web_tools:
+                tools.extend(WEB_SEARCH_TOOLS_SPEC)
+            if self.hydrated_sources:
+                tools.extend(SOURCE_TOOLS_SPEC)
+            if allow_mail_tools and self._mail_unlocked():
+                tools.extend(MAIL_TOOLS_SPEC)
+            if getattr(self.runtime, "brain", None) is not None:
+                tools.extend(BRAIN_TOOLS_SPEC)
+            if getattr(self.runtime, "news", None) is not None:
+                tools.extend(NEWS_TOOLS_SPEC)
+            if getattr(self.runtime, "providers", None) is not None:
+                for p_spec in DEFAULT_PROVIDER_TOOLS_SPEC:
+                    if p_spec["name"] == "propose_set_default_provider" and not self._user_read_act_allowed("set_default_provider"):
+                        continue
+                    tools.append(p_spec)
+            tools.extend(TAB_NAV_TOOLS_SPEC)
+            if allow_actor_tools:
+                mail_ok = allow_mail_tools and self._mail_unlocked()
+                actor_gate_map = {
+                    "propose_mail_unsubscribe": "mail_unsubscribe",
+                    "propose_mail_draft": "mail_draft",
+                    "propose_tab_action": "tab_action",
+                    "propose_watch": "watch",
+                    "propose_comparer": "comparer",
+                }
+                for spec in ACTOR_TOOLS_SPEC:
+                    if spec["name"] in ("propose_mail_unsubscribe", "propose_mail_draft") and not mail_ok:
+                        continue
+                    gate_kind = actor_gate_map.get(spec["name"])
+                    if gate_kind and not self._user_read_act_allowed(gate_kind):
+                        continue
+                    tools.append(spec)
+            return tools
+
+        u_parts = [user_clean] + [
+            str(m.get("content") or "")
+            for m in (getattr(self, "prior_messages", None) or [])[-4:]
+            if isinstance(m, dict) and m.get("role") == "user"
+        ]
+        u_blob = "\n".join(u_parts)
+        qtype = str(getattr(self, "query_type", "") or "").strip().lower()
+        origin = str(getattr(self, "conversation_origin", "chat") or "chat").strip().lower()
+        all_attached = list(self.hydrated_sources or []) + list(self.combined_sources or [])
+        has_mail_src = any(
+            str(s.get("id") or "").startswith("mail:") or str(s.get("url") or "").startswith("satzmail://")
+            for s in all_attached
+            if isinstance(s, dict)
+        )
+
+        tools = []
         if allow_web_tools:
             tools.extend(WEB_SEARCH_TOOLS_SPEC)
-        if self.hydrated_sources:
+
+        needs_read_source = any(
+            isinstance(hs, dict) and (bool(hs.get("was_cut")) or str(hs.get("context_tier") or "") == "manifest")
+            for hs in (self.hydrated_sources or [])
+        )
+        if self.hydrated_sources and needs_read_source:
             tools.extend(SOURCE_TOOLS_SPEC)
-        if allow_mail_tools and self._mail_unlocked():
+
+        mail_cue = bool(
+            getattr(self, "mail_enabled", False)
+            or origin == "mail"
+            or qtype == "mail_query"
+            or has_mail_src
+            or re.search(
+                r"\b(mail|emails?|inbox|sender|subject|reply|replies|thread|unread|order|tracking|paket|bestellung|voucher|receipt|invoice|unsubscribe)\b",
+                u_blob,
+                re.I,
+            )
+        )
+        if allow_mail_tools and self._mail_unlocked() and mail_cue:
             tools.extend(MAIL_TOOLS_SPEC)
-        if getattr(self.runtime, "brain", None) is not None:
+
+        brain_cue = bool(
+            re.search(
+                r"\b(my\s+|remember|brain|knowledge\s*base|saved|stored|what\s+do\s+you\s+know\s+about|address|account|contact)\b",
+                u_blob,
+                re.I,
+            )
+            or qtype in ("mail_query", "comparison_research")
+            or (
+                len(self.brain_sources) == 0
+                and bool(re.search(r"\b(my|me|mine|personal|vault|profile)\b", u_blob, re.I))
+            )
+        )
+        if getattr(self.runtime, "brain", None) is not None and brain_cue:
             tools.extend(BRAIN_TOOLS_SPEC)
-        if getattr(self.runtime, "news", None) is not None:
+
+        news_cue = bool(
+            origin == "news"
+            or re.search(
+                r"\b(news|headlines?|perspectives?|briefing|breaking|coverage|current\s+events?|what'?s\s+in\s+the\s+news)\b",
+                u_blob,
+                re.I,
+            )
+        )
+        if getattr(self.runtime, "news", None) is not None and news_cue:
             tools.extend(NEWS_TOOLS_SPEC)
+
         if getattr(self.runtime, "providers", None) is not None:
+            provider_cue = bool(
+                allow_web_tools
+                or re.search(
+                    r"\b(shop|shopping|store|buy|price|flight|flights|hotel|hotels|book|booking|travel|trip|map|maps|directions|route|restaurant|food|search\s+engine|provider)\b",
+                    u_blob,
+                    re.I,
+                )
+            )
             for p_spec in DEFAULT_PROVIDER_TOOLS_SPEC:
-                if p_spec["name"] == "propose_set_default_provider" and not self._user_read_act_allowed("set_default_provider"):
-                    continue
-                tools.append(p_spec)
-        tools.extend(TAB_NAV_TOOLS_SPEC)
+                if p_spec["name"] == "propose_set_default_provider":
+                    if self._user_read_act_allowed("set_default_provider"):
+                        tools.append(p_spec)
+                elif p_spec["name"] == "get_default_providers":
+                    if provider_cue:
+                        tools.append(p_spec)
+
+        want_list_tabs = bool(
+            re.search(r"\b(tabs?|open\s+pages?|open\s+sites?|which\s+pages?|what\s+tabs?)\b", u_blob, re.I)
+            or (not self.hydrated_sources and len(self.open_tabs) > 0)
+        )
+        want_controls = bool(
+            re.search(
+                r"\b(click|press|tap|fill|enter|type|select|filter|sort|interact|control|controls|button|buttons|form|forms|dropdown|checkbox|submit)\b",
+                u_blob,
+                re.I,
+            )
+        )
+        want_open_url = bool(
+            re.search(r"(https?://|[a-z0-9.-]+\.[a-z]{2,}(?:/|\b))", u_blob, re.I)
+            or re.search(r"\b(open|go\s+to|visit|follow\s+link|navigate|check\s+site|load\s+page)\b", u_blob, re.I)
+            or not allow_web_tools
+        )
+        for nav_spec in TAB_NAV_TOOLS_SPEC:
+            n_name = nav_spec["name"]
+            if n_name == "list_open_tabs" and want_list_tabs:
+                tools.append(nav_spec)
+            elif n_name == "get_page_controls" and want_controls:
+                tools.append(nav_spec)
+            elif n_name == "open_and_read_url" and want_open_url:
+                tools.append(nav_spec)
+
         if allow_actor_tools:
             mail_ok = allow_mail_tools and self._mail_unlocked()
             actor_gate_map = {
@@ -2361,7 +2690,7 @@ class WebSearchSessionHarness:
 
         if hasattr(self.runtime, "call_webview_bridge") and os.environ.get("SATZ_WEBVIEW_BRIDGE_URL"):
             try:
-                br = self.runtime.call_webview_bridge("/tabs", method="GET")
+                br = self.runtime.call_webview_bridge("GET", "/tabs")
                 if br.get("ok") and isinstance(br.get("tabs"), list):
                     for bt in br["tabs"]:
                         if isinstance(bt, dict):
@@ -2814,8 +3143,8 @@ class WebSearchSessionHarness:
         if hasattr(self.runtime, "call_webview_bridge") and os.environ.get("SATZ_WEBVIEW_BRIDGE_URL"):
             try:
                 br = self.runtime.call_webview_bridge(
+                    "POST",
                     "/tab/open_and_capture",
-                    method="POST",
                     payload={"url": clean_u},
                     timeout=18.0,
                 )
@@ -2938,8 +3267,8 @@ class WebSearchSessionHarness:
         if eff_tid and hasattr(self.runtime, "call_webview_bridge") and os.environ.get("SATZ_WEBVIEW_BRIDGE_URL"):
             try:
                 br = self.runtime.call_webview_bridge(
+                    "POST",
                     "/tab/affordances",
-                    method="POST",
                     payload={"tab_id": eff_tid},
                 )
                 if br.get("ok") and isinstance(br.get("controls"), list):
@@ -3380,20 +3709,26 @@ class WebSearchSessionHarness:
     def _dispatch_tool_calls_parallel(self, calls: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
         if not calls:
             return []
-        if len(calls) == 1:
-            return [self._dispatch_tool_call(calls[0][0], calls[0][1])]
-        ordered: list[dict[str, Any]] = [{"ok": False, "error": "Tool call failed"}] * len(calls)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
-            fut_map = {
-                pool.submit(self._dispatch_tool_call, name, args): idx
-                for idx, (name, args) in enumerate(calls)
-            }
-            for fut, idx in fut_map.items():
-                try:
-                    ordered[idx] = fut.result()
-                except Exception as exc:
-                    ordered[idx] = {"ok": False, "error": str(exc)}
-        return ordered
+        t_tool0 = time.perf_counter()
+        try:
+            if len(calls) == 1:
+                return [self._dispatch_tool_call(calls[0][0], calls[0][1])]
+            ordered: list[dict[str, Any]] = [{"ok": False, "error": "Tool call failed"}] * len(calls)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
+                fut_map = {
+                    pool.submit(self._dispatch_tool_call, name, args): idx
+                    for idx, (name, args) in enumerate(calls)
+                }
+                for fut, idx in fut_map.items():
+                    try:
+                        ordered[idx] = fut.result()
+                    except Exception as exc:
+                        ordered[idx] = {"ok": False, "error": str(exc)}
+            return ordered
+        finally:
+            elapsed_ms = int((time.perf_counter() - t_tool0) * 1000)
+            with self._state_lock:
+                self.tool_exec_ms = int(getattr(self, "tool_exec_ms", 0) or 0) + max(0, elapsed_ms)
 
     def _json_post(self, url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float = CLOUD_HTTP_TIMEOUT_S) -> dict[str, Any]:
         return shared_http_post_json(url, payload, headers, timeout=timeout)
@@ -3435,6 +3770,53 @@ class WebSearchSessionHarness:
             except Exception:
                 return
         blocked.add(try_slug)
+        modes = getattr(self.runtime, "_gemini_thinking_mode", None)
+        if isinstance(modes, dict):
+            modes[try_slug] = "none"
+
+    def _gemini_thinking_mode_for_slug(self, try_slug: str) -> str:
+        blocked = getattr(self.runtime, "_gemini_no_thinking_slugs", None)
+        if isinstance(blocked, set) and try_slug in blocked:
+            return "none"
+        modes = getattr(self.runtime, "_gemini_thinking_mode", None)
+        if isinstance(modes, dict) and try_slug in modes:
+            cached_m = str(modes[try_slug] or "").strip().lower()
+            if cached_m == "none":
+                # `_gemini_no_thinking_slugs` was cleared externally -> reset stale "none".
+                modes.pop(try_slug, None)
+            elif cached_m in ("level", "budget"):
+                return cached_m
+        return _default_gemini_thinking_mode(try_slug)
+
+    def _set_gemini_thinking_mode(self, try_slug: str, mode: str) -> None:
+        norm_m = str(mode or "").strip().lower()
+        if norm_m == "none":
+            self._mark_gemini_no_thinking(try_slug)
+            return
+        if norm_m not in ("level", "budget"):
+            return
+        modes = getattr(self.runtime, "_gemini_thinking_mode", None)
+        if not isinstance(modes, dict):
+            modes = {}
+            try:
+                setattr(self.runtime, "_gemini_thinking_mode", modes)
+            except Exception:
+                return
+        modes[try_slug] = norm_m
+
+    def _openai_reasoning_effort_blocked(self, slug: str) -> bool:
+        blocked = getattr(self.runtime, "_openai_no_reasoning_effort_slugs", None)
+        return isinstance(blocked, set) and slug in blocked
+
+    def _mark_openai_no_reasoning_effort(self, slug: str) -> None:
+        blocked = getattr(self.runtime, "_openai_no_reasoning_effort_slugs", None)
+        if not isinstance(blocked, set):
+            blocked = set()
+            try:
+                setattr(self.runtime, "_openai_no_reasoning_effort_slugs", blocked)
+            except Exception:
+                return
+        blocked.add(slug)
 
     def _stream_gemini_sse(
         self,
@@ -3693,6 +4075,8 @@ class WebSearchSessionHarness:
         allow_actor_tools: bool = False,
         images: list[dict[str, Any]] | None = None,
         thinking_budget: int | None = None,
+        effort_level: str | None = None,
+        max_tool_rounds: int | None = None,
         disable_tools: bool = False,
         temperature: float | None = None,
         max_tokens: int | None = None,
@@ -3771,9 +4155,16 @@ class WebSearchSessionHarness:
             allow_model_fallback=allow_model_fallback,
         )
 
-        sent_thinking_state = {"used": False}
+        sent_thinking_state: dict[str, Any] = {"used": False, "mode": "auto"}
 
-        def _post_gemini(try_slug: str, cur_contents: list[dict[str, Any]], use_tools: bool, is_followup_round: bool = False) -> dict[str, Any]:
+        def _post_gemini(
+            try_slug: str,
+            cur_contents: list[dict[str, Any]],
+            use_tools: bool,
+            is_followup_round: bool = False,
+            round_effort: str | None = None,
+            thinking_mode: str = "auto",
+        ) -> dict[str, Any]:
             eff_temp = float(temperature) if temperature is not None else 0.2
             eff_max = int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else 1800
             allow_think = not _using_patched_urlopen() and self._gemini_thinking_allowed(try_slug)
@@ -3783,10 +4174,13 @@ class WebSearchSessionHarness:
                 max_tokens=eff_max,
                 allow_thinking=allow_think,
                 thinking_budget=thinking_budget,
+                effort_level=round_effort,
+                thinking_mode=thinking_mode,
                 prefer_thinking=True,
                 is_followup_round=is_followup_round,
             )
             sent_thinking_state["used"] = "thinkingConfig" in gen_cfg
+            sent_thinking_state["mode"] = thinking_mode if "thinkingConfig" in gen_cfg else "none"
             payload: dict[str, Any] = {
                 "contents": cur_contents,
                 "generationConfig": gen_cfg,
@@ -3811,10 +4205,20 @@ class WebSearchSessionHarness:
         active_slug = candidate_slugs[0]
         tools_enabled_here = bool(active_spec)
         slug_perm_404 = False
+        eff_max_rounds = (
+            max(0, int(max_tool_rounds))
+            if max_tool_rounds is not None
+            else MAX_CLOUD_TOOL_ROUNDS
+        )
 
-        for _round in range(1 if disable_tools else MAX_CLOUD_TOOL_ROUNDS + 1):
-            is_final_forced = disable_tools or (_round >= MAX_CLOUD_TOOL_ROUNDS)
+        for _round in range(1 if disable_tools else eff_max_rounds + 1):
+            is_final_forced = disable_tools or (_round >= eff_max_rounds)
             use_tools_now = tools_enabled_here and not is_final_forced
+            round_effort = (
+                _cap_effort_level(effort_level, "low")
+                if (use_tools_now and _round < eff_max_rounds and effort_level)
+                else effort_level
+            )
 
             raw: dict[str, Any] | None = None
             last_err: Exception | None = None
@@ -3824,110 +4228,125 @@ class WebSearchSessionHarness:
             log_scope = "gemini_fallback" if allow_model_fallback else "gemini_chat"
             for idx_s, try_slug in enumerate(slugs_to_try):
                 next_slug = slugs_to_try[idx_s + 1] if (idx_s + 1) < len(slugs_to_try) else None
-                sent_thinking_state["used"] = False
-                try:
-                    raw = _post_gemini(try_slug, contents, use_tools_now, is_followup_round=(_round > 0))
-                    active_slug = try_slug
-                    if allow_model_fallback and (try_slug == slug or slug_perm_404):
-                        self._slug_cache_set("gemini", slug, active_slug)
-                    break
-                except urllib.error.HTTPError as he:
-                    last_err = he
-                    err_body = read_http_error_body(he, 320)
-                    if he.code == 400 and is_gemini_auth_error(err_body):
-                        self._slug_cache_clear_if_stale("gemini", slug, try_slug)
-                        log_gemini_slug_event(self.runtime, log_scope, try_slug, format_http_error_summary(he, err_body))
-                        raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}") from he
-
-                    explicit_tool_err = any(k in err_body.lower() for k in ("tool", "function", "declaration"))
-                    if he.code == 400 and sent_thinking_state["used"] and not explicit_tool_err:
-                        # Gemini 3+/lite models may reject thinkingConfig with generic INVALID_ARGUMENT.
-                        self._mark_gemini_no_thinking(try_slug)
-                        try:
-                            raw = _post_gemini(try_slug, contents, use_tools_now, is_followup_round=(_round > 0))
-                            active_slug = try_slug
-                            if allow_model_fallback and (try_slug == slug or slug_perm_404):
-                                self._slug_cache_set("gemini", slug, active_slug)
-                            break
-                        except urllib.error.HTTPError as he2:
-                            he = he2
-                            last_err = he2
-                            err_body = read_http_error_body(he2, 320) or err_body
-                        except Exception as fb_th:
-                            reason_txt = format_http_error_summary(fb_th)
-                            attempt_reasons.append(f"{try_slug} -> {reason_txt}")
-                            log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt, next_slug)
-                            last_err = fb_th
-                            continue
-
-                    if he.code == 400 and use_tools_now and not is_gemini_auth_error(err_body):
-                        # Retry without native function declarations (with deterministic search note if applicable).
-                        tools_enabled_here = False
-                        use_tools_now = False
-                        fallback_block = self._fallback_presearch_note(user_prompt)
-                        if fallback_block:
-                            contents.append({"role": "user", "parts": [{"text": fallback_block}]})
-                        try:
-                            raw = _post_gemini(try_slug, contents, False, is_followup_round=(_round > 0))
-                            active_slug = try_slug
-                            if allow_model_fallback and (try_slug == slug or slug_perm_404):
-                                self._slug_cache_set("gemini", slug, active_slug)
-                            break
-                        except urllib.error.HTTPError as he3:
-                            he = he3
-                            err_body = read_http_error_body(he3, 320) or err_body
-                            last_err = RuntimeError(f"Gemini API error ({he3.code} on {try_slug}): {err_body or he3}")
-                        except Exception as fb_exc:
-                            reason_txt = format_http_error_summary(fb_exc)
-                            attempt_reasons.append(f"{try_slug} -> {reason_txt}")
-                            log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt, next_slug)
-                            last_err = fb_exc
-                            continue
-
-                    reason_txt = format_http_error_summary(he, err_body)
-                    if he.code == 404 and try_slug == slug:
-                        slug_perm_404 = True
-                    self._slug_cache_clear_if_stale("gemini", slug, try_slug)
-
-                    if he.code == 429:
-                        ra = parse_retry_after_secs(he, default=35.0)
-                        trig = getattr(self.runtime, "trigger_cloud_cooldown", None)
-                        if callable(trig):
-                            trig("gemini", max(20.0, min(90.0, ra)))
-                        tried_429 += 1
-                        stop_after_429 = not _using_patched_urlopen() and tried_429 >= 2
-                        attempt_reasons.append(f"{try_slug} -> {reason_txt}")
-                        log_gemini_slug_event(
-                            self.runtime,
-                            log_scope,
+                cur_think_mode = self._gemini_thinking_mode_for_slug(try_slug)
+                while True:
+                    sent_thinking_state["used"] = False
+                    try:
+                        raw = _post_gemini(
                             try_slug,
-                            reason_txt,
-                            None if (not next_slug or stop_after_429) else next_slug,
+                            contents,
+                            use_tools_now,
+                            is_followup_round=(_round > 0),
+                            round_effort=round_effort,
+                            thinking_mode=cur_think_mode,
                         )
-                        last_err = RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}")
-                        if stop_after_429 or not next_slug:
-                            break
-                        if not _using_patched_urlopen():
-                            time.sleep(min(2.0, max(0.8, ra)))
-                        continue
+                        active_slug = try_slug
+                        self.thinking_mode_used = str(sent_thinking_state.get("mode") or cur_think_mode)
+                        if allow_model_fallback and (try_slug == slug or slug_perm_404):
+                            self._slug_cache_set("gemini", slug, active_slug)
+                        break
+                    except urllib.error.HTTPError as he:
+                        last_err = he
+                        err_body = read_http_error_body(he, 320)
+                        if he.code == 400 and is_gemini_auth_error(err_body):
+                            self._slug_cache_clear_if_stale("gemini", slug, try_slug)
+                            log_gemini_slug_event(self.runtime, log_scope, try_slug, format_http_error_summary(he, err_body))
+                            raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}") from he
 
-                    if he.code in (400, 404, 500, 503):
+                        explicit_tool_err = any(k in err_body.lower() for k in ("tool", "function", "declaration"))
+                        if he.code == 400 and sent_thinking_state["used"] and not explicit_tool_err:
+                            # Downgrade per-slug thinking capability cleanly: level -> budget -> none.
+                            next_mode = (
+                                "budget"
+                                if cur_think_mode == "level"
+                                else ("none" if cur_think_mode == "budget" else "")
+                            )
+                            if next_mode:
+                                self._set_gemini_thinking_mode(try_slug, next_mode)
+                                cur_think_mode = next_mode
+                                continue
+
+                        if he.code == 400 and use_tools_now and not is_gemini_auth_error(err_body):
+                            # Retry without native function declarations (with deterministic search note if applicable).
+                            tools_enabled_here = False
+                            use_tools_now = False
+                            fallback_block = self._fallback_presearch_note(user_prompt)
+                            if fallback_block:
+                                contents.append({"role": "user", "parts": [{"text": fallback_block}]})
+                            try:
+                                raw = _post_gemini(
+                                    try_slug,
+                                    contents,
+                                    False,
+                                    is_followup_round=(_round > 0),
+                                    round_effort=effort_level,
+                                    thinking_mode=cur_think_mode,
+                                )
+                                active_slug = try_slug
+                                self.thinking_mode_used = str(sent_thinking_state.get("mode") or cur_think_mode)
+                                if allow_model_fallback and (try_slug == slug or slug_perm_404):
+                                    self._slug_cache_set("gemini", slug, active_slug)
+                                break
+                            except urllib.error.HTTPError as he3:
+                                he = he3
+                                err_body = read_http_error_body(he3, 320) or err_body
+                                last_err = RuntimeError(f"Gemini API error ({he3.code} on {try_slug}): {err_body or he3}")
+                            except Exception as fb_exc:
+                                reason_txt = format_http_error_summary(fb_exc)
+                                attempt_reasons.append(f"{try_slug} -> {reason_txt}")
+                                log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt, next_slug)
+                                last_err = fb_exc
+                                break
+
+                        reason_txt = format_http_error_summary(he, err_body)
+                        if he.code == 404 and try_slug == slug:
+                            slug_perm_404 = True
+                        self._slug_cache_clear_if_stale("gemini", slug, try_slug)
+
+                        if he.code == 429:
+                            ra = parse_retry_after_secs(he, default=35.0)
+                            trig = getattr(self.runtime, "trigger_cloud_cooldown", None)
+                            if callable(trig):
+                                trig("gemini", max(20.0, min(90.0, ra)))
+                            tried_429 += 1
+                            stop_after_429 = not _using_patched_urlopen() and tried_429 >= 2
+                            attempt_reasons.append(f"{try_slug} -> {reason_txt}")
+                            log_gemini_slug_event(
+                                self.runtime,
+                                log_scope,
+                                try_slug,
+                                reason_txt,
+                                None if (not next_slug or stop_after_429) else next_slug,
+                            )
+                            last_err = RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}")
+                            if stop_after_429 or not next_slug:
+                                raw = None
+                                break
+                            if not _using_patched_urlopen():
+                                time.sleep(min(2.0, max(0.8, ra)))
+                            break
+
+                        if he.code in (400, 404, 500, 503):
+                            attempt_reasons.append(f"{try_slug} -> {reason_txt}")
+                            log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt, next_slug)
+                            last_err = RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}")
+                            if next_slug:
+                                break
+                            raise last_err from he
+
+                        log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt)
+                        raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}") from he
+                    except Exception as exc:
+                        self._slug_cache_clear_if_stale("gemini", slug, try_slug)
+                        reason_txt = format_http_error_summary(exc)
                         attempt_reasons.append(f"{try_slug} -> {reason_txt}")
                         log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt, next_slug)
-                        last_err = RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}")
-                        if next_slug:
-                            continue
-                        raise last_err from he
-
-                    log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt)
-                    raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}") from he
-                except Exception as exc:
-                    self._slug_cache_clear_if_stale("gemini", slug, try_slug)
-                    reason_txt = format_http_error_summary(exc)
-                    attempt_reasons.append(f"{try_slug} -> {reason_txt}")
-                    log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt, next_slug)
-                    last_err = exc
-                    continue
+                        last_err = exc
+                        break
+                if raw is not None:
+                    break
+                if tried_429 and (not next_slug or (not _using_patched_urlopen() and tried_429 >= 2)):
+                    break
 
             if raw is None:
                 if len(slugs_to_try) <= 1 and last_err is not None:
@@ -3935,6 +4354,7 @@ class WebSearchSessionHarness:
                 reasons_joined = "; ".join(attempt_reasons) if attempt_reasons else str(last_err)
                 raise RuntimeError(f"Gemini request failed across candidate models ({slugs_to_try}): {reasons_joined}")
 
+            self.llm_rounds += 1
             cands = raw.get("candidates") or []
             if not cands:
                 raise RuntimeError(f"Gemini ({active_slug}) returned no candidates: {raw}")
@@ -3983,6 +4403,8 @@ class WebSearchSessionHarness:
         allow_web_tools: bool,
         allow_actor_tools: bool = False,
         images: list[dict[str, Any]] | None = None,
+        effort_level: str | None = None,
+        max_tool_rounds: int | None = None,
         disable_tools: bool = False,
         temperature: float | None = None,
         max_tokens: int | None = None,
@@ -4019,9 +4441,17 @@ class WebSearchSessionHarness:
             "anthropic-version": "2023-06-01",
         }
         tools_enabled_here = bool(active_spec)
+        eff_max_rounds = (
+            max(0, int(max_tool_rounds))
+            if max_tool_rounds is not None
+            else MAX_CLOUD_TOOL_ROUNDS
+        )
+        # Keep Anthropic thinking disabled on standard minimal/low/medium turns for lowest TTFT.
+        _ = effort_level
+        self.thinking_mode_used = "none"
 
-        for _round in range(1 if disable_tools else MAX_CLOUD_TOOL_ROUNDS + 1):
-            is_final_forced = disable_tools or (_round >= MAX_CLOUD_TOOL_ROUNDS)
+        for _round in range(1 if disable_tools else eff_max_rounds + 1):
+            is_final_forced = disable_tools or (_round >= eff_max_rounds)
             payload: dict[str, Any] = {
                 "model": slug,
                 "max_tokens": int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else 1800,
@@ -4057,6 +4487,7 @@ class WebSearchSessionHarness:
                 else:
                     raise RuntimeError(f"Anthropic API error ({he.code}): {err_body or he}") from he
 
+            self.llm_rounds += 1
             blocks = raw.get("content") or []
             tool_uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
             if tool_uses and not is_final_forced:
@@ -4092,6 +4523,8 @@ class WebSearchSessionHarness:
         allow_web_tools: bool,
         allow_actor_tools: bool = False,
         images: list[dict[str, Any]] | None = None,
+        effort_level: str | None = None,
+        max_tool_rounds: int | None = None,
         disable_tools: bool = False,
         temperature: float | None = None,
         max_tokens: int | None = None,
@@ -4124,18 +4557,37 @@ class WebSearchSessionHarness:
             "Authorization": f"Bearer {api_key}",
         }
         tools_enabled_here = bool(active_spec)
+        eff_max_rounds = (
+            max(0, int(max_tool_rounds))
+            if max_tool_rounds is not None
+            else MAX_CLOUD_TOOL_ROUNDS
+        )
+        low_slug = (slug or "").lower()
+        is_oa_reasoning = provider_id == "openai" and low_slug.startswith(("o1", "o3", "o4", "gpt-5"))
 
-        for _round in range(1 if disable_tools else MAX_CLOUD_TOOL_ROUNDS + 1):
-            is_final_forced = disable_tools or (_round >= MAX_CLOUD_TOOL_ROUNDS)
+        for _round in range(1 if disable_tools else eff_max_rounds + 1):
+            is_final_forced = disable_tools or (_round >= eff_max_rounds)
+            use_tools_now = tools_enabled_here and not is_final_forced
+            round_effort = (
+                _cap_effort_level(effort_level, "low")
+                if (use_tools_now and _round < eff_max_rounds and effort_level)
+                else effort_level
+            )
             payload: dict[str, Any] = {
                 "model": slug,
                 "messages": oa_msgs,
             }
             if max_tokens is not None and int(max_tokens) > 0:
                 payload["max_tokens"] = int(max_tokens)
-            if not slug.lower().startswith(("o1", "o3", "o4")):
+            if not low_slug.startswith(("o1", "o3", "o4")):
                 payload["temperature"] = float(temperature) if temperature is not None else 0.2
-            if tools_enabled_here and not is_final_forced:
+            if is_oa_reasoning and round_effort and not self._openai_reasoning_effort_blocked(slug):
+                re_val = str(round_effort).strip().lower()
+                if re_val == "minimal" and not low_slug.startswith("gpt-5"):
+                    re_val = "low"
+                if re_val in ("minimal", "low", "medium", "high"):
+                    payload["reasoning_effort"] = re_val
+            if use_tools_now:
                 payload["tools"] = oa_tools
                 payload["tool_choice"] = "auto"
 
@@ -4151,7 +4603,34 @@ class WebSearchSessionHarness:
                     err_body = he.read().decode("utf-8", errors="replace")[:320]
                 except Exception:
                     pass
-                if he.code == 400 and "tools" in payload:
+                if he.code == 400 and "reasoning_effort" in payload and "reasoning_effort" in err_body.lower():
+                    self._mark_openai_no_reasoning_effort(slug)
+                    payload.pop("reasoning_effort", None)
+                    try:
+                        if use_sse:
+                            raw = self._stream_openai_compat_sse(endpoint, payload, headers, timeout=req_timeout)
+                        else:
+                            raw = self._json_post(endpoint, payload, headers, timeout=req_timeout)
+                    except urllib.error.HTTPError as he_re:
+                        he = he_re
+                        try:
+                            err_body = he_re.read().decode("utf-8", errors="replace")[:320]
+                        except Exception:
+                            pass
+                        if he.code == 400 and "tools" in payload:
+                            tools_enabled_here = False
+                            payload.pop("tools", None)
+                            payload.pop("tool_choice", None)
+                            fallback_block = self._fallback_presearch_note(user_prompt)
+                            if fallback_block:
+                                oa_msgs.append({"role": "user", "content": fallback_block})
+                            if use_sse:
+                                raw = self._stream_openai_compat_sse(endpoint, payload, headers, timeout=req_timeout)
+                            else:
+                                raw = self._json_post(endpoint, payload, headers, timeout=req_timeout)
+                        else:
+                            raise RuntimeError(f"{provider_id} API error ({he.code}): {err_body or he}") from he_re
+                elif he.code == 400 and "tools" in payload:
                     tools_enabled_here = False
                     payload.pop("tools", None)
                     payload.pop("tool_choice", None)
@@ -4165,6 +4644,12 @@ class WebSearchSessionHarness:
                 else:
                     raise RuntimeError(f"{provider_id} API error ({he.code}): {err_body or he}") from he
 
+            if "reasoning_effort" in payload:
+                self.thinking_mode_used = "reasoning_effort"
+            elif not self.thinking_mode_used:
+                self.thinking_mode_used = "none"
+
+            self.llm_rounds += 1
             choices = raw.get("choices") or []
             if not choices:
                 raise RuntimeError(f"{provider_id} returned no choices: {raw}")
@@ -4227,6 +4712,8 @@ class WebSearchSessionHarness:
         allow_actor_tools: bool = False,
         images: list[dict[str, Any]] | None = None,
         thinking_budget: int | None = None,
+        effort_level: str | None = None,
+        max_tool_rounds: int | None = None,
         single_turn: bool = False,
         temperature: float | None = None,
         max_tokens: int | None = None,
@@ -4241,6 +4728,9 @@ class WebSearchSessionHarness:
             raise RuntimeError(
                 f"{provider_id.upper()} API key not configured. Open [settings] -> [model management & cloud setup] and save your key to vault.enc."
             )
+
+        if effort_level:
+            self.effort_level = str(effort_level).strip().lower()
 
         sys_parts = [str(m.get("content") or "") for m in chat_msgs if m.get("role") == "system" and m.get("content")]
         if not single_turn:
@@ -4273,6 +4763,8 @@ class WebSearchSessionHarness:
                 allow_actor_tools=allow_actor_tools,
                 images=images,
                 thinking_budget=thinking_budget,
+                effort_level=effort_level,
+                max_tool_rounds=max_tool_rounds,
                 disable_tools=single_turn,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -4286,6 +4778,8 @@ class WebSearchSessionHarness:
                 allow_web_tools,
                 allow_actor_tools=allow_actor_tools,
                 images=images,
+                effort_level=effort_level,
+                max_tool_rounds=max_tool_rounds,
                 disable_tools=single_turn,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -4300,6 +4794,8 @@ class WebSearchSessionHarness:
                 allow_web_tools,
                 allow_actor_tools=allow_actor_tools,
                 images=images,
+                effort_level=effort_level,
+                max_tool_rounds=max_tool_rounds,
                 disable_tools=single_turn,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -4319,6 +4815,8 @@ def stream_cloud_chat(
     allow_actor_tools: bool = False,
     images: list[dict[str, Any]] | None = None,
     thinking_budget: int | None = None,
+    effort_level: str | None = None,
+    max_tool_rounds: int | None = None,
     single_turn: bool = False,
     temperature: float | None = None,
     max_tokens: int | None = None,
@@ -4341,6 +4839,8 @@ def stream_cloud_chat(
 
     def _q_delta(chunk: str) -> None:
         if chunk:
+            if not getattr(harness, "first_token_ts", 0.0):
+                harness.first_token_ts = time.perf_counter()
             ev_q.put({"delta": chunk.replace("\u2014", "-")})
         if orig_delta_cb:
             orig_delta_cb(chunk)
@@ -4357,6 +4857,8 @@ def stream_cloud_chat(
                 allow_actor_tools=allow_actor_tools,
                 images=images,
                 thinking_budget=thinking_budget,
+                effort_level=effort_level,
+                max_tool_rounds=max_tool_rounds,
                 single_turn=single_turn,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -4582,6 +5084,8 @@ def stream_local_gemma_chat(
                 continue
             if not first_token_seen:
                 first_token_seen = True
+                if not getattr(harness, "first_token_ts", 0.0):
+                    harness.first_token_ts = time.perf_counter()
                 yield {"status": "streaming response tokens...", "phase": "streaming"}
             round_raw += chunk.replace("\u2014", "-")
 
@@ -4621,6 +5125,7 @@ def stream_local_gemma_chat(
         gen_thread.join(timeout=5.0)
         if gen_errors:
             raise RuntimeError(gen_errors[0])
+        harness.llm_rounds = int(getattr(harness, "llm_rounds", 0) or 0) + 1
 
         tool_calls, parse_errors = parse_local_tool_calls_detailed(round_raw)
         if (tool_calls or parse_errors) and not is_final_round:

@@ -121,3 +121,24 @@
 {"ts": "2026-11-28T09:52:54.233109+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/evals/error_log.jsonl"]}
 {"ts": "2026-11-28T09:52:58.284842+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.17-macos-parity-telemetry-ci/tasks.md"]}
 {"ts": "2026-11-28T10:06:39.472747+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/evals/error_log.jsonl"]}
+{"ts": "2026-11-29T09:37:32.243416+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/hooks/release_gate.py"]}
+{"ts": "2026-11-29T09:38:43.669474+00:00", "event": "manifest_edit_parity_ok", "tool": "edit_file", "version": "0.5.3", "paths": ["package.json"]}
+{"ts": "2026-11-29T09:48:02.600751+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.18-support-bug-feedback/v1.md"]}
+{"ts": "2026-11-29T09:48:08.002035+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.18-support-bug-feedback/tasks.md"]}
+{"ts": "2026-11-29T09:52:19.000153+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.18-cloud-latency-effort-routing/v1.md"]}
+{"ts": "2026-11-29T09:52:24.721693+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.18-cloud-latency-effort-routing/tasks.md"]}
+{"ts": "2026-11-29T09:55:05.232739+00:00", "event": "pre_tool_deny", "tool": "write_file", "reason": "Blocked security/privacy leak (url_secret_param) when writing dev/plans/v0.18-support-bug-feedback/v1.md:68 (redacted param). Anonymize PII/user paths and scrub keys before writing."}
+{"ts": "2026-11-29T09:55:06.604629+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.18-support-bug-feedback/tasks.md"]}
+{"ts": "2026-11-29T09:55:24.451263+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.18-support-bug-feedback/v1.md"]}
+{"ts": "2026-11-29T09:58:58.096541+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.18-cloud-latency-effort-routing/tasks.md"]}
+{"ts": "2026-11-29T10:01:07.015049+00:00", "event": "stop_gate_block", "reason": "i18n check failed (`node scripts/i18n_extract.mjs --check`): Catalog keys: 1543, call sites: 2037, unused: 57, errors: 2"}
+{"ts": "2026-11-29T10:01:33.045587+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.18-cloud-latency-effort-routing/tasks.md"]}
+{"ts": "2026-11-29T10:04:58.550069+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.18-support-bug-feedback/tasks.md"]}
+{"ts": "2026-11-29T10:06:10.300337+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.18-cloud-latency-effort-routing/tasks.md"]}
+{"ts": "2026-11-29T10:09:03.959072+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.18-support-bug-feedback/v1.md"]}
+{"ts": "2026-11-29T10:09:09.530658+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.18-support-bug-feedback/tasks.md"]}
+{"ts": "2026-11-29T10:16:13.612339+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.18-cloud-latency-effort-routing/tasks.md"]}
+{"ts": "2026-11-29T10:16:19.246359+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-11-29T10:16:24.932912+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/versions/NOTES_v0.18.md"]}
+{"ts": "2026-11-29T14:35:19.130677+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-11-29T14:35:31.746996+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/hooks/release_gate.py"]}

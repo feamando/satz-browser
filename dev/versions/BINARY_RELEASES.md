@@ -2,6 +2,18 @@
 
 Auto-updated by `python scripts/dev_brain.py snapshot`.
 
+## `v0.5.3` (`bb24519`, captured `2026-11-29T14:58:02Z`)
+- Snapshot: [v0.5.3_bb24519.json](snapshots/v0.5.3_bb24519.json)
+- `src-tauri/target/release/satz-browser.exe` — `15.55 MB` (`16307200` B, sha256 `16a49d72f3ea4e96...`, mtime `2026-11-29T14:46:24Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.0_x64_en-US.msi` — `518.77 MB` (`543969712` B, sha256 `ad2c054a2bddff10...`, mtime `2026-11-26T16:13:03Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.0_x64_en-US.msi.sig` — `0.0 MB` (`412` B, sha256 `58af669e34fce5b8...`, mtime `2026-11-26T16:26:16Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.3_x64_en-US.msi` — `518.99 MB` (`544203756` B, sha256 `e725dd44a3de55d9...`, mtime `2026-11-29T14:41:17Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.3_x64_en-US.msi.sig` — `0.0 MB` (`412` B, sha256 `d2797800a607ab16...`, mtime `2026-11-29T14:53:56Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.0_x64-setup.exe` — `402.07 MB` (`421595808` B, sha256 `4806ff4ff2a1c88f...`, mtime `2026-11-26T16:26:15Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.0_x64-setup.exe.sig` — `0.0 MB` (`412` B, sha256 `53b5470bbec61728...`, mtime `2026-11-26T16:26:16Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.3_x64-setup.exe` — `402.26 MB` (`421802980` B, sha256 `fde4be154a57e581...`, mtime `2026-11-29T14:53:56Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.3_x64-setup.exe.sig` — `0.0 MB` (`412` B, sha256 `8c4aee8b47338917...`, mtime `2026-11-29T14:53:57Z`)
+
 ## `v0.5.2` (`6bf9d71`, captured `2026-11-28T09:33:02Z`)
 - Snapshot: [v0.5.2_6bf9d71.json](snapshots/v0.5.2_6bf9d71.json)
 - `src-tauri/target/release/satz-browser` — `16.34 MB` (`17136304` B, sha256 `8e073d5db4f091ac...`, mtime `2026-11-28T09:18:49Z`)

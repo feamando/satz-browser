@@ -80,6 +80,7 @@ SAFE_USERNAMES = {
 WIN_PATH_STRICT_RE = re.compile(r"[A-Za-z]:\\Users\\([A-Za-z0-9._-]+)", re.I)
 POSIX_PATH_STRICT_RE = re.compile(r"(?:/Users/|/home/)([A-Za-z0-9._-]+)")
 SAFE_EMAIL_LITERALS = {
+    "ngorshkov@proton.me",  # security-audit: allow (owner-configured support & feedback destination)
     "you@gmail.com",
     "alice@gmail.com",
     "work@gmail.com",
@@ -214,7 +215,8 @@ def scan_text_content(
         for m in _URL_SECRET_PARAM_RE.finditer(line):
             val = m.group(2)
             cleaned_val = val.strip(")`\"',;:")
-            if cleaned_val in ("[REDACTED]", "...", "YOUR_KEY") or cleaned_val.startswith(("<", "{", "$")):
+            cleaned_no_dot = cleaned_val.rstrip(".")
+            if not cleaned_no_dot or cleaned_no_dot.upper() in ("[REDACTED]", "YOUR_KEY") or cleaned_val in ("...",) or cleaned_val.startswith(("<", "{", "$")):
                 continue
             if cleaned_val.lower().rstrip(".") in ("abc", "xyz", "foo", "bar", "123", "example"):
                 continue

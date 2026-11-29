@@ -62,6 +62,7 @@ import type {
   SourceStatEntry,
   TabBoundsSpec,
   TabKind,
+  TelemetryBugContextResponse,
   TelemetryInstanceMeta,
   TelemetrySummaryResponse,
   TelemetrySyncResponse,
@@ -1262,6 +1263,76 @@ export async function sidecarExportProfile(
       filename?: string;
       bytes_len?: number;
       bundle_b64?: string;
+      error?: string;
+    };
+    return { ...data, ok: Boolean(res.ok && data.ok) };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export interface SaveExportedFileResult {
+  ok: boolean;
+  saved: boolean;
+  cancelled: boolean;
+  path?: string | null;
+  bytes_written?: number;
+  error?: string | null;
+}
+
+export async function saveExportedFileViaTauri(params: {
+  defaultFilename: string;
+  filterName: string;
+  extension: string;
+  contentB64: string;
+}): Promise<{ available: boolean; result?: SaveExportedFileResult; error?: string }> {
+  const hasTauri =
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>);
+  if (!hasTauri) {
+    return { available: false };
+  }
+  try {
+    const result = await invoke<SaveExportedFileResult>("save_exported_file", {
+      defaultFilename: params.defaultFilename,
+      filterName: params.filterName,
+      extension: params.extension,
+      contentB64: params.contentB64,
+    });
+    return { available: true, result };
+  } catch (e) {
+    return { available: true, error: String(e) };
+  }
+}
+
+export async function sidecarSaveExportToDownloads(params: {
+  filename: string;
+  contentB64: string;
+}): Promise<{
+  ok: boolean;
+  saved_to?: string;
+  filename?: string;
+  bytes_written?: number;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch(
+      "/files/save-export",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: params.filename,
+          content_b64: params.contentB64,
+        }),
+      },
+      20000
+    );
+    const data = (await res.json()) as {
+      ok?: boolean;
+      saved_to?: string;
+      filename?: string;
+      bytes_written?: number;
       error?: string;
     };
     return { ...data, ok: Boolean(res.ok && data.ok) };
@@ -5001,5 +5072,64 @@ export async function sidecarSyncTelemetry(limit = 200): Promise<TelemetrySyncRe
     return (await res.json()) as TelemetrySyncResponse;
   } catch (e) {
     return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarRecordTelemetryEvent(payload: {
+  subsystem: string;
+  event_name: string;
+  ok?: boolean;
+  duration_ms?: number | null;
+  error_code?: string;
+  metrics?: Record<string, unknown>;
+}): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch(
+      "/telemetry/event",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      3000
+    );
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarFetchTelemetryBugContext(
+  windowMinutes = 30,
+  limit = 40
+): Promise<TelemetryBugContextResponse | null> {
+  try {
+    const qs = new URLSearchParams({
+      window_minutes: String(windowMinutes),
+      limit: String(limit),
+    });
+    const res = await sidecarFetch(`/telemetry/bug-context?${qs.toString()}`, undefined, 6000);
+    if (!res.ok) return null;
+    return (await res.json()) as TelemetryBugContextResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function openExternalMailtoViaTauri(
+  uri: string
+): Promise<{ available: boolean; ok: boolean; error?: string }> {
+  const hasTauri =
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>);
+  if (!hasTauri) {
+    return { available: false, ok: false };
+  }
+  try {
+    await invoke("open_external_mailto", { uri });
+    return { available: true, ok: true };
+  } catch (e) {
+    return { available: true, ok: false, error: String(e) };
   }
 }

@@ -31,6 +31,8 @@ import {
   apiSetBookmarkFavicon,
   apiSetConversationSummary,
   apiSetSourceInContext,
+  saveExportedFileViaTauri,
+  sidecarSaveExportToDownloads,
   sidecarAcceptBrainProposal,
   sidecarAcceptSkillProposal,
   sidecarAckWatchBadge,
@@ -221,6 +223,11 @@ import {
   updateOnboardingDownloadsInPlace,
   type OnboardingActions,
 } from "./onboarding";
+import {
+  closeFeedbackModal,
+  openFeedbackModal,
+  renderFeedbackModalOverlay,
+} from "./feedback";
 import { renderRail } from "./rail";
 import { renderSourcesPanel } from "./sources";
 import {
@@ -238,6 +245,7 @@ import {
   classifyStartInput,
   escapeHtml,
   extractDomain,
+  extractExplicitUrlFromPrompt,
   getActiveTabSources,
   getCachedUrlPreview,
   getComposeModelsForPicker,
@@ -256,11 +264,18 @@ import {
   state,
   syncConfiguredChatModel,
 } from "./state";
-import { renderStatusLine } from "./status";
+import { renderStatusLine, setErrorLogReportHandler } from "./status";
 import { renderTabStrip, renderTopBar, scheduleWebviewLayoutSync } from "./tabs";
+import {
+  flushPendingClientTelemetry,
+  initClientTelemetryListeners,
+  pushClientUiError,
+  recordClientTelemetry,
+} from "./telemetry_client";
 import type {
   ChatImageAttachment,
   CommandBarRoute,
+  FeedbackKind,
   LocalModelId,
   MailComposeDraft,
   NewsLane,
@@ -1092,6 +1107,10 @@ async function performProfileUnlockOrCreate(opts: {
       state.profileStatusMessage = `${t("common.error_prefix")} ${errMsg}`;
       await syncAfterProfileAuthChange(false);
     }
+    recordClientTelemetry("profile", opts.mode, {
+      ok,
+      errorCode: ok ? "" : errMsg,
+    });
   } finally {
     state.profileUnlocking = false;
     state.profileUnlockLabel = "";
@@ -1113,6 +1132,260 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x2000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function formatExportByteSize(sizeBytes: number): string {
+  if (sizeBytes < 1024) return `${sizeBytes} B`;
+  const kb = sizeBytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  return `${(kb / 1024).toFixed(2)} MB`;
+}
+
+type ExportSaveOutcome =
+  | { status: "saved"; filename: string; path?: string }
+  | { status: "cancelled" }
+  | { status: "error"; error: string };
+
+async function tryBrowserPickerSave(opts: {
+  filename: string;
+  filterName: string;
+  extension: string;
+  mimeType: string;
+  bytes: Uint8Array;
+  allowAnchorDownload: boolean;
+}): Promise<{ saved: boolean; aborted: boolean; error?: string }> {
+  const blob = new Blob([opts.bytes.buffer as ArrayBuffer], { type: opts.mimeType });
+  const pickerFn = (
+    window as unknown as {
+      showSaveFilePicker?: (pickerOpts: {
+        suggestedName?: string;
+        types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+      }) => Promise<{
+        createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
+      }>;
+    }
+  ).showSaveFilePicker;
+  if (typeof pickerFn === "function") {
+    try {
+      const extWithDot = `.${opts.extension.replace(/^\./, "")}`;
+      const handle = await pickerFn({
+        suggestedName: opts.filename,
+        types: [{ description: opts.filterName, accept: { [opts.mimeType]: [extWithDot] } }],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return { saved: true, aborted: false };
+    } catch (err) {
+      if ((err as { name?: string })?.name === "AbortError") {
+        return { saved: false, aborted: true };
+      }
+      if (!opts.allowAnchorDownload) {
+        return { saved: false, aborted: false, error: String(err) };
+      }
+    }
+  }
+  if (!opts.allowAnchorDownload) {
+    return { saved: false, aborted: false };
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = opts.filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return { saved: true, aborted: false };
+}
+
+function openExportSaveModal(opts: {
+  filename: string;
+  filterName: string;
+  extension: string;
+  mimeType: string;
+  contentB64: string;
+  bytes: Uint8Array;
+  nativeError?: string;
+  allowAnchorDownload: boolean;
+}): Promise<ExportSaveOutcome> {
+  return new Promise((resolve) => {
+    document.getElementById("export-save-overlay")?.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "export-save-overlay";
+    overlay.className = "modal-backdrop";
+    document.body.appendChild(overlay);
+    scheduleWebviewLayoutSync();
+
+    let settled = false;
+    let busy = false;
+    let modalError = opts.nativeError ? opts.nativeError.trim() : "";
+
+    const cleanupAndResolve = (outcome: ExportSaveOutcome) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener("keydown", onKeyDown, true);
+      overlay.remove();
+      scheduleWebviewLayoutSync();
+      resolve(outcome);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanupAndResolve({ status: "cancelled" });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+
+    const hasPicker =
+      typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === "function";
+    const showChooseBtn = hasPicker || opts.allowAnchorDownload;
+
+    const renderModal = () => {
+      const dis = busy ? "disabled" : "";
+      const safeFile = escapeHtml(opts.filename);
+      const safeSize = escapeHtml(formatExportByteSize(opts.bytes.byteLength));
+      overlay.innerHTML = `
+        <div id="export-save-modal" class="card profile-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("export.modal_title"))}">
+          <div class="card-h">
+            ${icon("folder", "ico-sm")}
+            <b>${escapeHtml(t("export.modal_title"))}</b>
+            <button id="export-modal-close-btn" type="button" class="btn-text end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
+          </div>
+          <div class="section">
+            <div class="muted">${escapeHtml(t("export.modal_hint"))}</div>
+            <div class="unlock-loading-row">
+              <b>${safeFile}</b>
+              <span class="end muted">${safeSize}</span>
+            </div>
+            ${modalError ? `<div class="banner danger">${escapeHtml(modalError)}</div>` : ""}
+            <div class="form-row">
+              <button id="export-modal-downloads-btn" type="button" class="btn primary" ${dis}>
+                ${busy ? `<span class="satz-spinner" aria-hidden="true"></span>` : ""}
+                <span>${escapeHtml(busy ? t("export.saving_short") : t("export.save_downloads_btn"))}</span>
+              </button>
+              ${
+                showChooseBtn
+                  ? `<button id="export-modal-picker-btn" type="button" class="btn" ${dis}>${escapeHtml(t("export.choose_location_btn"))}</button>`
+                  : ""
+              }
+              <button id="export-modal-cancel-btn" type="button" class="btn-text end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      overlay.querySelector("#export-modal-close-btn")?.addEventListener("click", () => {
+        if (!busy) cleanupAndResolve({ status: "cancelled" });
+      });
+      overlay.querySelector("#export-modal-cancel-btn")?.addEventListener("click", () => {
+        if (!busy) cleanupAndResolve({ status: "cancelled" });
+      });
+      overlay.querySelector("#export-modal-downloads-btn")?.addEventListener("click", async () => {
+        if (busy) return;
+        busy = true;
+        modalError = "";
+        renderModal();
+        const dlRes = await sidecarSaveExportToDownloads({
+          filename: opts.filename,
+          contentB64: opts.contentB64,
+        });
+        busy = false;
+        if (dlRes.ok && dlRes.saved_to) {
+          cleanupAndResolve({
+            status: "saved",
+            filename: dlRes.filename || opts.filename,
+            path: dlRes.saved_to,
+          });
+          return;
+        }
+        modalError = `${t("common.error_prefix")} ${dlRes.error ?? t("export.err_failed")}`;
+        renderModal();
+      });
+      overlay.querySelector("#export-modal-picker-btn")?.addEventListener("click", async () => {
+        if (busy) return;
+        const pickRes = await tryBrowserPickerSave({
+          filename: opts.filename,
+          filterName: opts.filterName,
+          extension: opts.extension,
+          mimeType: opts.mimeType,
+          bytes: opts.bytes,
+          allowAnchorDownload: opts.allowAnchorDownload,
+        });
+        if (pickRes.saved) {
+          cleanupAndResolve({ status: "saved", filename: opts.filename });
+          return;
+        }
+        if (pickRes.aborted) {
+          return;
+        }
+        if (pickRes.error) {
+          modalError = `${t("common.error_prefix")} ${pickRes.error}`;
+          renderModal();
+        }
+      });
+    };
+
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay && !busy) {
+        cleanupAndResolve({ status: "cancelled" });
+      }
+    });
+    renderModal();
+  });
+}
+
+async function saveExportedFileToDisk(opts: {
+  filename: string;
+  filterName: string;
+  extension: string;
+  mimeType: string;
+  contentB64: string;
+  bytes: Uint8Array;
+}): Promise<ExportSaveOutcome> {
+  const nativeRes = await saveExportedFileViaTauri({
+    defaultFilename: opts.filename,
+    filterName: opts.filterName,
+    extension: opts.extension,
+    contentB64: opts.contentB64,
+  });
+
+  if (nativeRes.available) {
+    if (nativeRes.result) {
+      if (nativeRes.result.cancelled) {
+        return { status: "cancelled" };
+      }
+      if (nativeRes.result.ok && nativeRes.result.saved && nativeRes.result.path) {
+        return {
+          status: "saved",
+          filename: opts.filename,
+          path: nativeRes.result.path,
+        };
+      }
+    }
+    return await openExportSaveModal({
+      ...opts,
+      nativeError: nativeRes.error || nativeRes.result?.error || undefined,
+      allowAnchorDownload: false,
+    });
+  }
+
+  return await openExportSaveModal({
+    ...opts,
+    allowAnchorDownload: true,
+  });
+}
+
 async function handleExportProfile(profileId: string, pin?: string): Promise<void> {
   if (state.profileExportBusyId || state.profileUnlocking) return;
   state.profileExportBusyId = profileId;
@@ -1123,56 +1396,52 @@ async function handleExportProfile(profileId: string, pin?: string): Promise<voi
       const msg = `${t("common.error_prefix")} ${res.error ?? t("main.profile_err_export")}`;
       state.profileStatusMessage = msg;
       showAppToast(msg, "danger");
+      if (!pin) {
+        window.requestAnimationFrame(() => {
+          const pinInput = document.querySelector(
+            `[data-profile-pin-input="${profileId}"]`
+          ) as HTMLInputElement | null;
+          pinInput?.focus();
+        });
+      }
       return;
     }
+
     const filename = res.filename || `${profileId}.satzprofile`;
     const bytes = decodeBase64ToBytes(res.bundle_b64);
-    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "application/octet-stream" });
-
-    let saved = false;
-    const pickerFn = (
-      window as unknown as {
-        showSaveFilePicker?: (opts: {
-          suggestedName?: string;
-          types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-        }) => Promise<{
-          createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
-        }>;
-      }
-    ).showSaveFilePicker;
-    if (typeof pickerFn === "function") {
-      try {
-        const handle = await pickerFn({
-          suggestedName: filename,
-          types: [{ description: "Satz Profile Backup", accept: { "application/octet-stream": [".satzprofile"] } }],
-        });
-        const writable = await handle.createWritable();
-        await writable.write(blob);
-        await writable.close();
-        saved = true;
-      } catch (err) {
-        if ((err as { name?: string })?.name === "AbortError") {
-          return;
-        }
-      }
-    }
-    if (!saved) {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-    }
-
-    const okMsg = t("main.profile_exported", {
-      name: res.profile_name || profileId,
+    const saveOutcome = await saveExportedFileToDisk({
       filename,
+      filterName: "Satz Profile Backup",
+      extension: "satzprofile",
+      mimeType: "application/octet-stream",
+      contentB64: res.bundle_b64,
+      bytes,
     });
+
+    if (saveOutcome.status === "cancelled") {
+      const cancelMsg = t("main.profile_export_cancelled");
+      state.profileStatusMessage = cancelMsg;
+      showAppToast(cancelMsg, "info");
+      return;
+    }
+    if (saveOutcome.status === "error") {
+      const errMsg = `${t("common.error_prefix")} ${saveOutcome.error}`;
+      state.profileStatusMessage = errMsg;
+      showAppToast(errMsg, "danger");
+      return;
+    }
+
+    const okMsg = saveOutcome.path
+      ? t("main.profile_exported_path", {
+          name: res.profile_name || profileId,
+          path: saveOutcome.path,
+        })
+      : t("main.profile_exported", {
+          name: res.profile_name || profileId,
+          filename: saveOutcome.filename,
+        });
     state.profileStatusMessage = okMsg;
-    showAppToast(okMsg, "info");
+    showAppToast(okMsg, "info", 4500);
   } finally {
     state.profileExportBusyId = null;
     renderViewportRegion();
@@ -1995,9 +2264,18 @@ async function runAppUpdateCheck(silent = false): Promise<void> {
   if (res.error) {
     state.appUpdateStatus.error = silent ? "" : t("settings.app_update_err", { error: res.error });
     state.appUpdateStatus.message = "";
+    recordClientTelemetry("updater", "check", {
+      ok: false,
+      errorCode: res.error,
+      metrics: { version: res.currentVersion, silent },
+    });
   } else if (res.availableVersion) {
     state.appUpdateStatus.message = t("settings.app_update_available", {
       version: res.availableVersion,
+    });
+    recordClientTelemetry("updater", "check", {
+      ok: true,
+      metrics: { version: res.currentVersion, available: res.availableVersion },
     });
     showAppToast(state.appUpdateStatus.message);
   } else {
@@ -2016,6 +2294,9 @@ async function runAppUpdateInstall(): Promise<void> {
   state.appUpdateStatus.error = "";
   state.appUpdateStatus.progressPct = 0;
   renderViewportRegion();
+  recordClientTelemetry("updater", "install_start", {
+    metrics: { target: state.appUpdateStatus.availableVersion || "" },
+  });
 
   const res = await downloadAndInstallAppUpdate((pct) => {
     state.appUpdateStatus.progressPct = pct;
@@ -2027,6 +2308,10 @@ async function runAppUpdateInstall(): Promise<void> {
     state.appUpdateStatus.error = t("settings.app_update_err", {
       error: res.error ?? "failed",
     });
+    recordClientTelemetry("updater", "install_error", {
+      ok: false,
+      errorCode: res.error ?? "failed",
+    });
     showAppToast(state.appUpdateStatus.error, "danger");
     renderViewportRegion();
   }
@@ -2035,6 +2320,16 @@ async function runAppUpdateInstall(): Promise<void> {
 async function initApp(): Promise<void> {
   applyUiPreferences();
   mountShellSkeleton();
+  initClientTelemetryListeners(() => {
+    renderStatusLine();
+  });
+  setErrorLogReportHandler((seed) => {
+    openFeedbackDialog({
+      kind: "bug",
+      subject: seed,
+      includeTelemetry: true,
+    });
+  });
 
   void getInstalledAppVersion().then((ver) => {
     state.appUpdateStatus.currentVersion = ver;
@@ -2118,6 +2413,12 @@ async function initApp(): Promise<void> {
       if (state.chatImagePreview) {
         state.chatImagePreview = null;
         renderChatImagePreviewOverlay();
+        return;
+      }
+      if (state.feedbackModalOpen) {
+        closeFeedbackModal();
+        renderFeedbackModalRegion();
+        renderRailRegion();
         return;
       }
       if (state.profilePromptOpen) {
@@ -2435,9 +2736,16 @@ async function initApp(): Promise<void> {
     const targetCid = String(event.payload || "").trim();
     const curCid = state.activeDetail?.conversation.id ?? "";
     if (!curCid || (targetCid && targetCid !== curCid)) return;
-    state.activeDetail = await apiGetConversation(curCid);
-    renderTabStripRegion();
-    renderViewportRegion();
+    await refreshTabsAndActivateAdded(curCid);
+  });
+
+  await listen<{ code?: number | null }>("sidecar-crashed", (event) => {
+    const exitCode = event.payload?.code ?? "unknown";
+    pushClientUiError(
+      "sidecar_crash",
+      `Sidecar process exited unexpectedly (code=${String(exitCode)}) and is restarting.`
+    );
+    renderStatusLine();
   });
 
   await ensureSystemConversationsAndRefreshLists();
@@ -2544,6 +2852,7 @@ async function pollSidecarState(): Promise<void> {
     const healthTimeout = !state.sidecar.online && !earlyKb ? 2000 : undefined;
     state.sidecar = await sidecarFetchHealth(healthTimeout);
     if (state.sidecar.online) {
+      flushPendingClientTelemetry();
       if (syncConfiguredChatModel(state.sidecar.model_config ?? null)) {
         modelChanged = true;
       }
@@ -3095,12 +3404,73 @@ function showAppToast(
   setTimeout(dismiss, durationMs);
 }
 
+function renderFeedbackModalRegion(): void {
+  renderFeedbackModalOverlay({
+    onChanged: () => {
+      renderFeedbackModalRegion();
+    },
+    onClose: () => {
+      closeFeedbackModal();
+      renderRailRegion();
+    },
+    onToast: (msg, tone) => {
+      showAppToast(msg, tone);
+    },
+    onOpenProfileUnlock: () => {
+      state.profilePromptDismissed = false;
+      openProfileGateOrOnboarding();
+      renderRailRegion();
+    },
+    onOpenMailSettings: () => {
+      void openAddMailAccountSettings();
+    },
+    onOpenWebmailTab: async (url, title) => {
+      await startDirectBrowsing(url, title);
+    },
+    onSaveReportTxt: async (filename, content) => {
+      const bytes = new TextEncoder().encode(content);
+      const b64 = encodeBytesToBase64(bytes);
+      const outcome = await saveExportedFileToDisk({
+        filename,
+        filterName: "Satz Feedback Report",
+        extension: "txt",
+        mimeType: "text/plain",
+        contentB64: b64,
+        bytes,
+      });
+      if (outcome.status === "saved") {
+        showAppToast(
+          t("feedback.report_saved_toast", {
+            path: outcome.path || outcome.filename || filename,
+          })
+        );
+      }
+    },
+  });
+}
+
+function openFeedbackDialog(opts?: {
+  kind?: FeedbackKind;
+  subject?: string;
+  description?: string;
+  includeTelemetry?: boolean;
+  openExternal?: boolean;
+}): void {
+  openFeedbackModal(opts, () => {
+    renderFeedbackModalRegion();
+  });
+  renderRailRegion();
+  renderStatusLine();
+  renderFeedbackModalRegion();
+}
+
 function renderAllRegions(): void {
   renderRailRegion();
   renderWorkspaceRegions();
   renderStatusLine();
   renderCommandBarOverlay(getStartScreenActions());
   renderComposeModalRegion();
+  renderFeedbackModalRegion();
   renderPostUnlockGlassOverlay();
   renderOnboardingTour();
 }
@@ -3210,6 +3580,9 @@ function renderRailRegion(): void {
     },
     onReplayOnboardingTour: () => {
       startOnboardingTourFromHome();
+    },
+    onOpenFeedbackModal: () => {
+      openFeedbackDialog();
     },
     onLockProfile: async () => {
       state.revealedPasswords = {};
@@ -3378,6 +3751,9 @@ function renderTopBarRegion(): void {
       void (async () => {
         if (!state.activeDetail) return;
         const targetUrl = normalizeUrl(rawVal);
+        recordClientTelemetry("nav", "address_bar", {
+          metrics: { domain: extractDomain(targetUrl) },
+        });
         await apiNavigateTab(tabId, targetUrl);
         state.activeDetail = await apiGetConversation(
           state.activeDetail.conversation.id
@@ -4685,6 +5061,9 @@ function getKnowledgeActions(): KnowledgeActions {
         state.compareMode = false;
         renderAllRegions();
       },
+      onOpenFeedbackModal: () => {
+        openFeedbackDialog();
+      },
       onSelectUiLanguage: async (lang: string) => {
         await handleSelectUiLanguage(lang);
       },
@@ -4741,16 +5120,25 @@ function getKnowledgeActions(): KnowledgeActions {
           showAppToast(state.i18nStatusMsg, "danger");
           return;
         }
-        const blob = new Blob([JSON.stringify(res.pack, null, 2)], {
-          type: "application/json",
+        const rawJson = JSON.stringify(res.pack, null, 2);
+        const bytes = new TextEncoder().encode(rawJson);
+        const saveOutcome = await saveExportedFileToDisk({
+          filename: `satz-i18n-${lang}.json`,
+          filterName: "Satz UI Translation Pack",
+          extension: "json",
+          mimeType: "application/json",
+          contentB64: encodeBytesToBase64(bytes),
+          bytes,
         });
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = `satz-i18n-${lang}.json`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        if (saveOutcome.status === "cancelled") {
+          return;
+        }
+        if (saveOutcome.status === "error") {
+          state.i18nStatusMsg = `${t("common.error_prefix")} ${saveOutcome.error}`;
+          renderViewportRegion();
+          showAppToast(state.i18nStatusMsg, "danger");
+          return;
+        }
         state.i18nStatusMsg = t("i18n.status_exported", { lang });
         renderViewportRegion();
         showAppToast(state.i18nStatusMsg);
@@ -6599,6 +6987,10 @@ async function selectConversation(
   }
   state.activeDetail = detail;
   if (detail) {
+    recordClientTelemetry("nav", "select_conversation", {
+      metrics: { origin: detail.conversation.origin || "chat" },
+      forwardToSidecar: false,
+    });
     for (const m of detail.messages) {
       if (m.answer_meta && !state.messageAnswerMeta[m.id]) {
         state.messageAnswerMeta[m.id] = m.answer_meta;
@@ -6874,15 +7266,19 @@ async function handleExecuteCommandRoute(
   if (route.kind === "url_and_question" && route.url && route.question) {
     const title = route.question.slice(0, 60);
     const conv = await apiCreateConversation(title, "chat");
-    await apiOpenTab(conv.id, route.url, extractDomain(route.url));
+    const tab = await apiOpenTab(conv.id, route.url, extractDomain(route.url));
     state.activeDetail = await apiGetConversation(conv.id);
     state.showBrainView = false;
     state.showKnowledgeView = false;
-    state.activeTabId = "chat";
+    state.compareMode = false;
+    state.activeTabId = tab.id;
     state.agentRailOpen = true;
     await refreshLists();
     renderAllRegions();
-    await handleSendChatMessage(route.question);
+    await handleSendChatMessage(route.question, [], {
+      preopenedTabId: tab.id,
+      preopenedUrl: route.url,
+    });
     return;
   }
 
@@ -6981,13 +7377,17 @@ async function handleStartSubmission(raw: string): Promise<void> {
   if (parsed.kind === "url_and_text" && parsed.url && parsed.question) {
     const title = parsed.question.slice(0, 60);
     const conv = await apiCreateConversation(title, "chat");
-    await apiOpenTab(conv.id, parsed.url, extractDomain(parsed.url));
+    const tab = await apiOpenTab(conv.id, parsed.url, extractDomain(parsed.url));
     state.activeDetail = await apiGetConversation(conv.id);
-    state.activeTabId = "chat";
+    state.compareMode = false;
+    state.activeTabId = tab.id;
     state.agentRailOpen = true;
     await refreshLists();
     renderAllRegions();
-    await handleSendChatMessage(parsed.question);
+    await handleSendChatMessage(parsed.question, [], {
+      preopenedTabId: tab.id,
+      preopenedUrl: parsed.url,
+    });
     return;
   }
 
@@ -7005,6 +7405,9 @@ async function handleStartSubmission(raw: string): Promise<void> {
 async function startDirectBrowsing(rawUrl: string, tabTitle?: string): Promise<void> {
   const url = normalizeUrl(rawUrl);
   const domain = extractDomain(url);
+  recordClientTelemetry("nav", "direct_open", {
+    metrics: { domain },
+  });
   const cleanTitle = (tabTitle || "").trim();
   const conv = await apiCreateConversation(domain, "direct");
   const tab = await apiOpenTab(conv.id, url, cleanTitle || domain);
@@ -7193,6 +7596,30 @@ async function handleBookmarkCurrentPage(): Promise<void> {
       renderRailRegion();
     }
   }, 5000);
+}
+
+async function refreshTabsAndActivateAdded(cid: string): Promise<void> {
+  if (state.activeDetail?.conversation.id !== cid) return;
+  const prevOpenIds = new Set(
+    (state.activeDetail.tabs ?? [])
+      .filter((t) => t.is_open && t.kind === "site")
+      .map((t) => t.id)
+  );
+  const fresh = await apiGetConversation(cid);
+  if (!fresh || state.activeDetail?.conversation.id !== cid) return;
+  state.activeDetail = fresh;
+  const addedSiteTabs = (fresh.tabs ?? []).filter(
+    (t) => t.is_open && t.kind === "site" && !prevOpenIds.has(t.id)
+  );
+  const newestTab = addedSiteTabs[addedSiteTabs.length - 1];
+  if (newestTab && !state.compareMode) {
+    state.activeTabId = newestTab.id;
+    state.agentRailOpen = true;
+    renderAllRegions();
+    return;
+  }
+  renderTabStripRegion();
+  renderViewportRegion();
 }
 
 async function handleOpenUrlAsTab(
@@ -7602,6 +8029,8 @@ async function handleSendChatMessage(
     routeOverride?: CommandBarRoute;
     forceCurrentModel?: boolean;
     stagedFiles?: StagedSettingsFile[];
+    preopenedTabId?: string;
+    preopenedUrl?: string;
   }
 ): Promise<void> {
   const detailSnap = state.activeDetail;
@@ -7621,6 +8050,21 @@ async function handleSendChatMessage(
     rawUserText = extracted.cleanText;
     stagedFiles = extracted.stagedFiles;
   }
+  const effectiveUserText =
+    rawUserText.trim() ||
+    (stagedFiles.length > 0
+      ? `Analyze staged file(s): ${stagedFiles.map((s) => s.filename).join(", ")}`
+      : rawUserText);
+  const explicitNav =
+    !hasImages && !isSettingsConv && !sendOpts?.preopenedTabId
+      ? extractExplicitUrlFromPrompt(effectiveUserText)
+      : null;
+  const isBareUrlOpen = Boolean(explicitNav && !explicitNav.remainingPrompt);
+  const promptForModel =
+    isBareUrlOpen && explicitNav
+      ? `Summarize what is on ${explicitNav.domain || extractDomain(explicitNav.url)} ([1]) and highlight the main sections or links.`
+      : effectiveUserText;
+
   const initialTabCount = getActiveTabSources(detailSnap).length;
   const routeOverride = sendOpts?.routeOverride;
   const baseModel: LocalModelId =
@@ -7660,9 +8104,12 @@ async function handleSendChatMessage(
       routedModel === "planck (reader)")
       ? imageFallbackModel
       : routedModel;
-  const useWebSearch = isSettingsConv
-    ? false
-    : (learnedDecision?.web_enabled ?? baseWeb);
+  const useWebSearch =
+    isSettingsConv ||
+    isBareUrlOpen ||
+    (Boolean(explicitNav || sendOpts?.preopenedTabId) && chosenModel === "planck3 (web)")
+      ? false
+      : (learnedDecision?.web_enabled ?? baseWeb);
   const useMailContext = isSettingsConv
     ? false
     : (learnedDecision?.mail_enabled ?? baseMail);
@@ -7675,13 +8122,7 @@ async function handleSendChatMessage(
       : learnedDecision?.escalated
         ? learnedDecision.reason
         : "";
-  const activeTabSnap = state.activeTabId;
-
-  const effectiveUserText =
-    rawUserText.trim() ||
-    (stagedFiles.length > 0
-      ? `Analyze staged file(s): ${stagedFiles.map((s) => s.filename).join(", ")}`
-      : rawUserText);
+  let activeTabSnap = sendOpts?.preopenedTabId ?? state.activeTabId;
 
   state.lastPromptByConv[convId] = effectiveUserText;
   if (hasImages) {
@@ -7700,6 +8141,41 @@ async function handleSendChatMessage(
   let workDetail = await apiGetConversation(convId);
   if (state.activeDetail?.conversation.id === convId) {
     state.activeDetail = workDetail;
+  }
+
+  let navTabId = sendOpts?.preopenedTabId;
+  let navUrl = sendOpts?.preopenedUrl;
+  if (explicitNav && workDetail) {
+    const normTarget = normalizePreviewUrlKey(explicitNav.url);
+    const existingTab = workDetail.tabs.find(
+      (t) =>
+        t.is_open &&
+        t.kind === "site" &&
+        normalizePreviewUrlKey(t.url) === normTarget
+    );
+    const navTab =
+      existingTab ??
+      (await apiOpenTab(
+        convId,
+        explicitNav.url,
+        explicitNav.domain || extractDomain(explicitNav.url)
+      ));
+    navTabId = navTab.id;
+    navUrl = navTab.url || explicitNav.url;
+    activeTabSnap = navTab.id;
+    workDetail = await apiGetConversation(convId);
+    if (state.activeDetail?.conversation.id === convId) {
+      state.activeDetail = workDetail;
+      state.showBrainView = false;
+      state.showKnowledgeView = false;
+      state.compareMode = false;
+      state.activeTabId = navTab.id;
+      state.agentRailOpen = true;
+    }
+    await refreshLists();
+    if (state.activeDetail?.conversation.id === convId) {
+      renderAllRegions();
+    }
   }
 
   if (!hasImages && !isSettingsConv && workDetail && detectMailComposeIntent(effectiveUserText, useMailContext)) {
@@ -7739,7 +8215,9 @@ async function handleSendChatMessage(
       ? t("main.stream_prep_images", { count: images.length })
       : routeEscNote
         ? t("main.stream_auto_routed", { model: chosenModel, reason: routeEscNote })
-        : t("main.stream_capturing"),
+        : navUrl
+          ? t("main.stream_opening_tab", { domain: extractDomain(navUrl) })
+          : t("main.stream_capturing"),
     "capturing",
     text
   );
@@ -7748,12 +8226,27 @@ async function handleSendChatMessage(
   }
 
   try {
+    if (navTabId && navUrl) {
+      updateStreamingStatus(
+        convId,
+        t("main.stream_opening_tab", { domain: extractDomain(navUrl) }),
+        "capturing"
+      );
+      await apiNavigateAndCaptureTab(navTabId, navUrl, 2200);
+      workDetail = await apiGetConversation(convId);
+      if (state.activeDetail?.conversation.id === convId) {
+        state.activeDetail = workDetail;
+      }
+    }
     // 1. Capture live rendered DOM + visible_text from open HTTP(S) WebView2 tabs when relevant
-    const hasOpenWebTabs = Boolean(
-      workDetail?.tabs.some((tab) => tab.is_open && /^https?:/i.test(tab.url))
+    const openWebTabs = (workDetail?.tabs ?? []).filter(
+      (tab) => tab.is_open && /^https?:/i.test(tab.url)
     );
+    const hasOtherOpenWebTabs = navTabId
+      ? openWebTabs.some((tab) => tab.id !== navTabId)
+      : openWebTabs.length > 0;
     const shouldCaptureTabs =
-      hasOpenWebTabs &&
+      hasOtherOpenWebTabs &&
       (convOrigin !== "news" ||
         state.activeTabId !== "chat" ||
         /\b(tab|tabs|page|pages|this\s+article|open\s+tab|attached|above)\b/i.test(text));
@@ -7781,7 +8274,7 @@ async function handleSendChatMessage(
           ? { news_analyzer: chosenModel }
           : undefined;
       const res = await sidecarStreamNewsChat(
-        text,
+        promptForModel,
         activeTabSources.map((s) => ({
           id: s.sourceId,
           url: s.url,
@@ -7854,6 +8347,7 @@ async function handleSendChatMessage(
       !isSettingsConv &&
       !useMailContext &&
       !useDrivesContext &&
+      !navTabId &&
       (useWebSearch || activeTabSources.length === 0)
     ) {
       updateStreamingStatus(
@@ -7861,7 +8355,7 @@ async function handleSendChatMessage(
         t("main.stream_web_search"),
         "web_search"
       );
-      const result = await sidecarRunAnswer(text, convId);
+      const result = await sidecarRunAnswer(promptForModel, convId);
       stopStreamingProgress(convId);
       const extrasObj = {
         cited_sources: result.sources ?? [],
@@ -7893,6 +8387,8 @@ async function handleSendChatMessage(
     if (
       !hasImages &&
       !isSettingsConv &&
+      !isBareUrlOpen &&
+      (!navTabId || readableSources.length > 0) &&
       (chosenModel === "hertz (reader)" || chosenModel === "planck (reader)")
     ) {
       updateStreamingStatus(
@@ -7900,9 +8396,10 @@ async function handleSendChatMessage(
         t("main.stream_reading_tabs", { count: readableSources.length, model: chosenModel }),
         "reading"
       );
+      const readerQuery = explicitNav?.remainingPrompt || promptForModel;
       const res = await sidecarRunRead(
         chosenModel,
-        text,
+        readerQuery,
         readableSources.map((s) => ({
           id: s.sourceId,
           url: s.url,
@@ -7953,9 +8450,13 @@ async function handleSendChatMessage(
               )
               .join("\n")
           : "";
+      const baseMsgContent =
+        isBareUrlOpen && idx === allMsgs.length - 1 && m.role === "user"
+          ? promptForModel
+          : m.content;
       const textWithStaged = stagedNote
-        ? `${stagedNote}\n${m.content}`.trim()
-        : m.content;
+        ? `${stagedNote}\n${baseMsgContent}`.trim()
+        : baseMsgContent;
       if (m.images && m.images.length > 0) {
         if (keepImageDataIndices.has(idx)) {
           return {
@@ -8036,14 +8537,7 @@ async function handleSendChatMessage(
       manualLocked,
       openTabsMeta,
       () => {
-        if (state.activeDetail?.conversation.id === convId) {
-          void apiGetConversation(convId).then((fresh) => {
-            if (state.activeDetail?.conversation.id === convId) {
-              state.activeDetail = fresh;
-              renderTabStripRegion();
-            }
-          });
-        }
+        void refreshTabsAndActivateAdded(convId);
       },
       convOrigin,
       stagedFiles,
@@ -8051,9 +8545,8 @@ async function handleSendChatMessage(
     );
 
     if (streamRes.tab_list_updated && state.activeDetail?.conversation.id === convId) {
-      workDetail = await apiGetConversation(convId);
-      state.activeDetail = workDetail;
-      renderTabStripRegion();
+      await refreshTabsAndActivateAdded(convId);
+      workDetail = state.activeDetail ?? workDetail;
     }
 
     void refreshRoutingPolicy();
@@ -8157,6 +8650,17 @@ async function handleSendChatMessage(
       });
     }
     await refreshCompletedConversation(convId, savedMsg.id);
+    recordClientTelemetry("chat", "turn_done", {
+      ok: !streamRes.stalled && !streamRes.error,
+      errorCode: streamRes.stalled ? "stalled" : streamRes.error || "",
+      metrics: {
+        model: streamRes.effective_model || chosenModel,
+        origin: convOrigin,
+        web: useWebSearch,
+        mail: useMailContext,
+      },
+      forwardToSidecar: Boolean(streamRes.stalled || streamRes.error),
+    });
 
     // Section 3.2 (M9): After every 6th assistant turn, write a rolling summary (max 600 chars) in background
     const refreshedNow = await apiGetConversation(convId);
@@ -8182,6 +8686,7 @@ async function handleSendChatMessage(
     }
   } catch (err) {
     stopStreamingProgress(convId);
+    pushClientUiError("chat_turn", String(err));
     await apiAddMessage(
       convId,
       "assistant",

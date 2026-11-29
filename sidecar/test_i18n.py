@@ -17,8 +17,8 @@ SIDECAR_DIR = Path(__file__).resolve().parent
 SGS_ROOT = SIDECAR_DIR.parent.parent / "sgs"
 if str(SIDECAR_DIR) not in sys.path:
     sys.path.insert(0, str(SIDECAR_DIR))
-if str(SGS_ROOT) not in sys.path:
-    sys.path.insert(0, str(SGS_ROOT))
+if SGS_ROOT.exists() and str(SGS_ROOT) not in sys.path:
+    sys.path.append(str(SGS_ROOT))
 
 from satz_google_auth import _render_callback_html
 from satz_i18n import (
@@ -44,6 +44,7 @@ class TestSatzI18n(unittest.TestCase):
         store_path = self.temp_dir / "planck_store.sqlite"
         self.rt = SatzSidecarRuntime(sgs_root=SGS_ROOT, store_path=store_path)
         self.rt.mail.pipeline.stop_worker()
+        self.rt.stop_news_sync_worker()
 
     def tearDown(self) -> None:
         try:

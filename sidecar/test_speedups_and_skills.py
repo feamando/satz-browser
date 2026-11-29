@@ -37,6 +37,7 @@ if str(SGS_ROOT) not in sys.path:
     sys.path.insert(0, str(SGS_ROOT))
 
 import satz_passwords
+import satz_web_harness as swh
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from satz_models import SatzSidecarRuntime, make_sidecar_server
 from satz_skills import (
@@ -916,6 +917,145 @@ class TestSpeedupsAndSkills(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_v018_bare_url_fast_path_concurrent_presearch_async_previews_and_telemetry(self) -> None:
+        self.rt.passwords.create_profile("FastCloud", "123456")
+        self.rt.passwords.upsert_service_credential(service="GEMINI", api_key="fake-gemini-key")
+
+        # 1. Captured bare-URL turn skips tools in 1 streaming round at minimal effort
+        self.rt.ingest_page(
+            conversation_id="conv-bare",
+            source_id="src-corridor",
+            url="https://corridordigital.com/",
+            title="Corridor Digital",
+            html="<html><body><p>" + ("Corridor Digital creates VFX breakdowns and short films. " * 6) + "</p></body></html>",
+            visible_text="Corridor Digital creates VFX breakdowns and short films. " * 6,
+        )
+        seen_bare_payloads: list[dict] = []
+
+        def fake_bare_gemini(self_harness, url, payload, headers, timeout=20.0):
+            seen_bare_payloads.append(payload)
+            txt = "Corridor Digital summary [1]."
+            self_harness._emit_delta(txt)
+            return {"candidates": [{"content": {"role": "model", "parts": [{"text": txt}]}}]}
+
+        with mock.patch.object(swh, "_using_patched_urlopen", return_value=False), mock.patch.object(
+            swh.WebSearchSessionHarness, "_stream_gemini_sse", new=fake_bare_gemini
+        ), mock.patch.object(
+            swh.WebSearchSessionHarness, "_json_post", new=fake_bare_gemini
+        ):
+            evs_bare = list(
+                self.rt.stream_chat(
+                    messages=[{"role": "user", "content": "Summarize what is on https://corridordigital.com/ ([1]) and highlight the main sections or links."}],
+                    sources=[{"id": "src-corridor", "url": "https://corridordigital.com/", "title": "Corridor Digital", "domain": "corridordigital.com", "is_open_tab": True}],
+                    web_enabled=False,
+                    model_id="gemini:gemini-4-hydrogen (cloud)",
+                    conversation_id="conv-bare",
+                )
+            )
+        done_bare = next(e for e in evs_bare if e.get("done"))
+        self.assertEqual(len(seen_bare_payloads), 1)
+        self.assertNotIn("tools", seen_bare_payloads[0])
+        self.assertEqual(done_bare["routing_info"]["effort_level"], "minimal")
+        self.assertEqual(done_bare["routing_info"]["llm_rounds"], 1)
+        self.assertGreaterEqual(done_bare["routing_info"]["ttft_ms"], 0)
+        self.assertEqual(done_bare["tools_used"], [])
+
+        # 2. Speculative pre-search for [web: on] factual_web streams grounded answer in 1 LLM round & defers previews
+        def fake_search_fast(q: str):
+            return [
+                {
+                    "url": "https://corridordigital.com/news",
+                    "title": "Corridor News",
+                    "snippet": "Latest studio episodes and VFX artists react series updates from 2026.",
+                    "domain": "corridordigital.com",
+                }
+            ]
+
+        def fake_fetch_fast(url: str):
+            return {
+                "url": url,
+                "status": 200,
+                "html": "<html><head><title>Corridor News</title></head><body><article><p>Latest studio episodes and VFX artists react series updates.</p></article></body></html>",
+            }
+
+        seen_web_payloads: list[dict] = []
+        preview_fetch_flags: list[bool] = []
+        orig_merge = self.rt.merge_previews_into_sources
+
+        def spy_merge(*args, **kwargs):
+            preview_fetch_flags.append(bool(kwargs.get("fetch_missing")))
+            return orig_merge(*args, **kwargs)
+
+        def fake_web_gemini(self_harness, url, payload, headers, timeout=20.0):
+            seen_web_payloads.append(payload)
+            txt = "Recent VFX series updates [1]."
+            self_harness._emit_delta(txt)
+            return {"candidates": [{"content": {"role": "model", "parts": [{"text": txt}]}}]}
+
+        with mock.patch.object(self.rt.web, "search", side_effect=fake_search_fast), mock.patch.object(
+            self.rt.web, "fetch", side_effect=fake_fetch_fast
+        ), mock.patch.object(
+            self.rt, "merge_previews_into_sources", side_effect=spy_merge
+        ), mock.patch.object(swh, "_using_patched_urlopen", return_value=False), mock.patch.object(
+            swh.WebSearchSessionHarness, "_stream_gemini_sse", new=fake_web_gemini
+        ), mock.patch.object(
+            swh.WebSearchSessionHarness, "_json_post", new=fake_web_gemini
+        ):
+            evs_web = list(
+                self.rt.stream_chat(
+                    messages=[{"role": "user", "content": "corridor digital latest videos"}],
+                    sources=[],
+                    web_enabled=True,
+                    model_id="gemini:gemini-4-hydrogen (cloud)",
+                    conversation_id="conv-web-spec",
+                )
+            )
+        done_web = next(e for e in evs_web if e.get("done"))
+        self.assertEqual(len(seen_web_payloads), 1)
+        self.assertEqual(done_web["routing_info"]["llm_rounds"], 1)
+        self.assertIn("Corridor News", json.dumps(seen_web_payloads[0]))
+        self.assertEqual(preview_fetch_flags, [False])
+
+        # 3. Telemetry turn_latency + satz_harness_signals columns + learned effort promotion
+        batch = self.rt.telemetry.export_pending_batch(limit=50)
+        events_logged = [(e.get("subsystem"), e.get("event_name")) for e in (batch.get("events") or [])]
+        self.assertIn(("chat", "turn_latency"), events_logged)
+        turn_ev = next(
+            e for e in (batch.get("events") or [])
+            if e.get("subsystem") == "chat" and e.get("event_name") == "turn_latency"
+        )
+        metrics = turn_ev.get("metrics") or {}
+        self.assertIn("effort_level", metrics)
+        self.assertIn("t_total_ms", metrics)
+        self.assertNotIn("corridor digital", json.dumps(turn_ev).lower())
+
+        cols = {
+            r["name"]
+            for r in self.rt.store.db.execute("PRAGMA table_info('satz_harness_signals')").fetchall()
+        }
+        self.assertTrue({"effort_level", "ttft_ms", "total_ms", "tool_rounds"}.issubset(cols))
+
+        self.rt.record_harness_signal(
+            query_type="general_chat",
+            prompt="explain it",
+            model_id="gemini:gemini-4-hydrogen (cloud)",
+            outcome_signal="retry",
+            effort_level="minimal",
+        )
+        self.rt.record_harness_signal(
+            query_type="general_chat",
+            prompt="explain it",
+            model_id="gemini:gemini-4-hydrogen (cloud)",
+            outcome_signal="citations_flagged",
+            effort_level="minimal",
+        )
+        pol = self.rt.get_routing_policy()
+        rule_gc = pol["by_query_type"]["general_chat"]
+        self.assertEqual(rule_gc["effort_bump"], 1)
+        self.assertEqual(rule_gc["recommended_effort"], "low")
+        promoted = self.rt.resolve_chat_route(prompt="corridor digital", selected_model="gemini:gemini-4-hydrogen (cloud)")
+        self.assertEqual(promoted["effort_level"], "low")
 
 
 if __name__ == "__main__":

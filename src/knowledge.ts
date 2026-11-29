@@ -190,6 +190,7 @@ export interface KnowledgeActions {
   onRefreshTelemetry?: () => Promise<void>;
   onSaveTelemetryConfig?: (enabled: boolean, endpoint: string) => Promise<void>;
   onSyncTelemetry?: () => Promise<void>;
+  onOpenFeedbackModal?: () => void;
   onCloseKnowledgeView: () => void;
 }
 
@@ -2582,6 +2583,7 @@ function renderTelemetrySectionHtml(accOpen: boolean): string {
           <span class="ct">${escapeHtml(tCount("settings.telemetry_events_ct", totalEvents))}</span>
           ${icon("chev", "ico-sm")}
         </button>
+        <button id="kb-telemetry-feedback-btn" type="button" class="btn">${escapeHtml(t("settings.telemetry_feedback_btn"))}</button>
         <button id="kb-telemetry-refresh-btn" type="button" class="btn" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_refresh_btn"))}</button>
       </div>
       ${
@@ -2700,6 +2702,10 @@ function bindTelemetryListeners(container: HTMLElement, actions: KnowledgeAction
 
   endpointEl?.addEventListener("input", () => {
     state.telemetryEndpointDraft = endpointEl.value;
+  });
+
+  container.querySelector("#kb-telemetry-feedback-btn")?.addEventListener("click", () => {
+    actions.onOpenFeedbackModal?.();
   });
 
   container.querySelector("#kb-telemetry-refresh-btn")?.addEventListener("click", () => {
