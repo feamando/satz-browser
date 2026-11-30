@@ -968,6 +968,12 @@ struct SatzAudioScriptHandlerIvars {
     tab_id: String,
 }
 
+// `define_class!` only accepts bare protocol identifiers (no `crate::Path`), so import them here.
+#[cfg(target_os = "macos")]
+use objc2_foundation::NSObjectProtocol as SatzNSObjectProtocol;
+#[cfg(target_os = "macos")]
+use objc2_web_kit::WKScriptMessageHandler as SatzWKScriptMessageHandler;
+
 #[cfg(target_os = "macos")]
 objc2::define_class!(
     #[unsafe(super(objc2::runtime::NSObject))]
@@ -976,9 +982,9 @@ objc2::define_class!(
     #[ivars = SatzAudioScriptHandlerIvars]
     struct SatzAudioScriptHandler;
 
-    unsafe impl objc2_foundation::NSObjectProtocol for SatzAudioScriptHandler {}
+    unsafe impl SatzNSObjectProtocol for SatzAudioScriptHandler {}
 
-    unsafe impl objc2_web_kit::WKScriptMessageHandler for SatzAudioScriptHandler {
+    unsafe impl SatzWKScriptMessageHandler for SatzAudioScriptHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive(
             this: &SatzAudioScriptHandler,
