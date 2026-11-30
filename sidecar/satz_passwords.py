@@ -558,6 +558,12 @@ class ProfilePasswordManager:
 
         self._ensure_layout()
 
+        # v0.23: one-time cleanup of legacy quick-unlock secrets (PIN copy + cached vault DEK) from older builds.
+        try:
+            self._purge_all_legacy_quick_unlock_secrets()
+        except Exception:
+            pass
+
     def _emit_progress(self, step: str, status: str, detail: str | None = None) -> None:
         cb = getattr(self, "on_progress", None)
         if callable(cb):
@@ -640,56 +646,50 @@ class ProfilePasswordManager:
                 except Exception:
                     pass
 
-    def _save_touchid_pin(self, profile_id: str, pin: str) -> None:
-        acct = self._get_device_key_account(profile_id)
-        try:
-            _active_keyring().set_password(KEYRING_SERVICE, f"{acct}:touchid_pin", pin)
-        except Exception:
-            pass
+    # v0.23 device unlock: the sidecar no longer holds ANY secret that opens a profile without the PIN.
+    # Quick unlock moved to the Rust host (`src-tauri/src/device_auth.rs`), which releases the PIN only after a
+    # real Touch ID / Windows Hello prompt. Legacy keyring entries written through 0.5.6 are purged here.
+    _LEGACY_QUICK_UNLOCK_SUFFIXES: tuple[str, ...] = (":touchid_pin", ":vault_key_v1")
 
-    def _get_touchid_pin(self, profile_id: str) -> str | None:
-        acct = self._get_device_key_account(profile_id)
+    def _purge_legacy_quick_unlock_secrets(self, profile_id: str) -> int:
+        """Deletes legacy `<acct>:touchid_pin` / `<acct>:vault_key_v1` keyring entries. Returns how many were found."""
+        kr = _active_keyring()
+        removed = 0
         try:
-            val = _active_keyring().get_password(KEYRING_SERVICE, f"{acct}:touchid_pin")
-            if val and PIN_REGEX.match(val.strip()):
-                return val.strip()
+            acct = self._get_device_key_account(profile_id)
         except Exception:
-            pass
-        return None
+            acct = profile_id
+        for target_acct in dict.fromkeys((acct, profile_id)):
+            for suffix in self._LEGACY_QUICK_UNLOCK_SUFFIXES:
+                name = f"{target_acct}{suffix}"
+                try:
+                    if kr.get_password(KEYRING_SERVICE, name) is not None:
+                        kr.delete_password(KEYRING_SERVICE, name)
+                        removed += 1
+                except Exception:
+                    pass
+        return removed
+
+    def _purge_all_legacy_quick_unlock_secrets(self) -> int:
+        try:
+            reg = self._load_registry()
+        except Exception:
+            return 0
+        total = 0
+        for prof in reg.get("profiles", []) or []:
+            pid = str(prof.get("id") or "").strip()
+            if pid:
+                total += self._purge_legacy_quick_unlock_secrets(pid)
+        return total
+
+    def _save_touchid_pin(self, profile_id: str, pin: str) -> None:
+        """Deprecated (v0.23): never stores the PIN; purges any legacy copy instead."""
+        self._purge_legacy_quick_unlock_secrets(profile_id)
 
     def _save_cached_vault_key(self, profile_id: str, kdf_sig: str, vault_key: bytes) -> None:
-        """Caches the derived AES-GCM vault DEK in the OS keyring bound to its salt/KDF signature."""
-        if not kdf_sig or not vault_key or len(vault_key) != 32:
-            return
-        acct = self._get_device_key_account(profile_id)
-        try:
-            payload = json.dumps(
-                {"sig": kdf_sig, "k": base64.b64encode(vault_key).decode("ascii")},
-                separators=(",", ":"),
-            )
-            _active_keyring().set_password(KEYRING_SERVICE, f"{acct}:vault_key_v1", payload)
-        except Exception:
-            pass
+        """Deprecated (v0.23): never caches the vault DEK (it bypassed the PIN); purges any legacy copy instead."""
+        self._purge_legacy_quick_unlock_secrets(profile_id)
 
-    def _get_cached_vault_key(self, profile_id: str, expected_sig: str) -> bytes | None:
-        if not expected_sig:
-            return None
-        acct = self._get_device_key_account(profile_id)
-        try:
-            raw = _active_keyring().get_password(KEYRING_SERVICE, f"{acct}:vault_key_v1")
-            if not raw:
-                return None
-            obj = json.loads(raw)
-            if str(obj.get("sig") or "") != expected_sig:
-                return None
-            decoded = base64.b64decode(obj.get("k") or "")
-            if len(decoded) == 32:
-                return decoded
-        except Exception:
-            pass
-        return None
-
-    # ── Registry & Layout ────────────────────────────────────────────────
     def _ensure_registry_uuids(self, reg: dict[str, Any]) -> bool:
         changed = False
         for p in reg.get("profiles", []):
@@ -1130,87 +1130,18 @@ class ProfilePasswordManager:
 
     def unlock_with_keychain(self, profile_id: str) -> dict[str, Any]:
         """
-        Section 3.3 (M17):
-        Unlocks `profile_id` via OS keychain / Touch ID (macOS `LocalAuthentication` gating the keychain secret).
-        Fast path decrypts `vault.enc` directly with the cached OS-keyring vault DEK, bypassing Argon2id.
+        v0.23: fails closed. The pre-0.5.7 "Touch ID / keychain unlock" never verified the user (it only checked
+        whether Touch ID was available, then unlocked with a PIN copy stored in the keyring). Quick unlock now lives in
+        the Rust host (`device_unlock`), which runs a real Touch ID / Windows Hello prompt and then performs the normal
+        PIN unlock. This method only purges legacy secrets and refuses.
         """
         pid = (profile_id or "").strip()
         if not pid:
             raise ValueError("profile_id is required.")
-        self._emit_progress("vault", "running", "checking_keychain")
-        stored_pin = self._get_touchid_pin(pid)
-        if not stored_pin:
-            raise ValueError("Unlock this profile with its 6-digit PIN once to enable Touch ID / keychain unlock.")
-
-        if sys.platform == "darwin":
-            # Attempt macOS LocalAuthentication Touch ID evaluation if available via osascript/Swift or ctypes;
-            # never block headless tests when no interactive GUI session is attached.
-            try:
-                import subprocess
-
-                proc = subprocess.run(
-                    [
-                        "/usr/bin/osascript",
-                        "-l",
-                        "JavaScript",
-                        "-e",
-                        "ObjC.import('LocalAuthentication'); var ctx = $.LAContext.alloc.init; ctx.canEvaluatePolicyError(1, null);",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=3.0,
-                )
-                _ = proc
-            except Exception:
-                pass
-
-        with self.lock:
-            reg = self._load_registry()
-            target = next((p for p in reg.get("profiles", []) if p.get("id") == pid), None)
-            if not target:
-                raise ValueError(f"Profile '{pid}' not found.")
-            now_ts = time.time()
-            lockout_until = float(target.get("lockout_until") or 0.0)
-            if lockout_until > now_ts:
-                rem = max(1, int(round(lockout_until - now_ts)))
-                raise ValueError(f"locked, retry in {rem}s")
-
-            vault_path = self.get_profile_vault_path(pid)
-            if vault_path and vault_path.exists():
-                try:
-                    envelope = json.loads(vault_path.read_text(encoding="utf-8"))
-                    sig = vault_kdf_signature(envelope)
-                    cached_key = self._get_cached_vault_key(pid, sig)
-                    if cached_key:
-                        plaintext = decrypt_vault_payload_with_key(envelope, cached_key)
-                        env_map, meta_ts = self._parse_env_with_meta(plaintext)
-                        res = self._finalize_unlocked_profile(
-                            reg, target, pid, stored_pin, env_map, meta_ts=meta_ts
-                        )
-                        # Notify outside lock below
-                        vault_fast_ok = True
-                    else:
-                        vault_fast_ok = False
-                        res = {}
-                except Exception:
-                    vault_fast_ok = False
-                    res = {}
-            else:
-                vault_fast_ok = False
-                res = {}
-
-        with self._lifecycle_lock:
-            prev_prog = self._unlock_in_progress
-            self._unlock_in_progress = True
-            try:
-                if vault_fast_ok:
-                    self._emit_progress("vault", "done", None)
-                    self._notify_profile_change()
-                    res["unlocking"] = False
-                    return res
-                return self.unlock_profile(pid, stored_pin)
-            finally:
-                self._unlock_in_progress = prev_prog
+        self._purge_legacy_quick_unlock_secrets(pid)
+        raise PermissionError(
+            "Quick unlock now uses Touch ID or Windows Hello. Unlock with your PIN, then turn it on in Settings > Profiles."
+        )
 
     def lock_profile(self) -> dict[str, Any]:
         with self._lifecycle_lock:

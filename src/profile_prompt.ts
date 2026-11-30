@@ -1,5 +1,6 @@
 import { t } from "./i18n";
 import { icon } from "./design-system/icons";
+import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { escapeHtml, IS_MAC, state } from "./state";
 
 export interface ProfileGateActions {
@@ -204,8 +205,8 @@ export function renderInlineProfileGateHtml(opts: {
     "";
   const selectedProfile =
     profiles.find((p) => p.id === defaultPid) ?? profiles[0] ?? null;
-  const canKeychain = hasProfiles && Boolean(selectedProfile);
-  const kcLabel = IS_MAC ? t("settings.touch_id") : t("profile.unlock_keychain_btn");
+  const canKeychain = hasProfiles && Boolean(selectedProfile) && deviceUnlockReady(selectedProfile?.id ?? "");
+  const kcLabel = deviceUnlockLabel();
 
   const heading = hasProfiles
     ? t("profile.locked_title")

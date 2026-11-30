@@ -1,3 +1,4 @@
+import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { sidecarEnrichUrlPreviews } from "./api";
 import { icon } from "./design-system/icons";
 import { getConfiguredDriveProviders } from "./drives";
@@ -1817,8 +1818,8 @@ function renderSettingsUiCardsHtml(
             <input type="password" class="input pin" data-sc-unlock-pin="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${profBusy ? "disabled" : ""} />
             <button type="button" class="btn primary" data-sc-unlock-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(t("profile.unlock_btn"))}</button>
             ${
-              d.keychain_available
-                ? `<button type="button" class="btn" data-sc-keychain-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(IS_MAC ? t("settings.touch_id") : t("settings.quick_unlock"))}</button>`
+              deviceUnlockReady(pid)
+                ? `<button type="button" class="btn" data-sc-keychain-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(deviceUnlockLabel())}</button>`
                 : ""
             }
           </div>

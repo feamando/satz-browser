@@ -116,20 +116,23 @@ class TestM17HonestSourcesAndUnlock(unittest.TestCase):
         self.assertEqual(msgs[0]["content"], STATIC_SYSTEM_PROMPT_NO_SOURCES)
         self.assertNotEqual(msgs[0]["content"], STATIC_SYSTEM_PROMPT)
 
-    def test_keychain_touchid_unlock_roundtrip(self):
+    def test_keychain_unlock_fails_closed_without_device_verification(self):
+        """v0.23: the sidecar can no longer unlock a profile without the PIN (old path skipped user verification)."""
         created = self.rt.passwords.create_profile("Nikita", "123456")
         self.assertTrue(created["unlocked"])
         pid = created["active_profile_id"]
         self.assertEqual(pid, "nikita")
 
-        # Lock profile, then unlock via keychain/Touch ID helper
         self.rt.passwords.lock_profile()
         self.assertFalse(self.rt.passwords.unlocked)
 
-        unlocked = self.rt.passwords.unlock_with_keychain(pid)
+        with self.assertRaises(PermissionError):
+            self.rt.passwords.unlock_with_keychain(pid)
+        self.assertFalse(self.rt.passwords.unlocked)
+        # The normal PIN unlock is unchanged.
+        unlocked = self.rt.passwords.unlock_profile(pid, "123456")
         self.assertTrue(unlocked["unlocked"])
         self.assertEqual(unlocked["active_profile_id"], pid)
-
 
 if __name__ == "__main__":
     unittest.main()

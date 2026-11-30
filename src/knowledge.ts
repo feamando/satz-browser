@@ -1,4 +1,5 @@
 import { icon } from "./design-system/icons";
+import { deviceAuthAvailable, deviceUnlockEnrolled, deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import {
   bindDriveAccountsEvents,
   getConfiguredDriveProviders,
@@ -76,6 +77,8 @@ export interface KnowledgeActions {
   onCreateProfile?: (name: string, pin: string) => void;
   onUnlockProfile?: (profileId: string, pin: string) => void;
   onUnlockProfileKeychain?: (profileId: string) => void;
+  onEnableDeviceUnlock?: (profileId: string, pin: string) => Promise<void>;
+  onDisableDeviceUnlock?: (profileId: string) => Promise<void>;
   onLockProfile?: () => void;
   onDeleteProfile?: (profileId: string, pin: string) => void;
   onExportProfile?: (profileId: string, pin?: string) => void | Promise<void>;
@@ -1727,8 +1730,20 @@ export function renderKnowledgeView(
                           ${state.profileUnlocking ? "disabled" : ""}
                         />
                         <button type="button" class="btn primary" data-unlock-profile="${escapeHtml(p.id)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
-                        <button type="button" class="btn" data-unlock-touchid="${escapeHtml(p.id)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(IS_MAC ? t("settings.touch_id") : t("settings.quick_unlock"))}</button>
+                        ${
+                          deviceUnlockReady(p.id)
+                            ? `<button type="button" class="btn" data-unlock-touchid="${escapeHtml(p.id)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(deviceUnlockLabel())}</button>`
+                            : ""
+                        }
                       `
+                      }
+                      ${
+                        p.is_active && deviceAuthAvailable()
+                          ? deviceUnlockEnrolled(p.id)
+                            ? `<button type="button" class="btn" data-device-unlock-off="${escapeHtml(p.id)}" title="${escapeHtml(t("device.disable_title"))}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("device.disable_btn", { method: deviceUnlockLabel() }))}</button>`
+                            : `<input class="input pin" type="password" inputmode="numeric" maxlength="6" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${escapeHtml(t("profile.pin_placeholder"))}" data-device-unlock-pin="${escapeHtml(p.id)}" aria-label="${escapeHtml(t("device.enable_pin_label"))}" ${state.profileUnlocking ? "disabled" : ""} />
+                               <button type="button" class="btn" data-device-unlock-on="${escapeHtml(p.id)}" title="${escapeHtml(t("device.enable_title"))}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("device.enable_btn", { method: deviceUnlockLabel() }))}</button>`
+                          : ""
                       }
                       <button type="button" class="btn" data-export-profile="${escapeHtml(p.id)}" title="${escapeHtml(t("profile.export_title"))}" ${(state.profileUnlocking || state.profileExportBusyId === p.id) ? "disabled" : ""}>${escapeHtml(state.profileExportBusyId === p.id ? t("profile.exporting_short") : t("profile.export_btn"))}</button>
                       <button type="button" class="btn-text" data-delete-profile="${escapeHtml(p.id)}" title="${escapeHtml(t("settings.delete_profile_title"))}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("common.delete"))}</button>
@@ -2423,6 +2438,25 @@ export function renderKnowledgeView(
           actions.onUnlockProfile(pid, el.value.trim());
         }
       }
+    });
+  });
+
+  container.querySelectorAll("[data-device-unlock-on]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = (btn as HTMLElement).getAttribute("data-device-unlock-on") ?? "";
+      const pinEl = container.querySelector(`[data-device-unlock-pin="${pid}"]`) as HTMLInputElement | null;
+      const pin = (pinEl?.value ?? "").trim();
+      if (pid && actions.onEnableDeviceUnlock) {
+        if (pinEl) pinEl.value = "";
+        void actions.onEnableDeviceUnlock(pid, pin);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-device-unlock-off]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = (btn as HTMLElement).getAttribute("data-device-unlock-off") ?? "";
+      if (pid && actions.onDisableDeviceUnlock) void actions.onDisableDeviceUnlock(pid);
     });
   });
 

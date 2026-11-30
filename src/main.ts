@@ -1,3 +1,4 @@
+import { deviceAuthEnroll, deviceAuthErrorMessage, deviceAuthRemove, deviceUnlockLabel, refreshDeviceAuth } from "./device_unlock";
 import { listen } from "@tauri-apps/api/event";
 import {
   apiAddBookmark,
@@ -1504,7 +1505,18 @@ async function handleExportProfile(profileId: string, pin?: string): Promise<voi
   }
 }
 
+// v0.23 device unlock: refresh Touch ID / Windows Hello availability + per-profile enrollment for rendering.
+async function refreshDeviceAuthStatus(): Promise<void> {
+  const ids = (state.knowledge?.profile?.profiles ?? []).map((p) => p.id);
+  try {
+    if (await refreshDeviceAuth(ids)) renderAllRegions();
+  } catch {
+    /* status is best-effort; buttons stay hidden on failure */
+  }
+}
+
 async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
+  void refreshDeviceAuthStatus();
   state.digestRevision = null;
   startupSyncKey = "";
   state.mailMessageShowOriginal = {};
@@ -2711,6 +2723,7 @@ async function initApp(): Promise<void> {
     state.appUpdateStatus.currentVersion = ver;
   });
   startAutoUpdateScheduler();
+  window.setTimeout(() => void refreshDeviceAuthStatus(), 1500);
 
   void fontsReady().then(async () => {
     await document.fonts.ready;
@@ -5381,9 +5394,40 @@ function getKnowledgeActions(): KnowledgeActions {
         renderAllRegions();
         showAppToast(state.profileStatusMessage);
       },
+      onEnableDeviceUnlock: async (profileId: string, pin: string) => {
+        const method = deviceUnlockLabel();
+        if (!/^\d{6}$/.test(pin)) {
+          showAppToast(deviceAuthErrorMessage("invalid_pin"), "danger");
+          return;
+        }
+        // Verify the PIN first (re-unlocks the active profile) so a typo is never stored.
+        const check = await sidecarUnlockProfile(profileId, pin);
+        if (!check.ok) {
+          showAppToast(`${t("common.error_prefix")} ${check.error ?? t("device.err_invalid_pin")}`, "danger");
+          return;
+        }
+        const res = await deviceAuthEnroll(profileId, pin);
+        await refreshDeviceAuthStatus();
+        renderAllRegions();
+        showAppToast(
+          res.ok ? t("device.enabled_toast", { method }) : deviceAuthErrorMessage(res.code ?? ""),
+          res.ok ? "info" : "danger"
+        );
+      },
+      onDisableDeviceUnlock: async (profileId: string) => {
+        const method = deviceUnlockLabel();
+        await deviceAuthRemove(profileId);
+        await refreshDeviceAuthStatus();
+        renderAllRegions();
+        showAppToast(t("device.disabled_toast", { method }));
+      },
       onDeleteProfile: async (profileId, pin) => {
         state.revealedPasswords = {};
         const res = await sidecarDeleteProfile(profileId, pin);
+        if (res.ok) {
+          await deviceAuthRemove(profileId);
+          void refreshDeviceAuthStatus();
+        }
         state.profileStatusMessage = res.ok
           ? t("main.profile_deleted", { id: profileId })
           : `${t("common.error_prefix")} ${res.error ?? t("main.profile_err_delete")}`;

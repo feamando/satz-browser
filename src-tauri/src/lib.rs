@@ -1,4 +1,5 @@
 pub mod db;
+pub mod device_auth;
 pub mod webview_manager;
 
 use db::{
@@ -1831,6 +1832,10 @@ pub fn run() {
             capture_open_tabs,
             set_conversation_summary,
             autofill_tab_credentials,
+            device_auth::device_auth_status,
+            device_auth::device_auth_enroll,
+            device_auth::device_unlock,
+            device_auth::device_auth_remove,
             set_source_in_context,
             add_message,
             update_message_extras,

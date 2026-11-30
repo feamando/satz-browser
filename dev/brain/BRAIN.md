@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-11-30T15:52:05Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-11-30T16:44:21Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -47,6 +47,7 @@ dev-plans-v0-20-dev-pipeline-hardening-skills-v1|project|Dev Pipeline Hardening,
 dev-plans-v0-20-hybrid-mail-news-search-v1|project|Pre-Generation Hybrid Search Across Mail & News (`v0.20-hybrid-mail-news-search` · v1)|Approved for Execution (Target Executor: Hydrogen)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.20-hybrid-mail-news-search/v1.md,content_hash:d25a482a0a69
 dev-plans-v0-21-mail-contacts-v1|project|Satz Contacts Engine: Update, Maintain, Cleanup, Expand & Effortless Compose (`v0.21-mail-contacts` · v1)|Draft / Ready for Execution (Target Executor: Hydrogen)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.21-mail-contacts/v1.md,content_hash:064bfceacff1
 dev-plans-v0-22-news-orchestration-dynamic-sources-v1|project|Satz News Dynamic Orchestration, Source Discovery & Search/Indexing Audit (`v0.22-news-orchestration-dynamic-sources` · v1)|Approved for Execution (Target Executor: Hydrogen)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.22-news-orchestration-dynamic-sources/v1.md,content_hash:9ac16d1adb6c
+dev-plans-v0-23-device-unlock-v1|project|Device Unlock: Touch ID & Windows Hello for Satz Profiles (`v0.23-device-unlock` · v1)|In Progress|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.23-device-unlock/v1.md,content_hash:cc835a635aa7
 dev-plans-v0-3-working-browser-v1|project|Satz v0.3: Working Browser Plan (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-10-20 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) first, macOS second · Supersedes the Ph|dev_kind:plan,area:plans,path:dev/plans/v0.3-working-browser/v1.md,content_hash:529509432329
 dev-plans-v0-4-core-shell-v1|project|Satz v0.4: Secure, Faster, Mail (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-10-27 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) first, macOS second · Follows `docs/PLA|dev_kind:plan,area:plans,path:dev/plans/v0.4-core-shell/v1.md,content_hash:d91845e8cffd
 dev-plans-v0-5-parity-trust-agents-v1|project|Satz v0.5: Parity, Trust, Agents (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-11-03 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) and macOS (M3 Pro) as equal targets · F|dev_kind:plan,area:plans,path:dev/plans/v0.5-parity-trust-agents/v1.md,content_hash:bcefb54e004b
@@ -62,7 +63,6 @@ dev-versions-notes-v0-19|decision|Satz v0.19 Notes: Adaptive Effort Routing v2 &
 dev-versions-notes-v0-20|decision|Satz v0.20 Notes: Hybrid Pre-Generation Search for Mail & News|active|Plan: [v1.md](../plans/v0.20-hybrid-mail-news-search/v1.md) · Checklist: [tasks.md](../plans/v0.20-hybrid-mail-news-search/tasks.md)|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.20.md,content_hash:dd0082dff5df
 dev-versions-notes-v0-21|decision|Satz v0.21 Notes: Intelligent Profile-Scoped Mail Contacts Engine|active|Plan: [v1.md](../plans/v0.21-mail-contacts/v1.md) · Checklist: [tasks.md](../plans/v0.21-mail-contacts/tasks.md)|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.21.md,content_hash:dd0562a36a30
 dev-versions-notes-v0-22|decision|Satz v0.22 Notes: News Settings Orchestration, Dynamic Sources & News Search/Indexing Audit|active|Plan: `dev/plans/v0.22-news-orchestration-dynamic-sources/v1.md` · Checklist: `dev/plans/v0.22-news-orchestration-dynamic-sources/tasks.md` |dev_kind:version,area:versions,path:dev/versions/NOTES_v0.22.md,content_hash:01fc33f42e13
-dev-versions-notes-v0-3|decision|Satz v0.3 Execution Notes|active|Owner: Nikita Gorshkov · Date: 2026-10-20 · Target: Windows 11 (4090 box) first, macOS second|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.3.md,content_hash:59584b5c0f2b
 
 ## Knowledge Graph Entities & Notes (Tier 2)
 id|type|name|status|path|summary
@@ -110,6 +110,7 @@ dev-plans-v0-20-dev-pipeline-hardening-skills-tasks|project|Tasks: `v0.20-dev-pi
 dev-plans-v0-20-hybrid-mail-news-search-tasks|project|Tasks: `v0.20-hybrid-mail-news-search`|Implemented (S1–S4 Automated Gates Verified)|../plans/v0.20-hybrid-mail-news-search/tasks.md|Status:** Implemented (S1–S4 Automated Gates Verified)
 dev-plans-v0-21-mail-contacts-tasks|project|Tasks: `v0.21-mail-contacts`|Implemented (C1–C5 Verified)|../plans/v0.21-mail-contacts/tasks.md|Status:** Implemented (C1–C5 Verified)
 dev-plans-v0-22-news-orchestration-dynamic-sources-tasks|project|Tasks: `v0.22-news-orchestration-dynamic-sources`|Complete (N1-N5; live Windows smoke test pending)|../plans/v0.22-news-orchestration-dynamic-sources/tasks.md|Status:** Complete (N1-N5; live Windows smoke test pending)
+dev-plans-v0-23-device-unlock-tasks|project|Tasks: `v0.23-device-unlock`|In Progress|../plans/v0.23-device-unlock/tasks.md|Target Version:** `v0.5.7`
 dev-plans-v0-3-working-browser-tasks|project|Tasks: `v0.3-working-browser`|Complete (Historical Baseline)|../plans/v0.3-working-browser/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Historical Baseline)|../plans/v0.4-core-shell/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)

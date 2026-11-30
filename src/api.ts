@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { extractDomain, state } from "./state";
+import { deviceAuthErrorMessage, deviceAuthRemove, devicePromptForPin } from "./device_unlock";
 import type {
   AgentTaskCard,
   BookmarkItem,
@@ -1407,11 +1408,27 @@ export async function sidecarUnlockProfile(
   return postProfileAuthWithProgress("/profile/unlock", { profile_id: profileId, pin }, onProgress);
 }
 
+/**
+ * v0.23 quick unlock: a real Touch ID / Windows Hello prompt runs in the Rust host, which releases the PIN only after
+ * successful verification; then the normal PIN unlock runs (Argon2id + OS-keychain device key, with progress).
+ * The legacy sidecar `/profile/unlock_keychain` path is no longer used (it never verified the user).
+ */
 export async function sidecarUnlockProfileKeychain(
   profileId: string,
   onProgress?: (ev: UnlockStreamEvent) => void
 ): Promise<ProfileAuthResult> {
-  return postProfileAuthWithProgress("/profile/unlock_keychain", { profile_id: profileId }, onProgress);
+  const prompt = await devicePromptForPin(profileId);
+  if (!prompt.ok) {
+    if (prompt.code.startsWith("device_auth_not_enrolled")) await deviceAuthRemove(profileId);
+    return { ok: false, error: deviceAuthErrorMessage(prompt.code) };
+  }
+  const res = await postProfileAuthWithProgress("/profile/unlock", { profile_id: profileId, pin: prompt.pin }, onProgress);
+  if (!res.ok && /\b(pin|wrong|invalid|incorrect)\b/i.test(res.error ?? "") && !/locked, retry/i.test(res.error ?? "")) {
+    // Saved PIN no longer matches (PIN changed): drop the stale enrollment instead of burning more attempts.
+    await deviceAuthRemove(profileId);
+    return { ok: false, error: deviceAuthErrorMessage("device_auth_stale") };
+  }
+  return res;
 }
 
 export async function sidecarLockProfile(): Promise<void> {

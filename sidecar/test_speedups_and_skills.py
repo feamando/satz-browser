@@ -116,7 +116,7 @@ class TestSpeedupsAndSkills(unittest.TestCase):
             return he.code, json.loads(he.read().decode("utf-8"))
 
     # ── Pillar 1: Unlock Speedups ────────────────────────────────────────
-    def test_legacy_v1_vault_unlock_and_keychain_argon2_bypass(self) -> None:
+    def test_legacy_v1_vault_unlock_and_no_keychain_bypass(self) -> None:
         # 1. Legacy v:1 vault without "kdf" (hardcoded t=3, m=65536, p=4) must unlock seamlessly
         pin = "654321"
         salt = os.urandom(16)
@@ -135,20 +135,20 @@ class TestSpeedupsAndSkills(unittest.TestCase):
         decrypted = satz_passwords.decrypt_vault_payload(legacy_env, pin, dk)
         self.assertIn("GEMINI_API_KEY=legacy-secret", decrypted)
 
-        # 2. Create profile, store secret, lock, and verify keychain unlock uses 0 Argon2id calls
+        # 2. v0.23: no cached vault DEK in the keyring (it bypassed the PIN); keychain unlock refuses, PIN unlock works
         self.rt.passwords.create_profile("Alice Fast", "246810")
         pid = self.rt.passwords.active_profile_id
         assert pid
         self.rt.passwords.upsert_service_credential("GEMINI", username="u", token="tok-123")
         self.rt.passwords.lock_profile()
         self.assertFalse(self.rt.passwords.unlocked)
-
-        with mock.patch.object(
-            satz_passwords,
-            "hash_secret_raw",
-            side_effect=AssertionError("Argon2id should be bypassed by cached vault DEK!"),
-        ):
-            res = self.rt.passwords.unlock_with_keychain(pid)
+        kr = satz_passwords._active_keyring()
+        acct = self.rt.passwords._get_device_key_account(pid)
+        self.assertIsNone(kr.get_password(satz_passwords.KEYRING_SERVICE, f"{acct}:vault_key_v1"))
+        self.assertIsNone(kr.get_password(satz_passwords.KEYRING_SERVICE, f"{acct}:touchid_pin"))
+        with self.assertRaises(PermissionError):
+            self.rt.passwords.unlock_with_keychain(pid)
+        res = self.rt.passwords.unlock_profile(pid, "246810")
         self.assertTrue(res["unlocked"])
         self.assertEqual(self.rt.passwords.active_profile_id, pid)
         self.assertEqual(self.rt.passwords.get_unlocked_credentials_map().get("GEMINI_TOKEN"), "tok-123")
@@ -177,12 +177,13 @@ class TestSpeedupsAndSkills(unittest.TestCase):
                     "DistilBERT should not load synchronously during /profile/unlock!"
                 ),
             ):
+                # v0.23: device unlock releases the PIN in the Rust host, then calls the normal /profile/unlock.
                 code, body = self._http_call(
                     port,
                     "POST",
-                    "/profile/unlock_keychain",
+                    "/profile/unlock",
                     server.auth_token,
-                    {"profile_id": pid},
+                    {"profile_id": pid, "pin": "112233"},
                 )
             self.assertEqual(code, 200)
             self.assertTrue(body["ok"])
@@ -929,7 +930,7 @@ class TestSpeedupsAndSkills(unittest.TestCase):
             self.assertTrue(done_pin["ok"])
             self.assertTrue(done_pin["unlocked"])
 
-            # 3. Keychain unlock also streams checking_keychain -> done
+            # 3. v0.23: the legacy keychain endpoint fails closed (no unlock without the PIN)
             self.rt.passwords.lock_profile()
             code_kc, _, evs_kc = self._http_sse(
                 port,
@@ -937,11 +938,9 @@ class TestSpeedupsAndSkills(unittest.TestCase):
                 server.auth_token,
                 {"profile_id": pid, "stream": True},
             )
-            self.assertEqual(code_kc, 200)
-            self.assertTrue(any(e.get("step") == "vault" and e.get("detail") == "checking_keychain" for e in evs_kc))
-            done_kc = next(e for e in evs_kc if e.get("done"))
-            self.assertTrue(done_kc["ok"])
-            self.assertTrue(done_kc["unlocked"])
+            done_kc = next((e for e in evs_kc if e.get("done")), {})
+            self.assertFalse(done_kc.get("unlocked", False))
+            self.assertFalse(self.rt.passwords.unlocked)
         finally:
             server.shutdown()
             server.server_close()
