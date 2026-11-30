@@ -1,6 +1,14 @@
 # Changelog
 
-All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.19.md`.
+All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.21.md`.
+
+## [0.5.5] - 2026-11-30
+### Added
+- **Hybrid Pre-Generation Search for Mail & News (`v0.20`):** Added shared `sidecar/satz_search.py` query analyzer (fuzzy stopwords, strict uppercase 2-char acronym matching, intent flags, RRF hybrid fusion + relevance gate, `int8` cosine helpers), `mail_embeddings` + thread-sibling expansion in `sidecar/satz_mail.py`, `satz_news_fts` + `satz_news_embeddings` with `0.65 * relevance + 0.35 * trust` ranking in `sidecar/satz_news.py`, Mail-aware `refersOpenMailTab` routing for Planck/Hertz in `src/main.ts`, scrubbed pre-gen search telemetry, and the 22-case `dev/agents/evals/mail_news_search_eval_cases.json` eval suite (`sidecar/test_mail_news_search.py`).
+- **Profile-Scoped Mail Contacts Engine (`v0.21`):** Added `ContactsManager` in `sidecar/satz_contacts.py` (`contacts`, `contact_emails`, `contact_aliases`, `contacts_fts` in `mail.sqlite`), automated-sender filtering, strict `status='active'` Brain `Entities/People` projection, DSN bounce tracking, duplicate merge & cleanup, `.satzprofile` tombstone sync (`sidecar/satz_profile_bundle.py`), vCard/CSV + opt-in Google People API import (`sidecar/satz_google_auth.py`), recipient chip autocomplete + `[Contacts]` management sub-view in `src/mail.ts`, `/mail/contacts*` routes, and read-only `search_contacts` / ambiguity-safe recipient resolution (`sidecar/test_contacts.py`).
+- **Browser Shell, Audio/Fullscreen & Settings App Controls:** Added child WebView element fullscreen (`compute_fullscreen_webview_bounds`, `set_tab_element_fullscreen_impl`), tab/conversation audio state indicators (`AudioStateChangedPayload`, `get_audio_state`), `focus_webview` keyboard accelerator routing, persisted split-pane `--rail-w` / `--agent-w` widths, background updater download state tracking (`src/updater.ts`), `update_message_extras` / `get_tab_conversation_id` (`src-tauri/src/db.rs`), and Settings Chat app update/appearance/telemetry tools (`sidecar/satz_tools/settings_app.py`).
+### Fixed
+- Made `test_1_mail_style_learned_from_outbox_edit_diffs_and_injected` independent of cached local Gemma weights on clean CI runners, added `_FakeIMAP` stubs in `sidecar/test_unsubscribe_actor.py` and `sidecar/test_contacts.py` to eliminate `.local` mDNS / external socket hangs on `macos-latest`, honored `runtime._news_sync_disabled` (`SATZ_DISABLE_AUTO_NEWS_SYNC=1`) in `SatzNewsEngine._iter_news_evidence` auto-warming (`sidecar/satz_news.py`), and added `sidecar.test_mail_news_search` + `sidecar.test_contacts` to `release_gate.py` and `.github/workflows/ci.yml`.
 
 ## [0.5.4] - 2026-11-29
 ### Added

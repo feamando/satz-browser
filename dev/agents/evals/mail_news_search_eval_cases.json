@@ -1,0 +1,580 @@
+[
+  {
+    "id": "mail-it-hardware-typo-thread",
+    "surface": "mail",
+    "query": "did I get an answert from IT re: a hardware request?",
+    "docs": [
+      {
+        "id": "m-it-orig",
+        "thread_id": "thr-hw-1",
+        "from_name": "Alex Dev",
+        "from_local": "alex.dev",
+        "from_domain": "work.invalid",
+        "subject": "Hardware request: Dev laptop",
+        "snippet": "Requesting a new workstation",
+        "body_text": "Hi IT Helpdesk, can I get an M4 laptop for browser builds?",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 36
+      },
+      {
+        "id": "m-it-reply",
+        "thread_id": "thr-hw-1",
+        "from_name": "IT Support",
+        "from_local": "helpdesk",
+        "from_domain": "work.invalid",
+        "subject": "Re: Hardware request",
+        "snippet": "Approved for pickup Friday",
+        "body_text": "Your laptop order has been approved and will arrive on Friday afternoon.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 10
+      },
+      {
+        "id": "m-noise-cal",
+        "thread_id": "thr-cal-1",
+        "from_name": "Calendar Bot",
+        "from_local": "cal",
+        "from_domain": "work.invalid",
+        "subject": "Invitation: Weekly Sync",
+        "snippet": "You have an invitation",
+        "body_text": "Please accept this invitation for Friday sync.",
+        "label": "ping",
+        "is_calendar": 1,
+        "age_hours": 1
+      },
+      {
+        "id": "m-noise-promo",
+        "thread_id": "thr-promo-1",
+        "from_name": "TechStore",
+        "from_local": "deals",
+        "from_domain": "techstore.invalid",
+        "subject": "Hardware flash sale",
+        "snippet": "20% off accessories",
+        "body_text": "Visit our store today for discounts.",
+        "label": "promotion",
+        "is_calendar": 0,
+        "age_hours": 2
+      }
+    ],
+    "expected_top_ids": ["m-it-reply", "m-it-orig"],
+    "expected_excluded_ids": ["m-noise-cal"],
+    "expected_thread_sibling_ids": ["m-it-orig", "m-it-reply"]
+  },
+  {
+    "id": "mail-acronym-it-no-invitation-false-positive",
+    "surface": "mail",
+    "query": "email from IT",
+    "docs": [
+      {
+        "id": "m-cal-inv",
+        "thread_id": "thr-inv-1",
+        "from_name": "Team Ops",
+        "from_local": "ops",
+        "from_domain": "work.invalid",
+        "subject": "Calendar invitation for Q4 planning",
+        "snippet": "Waiting for your RSVP",
+        "body_text": "Join it tomorrow; wait for confirm.",
+        "label": "ping",
+        "is_calendar": 1,
+        "age_hours": 1
+      },
+      {
+        "id": "m-it-sec",
+        "thread_id": "thr-it-sec",
+        "from_name": "IT Operations",
+        "from_local": "it",
+        "from_domain": "work.invalid",
+        "subject": "VPN certificate renewal",
+        "snippet": "Renew by Monday",
+        "body_text": "Your corporate certificate requires renewal.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 5
+      }
+    ],
+    "expected_top_ids": ["m-it-sec"],
+    "expected_excluded_ids": ["m-cal-inv"]
+  },
+  {
+    "id": "mail-acronym-ai-no-said-false-positive",
+    "surface": "mail",
+    "query": "AI policy update",
+    "docs": [
+      {
+        "id": "m-said-only",
+        "thread_id": "thr-s1",
+        "from_name": "HR Desk",
+        "from_local": "hr",
+        "from_domain": "work.invalid",
+        "subject": "Office desk schedule",
+        "snippet": "She said the new rule starts Monday",
+        "body_text": "We have detailed guidelines waiting inside.",
+        "label": "information",
+        "is_calendar": 0,
+        "age_hours": 2
+      },
+      {
+        "id": "m-ai-policy",
+        "thread_id": "thr-ai1",
+        "from_name": "Legal Counsel",
+        "from_local": "legal",
+        "from_domain": "work.invalid",
+        "subject": "AI governance policy update",
+        "snippet": "New generative AI usage rules",
+        "body_text": "Updated internal AI model evaluation policy.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 6
+      }
+    ],
+    "expected_top_ids": ["m-ai-policy"],
+    "expected_excluded_ids": ["m-said-only"]
+  },
+  {
+    "id": "mail-fuzzy-invoice-typo",
+    "surface": "mail",
+    "query": "where is my October invoce from CloudHost?",
+    "docs": [
+      {
+        "id": "m-inv-oct",
+        "thread_id": "thr-inv-oct",
+        "from_name": "CloudHost Billing",
+        "from_local": "billing",
+        "from_domain": "cloudhost.invalid",
+        "subject": "October Invoice #9921",
+        "snippet": "Amount due EUR 89.00",
+        "body_text": "Your October CloudHost invoice is attached.",
+        "label": "information",
+        "is_calendar": 0,
+        "age_hours": 8
+      },
+      {
+        "id": "m-other",
+        "thread_id": "thr-other",
+        "from_name": "Newsletter",
+        "from_local": "news",
+        "from_domain": "blog.invalid",
+        "subject": "Weekly coding digest",
+        "snippet": "Tips and tricks",
+        "body_text": "Read more online.",
+        "label": "promotion",
+        "is_calendar": 0,
+        "age_hours": 1
+      }
+    ],
+    "expected_top_ids": ["m-inv-oct"],
+    "expected_excluded_ids": ["m-other"]
+  },
+  {
+    "id": "mail-synonym-package-tracking",
+    "surface": "mail",
+    "query": "did my parcel ship yet?",
+    "docs": [
+      {
+        "id": "m-track",
+        "thread_id": "thr-track-1",
+        "from_name": "DHL Logistics",
+        "from_local": "noreply",
+        "from_domain": "dhl.invalid",
+        "subject": "Shipment dispatched, tracking code 7741",
+        "snippet": "Package delivery scheduled tomorrow",
+        "body_text": "Your order was shipped via express delivery.",
+        "label": "information",
+        "is_calendar": 0,
+        "age_hours": 4
+      }
+    ],
+    "expected_top_ids": ["m-track"],
+    "expected_excluded_ids": []
+  },
+  {
+    "id": "mail-synonym-medical-doctor",
+    "surface": "mail",
+    "query": "doctor checkup appointment",
+    "docs": [
+      {
+        "id": "m-med",
+        "thread_id": "thr-med-1",
+        "from_name": "Central Clinic",
+        "from_local": "praxis",
+        "from_domain": "clinic.invalid",
+        "subject": "Clinic health screening confirmation",
+        "snippet": "Medical appointment at 09:30",
+        "body_text": "Reminder for your annual physician medical visit.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 12
+      }
+    ],
+    "expected_top_ids": ["m-med"],
+    "expected_excluded_ids": []
+  },
+  {
+    "id": "mail-calendar-explicit-surfaces-calendar",
+    "surface": "mail",
+    "query": "what is on my calendar invite with Alex?",
+    "docs": [
+      {
+        "id": "m-cal-alex",
+        "thread_id": "thr-cal-alex",
+        "from_name": "Alex Meyer",
+        "from_local": "alex",
+        "from_domain": "work.invalid",
+        "subject": "Invitation: Architecture Review",
+        "snippet": "Calendar invite Tuesday 14:00",
+        "body_text": "Let us review sidecar indexing in room 3B.",
+        "label": "email",
+        "is_calendar": 1,
+        "age_hours": 3
+      }
+    ],
+    "expected_top_ids": ["m-cal-alex"],
+    "expected_excluded_ids": []
+  },
+  {
+    "id": "mail-promo-explicit-surfaces-voucher",
+    "surface": "mail",
+    "query": "any discount coupon from SneakerHub?",
+    "docs": [
+      {
+        "id": "m-promo-snh",
+        "thread_id": "thr-snh",
+        "from_name": "SneakerHub",
+        "from_local": "promo",
+        "from_domain": "sneakerhub.invalid",
+        "subject": "Exclusive 25% promo voucher code",
+        "snippet": "Use coupon SNEAK25 at checkout",
+        "body_text": "Save 25% on running shoes with voucher SNEAK25.",
+        "label": "promotion",
+        "is_calendar": 0,
+        "age_hours": 2
+      }
+    ],
+    "expected_top_ids": ["m-promo-snh"],
+    "expected_excluded_ids": []
+  },
+  {
+    "id": "mail-zero-hit-suppresses-triage",
+    "surface": "mail",
+    "query": "did I get a reply from NASA about Mars lander?",
+    "docs": [
+      {
+        "id": "m-unrelated-1",
+        "thread_id": "thr-unrel-1",
+        "from_name": "Finance",
+        "from_local": "finance",
+        "from_domain": "work.invalid",
+        "subject": "Payroll notice",
+        "snippet": "Payslip ready",
+        "body_text": "Your monthly payslip is available.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 1
+      }
+    ],
+    "expected_top_ids": [],
+    "expected_excluded_ids": ["m-unrelated-1"],
+    "expect_zero_hit_no_triage": true
+  },
+  {
+    "id": "mail-triage-query-detected",
+    "surface": "mail",
+    "query": "what needs my attention in my inbox today?",
+    "docs": [
+      {
+        "id": "m-triage-1",
+        "thread_id": "thr-tr1",
+        "from_name": "Director",
+        "from_local": "director",
+        "from_domain": "work.invalid",
+        "subject": "Urgent: Sign Q4 budget signoff",
+        "snippet": "Need approval today",
+        "body_text": "Please reply today with approval.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 1
+      }
+    ],
+    "expect_is_triage_query": true
+  },
+  {
+    "id": "mail-sender-name-match",
+    "surface": "mail",
+    "query": "did Sarah email me back?",
+    "docs": [
+      {
+        "id": "m-sarah-1",
+        "thread_id": "thr-sarah",
+        "from_name": "Sarah Connor",
+        "from_local": "sarah.connor",
+        "from_domain": "project.invalid",
+        "subject": "Project milestone signed",
+        "snippet": "Green light on release",
+        "body_text": "We are good to deploy tomorrow morning.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 4
+      },
+      {
+        "id": "m-bob-1",
+        "thread_id": "thr-bob",
+        "from_name": "Bob Smith",
+        "from_local": "bob",
+        "from_domain": "project.invalid",
+        "subject": "Cafeteria menu",
+        "snippet": "Lunch options",
+        "body_text": "Pasta and salad today.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 1
+      }
+    ],
+    "expected_top_ids": ["m-sarah-1"],
+    "expected_excluded_ids": ["m-bob-1"]
+  },
+  {
+    "id": "mail-bilingual-translated-subject-body",
+    "surface": "mail",
+    "query": "lease contract renewal",
+    "docs": [
+      {
+        "id": "m-de-lease",
+        "thread_id": "thr-lease",
+        "from_name": "Property Office",
+        "from_local": "info",
+        "from_domain": "haus.invalid",
+        "subject": "Mietvertrag Verlaengerung",
+        "snippet": "Vertrag ab Januar",
+        "body_text": "Anbei die Verlaengerung fuer Ihre Wohnung.",
+        "translated_subject": "Lease contract extension",
+        "translated_snippet": "Renewal terms starting January",
+        "translated_body": "Attached is the residential lease contract renewal agreement.",
+        "label": "email",
+        "is_calendar": 0,
+        "age_hours": 9
+      }
+    ],
+    "expected_top_ids": ["m-de-lease"],
+    "expected_excluded_ids": []
+  },
+  {
+    "id": "mail-fuzzy-shipment-typo",
+    "surface": "mail",
+    "query": "my shippment delay alert",
+    "docs": [
+      {
+        "id": "m-ship-delay",
+        "thread_id": "thr-sd",
+        "from_name": "UPS Notice",
+        "from_local": "track",
+        "from_domain": "ups.invalid",
+        "subject": "Delivery delay notice",
+        "snippet": "Shipment delayed by 24h",
+        "body_text": "Your shipment experienced a weather delay in Cologne.",
+        "label": "information",
+        "is_calendar": 0,
+        "age_hours": 3
+      }
+    ],
+    "expected_top_ids": ["m-ship-delay"],
+    "expected_excluded_ids": []
+  },
+  {
+    "id": "mail-planck-reader-pregen-search",
+    "surface": "mail_chat_reader",
+    "model_id": "planck (reader)",
+    "query": "did I get an answert from IT re: a hardware request?",
+    "expect_contains_any": ["laptop", "Friday", "approved", "Hardware request"],
+    "expect_zero_fallback_to_unrelated_tab": true
+  },
+  {
+    "id": "news-body-text-beyond-200-recall",
+    "surface": "news",
+    "query": "geothermal lithium extraction Rhine",
+    "seed_background_articles": 215,
+    "articles": [
+      {
+        "article_id": "n-geo-216",
+        "url": "https://www.dw.com/en/deep-earth-minerals-study/a-9001",
+        "domain": "dw.com",
+        "title": "Deep earth mineral survey published",
+        "snippet": "Regional engineers reviewed new industrial pilots.",
+        "body_text": "Researchers measured direct geothermal lithium extraction brine yields across Upper Rhine Valley wells.",
+        "trust_effective": 8.0,
+        "age_hours": 48
+      }
+    ],
+    "expected_article_ids": ["n-geo-216"],
+    "excluded_article_ids": []
+  },
+  {
+    "id": "news-acronym-ai-no-said-false-positive",
+    "surface": "news",
+    "query": "AI regulation enforcement",
+    "articles": [
+      {
+        "article_id": "n-said-only",
+        "url": "https://www.reuters.com/world/europe/ministers-said-border-talks-101",
+        "domain": "reuters.com",
+        "title": "Ministers said border talks continue",
+        "snippet": "Officials said progress remained steady on customs rules.",
+        "body_text": "Leaders said they wait for Tuesday trade reports.",
+        "trust_effective": 9.2,
+        "age_hours": 1
+      },
+      {
+        "article_id": "n-ai-reg",
+        "url": "https://www.dw.com/en/brussels-ai-regulation-enforcement/a-9002",
+        "domain": "dw.com",
+        "title": "Brussels launches AI regulation enforcement office",
+        "snippet": "New AI safety compliance rules start next quarter.",
+        "body_text": "EU regulators detailed frontier AI model enforcement oversight.",
+        "trust_effective": 8.2,
+        "age_hours": 8
+      }
+    ],
+    "expected_article_ids": ["n-ai-reg"],
+    "excluded_article_ids": ["n-said-only"]
+  },
+  {
+    "id": "news-relevance-beats-offtopic-trust",
+    "surface": "news_evidence",
+    "query": "European tariff steel dispute",
+    "articles": [
+      {
+        "article_id": "n-offtopic-92",
+        "url": "https://www.reuters.com/lifestyle/tennis-finals-recap-2026",
+        "domain": "reuters.com",
+        "title": "Championship tennis finals draw record crowd",
+        "snippet": "Top seeds advanced in straight sets yesterday.",
+        "body_text": "Sports fans gathered for three hours of finals tennis action.",
+        "trust_effective": 9.2,
+        "age_hours": 1
+      },
+      {
+        "article_id": "n-steel-75-a",
+        "url": "https://www.tagesspiegel.de/wirtschaft/european-steel-tariff-dispute-1",
+        "domain": "tagesspiegel.de",
+        "title": "European tariff talks target steel import dispute",
+        "snippet": "Trade envoys negotiated quotas on imported steel coils.",
+        "body_text": "Industry groups urged a permanent settlement of the European steel tariff dispute.",
+        "trust_effective": 7.5,
+        "age_hours": 3
+      },
+      {
+        "article_id": "n-steel-76-b",
+        "url": "https://www.euractiv.com/section/economy/eu-steel-tariff-update-2",
+        "domain": "euractiv.com",
+        "title": "Brussels weighs retaliatory tariff on steel products",
+        "snippet": "Steel manufacturers briefed trade ministers.",
+        "body_text": "A European steel tariff schedule is due next week.",
+        "trust_effective": 7.6,
+        "age_hours": 4
+      }
+    ],
+    "expected_top_urls": [
+      "https://www.tagesspiegel.de/wirtschaft/european-steel-tariff-dispute-1",
+      "https://www.euractiv.com/section/economy/eu-steel-tariff-update-2"
+    ],
+    "excluded_urls": [
+      "https://www.reuters.com/lifestyle/tennis-finals-recap-2026"
+    ],
+    "expect_need_live_web": false
+  },
+  {
+    "id": "news-translated-title-snippet-recall",
+    "surface": "news",
+    "query": "North Sea offshore grid interconnector",
+    "articles": [
+      {
+        "article_id": "n-de-grid",
+        "url": "https://www.zeit.de/wirtschaft/nordsee-stromnetz-1",
+        "domain": "zeit.de",
+        "language": "de",
+        "title": "Nordsee Ausbau schreitet voran",
+        "snippet": "Neue Seekabel verbinden Windparks.",
+        "body_text": "Offshore Anlagen liefern mehr Strom.",
+        "title_tr": "North Sea grid interconnector advances",
+        "snippet_tr": "High voltage cables link offshore wind farms across the North Sea.",
+        "trust_effective": 8.0,
+        "age_hours": 5
+      }
+    ],
+    "expected_article_ids": ["n-de-grid"],
+    "excluded_article_ids": []
+  },
+  {
+    "id": "news-fuzzy-offshore-typo",
+    "surface": "news",
+    "query": "offshor turbine capacity record",
+    "articles": [
+      {
+        "article_id": "n-wind-rec",
+        "url": "https://www.dw.com/en/offshore-turbine-capacity-record/a-9005",
+        "domain": "dw.com",
+        "title": "Offshore wind turbine capacity hits new record",
+        "snippet": "Coastal installations reached 18 GW peak output.",
+        "body_text": "Operators celebrated record offshore turbine generation.",
+        "trust_effective": 8.1,
+        "age_hours": 6
+      }
+    ],
+    "expected_article_ids": ["n-wind-rec"],
+    "excluded_article_ids": []
+  },
+  {
+    "id": "news-perspectives-cross-family-discovery",
+    "surface": "news_perspectives",
+    "topic": "hydrogen pipeline corridor",
+    "articles": [
+      {
+        "article_id": "n-h2-dw",
+        "url": "https://www.dw.com/en/hydrogen-pipeline-corridor-eu/a-9010",
+        "domain": "dw.com",
+        "title": "Ministers sign southern hydrogen pipeline corridor pact",
+        "snippet": "Grid operators map 2032 hydrogen transit routes.",
+        "body_text": "Germany, France, and Spain backed the core hydrogen pipeline corridor.",
+        "trust_effective": 8.2,
+        "age_hours": 4
+      },
+      {
+        "article_id": "n-h2-ft",
+        "url": "https://www.ft.com/content/hydrogen-pipeline-costs-2026",
+        "domain": "ft.com",
+        "title": "Investors weigh cost risks in hydrogen pipeline corridor",
+        "snippet": "Analysts question industrial demand forecasts.",
+        "body_text": "Bankers cautioned that hydrogen corridor tariffs remain elevated.",
+        "trust_effective": 8.3,
+        "age_hours": 5
+      }
+    ],
+    "expected_article_ids": ["n-h2-dw", "n-h2-ft"],
+    "expect_min_families": 2
+  },
+  {
+    "id": "news-zero-match-nonexistent-topic",
+    "surface": "news",
+    "query": "xzqplm nonexisting galaxy Treaty 99",
+    "articles": [
+      {
+        "article_id": "n-euro-inflation",
+        "url": "https://www.dw.com/en/eurozone-cpi/a-9020",
+        "domain": "dw.com",
+        "title": "Eurozone inflation eases to 2.1 percent",
+        "snippet": "Consumer prices slowed across services.",
+        "body_text": "Central bank policymakers welcomed softer price data.",
+        "trust_effective": 8.1,
+        "age_hours": 2
+      }
+    ],
+    "expected_article_ids": [],
+    "excluded_article_ids": ["n-euro-inflation"]
+  },
+  {
+    "id": "news-briefing-query-preserves-trust-ranking",
+    "surface": "news_briefing",
+    "query": "what are today's top stories?",
+    "expect_is_briefing": true
+  }
+]

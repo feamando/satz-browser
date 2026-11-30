@@ -2968,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "satz-browser"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "block2",
  "objc2",
@@ -2984,6 +2984,7 @@ dependencies = [
  "url",
  "webview2-com",
  "windows",
+ "wry",
 ]
 
 [[package]]

@@ -49,3 +49,6 @@
 {"ts": "2026-11-29T14:58:43Z", "checks_run": 3, "auto_cases_total": 9, "new_auto_cases": 0, "passed": true, "failed_ids": []}
 {"ts": "2026-11-29T20:16:27Z", "checks_run": 3, "auto_cases_total": 9, "new_auto_cases": 0, "passed": true, "failed_ids": []}
 {"ts": "2026-11-29T20:25:28Z", "checks_run": 3, "auto_cases_total": 9, "new_auto_cases": 0, "passed": true, "failed_ids": []}
+{"ts": "2026-11-30T10:13:28Z", "checks_run": 3, "auto_cases_total": 3, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-11-30T10:43:23Z", "checks_run": 3, "auto_cases_total": 5, "new_auto_cases": 2, "passed": true, "failed_ids": []}
+{"ts": "2026-11-30T13:23:24Z", "checks_run": 3, "auto_cases_total": 6, "new_auto_cases": 1, "passed": true, "failed_ids": []}

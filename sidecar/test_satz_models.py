@@ -1261,10 +1261,22 @@ class TestSatzSidecar(unittest.TestCase):
         )
         assert mid_clara_2 is not None
         self.runtime.mail.pipeline.process_single_message(mid_clara_2)
+        # v0.21: unreplied 2nd inbound email stages Clara as 'suggested' without Brain pollution
+        self.assertEqual(len([e for e in self.runtime.brain.list_entities() if e["type"] == "person"]), 0)
+        clara_ct = self.runtime.mail.contacts.get_contact_by_email("clara@studiob.de")
+        self.assertIsNotNone(clara_ct)
+        assert clara_ct is not None
+        self.assertEqual(clara_ct["status"], "suggested")
+
+        # User sends/replies to clara@studiob.de -> promotes to active & projects Brain person entity
+        self.runtime.mail.contacts.record_sent_recipients(
+            "acct-m12",
+            [{"name": "Clara Weiss", "email": "clara@studiob.de"}],
+        )
 
         entities_after_2 = self.runtime.brain.list_entities()
         persons_2 = [e for e in entities_after_2 if e["type"] == "person"]
-        self.assertEqual(len(persons_2), 1, "Brain must create person entity after 2nd email from sender")
+        self.assertEqual(len(persons_2), 1, "Brain must create person entity once contact is active")
         self.assertEqual(persons_2[0]["attributes"].get("email"), "clara@studiob.de")
         self.assertEqual(persons_2[0]["attributes"].get("role"), "Lead Designer")
 

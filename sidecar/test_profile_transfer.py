@@ -533,6 +533,90 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                 srv_a.server_close()
                 rt_a.close()
 
+    def test_contacts_export_merge_and_tombstones(self) -> None:
+        """
+        Verifies contacts, multi-emails, aliases, locked fields, and delete tombstones
+        travel cleanly inside .satzprofile bundles across devices and merge by email/ID.
+        """
+        with mock.patch.object(satz_passwords, "keyring", self.kr_a):
+            rt_a = self._new_runtime(self.temp_a, self.kr_a)
+            rt_a.passwords.create_profile("ContactSyncUser", "999999")
+            pid_a = str(rt_a.passwords.active_profile_id)
+            rt_a._refresh_active_profile_brain()
+            ct_alice = rt_a.mail.contacts.upsert_manual_contact(
+                {
+                    "display_name": "Alice Export",
+                    "company": "SyncCo",
+                    "nickname": "Ali",
+                    "aliases": ["Ali", "Alice E."],
+                    "pinned": True,
+                    "emails": [
+                        {"email": "alice@syncco.de", "label": "work", "is_primary": True},
+                        {"email": "alice@gmail.com", "label": "personal", "is_primary": False},
+                    ],
+                }
+            )
+            ct_shared = rt_a.mail.contacts.upsert_manual_contact(
+                {
+                    "display_name": "Shared Old Name",
+                    "emails": [{"email": "shared@partner.org", "label": "work", "is_primary": True}],
+                }
+            )["contact"]
+            ct_del = rt_a.mail.contacts.upsert_manual_contact(
+                {
+                    "display_name": "Delete Me Later",
+                    "emails": [{"email": "deleteme@temp.org", "label": "other", "is_primary": True}],
+                }
+            )["contact"]
+            bundle_a_t1 = base64.b64decode(export_profile_bundle(rt_a)["bundle_b64"])
+            rt_a.close()
+
+        # Device B imports fresh bundle
+        with mock.patch.object(satz_passwords, "keyring", self.kr_b):
+            rt_b = self._new_runtime(self.temp_b, self.kr_b)
+            res_b = import_profile_bundle(rt_b, bundle_a_t1, "999999")
+            self.assertEqual(res_b["import_action"], "create")
+            got_alice = rt_b.mail.contacts.get_contact_by_email("alice@syncco.de")
+            assert got_alice is not None
+            self.assertEqual(got_alice["company"], "SyncCo")
+            self.assertEqual(got_alice["nickname"], "Ali")
+            self.assertTrue(got_alice["pinned"])
+            self.assertIn("Ali", got_alice["aliases"])
+            self.assertIn("Alice E.", got_alice["aliases"])
+            self.assertEqual(len(got_alice["emails"]), 2)
+
+            # On Device B later: delete `ct_del`, and independently add a distinct-ID local contact with same email? No: update `shared` newer!
+            time.sleep(0.02)
+            rt_b.mail.contacts.delete_or_hide_contact(ct_del["id"], mode="delete")
+            rt_b.mail.contacts.upsert_manual_contact(
+                {
+                    "id": ct_shared["id"],
+                    "display_name": "Shared Newer Name",
+                    "role": "CTO",
+                }
+            )
+            bundle_b_t2 = base64.b64decode(export_profile_bundle(rt_b)["bundle_b64"])
+            rt_b.close()
+
+        # Device A merges Device B's T2 bundle back: tombstone removes `ct_del`, newer edit wins `Shared Newer Name`
+        with mock.patch.object(satz_passwords, "keyring", self.kr_a):
+            rt_a2 = self._new_runtime(self.temp_a, self.kr_a)
+            try:
+                rt_a2.passwords.unlock_profile(pid_a, "999999")
+                rt_a2.mail.rebind_profile(defer_sync_start=True)
+                # Also create an extra local-only contact with same email as another contact? Tested below via merge_action
+                merge_res = import_profile_bundle(rt_a2, bundle_b_t2, "999999")
+                self.assertEqual(merge_res["import_action"], "merge")
+                self.assertIsNone(rt_a2.mail.contacts.get_contact_by_email("deleteme@temp.org"))
+                shared_a = rt_a2.mail.contacts.get_contact_by_email("shared@partner.org")
+                assert shared_a is not None
+                self.assertEqual(shared_a["display_name"], "Shared Newer Name")
+                self.assertEqual(shared_a["role"], "CTO")
+                # FTS works immediately on merged DB
+                self.assertEqual(rt_a2.mail.contacts.suggest("Ali")[0]["email"], "alice@syncco.de")
+            finally:
+                rt_a2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

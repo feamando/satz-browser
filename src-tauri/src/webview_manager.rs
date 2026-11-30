@@ -54,6 +54,22 @@ pub fn compute_child_webview_bounds(
     (safe_x, adjusted_y, safe_w, safe_h)
 }
 
+/// Computes logical `(0, 0, w, h)` fullscreen child webview bounds covering the entire window client area.
+pub fn compute_fullscreen_webview_bounds(
+    inner_w_px: u32,
+    inner_h_px: u32,
+    scale_factor: f64,
+) -> (f64, f64, f64, f64) {
+    let safe_scale = if scale_factor.is_finite() && scale_factor > 0.1 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let logical_w = (inner_w_px as f64 / safe_scale).max(0.0);
+    let logical_h = (inner_h_px as f64 / safe_scale).max(0.0);
+    (0.0, 0.0, logical_w, logical_h)
+}
+
 fn window_titlebar_inset(window: &tauri::Window) -> f64 {
     #[cfg(target_os = "macos")]
     {
@@ -94,6 +110,18 @@ pub struct TabNewWindowPayload {
     pub background: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioStateChangedPayload {
+    pub audible_tab_ids: Vec<String>,
+    pub audible_conversation_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabFullscreenPayload {
+    pub tab_id: String,
+    pub fullscreen: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabCaptureCacheEntry {
     pub tab_id: String,
@@ -112,6 +140,11 @@ pub struct WebviewManagerState {
     pub last_captures: Mutex<HashMap<String, serde_json::Value>>,
     pub recent_bg_open_ms: Mutex<HashMap<String, Instant>>,
     pub recent_new_window: Mutex<HashMap<String, (String, Instant)>>,
+    pub fullscreen_tab: Mutex<Option<(String, bool)>>,
+    pub tab_conversations: Mutex<HashMap<String, String>>,
+    pub audible_tabs: Mutex<HashMap<String, String>>,
+    #[cfg(target_os = "macos")]
+    pub audible_frames: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl Default for WebviewManagerState {
@@ -126,6 +159,11 @@ impl Default for WebviewManagerState {
             last_captures: Mutex::new(HashMap::new()),
             recent_bg_open_ms: Mutex::new(HashMap::new()),
             recent_new_window: Mutex::new(HashMap::new()),
+            fullscreen_tab: Mutex::new(None),
+            tab_conversations: Mutex::new(HashMap::new()),
+            audible_tabs: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            audible_frames: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -162,6 +200,136 @@ impl WebviewManagerState {
         nw_map.insert(tab_id.to_string(), (url.to_string(), now));
         true
     }
+
+    /// Records element fullscreen for `tab_id`, preserving any pre-existing OS window fullscreen state.
+    pub fn begin_tab_fullscreen(&self, tab_id: &str, window_was_fullscreen: bool) {
+        let mut guard = self.fullscreen_tab.lock().unwrap();
+        let prev_fs = match guard.as_ref() {
+            Some((_, existing_prev_fs)) => *existing_prev_fs,
+            None => window_was_fullscreen,
+        };
+        *guard = Some((tab_id.to_string(), prev_fs));
+    }
+
+    /// Clears fullscreen only if owned by `tab_id`, returning whether the OS window was already fullscreen.
+    pub fn end_tab_fullscreen(&self, tab_id: &str) -> Option<bool> {
+        let mut guard = self.fullscreen_tab.lock().unwrap();
+        match guard.as_ref() {
+            Some((tid, prev_fs)) if tid == tab_id => {
+                let restored = *prev_fs;
+                *guard = None;
+                Some(restored)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn active_fullscreen_tab(&self) -> Option<(String, bool)> {
+        self.fullscreen_tab.lock().unwrap().clone()
+    }
+
+    pub fn audio_snapshot(&self) -> AudioStateChangedPayload {
+        let guard = self.audible_tabs.lock().unwrap();
+        let mut audible_tab_ids: Vec<String> = guard.keys().cloned().collect();
+        audible_tab_ids.sort();
+        let mut conv_set: HashSet<String> = guard.values().cloned().collect();
+        let mut audible_conversation_ids: Vec<String> = conv_set.drain().collect();
+        audible_conversation_ids.sort();
+        AudioStateChangedPayload {
+            audible_tab_ids,
+            audible_conversation_ids,
+        }
+    }
+
+    /// Updates active audio state for `tab_id` and returns `Some(snapshot)` only on change.
+    pub fn update_audible_tab(
+        &self,
+        tab_id: &str,
+        conversation_id: Option<&str>,
+        playing: bool,
+    ) -> Option<AudioStateChangedPayload> {
+        let mut guard = self.audible_tabs.lock().unwrap();
+        let changed = if playing {
+            let Some(cid) = conversation_id.filter(|c| !c.trim().is_empty()) else {
+                return None;
+            };
+            guard.insert(tab_id.to_string(), cid.to_string()).as_deref() != Some(cid)
+        } else {
+            guard.remove(tab_id).is_some()
+        };
+        if !changed {
+            return None;
+        }
+        let mut audible_tab_ids: Vec<String> = guard.keys().cloned().collect();
+        audible_tab_ids.sort();
+        let mut conv_set: HashSet<String> = guard.values().cloned().collect();
+        let mut audible_conversation_ids: Vec<String> = conv_set.drain().collect();
+        audible_conversation_ids.sort();
+        Some(AudioStateChangedPayload {
+            audible_tab_ids,
+            audible_conversation_ids,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn update_macos_audio_frame(&self, tab_id: &str, frame_id: &str, playing: bool) -> bool {
+        let mut guard = self.audible_frames.lock().unwrap();
+        if playing {
+            guard
+                .entry(tab_id.to_string())
+                .or_default()
+                .insert(frame_id.to_string());
+            true
+        } else {
+            if let Some(frames) = guard.get_mut(tab_id) {
+                frames.remove(frame_id);
+                if frames.is_empty() {
+                    guard.remove(tab_id);
+                    return false;
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn clear_macos_audio_frames(&self, tab_id: &str) {
+        self.audible_frames.lock().unwrap().remove(tab_id);
+    }
+}
+
+fn resolve_tab_conversation_id(app: &AppHandle, state: &WebviewManagerState, tab_id: &str) -> Option<String> {
+    if let Some(cid) = state.tab_conversations.lock().unwrap().get(tab_id).cloned() {
+        return Some(cid);
+    }
+    let cid = app
+        .try_state::<DbState>()
+        .and_then(|db| db.get_tab_conversation_id(tab_id).ok().flatten())?;
+    state
+        .tab_conversations
+        .lock()
+        .unwrap()
+        .insert(tab_id.to_string(), cid.clone());
+    Some(cid)
+}
+
+pub fn set_tab_audio_state(app: &AppHandle, tab_id: &str, playing: bool) {
+    let Some(wv_state) = app.try_state::<WebviewManagerState>() else {
+        return;
+    };
+    let conv_id = if playing {
+        resolve_tab_conversation_id(app, &wv_state, tab_id)
+    } else {
+        None
+    };
+    if let Some(snapshot) = wv_state.update_audible_tab(tab_id, conv_id.as_deref(), playing) {
+        let _ = app.emit("tab-audio-changed", snapshot);
+    }
+}
+
+pub fn get_audio_state_snapshot(state: &WebviewManagerState) -> AudioStateChangedPayload {
+    state.audio_snapshot()
 }
 
 pub fn should_recapture_tab(
@@ -255,11 +423,116 @@ pub fn tab_webview_label(tab_id: &str) -> String {
     format!("tab-{}", tab_id)
 }
 
+fn hide_other_tab_webviews(window: &tauri::Window, active_tab_id: &str) {
+    for wv in window.webviews() {
+        if let Some(tid) = wv.label().strip_prefix("tab-") {
+            if tid != active_tab_id {
+                let _ = wv.hide();
+            }
+        }
+    }
+}
+
+fn apply_fullscreen_bounds_to_webview(window: &tauri::Window, wv: &tauri::Webview) {
+    if let Ok(inner) = window.inner_size() {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let (fx, fy, fw, fh) = compute_fullscreen_webview_bounds(inner.width, inner.height, scale);
+        if fw >= 10.0 && fh >= 10.0 {
+            let _ = wv.set_bounds(Rect {
+                position: LogicalPosition::new(fx, fy).into(),
+                size: LogicalSize::new(fw, fh).into(),
+            });
+        }
+    }
+}
+
+fn restore_window_fullscreen_and_emit(
+    app: &AppHandle,
+    window: &tauri::Window,
+    tab_id: &str,
+    prev_window_fullscreen: bool,
+) {
+    if !prev_window_fullscreen && window.is_fullscreen().unwrap_or(false) {
+        let _ = window.set_fullscreen(false);
+    }
+    let _ = app.emit(
+        "tab-fullscreen-changed",
+        TabFullscreenPayload {
+            tab_id: tab_id.to_string(),
+            fullscreen: false,
+        },
+    );
+}
+
+/// Enters or exits native window-level fullscreen when an HTML5 element inside `tab_id` toggles fullscreen.
+pub fn set_tab_element_fullscreen_impl(
+    app: &AppHandle,
+    state: &WebviewManagerState,
+    tab_id: &str,
+    active: bool,
+) {
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    if active {
+        let was_window_fullscreen = window.is_fullscreen().unwrap_or(false);
+        state.begin_tab_fullscreen(tab_id, was_window_fullscreen);
+        hide_other_tab_webviews(&window, tab_id);
+        if !was_window_fullscreen {
+            let _ = window.set_fullscreen(true);
+        }
+        if let Some(fs_wv) = app.get_webview(&tab_webview_label(tab_id)) {
+            apply_fullscreen_bounds_to_webview(&window, &fs_wv);
+            let _ = fs_wv.show();
+            let _ = fs_wv.set_focus();
+        }
+        let _ = app.emit(
+            "tab-fullscreen-changed",
+            TabFullscreenPayload {
+                tab_id: tab_id.to_string(),
+                fullscreen: true,
+            },
+        );
+    } else if let Some(prev_fs) = state.end_tab_fullscreen(tab_id) {
+        restore_window_fullscreen_and_emit(app, &window, tab_id, prev_fs);
+    }
+}
+
+/// Re-applies full-window bounds when the main window finishes resizing during tab element fullscreen.
+pub fn resync_fullscreen_webview_bounds(app: &AppHandle) {
+    let Some(state) = app.try_state::<WebviewManagerState>() else {
+        return;
+    };
+    let Some((fs_tid, _)) = state.active_fullscreen_tab() else {
+        return;
+    };
+    let (Some(window), Some(fs_wv)) = (
+        app.get_window("main"),
+        app.get_webview(&tab_webview_label(&fs_tid)),
+    ) else {
+        return;
+    };
+    hide_other_tab_webviews(&window, &fs_tid);
+    apply_fullscreen_bounds_to_webview(&window, &fs_wv);
+    let _ = fs_wv.show();
+}
+
 pub fn close_tab_webview(app: &AppHandle, state: &WebviewManagerState, tab_id: &str) {
+    if let Some(prev_fs) = state.end_tab_fullscreen(tab_id) {
+        if let Some(window) = app.get_window("main") {
+            restore_window_fullscreen_and_emit(app, &window, tab_id, prev_fs);
+        }
+    }
     let label = tab_webview_label(tab_id);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
+    #[cfg(target_os = "macos")]
+    state.clear_macos_audio_frames(tab_id);
+    if let Some(snapshot) = state.update_audible_tab(tab_id, None, false) {
+        let _ = app.emit("tab-audio-changed", snapshot);
+    }
+    state.tab_conversations.lock().unwrap().remove(tab_id);
     state.tab_urls.lock().unwrap().remove(tab_id);
     state.last_shown.lock().unwrap().remove(tab_id);
     state.visible_tabs.lock().unwrap().remove(tab_id);
@@ -327,6 +600,12 @@ fn enforce_lru_cap(
         if let Some(wv) = app.get_webview(&label) {
             let _ = wv.close();
         }
+        #[cfg(target_os = "macos")]
+        state.clear_macos_audio_frames(&candidate_tid);
+        if let Some(snapshot) = state.update_audible_tab(&candidate_tid, None, false) {
+            let _ = app.emit("tab-audio-changed", snapshot);
+        }
+        state.tab_conversations.lock().unwrap().remove(&candidate_tid);
         state.tab_urls.lock().unwrap().remove(&candidate_tid);
         state.last_shown.lock().unwrap().remove(&candidate_tid);
     }
@@ -343,10 +622,32 @@ pub fn sync_tab_webviews_impl(
 
     let target_ids: HashSet<String> = visible.iter().map(|v| v.tab_id.clone()).collect();
 
-    // Hide any live tab-* webviews not in `visible`
+    let mut active_fs_id = state.active_fullscreen_tab().map(|(tid, _)| tid);
+    if let Some(ref fs_tid) = active_fs_id {
+        if !target_ids.contains(fs_tid) {
+            if let Some(prev_fs) = state.end_tab_fullscreen(fs_tid) {
+                if let Some(fs_wv) = app.get_webview(&tab_webview_label(fs_tid)) {
+                    let _ = fs_wv.eval(
+                        "if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }",
+                    );
+                }
+                restore_window_fullscreen_and_emit(app, &window, fs_tid, prev_fs);
+            }
+            active_fs_id = None;
+        }
+    }
+
+    // If transitioning from site tabs back to main UI (`visible` now empty), restore OS focus to `main`.
+    let was_showing_tabs = !state.visible_tabs.lock().unwrap().is_empty();
+
+    // Hide any live tab-* webviews not in `visible` (and sibling tabs while another tab is fullscreen)
     for wv in window.webviews() {
         if let Some(tid) = wv.label().strip_prefix("tab-") {
-            if !target_ids.contains(tid) {
+            if !target_ids.contains(tid)
+                || active_fs_id
+                    .as_deref()
+                    .is_some_and(|fs_tid| tid != fs_tid)
+            {
                 let _ = wv.hide();
             }
         }
@@ -357,10 +658,29 @@ pub fn sync_tab_webviews_impl(
         *vis_lock = target_ids.clone();
     }
 
+    if was_showing_tabs && target_ids.is_empty() {
+        if let Some(main_wv) = app.get_webview("main") {
+            let _ = main_wv.set_focus();
+        }
+    }
+
     let titlebar_inset = window_titlebar_inset(&window);
 
     for spec in visible {
-        let (bx, by, bw, bh) = compute_child_webview_bounds(&spec, titlebar_inset);
+        let is_fs_tab = active_fs_id.as_deref() == Some(spec.tab_id.as_str());
+        if active_fs_id.is_some() && !is_fs_tab {
+            continue;
+        }
+        let (bx, by, bw, bh) = if is_fs_tab {
+            if let Ok(inner) = window.inner_size() {
+                let scale = window.scale_factor().unwrap_or(1.0);
+                compute_fullscreen_webview_bounds(inner.width, inner.height, scale)
+            } else {
+                compute_child_webview_bounds(&spec, titlebar_inset)
+            }
+        } else {
+            compute_child_webview_bounds(&spec, titlebar_inset)
+        };
         if bw < 10.0 || bh < 10.0 {
             continue;
         }
@@ -451,6 +771,88 @@ fn child_tab_bg_open_script() -> &'static str {
       }
     } catch (_) {}
   }, true);
+
+  if (!window.__satzAudioInit) {
+    window.__satzAudioInit = true;
+    const frameId = Math.random().toString(36).slice(2) + ':' + Date.now();
+    const detachedMedia = new Set();
+    let lastPlaying = false;
+    const postState = (playing) => {
+      try {
+        const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.satzAudio;
+        if (h && typeof h.postMessage === 'function') {
+          h.postMessage((playing ? '1|' : '0|') + frameId);
+        }
+      } catch (_) {}
+    };
+    const isMediaAudible = (el) =>
+      Boolean(el && !el.paused && !el.ended && !el.muted && (typeof el.volume !== 'number' || el.volume > 0));
+    const checkAudio = () => {
+      let nowPlaying = false;
+      try {
+        const els = document.querySelectorAll('audio, video');
+        for (let i = 0; i < els.length; i++) {
+          if (isMediaAudible(els[i])) {
+            nowPlaying = true;
+            break;
+          }
+        }
+      } catch (_) {}
+      if (!nowPlaying && detachedMedia.size > 0) {
+        for (const el of Array.from(detachedMedia)) {
+          if (!isMediaAudible(el)) {
+            detachedMedia.delete(el);
+          } else {
+            nowPlaying = true;
+            break;
+          }
+        }
+      }
+      if (nowPlaying !== lastPlaying) {
+        lastPlaying = nowPlaying;
+        postState(nowPlaying);
+      }
+    };
+    try {
+      const origPlay = HTMLMediaElement.prototype.play;
+      if (typeof origPlay === 'function') {
+        HTMLMediaElement.prototype.play = function () {
+          try {
+            if (!this.__satzAudBound) {
+              this.__satzAudBound = true;
+              detachedMedia.add(this);
+              ['playing', 'pause', 'ended', 'volumechange', 'emptied'].forEach((ev) => {
+                this.addEventListener(ev, checkAudio);
+              });
+            } else {
+              detachedMedia.add(this);
+            }
+          } catch (_) {}
+          const r = origPlay.apply(this, arguments);
+          window.setTimeout(checkAudio, 60);
+          return r;
+        };
+      }
+    } catch (_) {}
+    ['playing', 'play', 'pause', 'ended', 'volumechange', 'emptied'].forEach((ev) => {
+      document.addEventListener(ev, checkAudio, true);
+    });
+    window.addEventListener('pagehide', () => {
+      if (lastPlaying) {
+        lastPlaying = false;
+        postState(false);
+      }
+    });
+    window.addEventListener('beforeunload', () => {
+      if (lastPlaying) {
+        lastPlaying = false;
+        postState(false);
+      }
+    });
+    window.setInterval(() => {
+      if (lastPlaying) checkAudio();
+    }, 1500);
+  }
 })();"#
     }
     #[cfg(not(target_os = "macos"))]
@@ -552,6 +954,133 @@ pub fn is_native_popup_request(
         || path.contains("/oidc")
 }
 
+#[cfg(target_os = "macos")]
+struct SendableWkConfig(objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>);
+
+#[cfg(target_os = "macos")]
+// Safety: `WKWebViewConfiguration` is constructed on AppKit's main thread and moved via
+// `WebviewBuilder::with_webview_configuration` back onto the main thread in `Window::add_child`.
+unsafe impl Send for SendableWkConfig {}
+
+#[cfg(target_os = "macos")]
+struct SatzAudioScriptHandlerIvars {
+    app: AppHandle,
+    tab_id: String,
+}
+
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "SatzAudioScriptHandler"]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = SatzAudioScriptHandlerIvars]
+    struct SatzAudioScriptHandler;
+
+    unsafe impl objc2_foundation::NSObjectProtocol for SatzAudioScriptHandler {}
+
+    unsafe impl objc2_web_kit::WKScriptMessageHandler for SatzAudioScriptHandler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn did_receive(
+            this: &SatzAudioScriptHandler,
+            _controller: &objc2_web_kit::WKUserContentController,
+            msg: &objc2_web_kit::WKScriptMessage,
+        ) {
+            use objc2::DeclaredClass;
+            unsafe {
+                let body = msg.body();
+                if let Ok(ns_str) = body.downcast::<objc2_foundation::NSString>() {
+                    if let Ok(raw) = std::ffi::CStr::from_ptr(ns_str.UTF8String()).to_str() {
+                        let ivars = this.ivars();
+                        let playing = if let Some(fid) = raw.strip_prefix("1|") {
+                            ivars
+                                .app
+                                .try_state::<WebviewManagerState>()
+                                .map(|st| st.update_macos_audio_frame(&ivars.tab_id, fid, true))
+                                .unwrap_or(false)
+                        } else if let Some(fid) = raw.strip_prefix("0|") {
+                            ivars
+                                .app
+                                .try_state::<WebviewManagerState>()
+                                .map(|st| st.update_macos_audio_frame(&ivars.tab_id, fid, false))
+                                .unwrap_or(false)
+                        } else {
+                            return;
+                        };
+                        set_tab_audio_state(&ivars.app, &ivars.tab_id, playing);
+                    }
+                }
+            }
+        }
+    }
+);
+
+#[cfg(target_os = "macos")]
+impl SatzAudioScriptHandler {
+    fn new(
+        app: AppHandle,
+        tab_id: String,
+        mtm: objc2_foundation::MainThreadMarker,
+    ) -> objc2::rc::Retained<Self> {
+        use objc2::MainThreadOnly;
+        let alloc = mtm
+            .alloc::<SatzAudioScriptHandler>()
+            .set_ivars(SatzAudioScriptHandlerIvars { app, tab_id });
+        unsafe { objc2::msg_send![super(alloc), init] }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_tab_wk_config(
+    app: AppHandle,
+    tab_id: String,
+    mtm: objc2_foundation::MainThreadMarker,
+) -> SendableWkConfig {
+    use objc2_foundation::{NSObjectProtocol, NSString};
+    use objc2_web_kit::WKWebViewConfiguration;
+
+    let config = unsafe { WKWebViewConfiguration::new(mtm) };
+    let prefs = unsafe { config.preferences() };
+    if prefs.respondsToSelector(objc2::sel!(setElementFullscreenEnabled:)) {
+        unsafe {
+            prefs.setElementFullscreenEnabled(true);
+        }
+    }
+    let handler = SatzAudioScriptHandler::new(app, tab_id, mtm);
+    let proto_handler = objc2::runtime::ProtocolObject::from_ref(&*handler);
+    let ucc = unsafe { config.userContentController() };
+    unsafe {
+        ucc.addScriptMessageHandler_name(proto_handler, &NSString::from_str("satzAudio"));
+    }
+    SendableWkConfig(config)
+}
+
+#[cfg(target_os = "macos")]
+fn create_macos_tab_webview_configuration(
+    app: &AppHandle,
+    tab_id: &str,
+) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
+    let app_clone = app.clone();
+    let tid = tab_id.to_string();
+    if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+        return Some(build_macos_tab_wk_config(app_clone, tid, mtm).0);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<SendableWkConfig>>(1);
+    if app
+        .run_on_main_thread(move || {
+            let cfg = objc2_foundation::MainThreadMarker::new()
+                .map(|mtm| build_macos_tab_wk_config(app_clone, tid, mtm));
+            let _ = tx.send(cfg);
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_secs(2))
+        .ok()
+        .flatten()
+        .map(|wrapped| wrapped.0)
+}
+
 fn build_child_tab_webview_builder(
     app: &AppHandle,
     tab_id: &str,
@@ -571,8 +1100,15 @@ fn build_child_tab_webview_builder(
     // WKWebView on macOS omits Version/Safari tokens by default and requires the desktop UA.
     #[cfg(not(windows))]
     let builder = builder.user_agent(default_browser_user_agent());
+    #[cfg(target_os = "macos")]
+    let builder = if let Some(wk_config) = create_macos_tab_webview_configuration(app, tab_id) {
+        builder.with_webview_configuration(wk_config)
+    } else {
+        builder
+    };
 
     builder
+        .focused(false)
         .initialization_script_for_all_frames(child_tab_bg_open_script())
         .on_new_window(move |url, features| {
             let has_window_features =
@@ -610,6 +1146,14 @@ fn build_child_tab_webview_builder(
                     .lock()
                     .unwrap()
                     .insert(tid_load.clone(), url_str.clone());
+            }
+
+            #[cfg(target_os = "macos")]
+            if payload.event() == PageLoadEvent::Started {
+                if let Some(wv_state) = app_load.try_state::<WebviewManagerState>() {
+                    wv_state.clear_macos_audio_frames(&tid_load);
+                }
+                set_tab_audio_state(&app_load, &tid_load, false);
             }
 
             if payload.event() == PageLoadEvent::Finished {
@@ -693,10 +1237,132 @@ fn build_child_tab_webview_builder(
         })
 }
 
+pub fn should_focus_main_for_shortcut(action: &str) -> bool {
+    matches!(
+        action,
+        "focus_address"
+            | "filter_conversations"
+            | "new_conversation"
+            | "new_tab"
+            | "open_home"
+            | "toggle_brain"
+            | "tab_chat"
+    )
+}
+
+pub fn focus_webview_impl(app: &AppHandle, target: Option<&str>) -> Result<(), String> {
+    let label = match target.map(str::trim).filter(|s| !s.is_empty() && *s != "main") {
+        Some(tab_id) => tab_webview_label(tab_id),
+        None => "main".to_string(),
+    };
+    if let Some(wv) = app.get_webview(&label) {
+        let _ = wv.set_focus();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+unsafe fn register_webview2_clipboard_permission(
+    core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    allow_background_clipboard: bool,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    };
+    use webview2_com::PermissionRequestedEventHandler;
+
+    let perm_handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = Default::default();
+        if args.PermissionKind(&mut kind).is_ok()
+            && kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+        {
+            let mut user_initiated = windows::core::BOOL(0);
+            let allowed = allow_background_clipboard
+                || (args.IsUserInitiated(&mut user_initiated).is_ok()
+                    && user_initiated.as_bool());
+            if allowed {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+            }
+        }
+        Ok(())
+    }));
+    let mut perm_token: i64 = 0;
+    let _ = core_wv.add_PermissionRequested(&perm_handler, &mut perm_token);
+}
+
+#[cfg(windows)]
+unsafe fn register_webview2_fullscreen_listener<F>(
+    core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    on_change: F,
+) where
+    F: Fn(bool) + 'static,
+{
+    use webview2_com::ContainsFullScreenElementChangedEventHandler;
+    let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+        move |sender, _args| {
+            let Some(core) = sender else {
+                return Ok(());
+            };
+            let mut contains = windows::core::BOOL(0);
+            if core.ContainsFullScreenElement(&mut contains).is_ok() {
+                on_change(contains.as_bool());
+            }
+            Ok(())
+        },
+    ));
+    let mut token: i64 = 0;
+    let _ = core_wv.add_ContainsFullScreenElementChanged(&handler, &mut token);
+}
+
+#[cfg(windows)]
+unsafe fn register_webview2_audio_listener<F>(
+    core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    on_change: F,
+) where
+    F: Fn(bool) + 'static,
+{
+    use std::rc::Rc;
+    use webview2_com::IsDocumentPlayingAudioChangedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface;
+
+    let Ok(core_wv8) = core_wv.cast::<ICoreWebView2_8>() else {
+        return;
+    };
+    let on_change = Rc::new(on_change);
+    let mut initial_playing = windows::core::BOOL(0);
+    if core_wv8.IsDocumentPlayingAudio(&mut initial_playing).is_ok() && initial_playing.as_bool() {
+        on_change(true);
+    }
+    let cb = Rc::clone(&on_change);
+    let handler = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
+        move |sender, _args| {
+            let Some(core) = sender else {
+                return Ok(());
+            };
+            if let Ok(wv8) = core.cast::<ICoreWebView2_8>() {
+                let mut playing = windows::core::BOOL(0);
+                if wv8.IsDocumentPlayingAudio(&mut playing).is_ok() {
+                    cb(playing.as_bool());
+                }
+            }
+            Ok(())
+        },
+    ));
+    let mut token: i64 = 0;
+    let _ = core_wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token);
+}
+
 #[cfg(windows)]
 pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
+    let is_main_wv = wv.label() == "main";
+    let app_outer = app.clone();
     let _ = wv.with_webview(move |platform_wv| {
         unsafe {
+            use std::sync::Arc;
             use webview2_com::AcceleratorKeyPressedEventHandler;
             use webview2_com::Microsoft::Web::WebView2::Win32::{
                 COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
@@ -709,8 +1375,9 @@ pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
             }
             const VK_SHIFT: i32 = 0x10;
             const VK_CONTROL: i32 = 0x11;
+            const VK_MENU: i32 = 0x12;
 
-            let app_key = app.clone();
+            let app_key = app_outer.clone();
             let controller = platform_wv.controller();
             let handler = AcceleratorKeyPressedEventHandler::create(Box::new(
                 move |_controller, args| {
@@ -722,7 +1389,8 @@ pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
                         {
                             let ctrl_down = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
                             let shift_down = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
-                            if ctrl_down {
+                            let alt_down = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+                            if ctrl_down && !alt_down {
                                 let mut key: u32 = 0;
                                 let _ = args.VirtualKey(&mut key);
                                 let cmd = match (key, shift_down) {
@@ -746,11 +1414,18 @@ pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
                                     (0x37, false) => Some("tab_7"),                // Ctrl+7
                                     (0x38, false) => Some("tab_8"),                // Ctrl+8
                                     (0x39, false) => Some("tab_9"),                // Ctrl+9
-                                    _ => None, // Ctrl+F (0x46) left to WebView2 find-in-page
+                                    _ => None, // Leave Ctrl+C/V/X/A/Z/F to WebView2
                                 };
                                 if let Some(action) = cmd {
                                     let _ = args.SetHandled(true);
+                                    if should_focus_main_for_shortcut(action) {
+                                        if let Some(main_wv) = app_key.get_webview("main") {
+                                            let _ = main_wv.set_focus();
+                                        }
+                                    }
                                     let _ = app_key.emit("menu-shortcut", action);
+                                } else {
+                                    let _ = args.SetHandled(false);
                                 }
                             }
                         }
@@ -760,6 +1435,44 @@ pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
             ));
             let mut token: i64 = 0;
             let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
+            if let Ok(core_wv) = controller.CoreWebView2() {
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                use windows::core::Interface;
+
+                if let Ok(settings) = core_wv.Settings() {
+                    if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                        let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(true);
+                    }
+                }
+                register_webview2_clipboard_permission(&core_wv, is_main_wv);
+                if is_main_wv {
+                    let prev_main_fs: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+                    let app_main_fs = app_outer.clone();
+                    register_webview2_fullscreen_listener(&core_wv, move |is_full| {
+                        let app_run = app_main_fs.clone();
+                        let prev_ref = prev_main_fs.clone();
+                        let _ = app_main_fs.run_on_main_thread(move || {
+                            let Some(window) = app_run.get_window("main") else {
+                                return;
+                            };
+                            if is_full {
+                                let mut lock = prev_ref.lock().unwrap();
+                                if lock.is_none() {
+                                    *lock = Some(window.is_fullscreen().unwrap_or(false));
+                                }
+                                let was_fs = lock.unwrap_or(false);
+                                drop(lock);
+                                hide_other_tab_webviews(&window, "");
+                                if !was_fs {
+                                    let _ = window.set_fullscreen(true);
+                                }
+                            } else if let Some(was_fs) = prev_ref.lock().unwrap().take() {
+                                restore_window_fullscreen_and_emit(&app_run, &window, "", was_fs);
+                            }
+                        });
+                    });
+                }
+            }
         }
     });
 }
@@ -774,6 +1487,28 @@ fn attach_child_webview_accelerators(app: AppHandle, child_wv: &tauri::Webview, 
 
             let controller = platform_wv.controller();
             if let Ok(core_wv) = controller.CoreWebView2() {
+                let app_fs = app.clone();
+                let tid_fs = tab_id.clone();
+                register_webview2_fullscreen_listener(&core_wv, move |is_full| {
+                    let app_run = app_fs.clone();
+                    let tid_run = tid_fs.clone();
+                    let _ = app_fs.run_on_main_thread(move || {
+                        if let Some(wv_state) = app_run.try_state::<WebviewManagerState>() {
+                            set_tab_element_fullscreen_impl(&app_run, &wv_state, &tid_run, is_full);
+                        }
+                    });
+                });
+
+                let app_aud = app.clone();
+                let tid_aud = tab_id.clone();
+                register_webview2_audio_listener(&core_wv, move |playing| {
+                    let app_run = app_aud.clone();
+                    let tid_run = tid_aud.clone();
+                    let _ = app_aud.run_on_main_thread(move || {
+                        set_tab_audio_state(&app_run, &tid_run, playing);
+                    });
+                });
+
                 let app_msg = app.clone();
                 let tid_msg = tab_id.clone();
                 let msg_handler = WebMessageReceivedEventHandler::create(Box::new(
@@ -838,6 +1573,9 @@ pub fn navigate_tab_webview_impl(
     let label = tab_webview_label(tab_id);
     if let Some(wv) = app.get_webview(&label) {
         wv.navigate(parsed_url).map_err(|e| e.to_string())?;
+        if state.visible_tabs.lock().unwrap().contains(tab_id) {
+            let _ = wv.set_focus();
+        }
     }
     Ok(normalized_str)
 }
@@ -3602,5 +4340,109 @@ mod tests {
             true,
             true
         ));
+    }
+
+    #[test]
+    fn test_fullscreen_bounds_and_state_transitions() {
+        assert_eq!(
+            compute_fullscreen_webview_bounds(1920, 1080, 1.0),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(
+            compute_fullscreen_webview_bounds(1920, 1080, 1.25),
+            (0.0, 0.0, 1536.0, 864.0)
+        );
+        assert_eq!(
+            compute_fullscreen_webview_bounds(3840, 2160, 2.0),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(
+            compute_fullscreen_webview_bounds(1280, 800, 0.0),
+            (0.0, 0.0, 1280.0, 800.0)
+        );
+        assert_eq!(
+            compute_fullscreen_webview_bounds(1280, 800, f64::NAN),
+            (0.0, 0.0, 1280.0, 800.0)
+        );
+
+        let st = WebviewManagerState::default();
+        assert_eq!(st.active_fullscreen_tab(), None);
+        assert_eq!(st.end_tab_fullscreen("tab-a"), None);
+
+        st.begin_tab_fullscreen("tab-a", false);
+        assert_eq!(
+            st.active_fullscreen_tab(),
+            Some(("tab-a".to_string(), false))
+        );
+        // Re-entering (e.g. after set_fullscreen(true)) must preserve original false prior state
+        st.begin_tab_fullscreen("tab-a", true);
+        assert_eq!(
+            st.active_fullscreen_tab(),
+            Some(("tab-a".to_string(), false))
+        );
+        // Ending another tab does not clear tab-a
+        assert_eq!(st.end_tab_fullscreen("tab-b"), None);
+        assert_eq!(
+            st.active_fullscreen_tab(),
+            Some(("tab-a".to_string(), false))
+        );
+        assert_eq!(st.end_tab_fullscreen("tab-a"), Some(false));
+        assert_eq!(st.active_fullscreen_tab(), None);
+
+        // Pre-existing OS fullscreen must stay true on exit
+        st.begin_tab_fullscreen("tab-c", true);
+        assert_eq!(st.end_tab_fullscreen("tab-c"), Some(true));
+        assert_eq!(st.active_fullscreen_tab(), None);
+
+        assert!(should_focus_main_for_shortcut("focus_address"));
+        assert!(should_focus_main_for_shortcut("filter_conversations"));
+        assert!(should_focus_main_for_shortcut("new_conversation"));
+        assert!(should_focus_main_for_shortcut("new_tab"));
+        assert!(should_focus_main_for_shortcut("tab_chat"));
+        assert!(!should_focus_main_for_shortcut("tab_2"));
+        assert!(!should_focus_main_for_shortcut("close_tab"));
+    }
+
+    #[test]
+    fn test_audible_tab_state_tracks_multiple_tabs_per_conversation() {
+        let st = WebviewManagerState::default();
+        assert_eq!(
+            st.audio_snapshot(),
+            AudioStateChangedPayload {
+                audible_tab_ids: vec![],
+                audible_conversation_ids: vec![],
+            }
+        );
+
+        // Missing/empty conversation id does not register
+        assert_eq!(st.update_audible_tab("tab-1", None, true), None);
+
+        // Start audio in tab-1 (conv-a)
+        let s1 = st.update_audible_tab("tab-1", Some("conv-a"), true).unwrap();
+        assert_eq!(s1.audible_tab_ids, vec!["tab-1"]);
+        assert_eq!(s1.audible_conversation_ids, vec!["conv-a"]);
+
+        // Duplicate event emits None
+        assert_eq!(st.update_audible_tab("tab-1", Some("conv-a"), true), None);
+
+        // Second tab in same conversation stays deduped at conversation level
+        let s2 = st.update_audible_tab("tab-2", Some("conv-a"), true).unwrap();
+        assert_eq!(s2.audible_tab_ids, vec!["tab-1", "tab-2"]);
+        assert_eq!(s2.audible_conversation_ids, vec!["conv-a"]);
+
+        // Tab in second conversation
+        let s3 = st.update_audible_tab("tab-3", Some("conv-b"), true).unwrap();
+        assert_eq!(s3.audible_tab_ids, vec!["tab-1", "tab-2", "tab-3"]);
+        assert_eq!(s3.audible_conversation_ids, vec!["conv-a", "conv-b"]);
+
+        // Stopping one tab in conv-a keeps conv-a audible via tab-2
+        let s4 = st.update_audible_tab("tab-1", None, false).unwrap();
+        assert_eq!(s4.audible_tab_ids, vec!["tab-2", "tab-3"]);
+        assert_eq!(s4.audible_conversation_ids, vec!["conv-a", "conv-b"]);
+
+        // Stopping tab-2 clears conv-a
+        let s5 = st.update_audible_tab("tab-2", None, false).unwrap();
+        assert_eq!(s5.audible_tab_ids, vec!["tab-3"]);
+        assert_eq!(s5.audible_conversation_ids, vec!["conv-b"]);
     }
 }

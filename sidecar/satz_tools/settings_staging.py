@@ -383,6 +383,21 @@ def execute_confirm_gate(
             "refresh_hints": ["news_topics", "news_stories"],
         }
 
+    if act == "reset_routing_telemetry":
+        qt = str(params.get("query_type") or "").strip()
+        res = runtime.reset_routing_telemetry(query_type=qt)
+        if not res.get("ok"):
+            return {"ok": False, "error": str(res.get("error") or "Failed to reset routing telemetry.")}
+        return {
+            "ok": True,
+            "message": (
+                f"Reset adaptive routing telemetry for '{qt}'."
+                if qt
+                else "Reset all learned adaptive routing telemetry."
+            ),
+            "refresh_hints": ["routing"],
+        }
+
     return {"ok": False, "error": f"Unsupported gate action: {act}"}
 
 

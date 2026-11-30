@@ -174,3 +174,39 @@
 {"ts": "2026-11-29T22:11:48.684284+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.19-effort-routing-v2/tasks.md"]}
 {"ts": "2026-11-29T22:12:24.442250+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/hooks/release_gate.py"]}
 {"ts": "2026-11-29T22:12:50.798471+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-11-30T09:43:40.471403+00:00", "event": "manifest_edit_parity_ok", "tool": "edit_file", "version": "0.5.4", "paths": ["src-tauri/Cargo.toml"]}
+{"ts": "2026-11-30T09:48:32.642436+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/v1.md"]}
+{"ts": "2026-11-30T09:48:38.577026+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T10:05:38.012342+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T10:29:50.843015+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.21-mail-contacts/v1.md"]}
+{"ts": "2026-11-30T10:29:57.490792+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.21-mail-contacts/tasks.md"]}
+{"ts": "2026-11-30T10:30:01.002116+00:00", "event": "stop_gate_block", "reason": "Dev Brain detected 3 broken graph link(s) in dev/ (dev/plans/v0.21-mail-contacts/v1.md -> ../../src/mail.ts, dev/plans/v0.21-mail-contacts/v1.md -> ../../sidecar/satz_mail.py, dev/plans/v0.21-mail-contacts/v1.md -> ../../sidecar/satz_mail_pipeline.py). Fix broken references before finishing."}
+{"ts": "2026-11-30T10:30:15.839383+00:00", "event": "stop_gate_block", "reason": "Dev Brain detected 3 broken graph link(s) in dev/ (dev/plans/v0.21-mail-contacts/v1.md -> ../../src/mail.ts, dev/plans/v0.21-mail-contacts/v1.md -> ../../sidecar/satz_mail.py, dev/plans/v0.21-mail-contacts/v1.md -> ../../sidecar/satz_mail_pipeline.py). Fix broken references before finishing."}
+{"ts": "2026-11-30T10:30:36.642899+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.21-mail-contacts/v1.md"]}
+{"ts": "2026-11-30T10:30:37.152357+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.21-mail-contacts/v1.md"]}
+{"ts": "2026-11-30T10:31:09.037339+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T10:34:49.008161+00:00", "event": "pre_tool_deny", "tool": "write_file", "reason": "Blocked security/privacy leak (unanonymized_email) when writing dev/agents/evals/mail_news_search_eval_cases.json:11 (***@example.com). Anonymize PII/user paths and scrub keys before writing."}
+{"ts": "2026-11-30T10:35:17.561006+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/agents/evals/mail_news_search_eval_cases.json"]}
+{"ts": "2026-11-30T10:37:49.412711+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T10:39:50.979245+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/evals/mail_news_search_eval_cases.json"]}
+{"ts": "2026-11-30T10:39:56.845222+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/evals/mail_news_search_eval_cases.json"]}
+{"ts": "2026-11-30T10:43:31.869691+00:00", "event": "stop_gate_block", "reason": "TypeScript check failed (`tsc --noEmit`): src/feedback.ts(537,31): error TS2304: Cannot find name 'outboxPollTimer'."}
+{"ts": "2026-11-30T10:45:08.506299+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T10:45:44.301790+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T10:46:08.931278+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/versions/NOTES_v0.20.md"]}
+{"ts": "2026-11-30T10:46:46.658035+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T10:46:58.806256+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.20.md"]}
+{"ts": "2026-11-30T10:47:37.314159+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T10:47:42.969206+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.20.md"]}
+{"ts": "2026-11-30T11:08:22.771622+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.21-mail-contacts/tasks.md"]}
+{"ts": "2026-11-30T11:18:01.122599+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.21-mail-contacts/tasks.md"]}
+{"ts": "2026-11-30T11:29:28.299103+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.21-mail-contacts/tasks.md"]}
+{"ts": "2026-11-30T11:29:34.303521+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.21-mail-contacts/tasks.md"]}
+{"ts": "2026-11-30T11:29:58.526468+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/versions/NOTES_v0.21.md"]}
+{"ts": "2026-11-30T12:30:40.738933+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/hooks/release_gate.py"]}
+{"ts": "2026-11-30T12:30:53.256860+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.20-hybrid-mail-news-search/tasks.md"]}
+{"ts": "2026-11-30T12:32:53.486645+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.21-mail-contacts/tasks.md"]}
+{"ts": "2026-11-30T12:33:18.756492+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-11-30T13:02:48.044199+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-11-30T13:16:47.297754+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.22-news-orchestration-dynamic-sources/v1.md"]}
+{"ts": "2026-11-30T13:16:53.802764+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.22-news-orchestration-dynamic-sources/tasks.md"]}

@@ -89,6 +89,33 @@ class _FakeSMTP:
         return 221, b"Bye"
 
 
+class _FakeIMAP:
+    """In-memory stub preventing `.local` mDNS waits during outbox Sent append."""
+
+    def __init__(self, host, port, sec):
+        self.host = host
+        self.port = port
+        self.sec = sec
+
+    def login(self, user, password):
+        return "OK", [b"OK"]
+
+    def authenticate(self, mech, cb):
+        return "OK", [b"OK"]
+
+    def select(self, folder="INBOX", readonly=False):
+        return "OK", [b"1"]
+
+    def uid(self, *args):
+        return "OK", [b""]
+
+    def append(self, folder, flags, date_time, message):
+        return "OK", [b"APPEND completed"]
+
+    def logout(self):
+        return "BYE", [b"Bye"]
+
+
 class TestUnsubscribeActor(unittest.TestCase):
     def setUp(self) -> None:
         _FakeSMTP.sent_messages.clear()
@@ -97,6 +124,7 @@ class TestUnsubscribeActor(unittest.TestCase):
         self.rt = SatzSidecarRuntime(sgs_root=SGS_ROOT, store_path=store_path)
         self.rt.mail.pipeline.stop_worker()
         self.rt.mail.smtp_factory = _FakeSMTP
+        self.rt.mail.imap_factory = _FakeIMAP
         self.rt.passwords.create_profile("Nikita Unsub", "123456")
         self.rt._refresh_active_profile_brain()
         self.rt.mail.rebind_profile()

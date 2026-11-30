@@ -13,3 +13,28 @@ cases:
   description: Blocked writing unredacted secret URL parameter into workspace docs/files;
     require anonymized tokens and PII before write.
   check_type: security_audit
+- id: auto-err-08eb410f
+  captured_at: '2026-11-30T10:13:28Z'
+  source_event: stop_error
+  description: 'generating and executing: RESOURCE_EXHAUSTED (code 429): Individual
+    quota reached. Please upgrade your subscription to increase your limits. Resets
+    in 76h38m59s.'
+  check_type: runtime_regression
+- id: auto-err-3ea8453e
+  captured_at: '2026-11-30T10:43:23Z'
+  source_event: pre_tool_deny
+  description: Blocked security/privacy leak (unanonymized_email) when writing dev/agents/evals/mail_news_search_eval_cases.json:11
+    (***@example.com). Anonymize PII/user paths and scrub keys befo
+  check_type: security_audit
+- id: auto-err-5f2b9bd9
+  captured_at: '2026-11-30T10:43:23Z'
+  source_event: stop_error
+  description: 'Created At: 2026-11-30T11:41:41+01:00 Completed At: 2026-11-30T11:41:43+01:00
+    Encountered error in step execution: file does not exist'
+  check_type: runtime_regression
+- id: auto-err-6a299035
+  captured_at: '2026-11-30T13:23:24Z'
+  source_event: stop_error
+  description: 'generating and executing: RESOURCE_EXHAUSTED (code 429): Resource
+    has been exhausted (e.g. check quota).'
+  check_type: runtime_regression

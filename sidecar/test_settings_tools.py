@@ -917,6 +917,157 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
                 joined = "".join(str(e.get("delta") or "") for e in evs)
                 self.assertIn(expected_sub, joined, f"Missing expected reply for {prompt_txt!r}: {evs}")
 
+    def test_recent_updates_settings_chat_tools_cards_and_sync(self) -> None:
+        self.rt.passwords.create_profile("upd_tester", "135790")
+        self.rt._refresh_active_profile_brain()
+
+        # 1. Domain & origin isolation checks
+        specs = SATZ_TOOL_REGISTRY.active_specs(domains=["settings"])
+        names = {s["name"] for s in specs}
+        for req_name in (
+            "settings_manage_app_updates",
+            "settings_manage_appearance",
+            "settings_manage_telemetry_and_feedback",
+            "settings_manage_content_translation",
+        ):
+            self.assertIn(req_name, names)
+
+        h_chat = self._make_harness(origin="chat")
+        blocked = h_chat._dispatch_tool_call("settings_manage_app_updates", {"auto_check_updates": False})
+        self.assertFalse(blocked.get("ok", True))
+
+        # 2. Direct tool dispatch: app updates, appearance, telemetry/feedback/routing, content translation
+        h_set = self._make_harness(origin="settings")
+        u_off = h_set._dispatch_tool_call(
+            "settings_manage_app_updates",
+            {"auto_check_updates": False, "auto_download_updates": False},
+        )
+        self.assertTrue(u_off["ok"])
+        self.assertFalse(u_off["auto_check_updates"])
+        self.assertFalse(u_off["auto_download_updates"])
+        self.assertEqual(h_set.ui_cards[-1]["kind"], "app_updates_card")
+        self.assertTrue(h_set.ui_cards[-1]["data"]["apply_prefs"])
+
+        u_chk = h_set._dispatch_tool_call("settings_manage_app_updates", {"action": "check"})
+        self.assertTrue(u_chk["ok"])
+        self.assertEqual(h_set.ui_cards[-1]["data"]["requested_action"], "check")
+
+        ap_res = h_set._dispatch_tool_call("settings_manage_appearance", {"theme": "dark", "layout": "flush"})
+        self.assertTrue(ap_res["ok"])
+        self.assertEqual(ap_res["theme"], "dark")
+        self.assertEqual(ap_res["layout"], "flush")
+        self.assertEqual(h_set.ui_cards[-1]["kind"], "appearance_card")
+        self.assertTrue(h_set.ui_cards[-1]["data"]["apply_theme"])
+        self.assertTrue(h_set.ui_cards[-1]["data"]["apply_layout"])
+
+        self.rt.telemetry.record("evals", "routing_check", ok=True)
+        fb_res = h_set._dispatch_tool_call(
+            "settings_manage_telemetry_and_feedback",
+            {"action": "open_feedback", "feedback_kind": "bug", "feedback_subject": "Slow tab"},
+        )
+        self.assertTrue(fb_res["ok"])
+        self.assertEqual(h_set.ui_cards[-1]["kind"], "telemetry_feedback_card")
+        self.assertTrue(h_set.ui_cards[-1]["data"]["open_feedback"])
+
+        self.rt.record_harness_signal(query_type="news", outcome_signal="retry", model_id="planck3 (web)")
+        gate_res = h_set._dispatch_tool_call("settings_manage_telemetry_and_feedback", {"action": "reset_routing"})
+        self.assertTrue(gate_res["ok"])
+        self.assertEqual(h_set.ui_cards[-1]["kind"], "confirm_gate_card")
+        tok = h_set.ui_cards[-1]["confirm_token"]
+
+        tr_res = h_set._dispatch_tool_call(
+            "settings_manage_content_translation",
+            {"auto_translate_mail": False, "add_language": "de"},
+        )
+        self.assertTrue(tr_res["ok"])
+        self.assertEqual(h_set.ui_cards[-1]["kind"], "content_translation_card")
+        self.assertFalse(tr_res["preferences"]["auto_translate_mail"])
+        self.assertIn("de", tr_res["preferences"]["known_languages"])
+
+        sum_all = h_set._dispatch_tool_call("settings_get_summary", {"section": "all"})
+        self.assertTrue(sum_all["ok"])
+        self.assertIn("updates", sum_all)
+        self.assertIn("appearance", sum_all)
+        self.assertIn("telemetry", sum_all)
+        self.assertIn("routing", sum_all)
+        self.assertIn("translation", sum_all)
+
+        # 3. HTTP /settings/app-prefs and single-use /settings/confirm_gate for reset_routing
+        httpd = make_sidecar_server(self.rt, host="127.0.0.1", port=0, auth_token="tok-app-prefs")
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            def _http_req(path: str, body: dict | None = None) -> tuple[int, dict]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(body).encode("utf-8") if body is not None else None,
+                    headers={
+                        "X-Satz-Token": "tok-app-prefs",
+                        **({"Content-Type": "application/json"} if body is not None else {}),
+                    },
+                    method="POST" if body is not None else "GET",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+
+            c_get, d_get = _http_req("/settings/app-prefs")
+            self.assertEqual(c_get, 200)
+            self.assertFalse(d_get["auto_check_updates"])
+            c_post, d_post = _http_req(
+                "/settings/app-prefs",
+                {"auto_check_updates": True, "auto_download_updates": True, "ui_theme": "light"},
+            )
+            self.assertEqual(c_post, 200)
+            self.assertTrue(d_post["auto_check_updates"])
+            self.assertEqual(d_post["ui_theme"], "light")
+
+            c_gate, d_gate = _http_req("/settings/confirm_gate", {"confirm_token": tok})
+            self.assertEqual(c_gate, 200)
+            self.assertTrue(d_gate["ok"])
+            self.assertEqual(self.rt.get_routing_policy()["total_signals"], 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 4. Planck settings chat fallbacks emit live cards end-to-end
+        for msg_txt, expected_kind, check_fn in (
+            (
+                "turn off background update downloads",
+                "app_updates_card",
+                lambda d: d["apply_prefs"] is True and d["auto_download_updates"] is False,
+            ),
+            (
+                "check for updates",
+                "app_updates_card",
+                lambda d: d["requested_action"] == "check",
+            ),
+            (
+                "switch to dark mode",
+                "appearance_card",
+                lambda d: d["apply_theme"] is True and d["theme"] == "dark",
+            ),
+            (
+                "report a bug",
+                "telemetry_feedback_card",
+                lambda d: d["open_feedback"] is True,
+            ),
+        ):
+            evs = list(
+                self.rt.stream_chat(
+                    [{"role": "user", "content": msg_txt}],
+                    [],
+                    model_id="planck3 (web)",
+                    conversation_id="conv-settings",
+                    origin="settings",
+                )
+            )
+            done = [e for e in evs if e.get("done")][-1]
+            self.assertTrue(done.get("ui_cards"), f"Missing ui_cards for {msg_txt!r}")
+            card = done["ui_cards"][-1]
+            self.assertEqual(card["kind"], expected_kind)
+            self.assertTrue(check_fn(card["data"]), f"Unexpected card data for {msg_txt!r}: {card}")
+
 
 if __name__ == "__main__":
     unittest.main()

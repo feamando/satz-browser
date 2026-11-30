@@ -12,6 +12,8 @@ import type {
   ChatMessage,
   CitationCheckEntry,
   CitedSourcePreview,
+  ContactSuggestion,
+  ContactsCleanupReport,
   ContentTranslationConfig,
   Conversation,
   ConversationDetail,
@@ -33,6 +35,7 @@ import type {
   HfRepoSearchEntry,
   I18nBundleEntry,
   I18nStatusResponse,
+  MailContact,
   KnowledgeSummary,
   LocalModelId,
   LocalModelsSnapshot,
@@ -600,6 +603,27 @@ export async function apiControlTab(
   await invoke("control_tab", { tabId, action });
 }
 
+export async function apiFocusWebview(target?: string | null): Promise<void> {
+  try {
+    await invoke("focus_webview", { target: target ?? null });
+  } catch {
+    // Ignore when running outside Tauri shell
+  }
+}
+
+export interface TabAudioStateEvent {
+  audible_tab_ids: string[];
+  audible_conversation_ids: string[];
+}
+
+export async function apiGetAudioState(): Promise<TabAudioStateEvent> {
+  try {
+    return await invoke<TabAudioStateEvent>("get_audio_state");
+  } catch {
+    return { audible_tab_ids: [], audible_conversation_ids: [] };
+  }
+}
+
 export async function apiSyncTabWebviews(
   visible: TabBoundsSpec[]
 ): Promise<void> {
@@ -669,6 +693,13 @@ export async function apiAddMessage(
     citationCheckJson,
     extrasJson,
   });
+}
+
+export async function apiUpdateMessageExtras(
+  messageId: string,
+  extrasJson: string | null
+): Promise<void> {
+  await invoke("update_message_extras", { messageId, extrasJson });
 }
 
 export async function apiListBookmarks(): Promise<BookmarkItem[]> {
@@ -2175,6 +2206,9 @@ export async function sidecarDraftMailReply(
   draft_id?: string;
   to?: string;
   cc?: string;
+  preferred_account_id?: string;
+  ambiguous?: boolean;
+  candidates?: Array<Record<string, unknown>>;
   subject?: string;
   body?: string;
   model?: string;
@@ -2223,6 +2257,7 @@ export async function sidecarConfirmMailSend(
   ok: boolean;
   outbox_id?: string;
   status?: string;
+  send_after?: number;
   undo_window_seconds?: number;
   error?: string;
 }> {
@@ -3942,6 +3977,7 @@ export async function sidecarStartGoogleOAuthLogin(payload: {
   client_secret_json?: string;
   scopes?: string[] | string;
   connect_gmail?: boolean;
+  connect_contacts?: boolean;
   redirect_port?: number;
 }): Promise<{
   ok: boolean;
@@ -5085,6 +5121,31 @@ export async function sidecarSetTelemetryConfig(payload: {
   }
 }
 
+export async function sidecarUpdateAppPreferences(payload: {
+  auto_check_updates?: boolean;
+  auto_download_updates?: boolean;
+  ui_theme?: string;
+  ui_layout?: string;
+}): Promise<{
+  ok: boolean;
+  auto_check_updates?: boolean;
+  auto_download_updates?: boolean;
+  ui_theme?: string;
+  ui_layout?: string;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/settings/app-prefs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
 export async function sidecarSyncTelemetry(limit = 200): Promise<TelemetrySyncResponse> {
   try {
     const res = await sidecarFetch("/telemetry/sync", {
@@ -5154,5 +5215,249 @@ export async function openExternalMailtoViaTauri(
     return { available: true, ok: true };
   } catch (e) {
     return { available: true, ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarSuggestContacts(
+  query: string,
+  opts?: {
+    limit?: number;
+    includeSuggested?: boolean;
+    accountId?: string;
+    signal?: AbortSignal;
+  }
+): Promise<ContactSuggestion[]> {
+  try {
+    const params = new URLSearchParams();
+    params.set("q", query);
+    params.set("limit", String(opts?.limit ?? 8));
+    params.set("include_suggested", opts?.includeSuggested === false ? "0" : "1");
+    if (opts?.accountId) params.set("account_id", opts.accountId);
+    const res = await sidecarFetch(
+      `/mail/contacts/suggest?${params.toString()}`,
+      { signal: opts?.signal },
+      2500
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      ok?: boolean;
+      contacts?: ContactSuggestion[];
+    };
+    return Array.isArray(data.contacts) ? data.contacts : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function sidecarListContacts(opts?: {
+  q?: string;
+  status?: "active" | "suggested" | "hidden" | "all";
+  pinned?: boolean;
+  limit?: number;
+  offset?: number;
+}): Promise<{
+  ok: boolean;
+  contacts: MailContact[];
+  total: number;
+  counts: { active: number; pinned: number; suggested: number; hidden: number };
+}> {
+  try {
+    const params = new URLSearchParams();
+    if (opts?.q) params.set("q", opts.q);
+    if (opts?.status) params.set("status", opts.status);
+    if (opts?.pinned) params.set("pinned", "1");
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
+    const qs = params.toString();
+    const res = await sidecarFetch(`/mail/contacts${qs ? `?${qs}` : ""}`);
+    if (!res.ok) {
+      return {
+        ok: false,
+        contacts: [],
+        total: 0,
+        counts: { active: 0, pinned: 0, suggested: 0, hidden: 0 },
+      };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      contacts?: MailContact[];
+      total?: number;
+      counts?: { active: number; pinned: number; suggested: number; hidden: number };
+    };
+    return {
+      ok: Boolean(data.ok ?? true),
+      contacts: Array.isArray(data.contacts) ? data.contacts : [],
+      total: Number(data.total ?? 0),
+      counts: data.counts ?? { active: 0, pinned: 0, suggested: 0, hidden: 0 },
+    };
+  } catch {
+    return {
+      ok: false,
+      contacts: [],
+      total: 0,
+      counts: { active: 0, pinned: 0, suggested: 0, hidden: 0 },
+    };
+  }
+}
+
+export async function sidecarSaveContact(payload: Record<string, unknown>): Promise<{
+  ok: boolean;
+  contact?: MailContact;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/mail/contacts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarDeleteContact(
+  contactId: string,
+  mode: "hide" | "delete" = "hide"
+): Promise<{ ok: boolean; mode?: string; error?: string }> {
+  try {
+    const res = await sidecarFetch("/mail/contacts/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contact_id: contactId, mode }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarMergeContacts(
+  targetId: string,
+  sourceIds: string[]
+): Promise<{ ok: boolean; contact?: MailContact; merged_count?: number; error?: string }> {
+  try {
+    const res = await sidecarFetch("/mail/contacts/merge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_id: targetId, source_ids: sourceIds }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarGetContactsCleanup(): Promise<ContactsCleanupReport | null> {
+  try {
+    const res = await sidecarFetch("/mail/contacts/cleanup");
+    if (!res.ok) return null;
+    return (await res.json()) as ContactsCleanupReport;
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarApplyContactsCleanup(
+  actions: Array<Record<string, unknown>>
+): Promise<{ ok: boolean; applied?: number; error?: string }> {
+  try {
+    const res = await sidecarFetch("/mail/contacts/cleanup/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actions }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarBackfillContacts(force = true): Promise<{
+  ok: boolean;
+  scanned_messages?: number;
+  created_or_updated?: number;
+  brain_projected?: number;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/mail/contacts/backfill", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarImportContacts(
+  content: string,
+  format?: "vcard" | "csv"
+): Promise<{
+  ok: boolean;
+  imported?: number;
+  updated?: number;
+  merged?: number;
+  skipped?: number;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/mail/contacts/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content, format }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarExportContacts(
+  format: "vcard" | "csv" = "vcard",
+  contactIds?: string[]
+): Promise<{
+  ok: boolean;
+  format?: string;
+  filename?: string;
+  content?: string;
+  error?: string;
+}> {
+  try {
+    const params = new URLSearchParams({ format });
+    if (contactIds && contactIds.length > 0) {
+      params.set("ids", contactIds.join(","));
+    }
+    const res = await sidecarFetch(`/mail/contacts/export?${params.toString()}`);
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarImportGoogleContacts(): Promise<{
+  ok: boolean;
+  imported?: number;
+  updated?: number;
+  merged?: number;
+  skipped?: number;
+  needs_scope?: boolean;
+  needs_oauth_setup?: boolean;
+  required_scope?: string;
+  suggested_scopes?: string[];
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/mail/contacts/import/google", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
   }
 }

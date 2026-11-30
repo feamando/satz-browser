@@ -190,6 +190,131 @@ def maybe_fallback_settings_cards(
             )
         return list(getattr(session, "ui_cards", []) or [])
 
+    if re.search(
+        r"\b(auto[\s_-]*updates?|auto[\s_-]*check|background\s+(?:update|download)|app\s+updates?|check\s+for\s+updates?|install\s+update|update\s+(?:satz|browser|app))\b",
+        low,
+    ):
+        disabling = bool(
+            re.search(r"\b(off|disable|turn\s+off|stop|pause|don'?t|no\s+auto)\b", low)
+        )
+        enabling = bool(
+            re.search(r"\b(on|enable|turn\s+on|start|resume|activate|yes)\b", low)
+        ) and not disabling
+        wants_bg_only = bool(re.search(r"\bbackground\b", low)) and not bool(
+            re.search(r"\b(check|checking)\b", low)
+        )
+        wants_check_only = bool(re.search(r"\bauto[\s_-]*check|update\s+check", low)) and not bool(
+            re.search(r"\bdownload|background\b", low)
+        )
+        kwargs: dict[str, Any] = {}
+        if disabling or enabling:
+            val = not disabling
+            kwargs["action"] = "configure"
+            if wants_bg_only:
+                kwargs["auto_download_updates"] = val
+            elif wants_check_only:
+                kwargs["auto_check_updates"] = val
+            else:
+                kwargs["auto_check_updates"] = val
+                kwargs["auto_download_updates"] = val
+        elif re.search(r"\b(check\s+for\s+updates?|check\s+(?:if|whether)|latest\s+version|check\s+now)\b", low):
+            kwargs["action"] = "check"
+        elif re.search(r"\b(install|restart\s+to\s+(?:install|update))\b", low):
+            kwargs["action"] = "install"
+        else:
+            kwargs["action"] = "status"
+        u_res = REGISTRY.dispatch("settings_manage_app_updates", kwargs, runtime=runtime, session=session)
+        if session is not None:
+            chk_lbl = "on" if u_res.get("auto_check_updates", True) else "off"
+            dl_lbl = "on" if u_res.get("auto_download_updates", True) else "off"
+            session.fallback_reply_text = (
+                f"App update settings: automatic checking is **{chk_lbl}** and background downloads are **{dl_lbl}**.\n\n"
+                "Use the App Updates card below to toggle either option, check for updates now, or install when ready."
+            )
+        return list(getattr(session, "ui_cards", []) or [])
+
+    if re.search(r"\b(theme|dark\s+mode|light\s+mode|system\s+theme|floating\s+layout|flush\s+layout|appearance)\b", low):
+        app_kwargs: dict[str, Any] = {}
+        if re.search(r"\bdark\b", low):
+            app_kwargs["theme"] = "dark"
+        elif re.search(r"\blight\b", low):
+            app_kwargs["theme"] = "light"
+        elif re.search(r"\bsystem\b", low):
+            app_kwargs["theme"] = "system"
+        if re.search(r"\bflush\b", low):
+            app_kwargs["layout"] = "flush"
+        elif re.search(r"\bfloating\b", low):
+            app_kwargs["layout"] = "floating"
+        a_res = REGISTRY.dispatch("settings_manage_appearance", app_kwargs, runtime=runtime, session=session)
+        if session is not None:
+            session.fallback_reply_text = (
+                f"Appearance settings: theme is **{a_res.get('theme', 'system')}** and layout is **{a_res.get('layout', 'floating')}**."
+            )
+        return list(getattr(session, "ui_cards", []) or [])
+
+    if re.search(
+        r"\b(bug\s*report|report\s+(?:a\s+)?bug|feature\s+request|send\s+feedback|telemetry|diagnostics?|routing\s+policy|effort\s+routing)\b",
+        low,
+    ):
+        if re.search(r"\breset\b", low) and re.search(r"\b(routing|telemetry|signals)\b", low):
+            REGISTRY.dispatch(
+                "settings_manage_telemetry_and_feedback",
+                {"action": "reset_routing"},
+                runtime=runtime,
+                session=session,
+            )
+            if session is not None:
+                session.fallback_reply_text = "Confirm below to clear learned adaptive routing signals."
+            return list(getattr(session, "ui_cards", []) or [])
+
+        tf_action = "status"
+        fb_kind = "bug"
+        if re.search(r"\b(bug\s*report|report\s+(?:a\s+)?bug|feature\s+request|send\s+feedback|support)\b", low):
+            tf_action = "open_feedback"
+            if "feature" in low:
+                fb_kind = "feature"
+            elif "support" in low:
+                fb_kind = "support"
+        elif re.search(r"\brouting\b", low):
+            tf_action = "routing_status"
+        tf_res = REGISTRY.dispatch(
+            "settings_manage_telemetry_and_feedback",
+            {"action": tf_action, "feedback_kind": fb_kind},
+            runtime=runtime,
+            session=session,
+        )
+        if session is not None:
+            tel_meta = tf_res.get("telemetry") or {}
+            rt_meta = tf_res.get("routing") or {}
+            session.fallback_reply_text = (
+                "Telemetry, routing & feedback summary:\n"
+                f"- Local telemetry events: {tel_meta.get('total_events', 0)} ({tel_meta.get('error_events', 0)} errors)\n"
+                f"- Hosted sync: {'enabled' if tel_meta.get('hosted_sync_enabled') else 'off'}\n"
+                f"- Adaptive routing signals: {rt_meta.get('total_signals', 0)} across {rt_meta.get('rules_count', 0)} query types\n"
+                f"- Feedback target: `{tf_res.get('feedback_email', 'ngorshkov@proton.me')}`"
+            )
+        return list(getattr(session, "ui_cards", []) or [])
+
+    if re.search(r"\b(auto[\s_-]*translate|known\s+languages?|content\s+translation)\b", low):
+        ct_kwargs: dict[str, Any] = {}
+        disabling = bool(re.search(r"\b(off|disable|turn\s+off|stop)\b", low))
+        enabling = bool(re.search(r"\b(on|enable|turn\s+on)\b", low)) and not disabling
+        if disabling or enabling:
+            val = not disabling
+            if "mail" in low:
+                ct_kwargs["auto_translate_mail"] = val
+            if "news" in low:
+                ct_kwargs["auto_translate_news"] = val
+            if "promo" in low:
+                ct_kwargs["mail_include_promos_pings"] = val
+            if not ct_kwargs:
+                ct_kwargs["auto_translate_mail"] = val
+                ct_kwargs["auto_translate_news"] = val
+        ct_res = REGISTRY.dispatch("settings_manage_content_translation", ct_kwargs, runtime=runtime, session=session)
+        if not ct_res.get("ok") and session is not None:
+            session.fallback_reply_text = str(ct_res.get("error") or "Unlock your profile to manage content translation.")
+        return list(getattr(session, "ui_cards", []) or [])
+
     if re.search(r"\b(model|models|gemma|planck|hertz|llm|hugging\s*face|local\s+model)\b", low):
         m_res = REGISTRY.dispatch("settings_get_model_roles", {}, runtime=runtime, session=session)
         roles = m_res.get("roles") or {}
@@ -253,19 +378,23 @@ def maybe_fallback_settings_cards(
     models_info = (sum_res.get("models") or {}).get("roles") or {}
     mail_info = sum_res.get("mail") or {}
     oauth_info = sum_res.get("google_oauth") or {}
+    upd_info = sum_res.get("updates") or {}
+    app_info = sum_res.get("appearance") or {}
     if session is not None:
         session.fallback_reply_text = (
             "Satz Settings (Planck local mode):\n"
             f"- Profile unlocked: {'yes' if prof_info.get('unlocked') else 'no'}"
-            + (f" (`{prof_info.get('active_profile_id')}`)" if prof_info.get("active_profile_id") else "")
+            + (f" (`{prof_info.get('active_profile_id')}`)" if prof_info.get('active_profile_id') else "")
             + "\n"
             f"- Chat / Web model: `{models_info.get('effective_chat') or models_info.get('chat') or 'planck3 (web)'}`\n"
+            f"- Auto-updates: check={'on' if upd_info.get('auto_check_updates', True) else 'off'}, bg download={'on' if upd_info.get('auto_download_updates', True) else 'off'}\n"
+            f"- Appearance: theme `{app_info.get('ui_theme', 'system')}`, layout `{app_info.get('ui_layout', 'floating')}`\n"
             f"- Mail accounts: {len(mail_info.get('accounts') or [])}\n"
             f"- Google OAuth: {'signed in' if oauth_info.get('signed_in') else ('configured' if oauth_info.get('configured') else 'not configured')}\n\n"
             "Try commands like:\n"
-            "- **create profile <name>** or **unlock profile <name>**\n"
-            "- **add gemini api key** (or openai / anthropic / mistral)\n"
-            "- **add mail account** or **connect google**\n"
+            "- **turn off auto updates**, **disable background update downloads**, or **check for updates**\n"
+            "- **switch to dark mode**, **open bug report**, or **telemetry status**\n"
+            "- **create profile <name>**, **add gemini api key**, or **add mail account**\n"
             "- **check models**, **check drives**, or **translate interface to German**"
         )
     return list(getattr(session, "ui_cards", []) or [])

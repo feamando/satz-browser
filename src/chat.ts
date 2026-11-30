@@ -12,14 +12,20 @@ import {
   formatPlainErrorMessage,
   getActiveStream,
   getActiveTabSources,
+  getAutoUpdateCheckPref,
+  getAutoUpdateDownloadPref,
   getAvailableModelsForPicker,
   getCachedUrlPreview,
   getModelPrivacySummary,
+  getUiLayoutPref,
+  getUiThemePref,
   IS_MAC,
   isConvStreaming,
   MOD_LABEL,
   normalizePreviewUrlKey,
   state,
+  type UiLayoutPref,
+  type UiThemePref,
 } from "./state";
 import type {
   AgentTaskCard,
@@ -979,6 +985,14 @@ export interface ChatActions {
   onSettingsCardTranslateLanguage?: (msgId: string, cardId: string, lang: string, force?: boolean) => Promise<void>;
   onSettingsCardSwitchLanguage?: (msgId: string, cardId: string, lang: string) => Promise<void>;
   onSettingsCardCancelLanguage?: (msgId: string, cardId: string, lang: string) => Promise<void>;
+  onSettingsCardToggleAutoCheck?: (msgId: string, cardId: string, enabled: boolean) => Promise<void> | void;
+  onSettingsCardToggleAutoDownload?: (msgId: string, cardId: string, enabled: boolean) => Promise<void> | void;
+  onSettingsCardCheckUpdate?: (msgId: string, cardId: string) => Promise<void> | void;
+  onSettingsCardInstallUpdate?: (msgId: string, cardId: string) => Promise<void> | void;
+  onSettingsCardSetAppearance?: (msgId: string, cardId: string, patch: { theme?: UiThemePref; layout?: UiLayoutPref }) => Promise<void> | void;
+  onSettingsCardOpenFeedback?: (kind?: "bug" | "feature" | "support", subject?: string) => void;
+  onSettingsCardTelemetrySync?: (msgId: string, cardId: string, action: "refresh" | "sync" | "disable") => Promise<void> | void;
+  onSettingsCardUpdateContentTranslation?: (msgId: string, cardId: string, patch: { auto_translate_mail?: boolean; mail_include_promos_pings?: boolean; auto_translate_news?: boolean }) => Promise<void> | void;
   onChangeModel: (model: LocalModelId) => void;
   onUsePlanckInstead?: (text: string, msgId?: string) => void;
   onOpenModelsSettings?: () => void;
@@ -993,6 +1007,9 @@ export interface ChatActions {
   onOpenDrivesFiles?: () => void;
   onStartInlineCompose?: () => void;
   onPopoutInlineCompose?: (draft: MailComposeDraft) => void;
+  onComposeDraftUpdated?: (msgId: string, draft: MailComposeDraft) => void;
+  onComposeSent?: (draft: MailComposeDraft) => void;
+  onToast?: (msg: string, variant?: "info" | "danger") => void;
   onNewsTrustDelta?: (msgId: string, domain: string, delta: number) => void;
   onOpenNewsLane?: (lane: string) => void;
   onOpenNewsSettings?: (targetTab?: string) => void;
@@ -1400,7 +1417,7 @@ export function renderChatPanel(
                       m.model,
                       m.source_ids_json,
                       m.cited_sources ?? state.messageCitedSources[m.id],
-                      m.proposals ?? state.messageProposals[m.id],
+                      state.messageProposals[m.id] ?? m.proposals,
                       m.citation_check,
                       m.citations_ok,
                       m.citations_flagged,
@@ -1411,7 +1428,7 @@ export function renderChatPanel(
                       m.email_draft,
                       m.images,
                       m.staged_files,
-                      m.ui_cards ?? state.messageUiCards[m.id]
+                      state.messageUiCards[m.id] ?? m.ui_cards
                     )
                   )
                   .join("")
@@ -1726,10 +1743,12 @@ function renderSettingsUiCardsHtml(
 
   const renderCard = (c: SettingsUiCard): string => {
     const d = c.data ?? {};
+    const isCardBusy = Boolean(state.pendingSettingsCardIds[c.id]);
     const cardTitle = tDynamic(c.title_key, c.title, c.title_vars);
     const cardSub = c.subtitle || c.subtitle_key
       ? tDynamic(c.subtitle_key, c.subtitle ?? "", c.subtitle_vars)
       : "";
+    const cardErrHtml = c.error ? `<div class="banner danger">${escapeHtml(c.error)}</div>` : "";
     const cardNote = c.resolution_note || c.resolution_note_key
       ? tDynamic(c.resolution_note_key, c.resolution_note ?? "", c.resolution_note_vars)
       : "";
@@ -1739,15 +1758,16 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-kind="${escapeHtml(c.kind)}">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <span class="badge soft">${escapeHtml(t("chat.step_done"))}</span>
+            <span class="badge good end">${escapeHtml(t("chat.step_done"))}</span>
           </div>
-          ${cardNote ? `<div class="banner">${escapeHtml(cardNote)}</div>` : ""}
+          ${cardNote ? `<div class="banner good">${escapeHtml(cardNote)}</div>` : ""}
         </div>
       `;
     }
 
     if (c.kind === "profile_create_card") {
       const defName = String(d.profile_name ?? "");
+      const profBusy = state.profileUnlocking || isCardBusy;
       return `
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="profile_create_card">
           <div class="card-h">
@@ -1755,11 +1775,12 @@ function renderSettingsUiCardsHtml(
             <span class="pill end">vault.enc</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+          ${cardErrHtml}
           <div class="form-row">
-            <input type="text" class="input" data-sc-prof-name="${escapeHtml(c.id)}" value="${escapeHtml(defName)}" placeholder="${escapeHtml(t("profile.name_placeholder"))}" spellcheck="false" ${state.profileUnlocking ? "disabled" : ""} />
-            <input type="password" class="input pin" data-sc-prof-pin1="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${state.profileUnlocking ? "disabled" : ""} />
-            <input type="password" class="input pin" data-sc-prof-pin2="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("chat.sc_pin_confirm_ph"))}" ${state.profileUnlocking ? "disabled" : ""} />
-            <button type="button" class="btn primary" data-sc-create-profile="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(state.profileUnlocking ? t("profile.creating") : t("profile.create_unlock"))}</button>
+            <input type="text" class="input" data-sc-prof-name="${escapeHtml(c.id)}" value="${escapeHtml(defName)}" placeholder="${escapeHtml(t("profile.name_placeholder"))}" spellcheck="false" ${profBusy ? "disabled" : ""} />
+            <input type="password" class="input pin" data-sc-prof-pin1="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${profBusy ? "disabled" : ""} />
+            <input type="password" class="input pin" data-sc-prof-pin2="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("chat.sc_pin_confirm_ph"))}" ${profBusy ? "disabled" : ""} />
+            <button type="button" class="btn primary" data-sc-create-profile="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(profBusy ? t("profile.creating") : t("profile.create_unlock"))}</button>
           </div>
           <div class="settings-card-note">${escapeHtml(t("chat.sc_argon_note"))}</div>
         </div>
@@ -1770,12 +1791,13 @@ function renderSettingsUiCardsHtml(
       const pid = String(d.profile_id ?? "");
       const pname = String(d.profile_name ?? pid);
       const isAlreadyUnlockedHere = Boolean(pid && activeProfileId === pid && state.knowledge.profile?.unlocked);
+      const profBusy = state.profileUnlocking || isCardBusy;
       if (isAlreadyUnlockedHere) {
         return `
           <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-kind="profile_unlock_card">
             <div class="card-h">
               <b>${escapeHtml(t("chat.sc_profile_label", { name: pname }))}</b>
-              <span class="badge soft">${escapeHtml(t("chat.sc_unlocked"))}</span>
+              <span class="badge good end">${escapeHtml(t("chat.sc_unlocked"))}</span>
             </div>
           </div>
         `;
@@ -1787,12 +1809,13 @@ function renderSettingsUiCardsHtml(
             <span class="pill end">${escapeHtml(pid || t("settings.locked_lower"))}</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+          ${cardErrHtml}
           <div class="form-row">
-            <input type="password" class="input pin" data-sc-unlock-pin="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${state.profileUnlocking ? "disabled" : ""} />
-            <button type="button" class="btn primary" data-sc-unlock-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("profile.unlock_btn"))}</button>
+            <input type="password" class="input pin" data-sc-unlock-pin="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${profBusy ? "disabled" : ""} />
+            <button type="button" class="btn primary" data-sc-unlock-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(t("profile.unlock_btn"))}</button>
             ${
               d.keychain_available
-                ? `<button type="button" class="btn" data-sc-keychain-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(IS_MAC ? t("settings.touch_id") : t("settings.quick_unlock"))}</button>`
+                ? `<button type="button" class="btn" data-sc-keychain-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(IS_MAC ? t("settings.touch_id") : t("settings.quick_unlock"))}</button>`
                 : ""
             }
           </div>
@@ -1822,6 +1845,7 @@ function renderSettingsUiCardsHtml(
             </span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+          ${cardErrHtml}
           ${
             maskedCid
               ? `<div class="kb-kv-row"><span>${escapeHtml(t("chat.sc_client_id"))}</span><span class="mono muted">${escapeHtml(maskedCid)}</span></div>`
@@ -1834,7 +1858,7 @@ function renderSettingsUiCardsHtml(
                   <label class="btn settings-card-file-btn">
                     ${icon("attach", "ico-sm")}
                     <span>${escapeHtml(t("chat.sc_select_json"))}</span>
-                    <input type="file" accept=".json" class="hidden" data-sc-google-file="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" />
+                    <input type="file" accept=".json" class="hidden" data-sc-google-file="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""} />
                   </label>
                 </div>
                 <div class="settings-card-note">${escapeHtml(t("chat.sc_json_vault_note"))}</div>
@@ -1842,8 +1866,8 @@ function renderSettingsUiCardsHtml(
               : signedIn
                 ? `
                   <div class="settings-card-actions">
-                    <button type="button" class="btn primary" data-sc-google-gmail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(t("settings.google_connect_gmail_btn"))}</button>
-                    <button type="button" class="btn" data-sc-google-refresh="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(t("settings.google_refresh_btn"))}</button>
+                    <button type="button" class="btn primary" data-sc-google-gmail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("settings.google_connect_gmail_btn"))}</button>
+                    <button type="button" class="btn" data-sc-google-refresh="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("settings.google_refresh_btn"))}</button>
                   </div>
                 `
                 : `
@@ -1855,10 +1879,11 @@ function renderSettingsUiCardsHtml(
                       data-sc-msg="${escapeHtml(msgId)}"
                       data-sc-auth-url="${escapeHtml(authUrl)}"
                       data-sc-session-id="${escapeHtml(sessionId)}"
+                      ${isCardBusy ? "disabled" : ""}
                     >${escapeHtml(t("chat.sc_open_signin"))}</button>
                     <label class="btn settings-card-file-btn">
                       <span>${escapeHtml(t("chat.sc_replace_json"))}</span>
-                      <input type="file" accept=".json" class="hidden" data-sc-google-file="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" />
+                      <input type="file" accept=".json" class="hidden" data-sc-google-file="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""} />
                     </label>
                   </div>
                 `
@@ -1876,15 +1901,16 @@ function renderSettingsUiCardsHtml(
             <span class="pill end">vault.enc</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+          ${cardErrHtml}
           <div class="form-row">
-            <select class="select" data-sc-apikey-prov="${escapeHtml(c.id)}">
+            <select class="select" data-sc-apikey-prov="${escapeHtml(c.id)}" ${isCardBusy ? "disabled" : ""}>
               <option value="gemini" ${prov === "gemini" ? "selected" : ""}>${escapeHtml(t("chat.sc_prov_gemini"))}</option>
               <option value="anthropic" ${prov === "anthropic" ? "selected" : ""}>${escapeHtml(t("chat.sc_prov_anthropic"))}</option>
               <option value="openai" ${prov === "openai" ? "selected" : ""}>${escapeHtml(t("chat.sc_prov_openai"))}</option>
               <option value="mistral" ${prov === "mistral" ? "selected" : ""}>${escapeHtml(t("chat.sc_prov_mistral"))}</option>
             </select>
-            <input type="password" class="input" data-sc-apikey-val="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_paste_apikey_ph"))}" autocomplete="off" spellcheck="false" />
-            <button type="button" class="btn primary" data-sc-save-apikey="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(t("chat.sc_save_vault"))}</button>
+            <input type="password" class="input" data-sc-apikey-val="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_paste_apikey_ph"))}" autocomplete="off" spellcheck="false" ${isCardBusy ? "disabled" : ""} />
+            <button type="button" class="btn primary" data-sc-save-apikey="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_save_vault"))}</button>
           </div>
         </div>
       `;
@@ -1914,18 +1940,19 @@ function renderSettingsUiCardsHtml(
             <span class="pill end">${escapeHtml(hint.replace(/_/g, " ").toUpperCase())}</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+          ${cardErrHtml}
           ${
             googleSignedIn && hint === "gmail"
               ? `
                 <div class="banner">
                   <span>${escapeHtml(t("chat.sc_google_ready", { target: googleEmail || t("chat.sc_google_auth_fallback") }))}</span>
-                  <button type="button" class="btn primary" data-sc-google-gmail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(t("chat.sc_connect_xoauth2"))}</button>
+                  <button type="button" class="btn primary" data-sc-google-gmail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_connect_xoauth2"))}</button>
                 </div>
               `
               : ""
           }
           <div class="form-row">
-            <select class="select" data-sc-mail-preset="${escapeHtml(c.id)}">
+            <select class="select" data-sc-mail-preset="${escapeHtml(c.id)}" ${isCardBusy ? "disabled" : ""}>
               ${presets
                 .map(
                   (pr) =>
@@ -1933,14 +1960,14 @@ function renderSettingsUiCardsHtml(
                 )
                 .join("")}
             </select>
-            <input type="text" class="input" data-sc-mail-email="${escapeHtml(c.id)}" value="${escapeHtml(em)}" placeholder="${escapeHtml(t("chat.sc_email_ph"))}" spellcheck="false" />
-            <input type="text" class="input" data-sc-mail-label="${escapeHtml(c.id)}" value="${escapeHtml(lbl)}" placeholder="${escapeHtml(t("chat.sc_label_opt_ph"))}" spellcheck="false" />
-            <input type="password" class="input" data-sc-mail-pass="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_app_pass_ph"))}" autocomplete="off" />
+            <input type="text" class="input" data-sc-mail-email="${escapeHtml(c.id)}" value="${escapeHtml(em)}" placeholder="${escapeHtml(t("chat.sc_email_ph"))}" spellcheck="false" ${isCardBusy ? "disabled" : ""} />
+            <input type="text" class="input" data-sc-mail-label="${escapeHtml(c.id)}" value="${escapeHtml(lbl)}" placeholder="${escapeHtml(t("chat.sc_label_opt_ph"))}" spellcheck="false" ${isCardBusy ? "disabled" : ""} />
+            <input type="password" class="input" data-sc-mail-pass="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_app_pass_ph"))}" autocomplete="off" ${isCardBusy ? "disabled" : ""} />
           </div>
           <div class="form-row">
-            <input type="text" class="input" data-sc-mail-inhost="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_imap_opt_ph"))}" spellcheck="false" />
-            <input type="text" class="input" data-sc-mail-smtphost="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_smtp_opt_ph"))}" spellcheck="false" />
-            <button type="button" class="btn primary" data-sc-add-mail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(t("chat.sc_test_add_mail"))}</button>
+            <input type="text" class="input" data-sc-mail-inhost="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_imap_opt_ph"))}" spellcheck="false" ${isCardBusy ? "disabled" : ""} />
+            <input type="text" class="input" data-sc-mail-smtphost="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_smtp_opt_ph"))}" spellcheck="false" ${isCardBusy ? "disabled" : ""} />
+            <button type="button" class="btn primary" data-sc-add-mail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_test_add_mail"))}</button>
           </div>
         </div>
       `;
@@ -1962,10 +1989,11 @@ function renderSettingsUiCardsHtml(
             <span class="pill end">${escapeHtml(modeVal)}</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+          ${cardErrHtml}
           <div class="kb-kv-row"><span>${escapeHtml(t("chat.sc_domains"))}</span><span class="mono muted">${escapeHtml(doms.join(", "))}</span></div>
           <div class="kb-kv-row"><span>${escapeHtml(t("chat.sc_url_template"))}</span><span class="mono muted truncate">${escapeHtml(tpl)}</span></div>
           <div class="form-row">
-            <select class="select" data-sc-prov-cat="${escapeHtml(c.id)}">
+            <select class="select" data-sc-prov-cat="${escapeHtml(c.id)}" ${isCardBusy ? "disabled" : ""}>
               ${cats
                 .map(
                   (ct) =>
@@ -1973,8 +2001,8 @@ function renderSettingsUiCardsHtml(
                 )
                 .join("")}
             </select>
-            <input type="text" class="input" data-sc-prov-name="${escapeHtml(c.id)}" value="${escapeHtml(dispName)}" placeholder="${escapeHtml(t("chat.sc_provider_name_ph"))}" />
-            <button type="button" class="btn primary" data-sc-save-prov="${escapeHtml(c.id)}" data-sc-tpl="${escapeHtml(tpl)}" data-sc-mode="${escapeHtml(modeVal)}" data-sc-dom="${escapeHtml(doms.join(","))}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(t("chat.sc_save_provider"))}</button>
+            <input type="text" class="input" data-sc-prov-name="${escapeHtml(c.id)}" value="${escapeHtml(dispName)}" placeholder="${escapeHtml(t("chat.sc_provider_name_ph"))}" ${isCardBusy ? "disabled" : ""} />
+            <button type="button" class="btn primary" data-sc-save-prov="${escapeHtml(c.id)}" data-sc-tpl="${escapeHtml(tpl)}" data-sc-mode="${escapeHtml(modeVal)}" data-sc-dom="${escapeHtml(doms.join(","))}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_save_provider"))}</button>
           </div>
         </div>
       `;
@@ -2000,6 +2028,7 @@ function renderSettingsUiCardsHtml(
                 ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>`
                 : ""
           }
+          ${cardErrHtml}
           ${
             maskedPreviews.length > 0
               ? `<div class="settings-card-keys">${maskedPreviews
@@ -2014,11 +2043,11 @@ function renderSettingsUiCardsHtml(
           <div class="form-row">
             ${
               requiresPin
-                ? `<input type="password" class="input pin" data-sc-gate-pin="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" />`
+                ? `<input type="password" class="input pin" data-sc-gate-pin="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${isCardBusy ? "disabled" : ""} />`
                 : ""
             }
-            <button type="button" class="btn ${isDanger ? "danger" : "primary"}" data-sc-gate-confirm="${escapeHtml(c.id)}" data-sc-gate-token="${escapeHtml(c.confirm_token || "")}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(t("common.confirm"))}</button>
-            <button type="button" class="btn" data-sc-gate-cancel="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(t("common.cancel"))}</button>
+            <button type="button" class="btn ${isDanger ? "danger" : "primary"}" data-sc-gate-confirm="${escapeHtml(c.id)}" data-sc-gate-token="${escapeHtml(c.confirm_token || "")}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("common.confirm"))}</button>
+            <button type="button" class="btn" data-sc-gate-cancel="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("common.cancel"))}</button>
           </div>
         </div>
       `;
@@ -2034,7 +2063,8 @@ function renderSettingsUiCardsHtml(
       const totalCt = Math.max(1, Number(d.total ?? 1));
       const translatedCt = Number(d.translated ?? 0);
       const isTranslatingHere = Boolean(
-        state.i18nTranslating && state.i18nStatus?.job?.lang === targetLang
+        state.i18nTranslating &&
+          (state.i18nTranslatingLang === targetLang || state.i18nStatus?.job?.lang === targetLang)
       );
       const doneCt = isTranslatingHere ? state.i18nTranslateCompleted : translatedCt;
       const goalCt = isTranslatingHere ? Math.max(1, state.i18nTranslateTotal || totalCt) : totalCt;
@@ -2048,6 +2078,7 @@ function renderSettingsUiCardsHtml(
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           ${privacyDesc ? `<div class="settings-card-note">${escapeHtml(privacyDesc)}</div>` : ""}
+          ${cardErrHtml}
           ${
             isTranslatingHere
               ? `
@@ -2323,6 +2354,154 @@ function renderSettingsUiCardsHtml(
                   .join("")}</div>`
               : ""
           }
+        </div>
+      `;
+    }
+
+    if (c.kind === "app_updates_card") {
+      const up = state.appUpdateStatus;
+      const autoCheck = getAutoUpdateCheckPref();
+      const autoDownload = getAutoUpdateDownloadPref();
+      const targetVer = up.downloadedVersion || up.availableVersion;
+      const statusText = up.error || up.message;
+      const showProgress = up.downloading || up.installing;
+      const installLabel = up.installing
+        ? t("settings.app_installing_update")
+        : up.downloadedVersion
+          ? t("settings.app_restart_install_btn", { version: up.downloadedVersion })
+          : targetVer
+            ? t("settings.app_install_update_btn", { version: targetVer })
+            : "";
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="app_updates_card">
+          <div class="card-h">
+            <b>${escapeHtml(cardTitle)}</b>
+            <span class="badge soft end">${escapeHtml(t("settings.app_version_label", { version: up.currentVersion || String(d.app_version || "0.5.4") }))}</span>
+            ${
+              up.downloadedVersion
+                ? `<span class="badge accent">${escapeHtml(t("settings.app_update_ready_badge", { version: up.downloadedVersion }))}</span>`
+                : ""
+            }
+          </div>
+          ${statusText ? `<div class="settings-card-note" data-sc-update-status="${escapeHtml(c.id)}">${escapeHtml(statusText)}</div>` : cardSub ? `<div class="settings-card-note" data-sc-update-status="${escapeHtml(c.id)}">${escapeHtml(cardSub)}</div>` : ""}
+          ${
+            showProgress
+              ? `<div class="lm-progress-track" data-sc-update-track="${escapeHtml(c.id)}"><div class="lm-progress-fill" data-sc-update-progress="${escapeHtml(c.id)}" style="width:${Math.max(0, Math.min(100, up.progressPct))}%"></div></div>`
+              : ""
+          }
+          <div class="kb-update-toggles">
+            <label class="kb-tel-toggle">
+              <input type="checkbox" data-sc-update-auto-check="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoCheck ? "checked" : ""} />
+              <span>${escapeHtml(t("settings.app_auto_check_label"))}</span>
+            </label>
+            <label class="kb-tel-toggle ${!autoCheck ? "muted" : ""}">
+              <input type="checkbox" data-sc-update-auto-download="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoDownload ? "checked" : ""} ${!autoCheck ? "disabled" : ""} />
+              <span>${escapeHtml(t("settings.app_auto_download_label"))}</span>
+            </label>
+          </div>
+          <div class="settings-card-actions mt-2">
+            <button type="button" class="btn" data-sc-update-check="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${up.checking || up.installing ? "disabled" : ""}>${escapeHtml(up.checking ? t("settings.app_checking_update") : t("settings.app_check_update_btn"))}</button>
+            ${
+              targetVer
+                ? `<button type="button" class="btn primary" data-sc-update-install="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${up.installing ? "disabled" : ""}>${escapeHtml(installLabel)}</button>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    if (c.kind === "appearance_card") {
+      const themeNow = getUiThemePref();
+      const layoutNow = getUiLayoutPref();
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="appearance_card">
+          <div class="card-h">
+            <b>${escapeHtml(cardTitle)}</b>
+          </div>
+          <div class="form-row">
+            <span class="muted">${escapeHtml(t("settings.theme"))}</span>
+            <div class="seg" role="group" aria-label="${escapeHtml(t("settings.theme"))}">
+              <button type="button" data-sc-app-theme="system" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" aria-pressed="${themeNow === "system"}">${escapeHtml(t("settings.theme_system"))}</button>
+              <button type="button" data-sc-app-theme="light" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" aria-pressed="${themeNow === "light"}">${escapeHtml(t("settings.theme_light"))}</button>
+              <button type="button" data-sc-app-theme="dark" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" aria-pressed="${themeNow === "dark"}">${escapeHtml(t("settings.theme_dark"))}</button>
+            </div>
+            <span class="muted">${escapeHtml(t("settings.layout"))}</span>
+            <div class="seg" role="group" aria-label="${escapeHtml(t("settings.layout"))}">
+              <button type="button" data-sc-app-layout="floating" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" aria-pressed="${layoutNow === "floating"}">${escapeHtml(t("settings.layout_floating"))}</button>
+              <button type="button" data-sc-app-layout="flush" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" aria-pressed="${layoutNow === "flush"}">${escapeHtml(t("settings.layout_flush"))}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (c.kind === "telemetry_feedback_card") {
+      const sum = state.telemetrySummary;
+      const totalEv = sum ? Number(sum.totals.total_events || 0) : Number(d.total_events ?? 0);
+      const errEv = sum ? Number(sum.totals.error_events || 0) : Number(d.error_events ?? 0);
+      const pendingEv = sum ? Number(sum.totals.unexported_events || 0) : Number(d.unexported_events ?? 0);
+      const hostedOn = sum ? Boolean(sum.instance?.hosted_sync_enabled) : Boolean(d.hosted_sync_enabled);
+      const routingSigs = state.routingPolicy ? Number(state.routingPolicy.total_signals || 0) : Number(d.routing_signals ?? 0);
+      const routingRules = state.routingPolicy ? state.routingPolicy.rules.length : Number(d.routing_rules_count ?? 0);
+      const fbKind = (String(d.feedback_kind ?? "bug") as "bug" | "feature" | "support");
+      const fbSubj = String(d.feedback_subject ?? "");
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="telemetry_feedback_card">
+          <div class="card-h">
+            <b>${escapeHtml(cardTitle)}</b>
+            <span class="badge ${hostedOn ? "good" : "soft"} end">${escapeHtml(hostedOn ? t("chat.sc_telemetry_hosted_on") : t("chat.sc_telemetry_hosted_off"))}</span>
+          </div>
+          <div class="kb-tel-meta-row">
+            <span class="badge soft">${escapeHtml(t("settings.telemetry_total"))}: ${totalEv}</span>
+            <span class="badge ${errEv > 0 ? "warn" : "soft"}">${escapeHtml(t("settings.telemetry_errors"))}: ${errEv}</span>
+            <span class="badge soft">${escapeHtml(t("settings.telemetry_pending"))}: ${pendingEv}</span>
+            <span>${escapeHtml(t("chat.sc_telemetry_routing_line", { signals: routingSigs, rules: routingRules }))}</span>
+          </div>
+          <div class="settings-card-actions mt-2">
+            <button type="button" class="btn primary" data-sc-open-feedback="${escapeHtml(c.id)}" data-sc-fb-kind="${escapeHtml(fbKind)}" data-sc-fb-subj="${escapeHtml(fbSubj)}">${escapeHtml(t("settings.telemetry_feedback_btn"))}</button>
+            <button type="button" class="btn" data-sc-tel-action="refresh" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_refresh_btn"))}</button>
+            ${
+              hostedOn
+                ? `<button type="button" class="btn" data-sc-tel-action="sync" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_sync_btn"))}</button>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    if (c.kind === "content_translation_card") {
+      const tr = state.contentTranslationConfig;
+      const primLang = tr ? tr.primary_language : String(d.primary_language ?? "en");
+      const knownLangs = tr ? tr.known_languages : (Array.isArray(d.known_languages) ? d.known_languages.map(String) : ["en"]);
+      const autoMail = tr ? Boolean(tr.auto_translate_mail) : Boolean(d.auto_translate_mail);
+      const autoPromos = tr ? Boolean(tr.mail_include_promos_pings) : Boolean(d.mail_include_promos_pings);
+      const autoNews = tr ? Boolean(tr.auto_translate_news) : Boolean(d.auto_translate_news);
+      const unlocked = tr ? Boolean(tr.unlocked) : Boolean(d.unlocked);
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="content_translation_card">
+          <div class="card-h">
+            <b>${escapeHtml(cardTitle)}</b>
+            <span class="badge soft end">${escapeHtml(t("chat.sc_tr_primary_badge", { lang: primLang.toUpperCase() }))}</span>
+          </div>
+          <div class="kb-tel-meta-row">
+            <span>${escapeHtml(t("chat.sc_tr_known_badge", { langs: knownLangs.map((k) => k.toUpperCase()).join(", ") }))}</span>
+          </div>
+          <div class="kb-update-toggles mt-2">
+            <label class="kb-tel-toggle ${!unlocked ? "muted" : ""}">
+              <input type="checkbox" data-sc-ctr-field="auto_translate_mail" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoMail ? "checked" : ""} ${!unlocked ? "disabled" : ""} />
+              <span>${escapeHtml(t("settings.tr_mail_auto"))}</span>
+            </label>
+            <label class="kb-tel-toggle ${!unlocked ? "muted" : ""}">
+              <input type="checkbox" data-sc-ctr-field="mail_include_promos_pings" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoPromos ? "checked" : ""} ${!unlocked ? "disabled" : ""} />
+              <span>${escapeHtml(t("settings.tr_mail_promos"))}</span>
+            </label>
+            <label class="kb-tel-toggle ${!unlocked ? "muted" : ""}">
+              <input type="checkbox" data-sc-ctr-field="auto_translate_news" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoNews ? "checked" : ""} ${!unlocked ? "disabled" : ""} />
+              <span>${escapeHtml(t("settings.tr_news_auto"))}</span>
+            </label>
+          </div>
         </div>
       `;
     }
@@ -3090,10 +3269,11 @@ function renderChatEmailCardsHtml(
 }
 
 function renderTaskCardBlock(task: AgentTaskCard): string {
+  const isBusy = Boolean(state.pendingTaskIds[task.id]);
   const isRunning =
     task.status === "running" || task.status === "waiting_confirm";
   const stopBtnHtml = isRunning
-    ? `<button type="button" class="btn" data-task-stop="${escapeHtml(task.id)}" data-stop-token="${escapeHtml(task.stop_token)}">${escapeHtml(t("chat.stop"))}</button>`
+    ? `<button type="button" class="btn" data-task-stop="${escapeHtml(task.id)}" data-stop-token="${escapeHtml(task.stop_token)}" ${isBusy ? "disabled" : ""}>${escapeHtml(t("chat.stop"))}</button>`
     : "";
 
   const stepsHtml = (task.steps ?? [])
@@ -3116,6 +3296,7 @@ function renderTaskCardBlock(task: AgentTaskCard): string {
                   data-task-confirm="${escapeHtml(task.id)}"
                   data-step-id="${escapeHtml(step.id)}"
                   data-confirm-token="${escapeHtml(step.confirm_token ?? "")}"
+                  ${isBusy ? "disabled" : ""}
                 >${escapeHtml(t("common.confirm"))}</button>
                 ${
                   apUrl
@@ -3132,6 +3313,7 @@ function renderTaskCardBlock(task: AgentTaskCard): string {
                   class="btn"
                   data-task-cancel="${escapeHtml(task.id)}"
                   data-step-id="${escapeHtml(step.id)}"
+                  ${isBusy ? "disabled" : ""}
                 >${escapeHtml(t("common.cancel"))}</button>
               </div>
             </div>
@@ -3160,7 +3342,7 @@ function renderTaskCardBlock(task: AgentTaskCard): string {
       ? String((unsubStep.action_payload as Record<string, unknown>).sender ?? "")
       : "";
   const archiveFollowupHtml = completedSenderEmail
-    ? `<button type="button" class="btn" data-task-archive-sender="${escapeHtml(task.id)}" data-archive-sender-email="${escapeHtml(completedSenderEmail)}">${escapeHtml(t("chat.archive_from_sender", { sender: completedSenderEmail }))}</button>`
+    ? `<button type="button" class="btn" data-task-archive-sender="${escapeHtml(task.id)}" data-archive-sender-email="${escapeHtml(completedSenderEmail)}" ${isBusy ? "disabled" : ""}>${escapeHtml(t("chat.archive_from_sender", { sender: completedSenderEmail }))}</button>`
     : "";
   const saveTaskSkillBtnHtml =
     task.status === "completed"
@@ -3171,11 +3353,19 @@ function renderTaskCardBlock(task: AgentTaskCard): string {
       ? `<div class="acts mt-2">${archiveFollowupHtml}${saveTaskSkillBtnHtml}</div>`
       : "";
 
+  const taskStatusCls =
+    task.status === "completed"
+      ? "badge good"
+      : task.status === "stopped" || task.status === "cancelled"
+        ? "badge warn"
+        : "badge soft";
+  const liveDot = task.status === "running" ? `<i class="dot live"></i> ` : "";
+
   return `
     <div class="card" data-task-card="${escapeHtml(task.id)}">
       <div class="card-h">
         <b>${escapeHtml(t("chat.task_header", { agent: task.agent }))}</b>
-        <span class="badge soft">${escapeHtml(task.status)}</span>
+        <span class="${taskStatusCls}">${liveDot}${escapeHtml(task.status)}</span>
         <span class="end muted truncate">${escapeHtml(task.goal)}</span>
         ${stopBtnHtml}
       </div>
@@ -3807,6 +3997,11 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       bindComposeEditorEvents(container, draft, scopeId, {
         onChanged: () => renderChatPanel(container, actions),
         onPopout: actions.onPopoutInlineCompose,
+        onToast: actions.onToast,
+        onSent: actions.onComposeSent,
+        onDraftUpdated: (updated) => {
+          if (msgId) actions.onComposeDraftUpdated?.(msgId, updated);
+        },
       });
     }
   });
@@ -4017,6 +4212,92 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       const lang = el.getAttribute("data-sc-lang") ?? "";
       const mid = el.getAttribute("data-sc-msg") ?? "";
       void actions.onSettingsCardCancelLanguage?.(mid, cid, lang);
+    });
+  });
+
+  container.querySelectorAll("[data-sc-update-auto-check]").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const el = inp as HTMLInputElement;
+      const cid = el.getAttribute("data-sc-update-auto-check") ?? "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      void actions.onSettingsCardToggleAutoCheck?.(mid, cid, el.checked);
+    });
+  });
+
+  container.querySelectorAll("[data-sc-update-auto-download]").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const el = inp as HTMLInputElement;
+      const cid = el.getAttribute("data-sc-update-auto-download") ?? "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      void actions.onSettingsCardToggleAutoDownload?.(mid, cid, el.checked);
+    });
+  });
+
+  container.querySelectorAll("[data-sc-update-check]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const cid = el.getAttribute("data-sc-update-check") ?? "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      void actions.onSettingsCardCheckUpdate?.(mid, cid);
+    });
+  });
+
+  container.querySelectorAll("[data-sc-update-install]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const cid = el.getAttribute("data-sc-update-install") ?? "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      void actions.onSettingsCardInstallUpdate?.(mid, cid);
+    });
+  });
+
+  container.querySelectorAll("[data-sc-app-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const theme = el.getAttribute("data-sc-app-theme") as UiThemePref | null;
+      const cid = el.getAttribute("data-sc-card") ?? "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      if (theme) void actions.onSettingsCardSetAppearance?.(mid, cid, { theme });
+    });
+  });
+
+  container.querySelectorAll("[data-sc-app-layout]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const layout = el.getAttribute("data-sc-app-layout") as UiLayoutPref | null;
+      const cid = el.getAttribute("data-sc-card") ?? "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      if (layout) void actions.onSettingsCardSetAppearance?.(mid, cid, { layout });
+    });
+  });
+
+  container.querySelectorAll("[data-sc-open-feedback]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const k = (el.getAttribute("data-sc-fb-kind") || "bug") as "bug" | "feature" | "support";
+      const subj = el.getAttribute("data-sc-fb-subj") || "";
+      actions.onSettingsCardOpenFeedback?.(k, subj || undefined);
+    });
+  });
+
+  container.querySelectorAll("[data-sc-tel-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const act = el.getAttribute("data-sc-tel-action") as "refresh" | "sync" | "disable" | null;
+      const cid = el.getAttribute("data-sc-card") ?? "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      if (act) void actions.onSettingsCardTelemetrySync?.(mid, cid, act);
+    });
+  });
+
+  container.querySelectorAll("[data-sc-ctr-field]").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const el = inp as HTMLInputElement;
+      const field = el.getAttribute("data-sc-ctr-field") ?? "";
+      const cid = el.getAttribute("data-sc-card") ?? "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      if (!field) return;
+      void actions.onSettingsCardUpdateContentTranslation?.(mid, cid, { [field]: el.checked });
     });
   });
 

@@ -615,6 +615,7 @@ class TestSpeedupsAndSkills(unittest.TestCase):
             server.server_close()
 
     def test_velocity_stage1_mail_lite_and_news_parallel_batch(self) -> None:
+        self.rt._news_sync_disabled = True
         self.rt.passwords.create_profile("Vel Stage1", "112233")
         with self.rt.mail.db_lock:
             conn = self.rt.mail._ensure_connection()
@@ -722,6 +723,33 @@ class TestSpeedupsAndSkills(unittest.TestCase):
         self.assertIn("Confirm Q4 OTP milestones", mw1_item.get("action", {}).get("ask", ""))
         self.assertIn("Q4 OTP milestones", mw1_item.get("excerpt", ""))
         self.assertTrue(any(hs["id"] == "mail:mw1" for hs in h.hydrated_sources))
+
+        # Typo + 2-char uppercase acronym ('IT') + FTS5 OR relevance ranking beats newer single-token hits
+        with self.rt.mail.db_lock:
+            conn = self.rt.mail._ensure_connection()
+            fts_seed = [
+                ("m_it_hw", "a_work", 10, "IT Helpdesk", "it@acme-corp.example", "Re: Hardware request approved", "Your MacBook hardware request was approved", now - 3600),
+                ("m_hr_req", "a_work", 11, "HR Team", "hr@acme-corp.example", "Leave request approved", "Your vacation request was processed", now - 20),
+                ("m_sec_req", "a_work", 12, "Security", "sec@acme-corp.example", "Access request reminder", "Please confirm request #42", now - 10),
+            ]
+            for mid, aid, uid, fn, fa, subj, body, dt in fts_seed:
+                conn.execute(
+                    "INSERT INTO messages (id, account_id, folder, uid, from_name, from_addr, subject, snippet, body_text, date, seen) VALUES (?, ?, 'INBOX', ?, ?, ?, ?, ?, ?, ?, 0)",
+                    (mid, aid, uid, fn, fa, subj, body[:80], body, dt),
+                )
+                conn.execute("INSERT INTO parts (message_id, kind, text) VALUES (?, 'new', ?)", (mid, body))
+                conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (mid,))
+                conn.execute(
+                    "INSERT INTO messages_fts (message_id, subject, from_name, from_addr, new_text) VALUES (?, ?, ?, ?, ?)",
+                    (mid, subj, fn, fa, body),
+                )
+            conn.commit()
+        it_hits = self.rt.mail.query_mail_for_chat_context(
+            "did I get an answert from IT re: a hardware request?",
+            limit=5,
+        )
+        self.assertTrue(it_hits)
+        self.assertEqual(it_hits[0]["id"], "m_it_hw")
 
     def test_velocity_stage3_news_sse_stream_and_faithfulness_fallback(self) -> None:
         now = time.time()

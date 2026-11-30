@@ -219,6 +219,15 @@ class TestM18BrainIntegrity(unittest.TestCase):
             mid_p2 = rt.mail._store_parsed_raw_email("acct-demo", "INBOX", "inbox", 3, "", raw_person_2, 0, 0, 0)
             assert mid_p2 is not None
             rt.mail.pipeline.process_single_message(mid_p2)
+            # v0.21: unreplied 2nd inbound email creates a 'suggested' contact without Brain pollution
+            self.assertEqual(len([e for e in rt.brain.list_entities() if e["type"] == "person"]), 0)
+            lukas_ct = rt.mail.contacts.get_contact_by_email("lukas@northwind.de")
+            self.assertIsNotNone(lukas_ct)
+            assert lukas_ct is not None
+            self.assertEqual(lukas_ct["status"], "suggested")
+
+            # Reply / outbound send promotes to 'active' and creates the Brain person entity linked to Northwind
+            rt.mail.contacts.record_sent_recipients("acct-demo", [{"name": "Lukas Meyer", "email": "lukas@northwind.de"}])
             persons_after_2 = [e for e in rt.brain.list_entities() if e["type"] == "person"]
             self.assertEqual(len(persons_after_2), 1)
 

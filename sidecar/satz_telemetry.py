@@ -434,6 +434,64 @@ class SatzTelemetryManager:
                 conn.close()
         return {"ok": True, "marked_exported": updated, "through_seq": int(max_seq)}
 
+    def get_app_preferences(self) -> dict[str, Any]:
+        """Returns app-wide UI & auto-update preferences shared across all profiles."""
+        with self._lock:
+            meta = self.get_instance_meta()
+            raw = meta.get("app_prefs") if isinstance(meta.get("app_prefs"), dict) else {}
+            theme = str(raw.get("ui_theme") or "system").strip().lower()
+            if theme not in ("system", "light", "dark"):
+                theme = "system"
+            layout = str(raw.get("ui_layout") or "floating").strip().lower()
+            if layout not in ("floating", "flush"):
+                layout = "floating"
+            return {
+                "auto_check_updates": bool(raw.get("auto_check_updates", True)),
+                "auto_download_updates": bool(raw.get("auto_download_updates", True)),
+                "ui_theme": theme,
+                "ui_layout": layout,
+                "app_version": str(meta.get("app_version") or self.app_version),
+            }
+
+    def update_app_preferences(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Updates validated app-wide UI & auto-update preferences in instance.json."""
+        with self._lock:
+            meta = self.get_instance_meta()
+            cur = meta.get("app_prefs") if isinstance(meta.get("app_prefs"), dict) else {}
+            next_prefs = {
+                "auto_check_updates": bool(cur.get("auto_check_updates", True)),
+                "auto_download_updates": bool(cur.get("auto_download_updates", True)),
+                "ui_theme": str(cur.get("ui_theme") or "system").strip().lower(),
+                "ui_layout": str(cur.get("ui_layout") or "floating").strip().lower(),
+            }
+            if next_prefs["ui_theme"] not in ("system", "light", "dark"):
+                next_prefs["ui_theme"] = "system"
+            if next_prefs["ui_layout"] not in ("floating", "flush"):
+                next_prefs["ui_layout"] = "floating"
+
+            if "auto_check_updates" in patch and patch["auto_check_updates"] is not None:
+                next_prefs["auto_check_updates"] = bool(patch["auto_check_updates"])
+            if "auto_download_updates" in patch and patch["auto_download_updates"] is not None:
+                next_prefs["auto_download_updates"] = bool(patch["auto_download_updates"])
+            if patch.get("ui_theme") is not None:
+                cand_t = str(patch["ui_theme"]).strip().lower()
+                if cand_t not in ("system", "light", "dark"):
+                    raise ValueError("ui_theme must be 'system', 'light', or 'dark'.")
+                next_prefs["ui_theme"] = cand_t
+            if patch.get("ui_layout") is not None:
+                cand_l = str(patch["ui_layout"]).strip().lower()
+                if cand_l not in ("floating", "flush"):
+                    raise ValueError("ui_layout must be 'floating' or 'flush'.")
+                next_prefs["ui_layout"] = cand_l
+
+            meta["app_prefs"] = next_prefs
+            meta["updated_at"] = _utc_iso()
+            self.instance_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            return {
+                **next_prefs,
+                "app_version": str(meta.get("app_version") or self.app_version),
+            }
+
     def set_hosted_sync(self, *, enabled: bool, endpoint: str = "") -> dict[str, Any]:
         ep = endpoint.strip()
         if enabled and not ep:

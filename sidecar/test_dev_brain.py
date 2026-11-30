@@ -635,12 +635,27 @@ class TestDevPipelineAndBrain(unittest.TestCase):
                 release_version.verify_updater_manifest(manifest_path=manifest, expected_version=aligned)
             self.assertIn("darwin", str(miss_ctx.exception))
 
-        # Sequential updater shutdown before install in src/updater.ts
+        # Sequential updater shutdown before install, background download, & opt-out toggles
         updater_src = (REPO_ROOT / "src" / "updater.ts").read_text(encoding="utf-8")
+        self.assertIn("export async function downloadPendingAppUpdate(", updater_src)
         self.assertIn("await update.download(", updater_src)
         self.assertIn('await invoke("prepare_for_update")', updater_src)
         self.assertIn("await update.install()", updater_src)
         self.assertNotIn("downloadAndInstall(async", updater_src)
+
+        state_src = (REPO_ROOT / "src" / "state.ts").read_text(encoding="utf-8")
+        self.assertIn("export function getAutoUpdateCheckPref(", state_src)
+        self.assertIn("export function setAutoUpdateCheckPref(", state_src)
+        self.assertIn("export function getAutoUpdateDownloadPref(", state_src)
+        self.assertIn("export function setAutoUpdateDownloadPref(", state_src)
+
+        kb_src = (REPO_ROOT / "src" / "knowledge.ts").read_text(encoding="utf-8")
+        self.assertIn('id="kb-auto-check-updates-toggle"', kb_src)
+        self.assertIn('id="kb-auto-download-updates-toggle"', kb_src)
+
+        main_src = (REPO_ROOT / "src" / "main.ts").read_text(encoding="utf-8")
+        self.assertIn("startAutoUpdateScheduler()", main_src)
+        self.assertIn("runBackgroundAppUpdateDownload(", main_src)
 
         # Dry-run bump + tag preview in git_sync must not modify manifests
         dry = git_sync.sync_and_push(bump="fix", push=True, dry_run=True)

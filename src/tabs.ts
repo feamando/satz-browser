@@ -559,6 +559,7 @@ export function renderTabStrip(actions: TabStripActions): void {
       .map((tab, idx) => {
         const isActive = !state.compareMode && state.activeTabId === tab.id;
         const isSelectedForCompare = state.compareTabIds.includes(tab.id);
+        const isTabAudible = state.audibleTabIds.includes(tab.id);
         const domain =
           tab.kind === "mail"
             ? t("common.mail")
@@ -581,6 +582,7 @@ export function renderTabStrip(actions: TabStripActions): void {
           >
             ${leadIcon}
             <span class="truncate">${escapeHtml(label)}</span>
+            ${isTabAudible ? `<span class="tab-audio-ico" title="${escapeHtml(t("top.tab_playing_audio"))}">${icon("sound", "ico-sm")}</span>` : ""}
             <button class="tab-close-btn" type="button" data-close-tab-id="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.close_tab"))}">${icon("x", "ico-sm")}</button>
           </div>
         `;

@@ -36,6 +36,7 @@ GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 
 GOOGLE_DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+GOOGLE_CONTACTS_READONLY_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
 
 DEFAULT_GOOGLE_SCOPES = [
     "openid",
@@ -311,6 +312,17 @@ class GoogleOAuthManager:
                 )
             )
         )
+        contacts_authorized = bool(
+            (access_tok or refresh_tok)
+            and email
+            and any(
+                sc in scopes
+                for sc in (
+                    GOOGLE_CONTACTS_READONLY_SCOPE,
+                    "https://www.googleapis.com/auth/contacts",
+                )
+            )
+        )
 
         return {
             "ok": True,
@@ -318,6 +330,7 @@ class GoogleOAuthManager:
             "configured": bool(cid and csec),
             "signed_in": bool((access_tok or refresh_tok) and email),
             "drive_authorized": drive_authorized,
+            "contacts_authorized": contacts_authorized,
             "has_client_id": bool(cid),
             "has_client_secret": bool(csec),
             "has_refresh_token": bool(refresh_tok),
@@ -340,6 +353,7 @@ class GoogleOAuthManager:
         scopes: list[str] | str | None = None,
         connect_gmail: bool = True,
         connect_drive: bool = False,
+        connect_contacts: bool = False,
         login_hint: str = "",
         hd: str = "",
         redirect_port: int | None = None,
@@ -373,6 +387,8 @@ class GoogleOAuthManager:
             eff_scopes.append("https://mail.google.com/")
         if connect_drive and GOOGLE_DRIVE_READONLY_SCOPE not in eff_scopes:
             eff_scopes.append(GOOGLE_DRIVE_READONLY_SCOPE)
+        if connect_contacts and GOOGLE_CONTACTS_READONLY_SCOPE not in eff_scopes:
+            eff_scopes.append(GOOGLE_CONTACTS_READONLY_SCOPE)
 
         try:
             saved_port = int(env_map.get(f"{VAULT_PREFIX}_REDIRECT_PORT", "0") or 0)

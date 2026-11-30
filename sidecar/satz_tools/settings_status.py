@@ -14,7 +14,8 @@ from satz_tools.settings_staging import get_staged_file_entry
     mcp_safe=True,
     description=(
         "Read the current Satz browser Settings summary across profiles, models/API keys, "
-        "Google OAuth status, Cloud Drives (Google Drive & OneDrive), Mail accounts, and Action Providers. "
+        "Google OAuth status, Cloud Drives (Google Drive & OneDrive), Mail accounts, Action Providers, "
+        "App Updates, Appearance, Telemetry/Feedback, Adaptive Routing, and Content Translation. "
         "Never returns raw secrets."
     ),
     parameters={
@@ -22,7 +23,20 @@ from satz_tools.settings_staging import get_staged_file_entry
         "properties": {
             "section": {
                 "type": "string",
-                "enum": ["all", "profiles", "models", "oauth", "drives", "mail", "providers"],
+                "enum": [
+                    "all",
+                    "profiles",
+                    "models",
+                    "oauth",
+                    "drives",
+                    "mail",
+                    "providers",
+                    "updates",
+                    "appearance",
+                    "telemetry",
+                    "routing",
+                    "translation",
+                ],
                 "description": "Settings section to inspect (defaults to all).",
             }
         },
@@ -31,7 +45,21 @@ from satz_tools.settings_staging import get_staged_file_entry
 )
 def settings_get_summary(runtime: Any, session: Any = None, section: str = "all") -> dict[str, Any]:
     sec = (section or "all").strip().lower()
-    if sec not in {"all", "profiles", "models", "oauth", "drives", "mail", "providers"}:
+    valid_sections = {
+        "all",
+        "profiles",
+        "models",
+        "oauth",
+        "drives",
+        "mail",
+        "providers",
+        "updates",
+        "appearance",
+        "telemetry",
+        "routing",
+        "translation",
+    }
+    if sec not in valid_sections:
         sec = "all"
 
     out: dict[str, Any] = {"ok": True, "section": sec}
@@ -129,6 +157,57 @@ def settings_get_summary(runtime: Any, session: Any = None, section: str = "all"
                 for c in (reg.get("categories") or [])
             ],
         }
+
+    if sec in ("all", "updates", "appearance"):
+        tel = getattr(runtime, "telemetry", None)
+        app_prefs = (
+            dict(tel.get_app_preferences() or {})
+            if (tel is not None and hasattr(tel, "get_app_preferences"))
+            else {}
+        )
+        if sec in ("all", "updates"):
+            out["updates"] = {
+                "auto_check_updates": bool(app_prefs.get("auto_check_updates", True)),
+                "auto_download_updates": bool(app_prefs.get("auto_download_updates", True)),
+                "app_version": str(app_prefs.get("app_version") or ""),
+            }
+        if sec in ("all", "appearance"):
+            out["appearance"] = {
+                "ui_theme": str(app_prefs.get("ui_theme") or "system"),
+                "ui_layout": str(app_prefs.get("ui_layout") or "floating"),
+            }
+
+    if sec in ("all", "telemetry"):
+        tel = getattr(runtime, "telemetry", None)
+        if tel is not None:
+            sum_res = tel.get_summary()
+            totals = sum_res.get("totals") or {}
+            inst = sum_res.get("instance") or {}
+            out["telemetry"] = {
+                "total_events": int(totals.get("total_events") or 0),
+                "error_events": int(totals.get("error_events") or 0),
+                "unexported_events": int(totals.get("unexported_events") or 0),
+                "hosted_sync_enabled": bool(inst.get("hosted_sync_enabled")),
+            }
+
+    if sec in ("all", "routing"):
+        pol = runtime.get_routing_policy() if hasattr(runtime, "get_routing_policy") else {}
+        out["routing"] = {
+            "total_signals": int(pol.get("total_signals") or 0),
+            "rules_count": len(pol.get("rules") or []),
+        }
+
+    if sec in ("all", "translation"):
+        tr = getattr(runtime, "translator", None)
+        if tr is not None:
+            tp = tr.get_preferences()
+            out["translation"] = {
+                "unlocked": bool(tp.get("unlocked")),
+                "primary_language": tp.get("primary_language"),
+                "known_languages": tp.get("known_languages"),
+                "auto_translate_mail": bool(tp.get("auto_translate_mail")),
+                "auto_translate_news": bool(tp.get("auto_translate_news")),
+            }
 
     return {"model_payload": out}
 

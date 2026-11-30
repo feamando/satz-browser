@@ -19,6 +19,8 @@ import {
   apiExecuteTabAction,
   apiExecuteTabUnsubscribeActor,
   apiExtractTabTranslationDom,
+  apiFocusWebview,
+  apiGetAudioState,
   apiGetConversation,
   apiListBookmarks,
   apiListConversations,
@@ -31,6 +33,7 @@ import {
   apiSetBookmarkFavicon,
   apiSetConversationSummary,
   apiSetSourceInContext,
+  apiUpdateMessageExtras,
   saveExportedFileViaTauri,
   sidecarSaveExportToDownloads,
   sidecarAcceptBrainProposal,
@@ -156,6 +159,7 @@ import {
   sidecarTranslatePageStream,
   sidecarUnlockProfile,
   sidecarUnlockProfileKeychain,
+  sidecarUpdateAppPreferences,
   sidecarUpdateModelConfig,
   sidecarUpdateTranslationConfig,
   sidecarUpsertBrainEntity,
@@ -203,11 +207,13 @@ import {
   renderEmailTabHeaderHtml,
   renderMailComposeModalOverlay,
   renderMailLaneView,
+  resetComposeOutboxTrackers,
   sidecarGetMailMessage,
   sidecarGetMailMessageHtml,
   sidecarHideMailMessage,
   sidecarLabelMailMessage,
   sidecarOpenMailMessage,
+  sidecarSaveContact,
   sidecarSaveMailAttachment,
   sidecarUpdateMailSettings,
 } from "./mail";
@@ -240,32 +246,58 @@ import {
 } from "./start";
 import {
   applyUiPreferences,
+  applyUiSidebarWidths,
   cacheSiteFavicon,
   cacheUrlPreviews,
+  clampSidebarWidth,
   classifyStartInput,
+  DEFAULT_AGENT_WIDTH_PX,
+  DEFAULT_RAIL_WIDTH_PX,
   escapeHtml,
   extractDomain,
   extractExplicitUrlFromPrompt,
   getActiveTabSources,
+  getAutoUpdateCheckPref,
+  getAutoUpdateDownloadPref,
   getCachedUrlPreview,
   getComposeModelsForPicker,
   getDefaultComposeModelId,
   getOnboardingTourDonePref,
   getOriginFromUrl,
+  getUiAgentFoldedPref,
+  getUiLayoutPref,
+  getUiSidebarWidthPref,
+  getUiTabAgentFoldedPref,
   getUiThemePref,
   hasAnyActiveStream,
   isConvStreaming,
+  MAX_AGENT_WIDTH_PX,
+  MAX_RAIL_WIDTH_PX,
+  MIN_AGENT_WIDTH_PX,
+  MIN_RAIL_WIDTH_PX,
   MOD_LABEL,
   normalizePreviewUrlKey,
   normalizeUrl,
   resolveLearnedRouteForPrompt,
+  setAutoUpdateCheckPref,
+  setAutoUpdateDownloadPref,
   setOnboardingTourDonePref,
   setUiAgentFoldedPref,
+  setUiLayoutPref,
+  setUiSidebarWidthPref,
+  setUiTabAgentFoldedPref,
+  setUiThemePref,
   state,
   syncConfiguredChatModel,
+  type SidebarPanelKind,
 } from "./state";
 import { renderStatusLine, setErrorLogReportHandler } from "./status";
-import { renderTabStrip, renderTopBar, scheduleWebviewLayoutSync } from "./tabs";
+import {
+  renderTabStrip,
+  renderTopBar,
+  scheduleWebviewLayoutSync,
+  syncWebviewsNow,
+} from "./tabs";
 import {
   flushPendingClientTelemetry,
   initClientTelemetryListeners,
@@ -292,10 +324,13 @@ import type {
   UnlockProgressStep,
   UnlockStepId,
   UnlockStepStatus,
+  UiLayoutPref,
+  UiThemePref,
 } from "./state";
 import {
   checkForAppUpdate,
   downloadAndInstallAppUpdate,
+  downloadPendingAppUpdate,
   getInstalledAppVersion,
 } from "./updater";
 
@@ -1476,6 +1511,16 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
   state.mailMessageDetails = {};
   state.mailMessageHtml = {};
   if (!unlocked) {
+    resetComposeOutboxTrackers();
+    stopTaskPolling();
+    state.inlineChatDrafts = {};
+    state.mailComposeDrafts = {};
+    state.mailComposeModalDraft = null;
+    state.mailComposeModalOpen = false;
+    state.pendingSettingsCardIds = {};
+    state.pendingTaskIds = {};
+    state.messageUiCards = {};
+    state.messageProposals = {};
     state.drivesStatus = null;
     state.drivesItems = [];
     state.drivesCreateTargets = [];
@@ -1733,6 +1778,7 @@ async function handleTranslateUiLanguage(
   const manifest = getCatalogManifestRecord();
   const totalManifestKeys = Object.keys(manifest).length;
   state.i18nTranslating = true;
+  state.i18nTranslatingLang = rawLang.trim();
   state.i18nTranslateCompleted = 0;
   state.i18nTranslateTotal = force ? totalManifestKeys : 0;
   if (!silent) {
@@ -1757,6 +1803,7 @@ async function handleTranslateUiLanguage(
       {
         onStart: (ev) => {
           streamLang = ev.lang || streamLang;
+          state.i18nTranslatingLang = streamLang;
           streamLabel = ev.label || streamLang;
           streamDir = ev.dir === "rtl" ? "rtl" : "ltr";
           state.i18nTranslateTotal = force
@@ -1820,20 +1867,34 @@ async function handleTranslateUiLanguage(
               model: ev.model,
             });
           }
-          if (cardCtx && ev.ok) {
-            updateSettingsCardState(cardCtx.msgId, cardCtx.cardId, (c) => ({
-              ...c,
-              resolved: true,
-              resolution_note: t("i18n.card_done", {
-                label: ev.label,
-                count: Object.keys(ev.entries ?? {}).length,
-              }),
-              resolution_note_key: "i18n.card_done",
-              resolution_note_vars: {
-                label: ev.label,
-                count: Object.keys(ev.entries ?? {}).length,
-              },
-            }));
+          if (cardCtx) {
+            if (ev.ok && !ev.cancelled && !ev.error) {
+              updateSettingsCardState(cardCtx.msgId, cardCtx.cardId, (c) => ({
+                ...c,
+                resolved: true,
+                error: undefined,
+                resolution_note: t("i18n.card_done", {
+                  label: ev.label,
+                  count: Object.keys(ev.entries ?? {}).length,
+                }),
+                resolution_note_key: "i18n.card_done",
+                resolution_note_vars: {
+                  label: ev.label,
+                  count: Object.keys(ev.entries ?? {}).length,
+                },
+              }));
+            } else if (ev.error) {
+              updateSettingsCardState(cardCtx.msgId, cardCtx.cardId, (c) => ({
+                ...c,
+                error: ev.error,
+              }));
+            } else if (ev.cancelled) {
+              updateSettingsCardState(cardCtx.msgId, cardCtx.cardId, (c) => ({
+                ...c,
+                error: undefined,
+                subtitle: t("i18n.status_cancelled", { done: ev.translated_now }),
+              }));
+            }
           }
           renderAllRegions();
           if (!silent || ev.error) {
@@ -1842,7 +1903,14 @@ async function handleTranslateUiLanguage(
         },
         onError: (err) => {
           state.i18nTranslating = false;
+          state.i18nTranslatingLang = "";
           state.i18nStatusMsg = `${t("common.error_prefix")} ${err}`;
+          if (cardCtx) {
+            updateSettingsCardState(cardCtx.msgId, cardCtx.cardId, (c) => ({
+              ...c,
+              error: err,
+            }));
+          }
           renderAllRegions();
           showAppToast(state.i18nStatusMsg, "danger");
         },
@@ -1850,8 +1918,15 @@ async function handleTranslateUiLanguage(
     );
   } catch (err) {
     state.i18nTranslating = false;
+    state.i18nTranslatingLang = "";
     if (!silent) {
       state.i18nStatusMsg = `${t("common.error_prefix")} ${String(err)}`;
+    }
+    if (cardCtx) {
+      updateSettingsCardState(cardCtx.msgId, cardCtx.cardId, (c) => ({
+        ...c,
+        error: String(err),
+      }));
     }
     renderAllRegions();
     if (!silent) {
@@ -1859,6 +1934,7 @@ async function handleTranslateUiLanguage(
     }
   } finally {
     state.i18nTranslating = false;
+    state.i18nTranslatingLang = "";
   }
 }
 
@@ -1948,6 +2024,8 @@ async function syncAppI18nState(
 let googleOAuthPollTimer: number | null = null;
 let drivesOAuthPollTimer: number | null = null;
 let drivesRefreshSeq = 0;
+let taskPollTimer: number | null = null;
+let taskPollConvId = "";
 
 async function refreshDrivesState(
   renderAfter = false,
@@ -2069,6 +2147,7 @@ async function handleStartDrivesOAuthFlow(
   state.activeDetail = await apiGetConversation(drivesConv.id);
   state.activeTabId = authTab.id;
   state.compareMode = false;
+  syncDefaultAgentRailForActiveView();
   state.drivesStatusMessage = t("main.oauth_complete_tab", {
     uri: res.redirect_uri ?? "loopback",
   });
@@ -2084,6 +2163,7 @@ async function handleStartDrivesOAuthFlow(
         }
         state.drivesStatusMessage = t("main.oauth_timeout");
         renderAllRegions();
+        showAppToast(state.drivesStatusMessage, "danger");
         return;
       }
       const st =
@@ -2119,9 +2199,15 @@ async function handleStartDrivesOAuthFlow(
         await refreshDrivesState(false);
         await refreshLists();
         renderAllRegions();
+        showAppToast(
+          t("main.oauth_drives_connected_toast", {
+            provider: provider === "gdrive" ? "Google Drive" : "OneDrive",
+          })
+        );
       } else {
         state.drivesStatusMessage = `${t("common.error_prefix")} ${sess.error || "Authorization failed."}`;
         renderAllRegions();
+        showAppToast(state.drivesStatusMessage, "danger");
       }
     })();
   }, 1100);
@@ -2133,6 +2219,8 @@ async function handleStartGoogleOAuthInBrowserTab(payload?: {
   client_secret_json?: string;
   scopes?: string[] | string;
   connect_gmail?: boolean;
+  connect_drive?: boolean;
+  connect_contacts?: boolean;
   redirect_port?: number;
   existing_session_id?: string;
   existing_auth_url?: string;
@@ -2157,6 +2245,7 @@ async function handleStartGoogleOAuthInBrowserTab(payload?: {
       state.googleOAuthMessage = errTxt;
       state.mailStatusMessage = errTxt;
       renderViewportRegion();
+      showAppToast(errTxt, "danger");
       return;
     }
     sessionId = res.session_id;
@@ -2169,10 +2258,14 @@ async function handleStartGoogleOAuthInBrowserTab(payload?: {
   state.mailStatusMessage = t("main.oauth_opened_mail");
 
   // Open Google consent URL in a real live Satz Browser tab (stay inside Settings if opened from Settings Chat)
+  let openedAuthConvId = "";
+  let openedAuthTabId = "";
   const oauthOrigin = state.activeDetail?.conversation.origin;
   if (state.activeDetail && (oauthOrigin === "settings" || oauthOrigin === "news_settings")) {
     const cid = state.activeDetail.conversation.id;
     const tab = await apiOpenTab(cid, authUrl, t("main.oauth_google_signin_tab"));
+    openedAuthConvId = cid;
+    openedAuthTabId = tab.id;
     state.activeDetail = await apiGetConversation(cid);
     state.activeTabId = tab.id;
     state.compareMode = false;
@@ -2191,6 +2284,7 @@ async function handleStartGoogleOAuthInBrowserTab(payload?: {
         }
         state.googleOAuthMessage = t("main.oauth_timeout");
         renderAllRegions();
+        showAppToast(state.googleOAuthMessage, "danger");
         return;
       }
       const st = await sidecarFetchGoogleOAuthStatus(sessionId);
@@ -2211,15 +2305,31 @@ async function handleStartGoogleOAuthInBrowserTab(payload?: {
         state.mailStatusMessage = sess.gmail_connected
           ? t("main.oauth_gmail_connected_syncing", { email: sess.email })
           : t("main.oauth_google_signed_in_short", { email: sess.email });
+        if (openedAuthTabId) {
+          try {
+            await apiCloseTab(openedAuthTabId);
+          } catch {
+            // Ignore if user already closed callback tab
+          }
+          if (state.activeDetail?.conversation.id === openedAuthConvId) {
+            state.activeDetail = await apiGetConversation(openedAuthConvId);
+            if (state.activeTabId === openedAuthTabId) {
+              state.activeTabId = "chat";
+            }
+          }
+        }
         const kb = await sidecarFetchKnowledge();
         if (kb) state.knowledge = kb;
         await refreshMailState();
         await refreshLists();
+        renderAllRegions();
+        showAppToast(state.googleOAuthMessage, "info");
       } else {
         state.googleOAuthMessage = `${t("common.error_prefix")} ${sess.error || t("main.oauth_auth_failed")}`;
         state.mailStatusMessage = state.googleOAuthMessage;
+        renderAllRegions();
+        showAppToast(state.googleOAuthMessage, "danger");
       }
-      renderAllRegions();
     })();
   }, 1200);
 }
@@ -2256,6 +2366,7 @@ async function handleOpenDigestUrl(
 }
 
 function resetToNewConversation(): void {
+  stopTaskPolling();
   state.activeDetail = null;
   state.showKnowledgeView = false;
   state.showBrainView = false;
@@ -2266,73 +2377,317 @@ function resetToNewConversation(): void {
   void refreshDigest();
 }
 
+const AUTO_UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
+const AUTO_UPDATE_ONLINE_COOLDOWN_MS = 15 * 60 * 1000;
+let autoUpdateIntervalId: number | null = null;
+
+function syncLocalAppPrefsToSidecar(): void {
+  void sidecarUpdateAppPreferences({
+    auto_check_updates: getAutoUpdateCheckPref(),
+    auto_download_updates: getAutoUpdateDownloadPref(),
+    ui_theme: getUiThemePref(),
+    ui_layout: getUiLayoutPref(),
+  });
+}
+
+function isSettingsSurfaceVisible(): boolean {
+  return (
+    state.showKnowledgeView ||
+    state.activeTabId === "settings-manual" ||
+    state.activeDetail?.conversation.origin === "settings"
+  );
+}
+
+function refreshUpdateUiSurface(progressOnly = false): void {
+  if (progressOnly) {
+    if (!isSettingsSurfaceVisible()) return;
+    const statusText = state.appUpdateStatus.error || state.appUpdateStatus.message;
+    const pctWidth = `${Math.max(0, Math.min(100, state.appUpdateStatus.progressPct))}%`;
+    const statusEl = document.getElementById("kb-app-update-status-text");
+    const fillEl = document.getElementById("kb-app-update-progress-fill") as HTMLElement | null;
+    if (statusEl && fillEl) {
+      statusEl.textContent = statusText;
+      fillEl.style.width = pctWidth;
+      return;
+    }
+    if (state.activeDetail?.conversation.origin === "settings") {
+      const chatCardStatusEls = document.querySelectorAll("[data-sc-update-status]");
+      const chatCardFillEls = document.querySelectorAll("[data-sc-update-progress]");
+      if (chatCardFillEls.length > 0) {
+        chatCardStatusEls.forEach((el) => {
+          el.textContent = statusText;
+        });
+        chatCardFillEls.forEach((el) => {
+          (el as HTMLElement).style.width = pctWidth;
+        });
+        return;
+      }
+    }
+  }
+  renderRailRegion();
+  if (isSettingsSurfaceVisible()) {
+    renderViewportRegion();
+  }
+}
+
+function applySettingsCardSideEffects(cards: import("./types").SettingsUiCard[]): void {
+  for (const c of cards) {
+    const d = (c.data ?? {}) as Record<string, unknown>;
+    if (c.kind === "app_updates_card") {
+      let prefChanged = false;
+      if (Boolean(d.apply_prefs)) {
+        if (typeof d.auto_check_updates === "boolean") {
+          setAutoUpdateCheckPref(d.auto_check_updates);
+          prefChanged = true;
+        }
+        if (typeof d.auto_download_updates === "boolean") {
+          setAutoUpdateDownloadPref(d.auto_download_updates);
+          prefChanged = true;
+        }
+      }
+      if (prefChanged) {
+        syncLocalAppPrefsToSidecar();
+        showAppToast(t("settings.saved_toast"));
+      }
+      const reqAction = String(d.requested_action || "status");
+      if (reqAction === "check") {
+        void runAppUpdateCheck(false);
+      } else if (reqAction === "install") {
+        if (state.appUpdateStatus.downloadedVersion || state.appUpdateStatus.availableVersion) {
+          void runAppUpdateInstall();
+        } else {
+          void runAppUpdateCheck(false);
+        }
+      } else if (
+        prefChanged &&
+        getAutoUpdateCheckPref() &&
+        getAutoUpdateDownloadPref() &&
+        state.appUpdateStatus.availableVersion &&
+        !state.appUpdateStatus.downloadedVersion &&
+        !state.appUpdateStatus.downloading
+      ) {
+        void runBackgroundAppUpdateDownload(true);
+      }
+      refreshUpdateUiSurface(false);
+    } else if (c.kind === "appearance_card") {
+      const themeChanged = Boolean(d.apply_theme) && (d.theme === "system" || d.theme === "light" || d.theme === "dark");
+      const layoutChanged = Boolean(d.apply_layout) && (d.layout === "floating" || d.layout === "flush");
+      if (themeChanged) setUiThemePref(d.theme as UiThemePref);
+      if (layoutChanged) setUiLayoutPref(d.layout as UiLayoutPref);
+      if (themeChanged || layoutChanged) {
+        syncLocalAppPrefsToSidecar();
+        renderRailRegion();
+        scheduleWebviewLayoutSync();
+        renderStatusLine();
+        showAppToast(t("settings.saved_toast"));
+      }
+    } else if (c.kind === "telemetry_feedback_card") {
+      if (Boolean(d.open_feedback)) {
+        const fbKind = (String(d.feedback_kind || "bug") as "bug" | "feature" | "support");
+        const fbSubj = String(d.feedback_subject || "").trim() || undefined;
+        openFeedbackDialog({ kind: fbKind, subject: fbSubj, includeTelemetry: fbKind === "bug" });
+      }
+    }
+  }
+}
+
+async function runBackgroundAppUpdateDownload(silent = true): Promise<void> {
+  const targetVer = state.appUpdateStatus.availableVersion;
+  if (
+    !targetVer ||
+    !getAutoUpdateDownloadPref() ||
+    state.appUpdateStatus.downloading ||
+    state.appUpdateStatus.installing ||
+    state.appUpdateStatus.downloadedVersion === targetVer
+  ) {
+    return;
+  }
+
+  state.appUpdateStatus.downloading = true;
+  state.appUpdateStatus.progressPct = 0;
+  state.appUpdateStatus.error = "";
+  state.appUpdateStatus.message = t("settings.app_downloading_bg_progress", {
+    version: targetVer,
+    pct: 0,
+  });
+  refreshUpdateUiSurface(false);
+
+  let lastReportedPct = -1;
+  const res = await downloadPendingAppUpdate((pct) => {
+    if (!state.appUpdateStatus.downloading) return;
+    state.appUpdateStatus.progressPct = pct;
+    state.appUpdateStatus.message = t("settings.app_downloading_bg_progress", {
+      version: targetVer,
+      pct,
+    });
+    if (pct === 0 || pct === 100 || Math.abs(pct - lastReportedPct) >= 2) {
+      lastReportedPct = pct;
+      refreshUpdateUiSurface(true);
+    }
+  });
+
+  state.appUpdateStatus.downloading = false;
+  if (res.ok) {
+    const ver = res.version || targetVer;
+    state.appUpdateStatus.downloadedVersion = ver;
+    state.appUpdateStatus.progressPct = 100;
+    state.appUpdateStatus.message = t("settings.app_update_ready", { version: ver });
+    recordClientTelemetry("updater", "download", {
+      ok: true,
+      metrics: { version: ver, silent },
+    });
+    showAppToast(t("settings.app_update_ready_toast", { version: ver }));
+  } else {
+    state.appUpdateStatus.downloadedVersion = null;
+    if (!silent) {
+      state.appUpdateStatus.error = t("settings.app_update_err", {
+        error: res.error ?? "failed",
+      });
+      state.appUpdateStatus.message = "";
+      showAppToast(state.appUpdateStatus.error, "danger");
+    } else {
+      state.appUpdateStatus.error = "";
+      state.appUpdateStatus.message = t("settings.app_update_available", {
+        version: targetVer,
+      });
+    }
+    recordClientTelemetry("updater", "download", {
+      ok: false,
+      errorCode: res.error ?? "failed",
+      metrics: { target: targetVer, silent },
+    });
+  }
+  refreshUpdateUiSurface(false);
+}
+
 async function runAppUpdateCheck(silent = false): Promise<void> {
   if (state.appUpdateStatus.checking || state.appUpdateStatus.installing) return;
+  if (silent && state.appUpdateStatus.downloading) return;
   state.appUpdateStatus.checking = true;
   state.appUpdateStatus.error = "";
+  state.appUpdateStatus.lastCheckedAt = Date.now();
   if (!silent) {
     state.appUpdateStatus.message = t("settings.app_checking_update");
-    renderViewportRegion();
+    refreshUpdateUiSurface(false);
   }
   const res = await checkForAppUpdate();
   state.appUpdateStatus.checking = false;
   state.appUpdateStatus.currentVersion = res.currentVersion;
   state.appUpdateStatus.availableVersion = res.availableVersion;
+  state.appUpdateStatus.downloadedVersion = res.downloadedVersion;
   state.appUpdateStatus.notes = res.notes;
+
   if (res.error) {
     state.appUpdateStatus.error = silent ? "" : t("settings.app_update_err", { error: res.error });
-    state.appUpdateStatus.message = "";
+    state.appUpdateStatus.message = res.downloadedVersion
+      ? t("settings.app_update_ready", { version: res.downloadedVersion })
+      : "";
     recordClientTelemetry("updater", "check", {
       ok: false,
       errorCode: res.error,
       metrics: { version: res.currentVersion, silent },
     });
   } else if (res.availableVersion) {
-    state.appUpdateStatus.message = t("settings.app_update_available", {
-      version: res.availableVersion,
-    });
-    recordClientTelemetry("updater", "check", {
-      ok: true,
-      metrics: { version: res.currentVersion, available: res.availableVersion },
-    });
-    showAppToast(state.appUpdateStatus.message);
+    if (res.downloadedVersion === res.availableVersion) {
+      state.appUpdateStatus.message = t("settings.app_update_ready", {
+        version: res.availableVersion,
+      });
+      if (!silent) {
+        showAppToast(t("settings.app_update_ready_toast", { version: res.availableVersion }));
+      }
+    } else {
+      state.appUpdateStatus.message = t("settings.app_update_available", {
+        version: res.availableVersion,
+      });
+      recordClientTelemetry("updater", "check", {
+        ok: true,
+        metrics: { version: res.currentVersion, available: res.availableVersion },
+      });
+      if (getAutoUpdateDownloadPref()) {
+        refreshUpdateUiSurface(false);
+        void runBackgroundAppUpdateDownload(silent);
+        return;
+      }
+      showAppToast(state.appUpdateStatus.message);
+    }
   } else {
+    state.appUpdateStatus.downloadedVersion = null;
     state.appUpdateStatus.message = silent
       ? ""
       : t("settings.app_up_to_date", { version: res.currentVersion });
   }
   if (!silent || res.availableVersion) {
-    renderViewportRegion();
+    refreshUpdateUiSurface(false);
   }
 }
 
 async function runAppUpdateInstall(): Promise<void> {
   if (state.appUpdateStatus.installing) return;
+  const targetVer = state.appUpdateStatus.downloadedVersion || state.appUpdateStatus.availableVersion || "";
+  const alreadyReady =
+    Boolean(state.appUpdateStatus.downloadedVersion) &&
+    state.appUpdateStatus.downloadedVersion === targetVer;
   state.appUpdateStatus.installing = true;
   state.appUpdateStatus.error = "";
-  state.appUpdateStatus.progressPct = 0;
-  renderViewportRegion();
+  state.appUpdateStatus.progressPct = alreadyReady
+    ? 100
+    : state.appUpdateStatus.downloading
+      ? state.appUpdateStatus.progressPct
+      : 0;
+  state.appUpdateStatus.message = alreadyReady
+    ? t("settings.app_installing_update")
+    : t("settings.app_updating_progress", { pct: state.appUpdateStatus.progressPct });
+  refreshUpdateUiSurface(false);
   recordClientTelemetry("updater", "install_start", {
-    metrics: { target: state.appUpdateStatus.availableVersion || "" },
+    metrics: { target: targetVer, predownloaded: alreadyReady },
   });
 
   const res = await downloadAndInstallAppUpdate((pct) => {
     state.appUpdateStatus.progressPct = pct;
-    state.appUpdateStatus.message = t("settings.app_updating_progress", { pct });
-    renderViewportRegion();
+    state.appUpdateStatus.message =
+      pct >= 100 ? t("settings.app_installing_update") : t("settings.app_updating_progress", { pct });
+    refreshUpdateUiSurface(true);
   });
   if (!res.ok) {
     state.appUpdateStatus.installing = false;
+    state.appUpdateStatus.downloading = false;
+    state.appUpdateStatus.downloadedVersion = null;
     state.appUpdateStatus.error = t("settings.app_update_err", {
       error: res.error ?? "failed",
     });
+    state.appUpdateStatus.message = "";
     recordClientTelemetry("updater", "install_error", {
       ok: false,
       errorCode: res.error ?? "failed",
     });
     showAppToast(state.appUpdateStatus.error, "danger");
-    renderViewportRegion();
+    refreshUpdateUiSurface(false);
   }
+}
+
+function startAutoUpdateScheduler(): void {
+  window.setTimeout(() => {
+    if (getAutoUpdateCheckPref()) {
+      void runAppUpdateCheck(true);
+    }
+  }, 5000);
+
+  if (autoUpdateIntervalId !== null) {
+    window.clearInterval(autoUpdateIntervalId);
+  }
+  autoUpdateIntervalId = window.setInterval(() => {
+    if (getAutoUpdateCheckPref() && !state.appUpdateStatus.downloadedVersion) {
+      void runAppUpdateCheck(true);
+    }
+  }, AUTO_UPDATE_CHECK_INTERVAL_MS);
+
+  window.addEventListener("online", () => {
+    if (!getAutoUpdateCheckPref() || state.appUpdateStatus.availableVersion) return;
+    const last = state.appUpdateStatus.lastCheckedAt ?? 0;
+    if (Date.now() - last >= AUTO_UPDATE_ONLINE_COOLDOWN_MS) {
+      void runAppUpdateCheck(true);
+    }
+  });
 }
 
 async function initApp(): Promise<void> {
@@ -2352,9 +2707,7 @@ async function initApp(): Promise<void> {
   void getInstalledAppVersion().then((ver) => {
     state.appUpdateStatus.currentVersion = ver;
   });
-  window.setTimeout(() => {
-    void runAppUpdateCheck(true);
-  }, 5000);
+  startAutoUpdateScheduler();
 
   void fontsReady().then(async () => {
     await document.fonts.ready;
@@ -2392,6 +2745,7 @@ async function initApp(): Promise<void> {
       if (num === 1) {
         state.compareMode = false;
         state.activeTabId = "chat";
+        syncDefaultAgentRailForActiveView();
         renderWorkspaceRegions();
         return;
       }
@@ -2400,6 +2754,7 @@ async function initApp(): Promise<void> {
       if (target) {
         state.compareMode = false;
         state.activeTabId = target.id;
+        syncDefaultAgentRailForActiveView();
         renderWorkspaceRegions();
       }
     },
@@ -2719,6 +3074,7 @@ async function initApp(): Promise<void> {
   });
 
   window.addEventListener("resize", () => {
+    applyUiSidebarWidths();
     scheduleWebviewLayoutSync();
     if (state.onboardingTourStep !== null) {
       renderOnboardingTour();
@@ -2732,6 +3088,38 @@ async function initApp(): Promise<void> {
   await listen<TabPageEvent>("tab-page-event", (event) => {
     void handleTabPageEvent(event.payload);
   });
+
+  await listen<{ tab_id?: string; fullscreen?: boolean }>("tab-fullscreen-changed", () => {
+    scheduleWebviewLayoutSync();
+  });
+
+  const applyAudioSnapshot = (payload?: {
+    audible_tab_ids?: string[];
+    audible_conversation_ids?: string[];
+  }) => {
+    const nextTabs = Array.isArray(payload?.audible_tab_ids) ? payload.audible_tab_ids : [];
+    const nextConvs = Array.isArray(payload?.audible_conversation_ids)
+      ? payload.audible_conversation_ids
+      : [];
+    const changed =
+      nextTabs.length !== state.audibleTabIds.length ||
+      nextConvs.length !== state.audibleConvIds.length ||
+      nextTabs.some((id, idx) => state.audibleTabIds[idx] !== id) ||
+      nextConvs.some((id, idx) => state.audibleConvIds[idx] !== id);
+    if (!changed) return;
+    state.audibleTabIds = nextTabs;
+    state.audibleConvIds = nextConvs;
+    renderRailRegion();
+    renderTabStripRegion();
+  };
+
+  await listen<{
+    audible_tab_ids?: string[];
+    audible_conversation_ids?: string[];
+  }>("tab-audio-changed", (event) => {
+    applyAudioSnapshot(event.payload);
+  });
+  void apiGetAudioState().then(applyAudioSnapshot);
 
   await listen<TabNewWindowEvent>("tab-new-window-requested", (event) => {
     const payload = event.payload;
@@ -2772,25 +3160,56 @@ async function initApp(): Promise<void> {
   void pollSidecarState();
 }
 
+function focusSiteTabSoon(tabId: string): void {
+  window.setTimeout(() => {
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (
+      activeEl &&
+      (activeEl.tagName === "INPUT" ||
+        activeEl.tagName === "TEXTAREA" ||
+        activeEl.isContentEditable)
+    ) {
+      return;
+    }
+    if (
+      state.activeTabId === tabId &&
+      !state.compareMode &&
+      !state.commandBarOpen &&
+      !state.showBrainView &&
+      !state.showKnowledgeView &&
+      !state.profilePromptOpen
+    ) {
+      void apiFocusWebview(tabId);
+    }
+  }, 45);
+}
+
 function handleMenuShortcut(cmd: string): void {
   if (cmd === "open_home") {
+    void apiFocusWebview(null);
     resetToNewConversation();
   } else if (cmd === "new_conversation") {
+    void apiFocusWebview(null);
     resetToNewConversation();
   } else if (cmd === "toggle_brain") {
+    void apiFocusWebview(null);
     void handleToggleBrainView();
   } else if (cmd === "filter_conversations") {
+    void apiFocusWebview(null);
     handleToggleCommandBar();
   } else if (cmd === "new_tab") {
+    void apiFocusWebview(null);
     void handleCreateNewTab();
   } else if (cmd === "close_tab") {
     void handleCloseOrArchiveShortcut(false);
   } else if (cmd === "archive_conversation") {
     void handleCloseOrArchiveShortcut(true);
   } else if (cmd === "tab_chat") {
+    void apiFocusWebview(null);
     if (state.activeDetail) {
       state.compareMode = false;
       state.activeTabId = "chat";
+      syncDefaultAgentRailForActiveView();
       renderWorkspaceRegions();
     }
   } else if (cmd.startsWith("tab_")) {
@@ -2801,10 +3220,13 @@ function handleMenuShortcut(cmd: string): void {
       if (target) {
         state.compareMode = false;
         state.activeTabId = target.id;
+        syncDefaultAgentRailForActiveView();
         renderWorkspaceRegions();
+        focusSiteTabSoon(target.id);
       }
     }
   } else if (cmd === "focus_address") {
+    void apiFocusWebview(null);
     const input = document.querySelector(
       ".address-input"
     ) as HTMLInputElement | null;
@@ -3040,7 +3462,36 @@ async function pollSidecarState(): Promise<void> {
   }
 }
 
+function isTabsAgentContext(): boolean {
+  const isCompare = state.compareMode && state.compareTabIds.length >= 2;
+  if (isCompare) return true;
+  const tabId = state.activeTabId;
+  return (
+    Boolean(tabId) &&
+    tabId !== "chat" &&
+    tabId !== "settings-manual" &&
+    tabId !== "news-settings-manual" &&
+    !tabId.startsWith("lane:") &&
+    !tabId.startsWith("news-lane:") &&
+    !tabId.startsWith("drives-lane:")
+  );
+}
+
+function syncDefaultAgentRailForActiveView(): void {
+  const orig = state.activeDetail?.conversation.origin;
+  if (orig === "settings" || orig === "news_settings") {
+    state.agentRailOpen = false;
+    return;
+  }
+  state.agentRailOpen = isTabsAgentContext()
+    ? !getUiTabAgentFoldedPref()
+    : !getUiAgentFoldedPref();
+}
+
 function setShellAgentFolded(folded: boolean): void {
+  if (!folded) {
+    applyUiSidebarWidths(false);
+  }
   const shell = document.getElementById("region-shell");
   if (shell) {
     shell.classList.toggle("agent-folded", folded);
@@ -3053,7 +3504,11 @@ function toggleAgentRail(): void {
     return;
   }
   state.agentRailOpen = !state.agentRailOpen;
-  setUiAgentFoldedPref(!state.agentRailOpen);
+  if (isTabsAgentContext()) {
+    setUiTabAgentFoldedPref(!state.agentRailOpen);
+  } else {
+    setUiAgentFoldedPref(!state.agentRailOpen);
+  }
   setShellAgentFolded(!state.agentRailOpen);
   renderTopBarRegion();
   renderViewportRegion();
@@ -3095,9 +3550,152 @@ function clearAgentPanel(): void {
   setShellAgentFolded(true);
 }
 
+function bindSidebarResizer(
+  shell: HTMLElement,
+  handle: HTMLElement,
+  kind: SidebarPanelKind
+): void {
+  const cssVar = kind === "rail" ? "--rail-w" : "--agent-w";
+  const minW = kind === "rail" ? MIN_RAIL_WIDTH_PX : MIN_AGENT_WIDTH_PX;
+  const maxW = kind === "rail" ? MAX_RAIL_WIDTH_PX : MAX_AGENT_WIDTH_PX;
+  const defaultW = kind === "rail" ? DEFAULT_RAIL_WIDTH_PX : DEFAULT_AGENT_WIDTH_PX;
+
+  handle.setAttribute("aria-valuemin", String(minW));
+  handle.setAttribute("aria-valuemax", String(maxW));
+  handle.setAttribute("aria-valuenow", String(getUiSidebarWidthPref(kind)));
+
+  let dragging = false;
+  let startX = 0;
+  let startWidth = defaultW;
+  let otherWidth = 0;
+  let isRtl = false;
+  let lastWidth = defaultW;
+  let activePointerId: number | null = null;
+  let dragRaf: number | null = null;
+  let lastSyncTs = 0;
+
+  const triggerLiveWebviewSync = () => {
+    const now = performance.now();
+    if (now - lastSyncTs >= 24) {
+      lastSyncTs = now;
+      void syncWebviewsNow();
+      return;
+    }
+    if (dragRaf === null) {
+      dragRaf = window.requestAnimationFrame(() => {
+        dragRaf = null;
+        lastSyncTs = performance.now();
+        void syncWebviewsNow();
+      });
+    }
+  };
+
+  const applyLiveWidth = (nextRaw: number) => {
+    lastWidth = clampSidebarWidth(kind, nextRaw, window.innerWidth, otherWidth);
+    document.documentElement.style.setProperty(cssVar, `${lastWidth}px`);
+    handle.setAttribute("aria-valuenow", String(lastWidth));
+    triggerLiveWebviewSync();
+  };
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (!dragging) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    const widensRightward = isRtl ? kind === "agent" : kind === "rail";
+    const delta = widensRightward ? e.clientX - startX : startX - e.clientX;
+    applyLiveWidth(startWidth + delta);
+  };
+
+  const finishDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    shell.classList.remove("resizing-panels");
+    handle.classList.remove("dragging");
+    if (dragRaf !== null) {
+      window.cancelAnimationFrame(dragRaf);
+      dragRaf = null;
+    }
+    if (activePointerId !== null) {
+      try {
+        if (handle.hasPointerCapture(activePointerId)) {
+          handle.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // Ignore release failures on detached elements
+      }
+      activePointerId = null;
+    }
+    window.removeEventListener("pointermove", onPointerMove, true);
+    window.removeEventListener("pointerup", finishDrag, true);
+    window.removeEventListener("pointercancel", finishDrag, true);
+    window.removeEventListener("blur", finishDrag);
+    const saved = setUiSidebarWidthPref(kind, lastWidth);
+    handle.setAttribute("aria-valuenow", String(saved));
+    scheduleWebviewLayoutSync();
+  };
+
+  handle.addEventListener("pointerdown", (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    isRtl = getComputedStyle(shell).direction === "rtl";
+    otherWidth =
+      kind === "rail"
+        ? shell.classList.contains("agent-folded")
+          ? 0
+          : getUiSidebarWidthPref("agent")
+        : getUiSidebarWidthPref("rail");
+    startWidth = getUiSidebarWidthPref(kind);
+    lastWidth = startWidth;
+    activePointerId = e.pointerId;
+    try {
+      handle.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events lacking active pointers
+    }
+    shell.classList.add("resizing-panels");
+    handle.classList.add("dragging");
+    window.addEventListener("pointermove", onPointerMove, true);
+    window.addEventListener("pointerup", finishDrag, true);
+    window.addEventListener("pointercancel", finishDrag, true);
+    window.addEventListener("blur", finishDrag);
+  });
+
+  handle.addEventListener("lostpointercapture", finishDrag);
+
+  handle.addEventListener("dblclick", (e: MouseEvent) => {
+    e.preventDefault();
+    const saved = setUiSidebarWidthPref(kind, defaultW);
+    handle.setAttribute("aria-valuenow", String(saved));
+    scheduleWebviewLayoutSync();
+  });
+
+  handle.addEventListener("keydown", (e: KeyboardEvent) => {
+    const rtl = getComputedStyle(shell).direction === "rtl";
+    const widensRightward = rtl ? kind === "agent" : kind === "rail";
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const dir = e.key === "ArrowRight" ? 1 : -1;
+      const signed = widensRightward ? dir * step : -dir * step;
+      const saved = setUiSidebarWidthPref(kind, getUiSidebarWidthPref(kind) + signed);
+      handle.setAttribute("aria-valuenow", String(saved));
+      scheduleWebviewLayoutSync();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      const saved = setUiSidebarWidthPref(kind, defaultW);
+      handle.setAttribute("aria-valuenow", String(saved));
+      scheduleWebviewLayoutSync();
+    }
+  });
+}
+
 function mountShellSkeleton(): void {
   const app = document.getElementById("app");
   if (!app) return;
+  applyUiSidebarWidths();
+  const railResizeLabel = t("main.resize_rail_title");
+  const agentResizeLabel = t("main.resize_agent_title");
   app.innerHTML = `
     <div class="shell agent-folded" id="region-shell">
       <aside class="side" id="region-rail"></aside>
@@ -3108,9 +3706,33 @@ function mountShellSkeleton(): void {
         <div id="region-toast" class="toast-host" aria-live="polite" aria-atomic="true"></div>
       </main>
       <aside class="agent" id="region-agent"></aside>
+      <div
+        class="shell-resizer shell-resizer-rail"
+        data-resize-panel="rail"
+        role="separator"
+        aria-orientation="vertical"
+        tabindex="0"
+        title="${escapeHtml(railResizeLabel)}"
+        aria-label="${escapeHtml(railResizeLabel)}"
+      ></div>
+      <div
+        class="shell-resizer shell-resizer-agent"
+        data-resize-panel="agent"
+        role="separator"
+        aria-orientation="vertical"
+        tabindex="0"
+        title="${escapeHtml(agentResizeLabel)}"
+        aria-label="${escapeHtml(agentResizeLabel)}"
+      ></div>
     </div>
   `;
   const shell = document.getElementById("region-shell");
+  if (shell) {
+    const railHandle = shell.querySelector('[data-resize-panel="rail"]') as HTMLElement | null;
+    const agentHandle = shell.querySelector('[data-resize-panel="agent"]') as HTMLElement | null;
+    if (railHandle) bindSidebarResizer(shell, railHandle, "rail");
+    if (agentHandle) bindSidebarResizer(shell, agentHandle, "agent");
+  }
   shell?.addEventListener("transitionend", (e) => {
     if ((e as TransitionEvent).propertyName === "grid-template-columns") {
       scheduleWebviewLayoutSync();
@@ -3383,6 +4005,144 @@ function refreshChatContextIfVisible(): void {
   }
 }
 
+function stopTaskPolling(): void {
+  if (taskPollTimer !== null) {
+    window.clearInterval(taskPollTimer);
+    taskPollTimer = null;
+  }
+  taskPollConvId = "";
+}
+
+function setConversationTasksAndNotify(
+  convId: string,
+  nextTasks: import("./types").AgentTaskCard[],
+  opts?: { notifyTransitions?: boolean }
+): void {
+  const prevTasks = state.conversationTasks[convId] ?? [];
+  if (opts?.notifyTransitions) {
+    for (const nt of nextTasks) {
+      const prev = prevTasks.find((p) => p.id === nt.id);
+      if (prev && prev.status === "running" && nt.status !== "running") {
+        if (nt.status === "completed") {
+          showAppToast(t("chat.toast_task_completed", { goal: nt.goal }), "info");
+        } else if (nt.status === "stopped" || nt.status === "cancelled") {
+          showAppToast(t("chat.toast_task_failed", { goal: nt.goal }), "danger");
+        }
+      }
+    }
+  }
+  state.conversationTasks[convId] = nextTasks;
+  syncTaskPollingForConv(convId);
+}
+
+function syncTaskPollingForConv(convId: string): void {
+  const hasRunning = (state.conversationTasks[convId] ?? []).some(
+    (tk) => tk.status === "running"
+  );
+  if (!hasRunning || state.activeDetail?.conversation.id !== convId) {
+    if (taskPollConvId === convId || !hasRunning) {
+      stopTaskPolling();
+    }
+    return;
+  }
+  if (taskPollTimer !== null && taskPollConvId === convId) return;
+  stopTaskPolling();
+  taskPollConvId = convId;
+  taskPollTimer = window.setInterval(() => {
+    void (async () => {
+      if (!state.activeDetail || state.activeDetail.conversation.id !== convId) {
+        stopTaskPolling();
+        return;
+      }
+      const next = await sidecarListTasks(convId);
+      if (state.activeDetail?.conversation.id !== convId) {
+        stopTaskPolling();
+        return;
+      }
+      const prevSig = JSON.stringify(state.conversationTasks[convId] ?? []);
+      const nextSig = JSON.stringify(next);
+      setConversationTasksAndNotify(convId, next, { notifyTransitions: true });
+      if (prevSig !== nextSig) {
+        renderViewportRegion();
+      }
+    })();
+  }, 1200);
+}
+
+async function persistMessageExtrasPatch(
+  msgId: string,
+  patch: Record<string, unknown>
+): Promise<void> {
+  if (!msgId) return;
+  const targetMsg = state.activeDetail?.messages.find((m) => m.id === msgId);
+  let baseObj: Record<string, unknown> = {};
+  if (targetMsg?.extras_json) {
+    try {
+      const parsed = JSON.parse(targetMsg.extras_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        baseObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      baseObj = {};
+    }
+  }
+  const merged = { ...baseObj, ...patch };
+  const serialized = JSON.stringify(merged);
+  if (targetMsg) {
+    targetMsg.extras_json = serialized;
+    if ("email_draft" in patch) {
+      targetMsg.email_draft = patch.email_draft as typeof targetMsg.email_draft;
+    }
+    if ("ui_cards" in patch) {
+      targetMsg.ui_cards = patch.ui_cards as typeof targetMsg.ui_cards;
+    }
+    if ("proposals" in patch) {
+      targetMsg.proposals = patch.proposals as typeof targetMsg.proposals;
+    }
+  }
+  try {
+    await apiUpdateMessageExtras(msgId, serialized);
+  } catch {
+    // Best-effort persistence; in-memory state stays updated
+  }
+}
+
+async function withPendingTask(
+  taskId: string,
+  fn: () => Promise<void>
+): Promise<void> {
+  if (!taskId || state.pendingTaskIds[taskId]) return;
+  state.pendingTaskIds[taskId] = true;
+  renderViewportRegion();
+  try {
+    await fn();
+  } finally {
+    delete state.pendingTaskIds[taskId];
+    renderViewportRegion();
+  }
+}
+
+async function withPendingSettingsCard(
+  cardId: string,
+  fn: () => Promise<void>
+): Promise<void> {
+  if (!cardId || state.pendingSettingsCardIds[cardId]) return;
+  state.pendingSettingsCardIds[cardId] = true;
+  renderViewportRegion();
+  try {
+    await fn();
+  } finally {
+    delete state.pendingSettingsCardIds[cardId];
+    renderViewportRegion();
+  }
+}
+
+function handleComposeMailDelivered(): void {
+  void refreshMailState().then(() => {
+    renderRailRegion();
+  });
+}
+
 function renderComposeModalRegion(): void {
   renderMailComposeModalOverlay({
     onChanged: () => {
@@ -3393,6 +4153,8 @@ function renderComposeModalRegion(): void {
       renderComposeModalRegion();
       scheduleWebviewLayoutSync();
     },
+    onToast: showAppToast,
+    onSent: handleComposeMailDelivered,
   });
 }
 
@@ -3608,6 +4370,9 @@ function renderRailRegion(): void {
     onOpenFeedbackModal: () => {
       openFeedbackDialog();
     },
+    onInstallAppUpdate: () => {
+      void runAppUpdateInstall();
+    },
     onLockProfile: async () => {
       state.revealedPasswords = {};
       await sidecarLockProfile();
@@ -3788,6 +4553,9 @@ function renderTopBarRegion(): void {
         renderTabStripRegion();
         renderViewportRegion();
         renderStatusLine();
+        if (state.activeTabId === tabId && !state.commandBarOpen) {
+          void apiFocusWebview(tabId);
+        }
       })();
     },
     onTranslateTab: (tabId, force = false) => {
@@ -3826,6 +4594,7 @@ function renderTopBarRegion(): void {
     },
     onExitCompare: () => {
       state.compareMode = false;
+      syncDefaultAgentRailForActiveView();
       renderWorkspaceRegions();
     },
     onToggleCompareMode: () => {
@@ -3918,6 +4687,7 @@ async function loadSettingsPanelData(): Promise<void> {
       // Non-fatal if sidecar warming
     }
   }
+  syncLocalAppPrefsToSidecar();
 }
 
 async function openSettingsConversation(targetTab = "chat"): Promise<void> {
@@ -4227,6 +4997,7 @@ function renderTabStripRegion(): void {
       state.openMenuConvId = null;
       state.compareMode = false;
       state.activeTabId = tabId;
+      syncDefaultAgentRailForActiveView();
       if (tabId === "chat") {
         state.chatPinToBottom = true;
       }
@@ -4257,6 +5028,7 @@ function renderTabStripRegion(): void {
       if (tabId.startsWith("lane:")) {
         const laneName = tabId.slice(5) as "inbox" | "pings" | "orders" | "promos";
         state.mailActiveLane = laneName;
+        state.mailContactsOpen = false;
         void (async () => {
           await refreshMailState();
           renderWorkspaceRegions();
@@ -4285,6 +5057,9 @@ function renderTabStripRegion(): void {
         return;
       }
       renderWorkspaceRegions();
+      if (tabId !== "chat") {
+        focusSiteTabSoon(tabId);
+      }
     },
     onToggleCompareCandidate: (tabId) => {
       const idx = state.compareTabIds.indexOf(tabId);
@@ -5014,6 +5789,7 @@ function getKnowledgeActions(): KnowledgeActions {
         }
       },
       onChangeAppearance: () => {
+        syncLocalAppPrefsToSidecar();
         renderRailRegion();
         scheduleWebviewLayoutSync();
         renderStatusLine();
@@ -5024,6 +5800,38 @@ function getKnowledgeActions(): KnowledgeActions {
       },
       onInstallAppUpdate: async () => {
         await runAppUpdateInstall();
+      },
+      onToggleAutoUpdateCheck: async (enabled: boolean) => {
+        syncLocalAppPrefsToSidecar();
+        recordClientTelemetry("updater", "auto_check_toggle", {
+          metrics: { enabled },
+        });
+        if (!enabled && !state.appUpdateStatus.availableVersion && !state.appUpdateStatus.downloading) {
+          state.appUpdateStatus.message = "";
+          state.appUpdateStatus.error = "";
+        }
+        refreshUpdateUiSurface(false);
+        showAppToast(t("settings.saved_toast"));
+        if (enabled) {
+          await runAppUpdateCheck(true);
+        }
+      },
+      onToggleAutoDownloadUpdates: async (enabled: boolean) => {
+        syncLocalAppPrefsToSidecar();
+        recordClientTelemetry("updater", "auto_download_toggle", {
+          metrics: { enabled },
+        });
+        refreshUpdateUiSurface(false);
+        showAppToast(t("settings.saved_toast"));
+        if (
+          enabled &&
+          getAutoUpdateCheckPref() &&
+          state.appUpdateStatus.availableVersion &&
+          !state.appUpdateStatus.downloadedVersion &&
+          !state.appUpdateStatus.downloading
+        ) {
+          await runBackgroundAppUpdateDownload(true);
+        }
       },
       onRefreshTelemetry: async () => {
         if (state.telemetryBusy) return;
@@ -5374,6 +6182,26 @@ function renderViewportRegion(): void {
       onStartGoogleOAuth: async (payload) => {
         await handleStartGoogleOAuthInBrowserTab(payload);
       },
+      onToast: showAppToast,
+      onExportContactsFile: async (filename, format, content) => {
+        const bytes = new TextEncoder().encode(content);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 1) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        const b64 = btoa(binary);
+        const res = await saveExportedFileToDisk({
+          filename,
+          filterName: format === "csv" ? "CSV Contacts" : "vCard Contacts",
+          extension: format === "csv" ? "csv" : "vcf",
+          mimeType: format === "csv" ? "text/csv" : "text/vcard",
+          contentB64: b64,
+          bytes,
+        });
+        if (res.status === "saved") {
+          showAppToast(t("mail.status_sync_complete"), "info");
+        }
+      },
       ...getInlineProfileGateHandlers(),
       onRefreshState: async () => {
         await refreshLists();
@@ -5539,9 +6367,17 @@ function renderSiteTabViewport(viewport: HTMLElement): void {
 
   if (tab.kind === "compose") {
     clearAgentPanel();
-    renderComposeTabView(viewport, tab, () => {
-      renderViewportRegion();
-    });
+    renderComposeTabView(
+      viewport,
+      tab,
+      () => {
+        renderViewportRegion();
+      },
+      {
+        onToast: showAppToast,
+        onSent: handleComposeMailDelivered,
+      }
+    );
     return;
   }
 
@@ -6028,6 +6864,16 @@ function getChatActions() {
     onPopoutInlineCompose: (draft: MailComposeDraft) => {
       void openComposeTab({ ...draft });
     },
+    onComposeDraftUpdated: (msgId: string, draft: MailComposeDraft) => {
+      state.inlineChatDrafts[msgId] = draft;
+      void persistMessageExtrasPatch(msgId, { email_draft: draft });
+    },
+    onComposeSent: () => {
+      handleComposeMailDelivered();
+    },
+    onToast: (msg: string, variant?: "info" | "danger") => {
+      showAppToast(msg, variant ?? "info");
+    },
     onClickCitation: (citationIndex: number, sourceId: string | null) => {
       void handleCitationClick(citationIndex, sourceId);
     },
@@ -6052,6 +6898,9 @@ function getChatActions() {
       state.compareMode = false;
       state.activeTabId = tabId;
       renderWorkspaceRegions();
+      if (tabId !== "chat") {
+        focusSiteTabSoon(tabId);
+      }
     },
     onCloseTab: (tabId: string) => {
       void handleCloseTab(tabId);
@@ -6069,15 +6918,22 @@ function getChatActions() {
       void (async () => {
         const res = await sidecarAcceptBrainProposal(proposalId);
         if (res.ok) {
-          const list = state.messageProposals[msgId] ?? [];
-          for (const p of list) {
-            if (p.proposal_id === proposalId) {
-              p.status = "accepted";
-            }
-          }
+          const targetMsg = state.activeDetail?.messages.find((m) => m.id === msgId);
+          const list = (state.messageProposals[msgId] ?? targetMsg?.proposals ?? []).map((p) =>
+            p.proposal_id === proposalId ? { ...p, status: "accepted" as const } : p
+          );
+          const accepted = list.find((p) => p.proposal_id === proposalId);
+          state.messageProposals[msgId] = list;
+          await persistMessageExtrasPatch(msgId, { proposals: list });
           const kb = await sidecarFetchKnowledge();
           if (kb) state.knowledge = kb;
           renderViewportRegion();
+          showAppToast(
+            t("chat.toast_proposal_accepted", { name: accepted?.name || proposalId }),
+            "info"
+          );
+        } else {
+          showAppToast(t("chat.toast_proposal_err"), "danger");
         }
       })();
     },
@@ -6085,13 +6941,20 @@ function getChatActions() {
       void (async () => {
         const ok = await sidecarRejectBrainProposal(proposalId);
         if (ok) {
-          const list = state.messageProposals[msgId] ?? [];
-          for (const p of list) {
-            if (p.proposal_id === proposalId) {
-              p.status = "rejected";
-            }
-          }
+          const targetMsg = state.activeDetail?.messages.find((m) => m.id === msgId);
+          const list = (state.messageProposals[msgId] ?? targetMsg?.proposals ?? []).map((p) =>
+            p.proposal_id === proposalId ? { ...p, status: "rejected" as const } : p
+          );
+          const rejected = list.find((p) => p.proposal_id === proposalId);
+          state.messageProposals[msgId] = list;
+          await persistMessageExtrasPatch(msgId, { proposals: list });
           renderViewportRegion();
+          showAppToast(
+            t("chat.toast_proposal_rejected", { name: rejected?.name || proposalId }),
+            "info"
+          );
+        } else {
+          showAppToast(t("chat.toast_proposal_err"), "danger");
         }
       })();
     },
@@ -6149,6 +7012,7 @@ function getChatActions() {
         }
         const kb = await sidecarFetchKnowledge();
         if (kb) state.knowledge = kb;
+        showAppToast(t("main.toast_skill_saved"), "info");
       })();
     },
     onSaveFailureAsEval: (msgId: string) => {
@@ -6222,32 +7086,41 @@ function getChatActions() {
           state.evalStatusMsg = t("main.eval_captured", { id: res.eval_case.eval_id });
           const kb = await sidecarFetchKnowledge();
           if (kb) state.knowledge = kb;
+          showAppToast(state.evalStatusMsg, "info");
+        } else {
+          showAppToast(t("main.toast_eval_failed"), "danger");
         }
         renderViewportRegion();
       })();
     },
     onStopTask: (taskId: string, stopToken: string) => {
-      void (async () => {
+      void withPendingTask(taskId, async () => {
         const res = await sidecarStopTask(taskId, stopToken);
-        if (res.ok && res.task && state.activeDetail) {
+        if (res.ok && state.activeDetail) {
           const cid = state.activeDetail.conversation.id;
-          state.conversationTasks[cid] = await sidecarListTasks(cid);
-          renderViewportRegion();
+          setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
+          showAppToast(t("chat.toast_task_stopped"), "info");
+        } else if (!res.ok) {
+          showAppToast(`${t("common.error_prefix")} ${res.error ?? "failed"}`, "danger");
         }
-      })();
+      });
     },
     onConfirmTaskStep: (taskId: string, stepId: string, confirmToken: string) => {
-      void handleConfirmActorTaskStep(taskId, stepId, confirmToken);
+      void withPendingTask(taskId, () =>
+        handleConfirmActorTaskStep(taskId, stepId, confirmToken)
+      );
     },
     onCancelTaskStep: (taskId: string, stepId: string) => {
-      void (async () => {
+      void withPendingTask(taskId, async () => {
         const res = await sidecarCancelTaskStep(taskId, stepId);
         if (res.ok && state.activeDetail) {
           const cid = state.activeDetail.conversation.id;
-          state.conversationTasks[cid] = await sidecarListTasks(cid);
-          renderViewportRegion();
+          setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
+          showAppToast(t("chat.toast_task_cancelled"), "info");
+        } else if (!res.ok) {
+          showAppToast(`${t("common.error_prefix")} ${res.error ?? "failed"}`, "danger");
         }
-      })();
+      });
     },
     onOpenEmailTab: (messageId: string, subject: string) => {
       void openEmailMessageTab(messageId, subject);
@@ -6256,16 +7129,19 @@ function getChatActions() {
       void handlePrepareUnsubscribeTask(messageId, senderName);
     },
     onArchiveSenderFromTask: (taskId: string, senderEmail: string) => {
-      void (async () => {
+      void withPendingTask(taskId, async () => {
         if (!state.activeDetail) return;
         const cid = state.activeDetail.conversation.id;
         const res = await sidecarHideMailSender(senderEmail, taskId);
-        state.conversationTasks[cid] = await sidecarListTasks(cid);
+        setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
         if (res.ok) {
           await refreshMailState();
+          showAppToast(t("chat.toast_sender_archived", { sender: senderEmail }), "info");
+        } else {
+          showAppToast(`${t("common.error_prefix")} ${res.error ?? "failed"}`, "danger");
         }
         renderAllRegions();
-      })();
+      });
     },
     onPreviewMailAttachment: (messageId: string, partId: string) => {
       void handleToggleAttachmentPreview(messageId, partId);
@@ -6319,59 +7195,70 @@ function getChatActions() {
       void openNewsSettingsConversation(targetTab);
     },
     onSettingsCardCreateProfile: async (msgId: string, cardId: string, name: string, pin: string) => {
-      const res = await performProfileUnlockOrCreate({
-        mode: "create",
-        name,
-        pin,
-        closeModalOnSuccess: true,
+      await withPendingSettingsCard(cardId, async () => {
+        const res = await performProfileUnlockOrCreate({
+          mode: "create",
+          name,
+          pin,
+          closeModalOnSuccess: true,
+        });
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          resolved: res.ok,
+          error: res.ok ? undefined : res.error || state.profileStatusMessage,
+          resolution_note: res.ok ? t("main.sc_created_note", { name }) : undefined,
+        }));
+        renderAllRegions();
+        showAppToast(
+          res.ok ? t("main.sc_created_note", { name }) : state.profileStatusMessage || res.error,
+          res.ok ? "info" : "danger"
+        );
       });
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        resolved: res.ok,
-        resolution_note: res.ok ? t("main.sc_created_note", { name }) : undefined,
-        subtitle: res.ok ? c.subtitle : t("main.sc_err_prefix", { error: res.error }),
-      }));
-      renderAllRegions();
     },
     onSettingsCardUnlockProfile: async (msgId: string, cardId: string, profileId: string, pin: string, useKeychain = false) => {
-      const res = await performProfileUnlockOrCreate({
-        mode: useKeychain ? "keychain" : "unlock",
-        profileId,
-        pin,
-        closeModalOnSuccess: true,
+      await withPendingSettingsCard(cardId, async () => {
+        const res = await performProfileUnlockOrCreate({
+          mode: useKeychain ? "keychain" : "unlock",
+          profileId,
+          pin,
+          closeModalOnSuccess: true,
+        });
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          resolved: res.ok,
+          error: res.ok ? undefined : res.error || state.profileStatusMessage,
+          resolution_note: res.ok ? t("main.sc_unlocked_note", { id: profileId }) : undefined,
+        }));
+        renderAllRegions();
+        showAppToast(state.profileStatusMessage, res.ok ? "info" : "danger");
       });
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        resolved: res.ok,
-        resolution_note: res.ok ? t("main.sc_unlocked_note", { id: profileId }) : undefined,
-        subtitle: res.ok ? c.subtitle : t("main.sc_err_prefix", { error: res.error }),
-      }));
-      renderAllRegions();
-      showAppToast(state.profileStatusMessage, res.ok ? "info" : "danger");
     },
     onSettingsCardGoogleSaveJson: async (msgId: string, cardId: string, rawJson: string) => {
-      const st = await sidecarSaveGoogleOAuthConfig({ client_secret_json: rawJson });
-      state.googleOAuthStatus = st;
-      state.googleOAuthMessage = st.ok
-        ? t("main.oauth_saved_client", { id: st.masked_client_id })
-        : `${t("common.error_prefix")} ${st.error ?? t("main.oauth_err_save_cfg")}`;
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        data: {
-          ...c.data,
-          configured: Boolean(st.configured),
-          signed_in: Boolean(st.signed_in),
-          email: st.email ?? "",
-          masked_client_id: st.masked_client_id ?? "",
-        },
-        subtitle: st.ok
-          ? t("main.sc_google_saved_note", { id: st.masked_client_id })
-          : t("main.sc_err_prefix", { error: st.error ?? t("main.sc_err_google_json") }),
-      }));
-      const kb = await sidecarFetchKnowledge();
-      if (kb) state.knowledge = kb;
-      renderViewportRegion();
-      showAppToast(state.googleOAuthMessage, st.ok ? "info" : "danger");
+      await withPendingSettingsCard(cardId, async () => {
+        const st = await sidecarSaveGoogleOAuthConfig({ client_secret_json: rawJson });
+        state.googleOAuthStatus = st;
+        state.googleOAuthMessage = st.ok
+          ? t("main.oauth_saved_client", { id: st.masked_client_id })
+          : `${t("common.error_prefix")} ${st.error ?? t("main.oauth_err_save_cfg")}`;
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          error: st.ok ? undefined : st.error ?? t("main.sc_err_google_json"),
+          data: {
+            ...c.data,
+            configured: Boolean(st.configured),
+            signed_in: Boolean(st.signed_in),
+            email: st.email ?? "",
+            masked_client_id: st.masked_client_id ?? "",
+          },
+          subtitle: st.ok
+            ? t("main.sc_google_saved_note", { id: st.masked_client_id })
+            : c.subtitle,
+        }));
+        const kb = await sidecarFetchKnowledge();
+        if (kb) state.knowledge = kb;
+        renderViewportRegion();
+        showAppToast(state.googleOAuthMessage, st.ok ? "info" : "danger");
+      });
     },
     onSettingsCardGoogleStartLogin: async (_msgId: string, _cardId: string, existing?: { session_id?: string; auth_url?: string }) => {
       await handleStartGoogleOAuthInBrowserTab(
@@ -6381,157 +7268,171 @@ function getChatActions() {
       );
     },
     onSettingsCardGoogleConnectGmail: async (msgId: string, cardId: string) => {
-      const res = await sidecarConnectGmailOAuth();
-      if (res.ok) {
-        await apiEnsureMailConversation();
-        await refreshMailState();
-        await refreshLists();
-      }
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        resolved: Boolean(res.ok),
-        resolution_note: res.ok ? t("main.oauth_connected_gmail") : undefined,
-        subtitle: res.ok ? c.subtitle : t("main.sc_err_prefix", { error: res.error ?? t("main.sc_err_connect_gmail") }),
-      }));
-      renderAllRegions();
-      showAppToast(
-        res.ok
-          ? t("main.oauth_connected_gmail")
-          : `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_connect_gmail")}`,
-        res.ok ? "info" : "danger"
-      );
-    },
-    onSettingsCardGoogleRefresh: async (msgId: string, cardId: string) => {
-      const st = await sidecarRefreshGoogleOAuth();
-      if (st) state.googleOAuthStatus = st;
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        resolved: Boolean(st?.ok),
-        resolution_note: st?.ok ? t("main.sc_refreshed_note", { target: st.email || "ok" }) : undefined,
-        subtitle: st?.ok ? c.subtitle : t("main.sc_err_prefix", { error: st?.error ?? t("main.oauth_err_refresh") }),
-      }));
-      renderViewportRegion();
-      showAppToast(
-        st?.ok
-          ? t("main.sc_refreshed_note", { target: st.email || "ok" })
-          : `${t("common.error_prefix")} ${st?.error ?? t("main.oauth_err_refresh")}`,
-        st?.ok ? "info" : "danger"
-      );
-    },
-    onSettingsCardSaveApiKey: async (msgId: string, cardId: string, providerId: string, apiKey: string) => {
-      const res = await sidecarUpdateModelConfig({
-        provider_id: providerId,
-        api_key: apiKey,
-        refresh_models: true,
-      });
-      if (res.ok) {
-        syncConfiguredChatModel(res, false);
-        state.sidecar = await sidecarFetchHealth();
-      }
-      await loadSettingsPanelData();
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        resolved: Boolean(res.ok),
-        resolution_note: res.ok
-          ? res.test_message || t("main.sc_apikey_saved_note", { provider: providerId })
-          : undefined,
-        subtitle: res.ok ? c.subtitle : t("main.sc_err_prefix", { error: res.error ?? t("main.sc_err_apikey") }),
-      }));
-      renderAllRegions();
-      showAppToast(
-        res.ok
-          ? res.test_message || t("main.sc_apikey_saved_note", { provider: providerId })
-          : `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_apikey")}`,
-        res.ok ? "info" : "danger"
-      );
-    },
-    onSettingsCardAddMail: async (msgId: string, cardId: string, payload: Record<string, unknown>) => {
-      const res = await sidecarAddMailAccount(payload);
-      if (res.ok) {
-        await apiEnsureMailConversation();
-        await refreshMailState();
-        await refreshLists();
-      }
-      await loadSettingsPanelData();
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        resolved: Boolean(res.ok),
-        resolution_note: res.ok
-          ? t("main.sc_mail_connected_note", {
-              target: String(payload.email || t("main.sc_mail_acct_fallback")),
-            })
-          : undefined,
-        subtitle: res.ok ? c.subtitle : t("main.sc_err_prefix", { error: res.error ?? t("main.sc_err_mail_verify") }),
-      }));
-      renderAllRegions();
-      showAppToast(
-        res.ok
-          ? t("main.sc_mail_connected_note", {
-              target: String(payload.email || t("main.sc_mail_acct_fallback")),
-            })
-          : `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_mail_verify")}`,
-        res.ok ? "info" : "danger"
-      );
-    },
-    onSettingsCardSaveProvider: async (msgId: string, cardId: string, payload: Record<string, unknown>) => {
-      const res = await sidecarUpsertProvider(payload as Parameters<typeof sidecarUpsertProvider>[0]);
-      if (res.ok) {
-        state.providerRegistry = res;
-        await loadSettingsPanelData();
-      }
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        resolved: Boolean(res.ok),
-        resolution_note: res.ok ? t("main.sc_prov_saved_note", { name: String(payload.display_name || "") }) : undefined,
-        subtitle: res.ok ? c.subtitle : t("main.sc_err_prefix", { error: res.error ?? t("main.prov_err_save") }),
-      }));
-      renderAllRegions();
-      showAppToast(
-        res.ok
-          ? t("main.sc_prov_saved_note", { name: String(payload.display_name || "") })
-          : `${t("common.error_prefix")} ${res.error ?? t("main.prov_err_save")}`,
-        res.ok ? "info" : "danger"
-      );
-    },
-    onSettingsCardConfirmGate: async (msgId: string, cardId: string, confirmToken: string, pin?: string) => {
-      const res = await sidecarConfirmSettingsGate({
-        confirm_token: confirmToken,
-        action_payload: pin ? { pin } : undefined,
-      });
-      if (res.ok) {
-        if (res.google_oauth) state.googleOAuthStatus = res.google_oauth;
-        if (res.refresh_hints?.includes("profile")) {
-          await syncAfterProfileAuthChange(Boolean(state.knowledge.profile?.unlocked));
-        } else {
-          await loadSettingsPanelData();
+      await withPendingSettingsCard(cardId, async () => {
+        const res = await sidecarConnectGmailOAuth();
+        if (res.ok) {
+          await apiEnsureMailConversation();
           await refreshMailState();
           await refreshLists();
         }
-        if (res.refresh_hints?.some((h) => h.startsWith("news_"))) {
-          await refreshNewsState("settings");
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          resolved: Boolean(res.ok),
+          error: res.ok ? undefined : res.error ?? t("main.sc_err_connect_gmail"),
+          resolution_note: res.ok ? t("main.oauth_connected_gmail") : undefined,
+        }));
+        renderAllRegions();
+        showAppToast(
+          res.ok
+            ? t("main.oauth_connected_gmail")
+            : `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_connect_gmail")}`,
+          res.ok ? "info" : "danger"
+        );
+      });
+    },
+    onSettingsCardGoogleRefresh: async (msgId: string, cardId: string) => {
+      await withPendingSettingsCard(cardId, async () => {
+        const st = await sidecarRefreshGoogleOAuth();
+        if (st) state.googleOAuthStatus = st;
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          resolved: Boolean(st?.ok),
+          error: st?.ok ? undefined : st?.error ?? t("main.oauth_err_refresh"),
+          resolution_note: st?.ok ? t("main.sc_refreshed_note", { target: st.email || "ok" }) : undefined,
+        }));
+        renderViewportRegion();
+        showAppToast(
+          st?.ok
+            ? t("main.sc_refreshed_note", { target: st.email || "ok" })
+            : `${t("common.error_prefix")} ${st?.error ?? t("main.oauth_err_refresh")}`,
+          st?.ok ? "info" : "danger"
+        );
+      });
+    },
+    onSettingsCardSaveApiKey: async (msgId: string, cardId: string, providerId: string, apiKey: string) => {
+      await withPendingSettingsCard(cardId, async () => {
+        const res = await sidecarUpdateModelConfig({
+          provider_id: providerId,
+          api_key: apiKey,
+          refresh_models: true,
+        });
+        if (res.ok) {
+          syncConfiguredChatModel(res, false);
+          state.sidecar = await sidecarFetchHealth();
         }
-      }
-      updateSettingsCardState(msgId, cardId, (c) => ({
-        ...c,
-        resolved: Boolean(res.ok),
-        resolution_note: res.ok ? res.message || t("main.sc_confirmed_note") : undefined,
-        subtitle: res.ok ? c.subtitle : t("main.sc_err_prefix", { error: res.error ?? t("main.sc_err_confirm") }),
-      }));
-      renderAllRegions();
-      showAppToast(
-        res.ok
-          ? res.message || t("main.sc_confirmed_note")
-          : `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_confirm")}`,
-        res.ok ? "info" : "danger"
-      );
+        await loadSettingsPanelData();
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          resolved: Boolean(res.ok),
+          error: res.ok ? undefined : res.error ?? t("main.sc_err_apikey"),
+          resolution_note: res.ok
+            ? res.test_message || t("main.sc_apikey_saved_note", { provider: providerId })
+            : undefined,
+        }));
+        renderAllRegions();
+        showAppToast(
+          res.ok
+            ? res.test_message || t("main.sc_apikey_saved_note", { provider: providerId })
+            : `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_apikey")}`,
+          res.ok ? "info" : "danger"
+        );
+      });
+    },
+    onSettingsCardAddMail: async (msgId: string, cardId: string, payload: Record<string, unknown>) => {
+      await withPendingSettingsCard(cardId, async () => {
+        const res = await sidecarAddMailAccount(payload);
+        if (res.ok) {
+          await apiEnsureMailConversation();
+          await refreshMailState();
+          await refreshLists();
+        }
+        await loadSettingsPanelData();
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          resolved: Boolean(res.ok),
+          error: res.ok ? undefined : res.error ?? t("main.sc_err_mail_verify"),
+          resolution_note: res.ok
+            ? t("main.sc_mail_connected_note", {
+                target: String(payload.email || t("main.sc_mail_acct_fallback")),
+              })
+            : undefined,
+        }));
+        renderAllRegions();
+        showAppToast(
+          res.ok
+            ? t("main.sc_mail_connected_note", {
+                target: String(payload.email || t("main.sc_mail_acct_fallback")),
+              })
+            : `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_mail_verify")}`,
+          res.ok ? "info" : "danger"
+        );
+      });
+    },
+    onSettingsCardSaveProvider: async (msgId: string, cardId: string, payload: Record<string, unknown>) => {
+      await withPendingSettingsCard(cardId, async () => {
+        const res = await sidecarUpsertProvider(payload as Parameters<typeof sidecarUpsertProvider>[0]);
+        if (res.ok) {
+          state.providerRegistry = res;
+          await loadSettingsPanelData();
+        }
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          resolved: Boolean(res.ok),
+          error: res.ok ? undefined : res.error ?? t("main.prov_err_save"),
+          resolution_note: res.ok ? t("main.sc_prov_saved_note", { name: String(payload.display_name || "") }) : undefined,
+        }));
+        renderAllRegions();
+        showAppToast(
+          res.ok
+            ? t("main.sc_prov_saved_note", { name: String(payload.display_name || "") })
+            : `${t("common.error_prefix")} ${res.error ?? t("main.prov_err_save")}`,
+          res.ok ? "info" : "danger"
+        );
+      });
+    },
+    onSettingsCardConfirmGate: async (msgId: string, cardId: string, confirmToken: string, pin?: string) => {
+      await withPendingSettingsCard(cardId, async () => {
+        const res = await sidecarConfirmSettingsGate({
+          confirm_token: confirmToken,
+          action_payload: pin ? { pin } : undefined,
+        });
+        if (res.ok) {
+          if (res.google_oauth) state.googleOAuthStatus = res.google_oauth;
+          if (res.refresh_hints?.includes("profile")) {
+            await syncAfterProfileAuthChange(Boolean(state.knowledge.profile?.unlocked));
+          } else {
+            await loadSettingsPanelData();
+            await refreshMailState();
+            await refreshLists();
+          }
+          if (res.refresh_hints?.some((h) => h.startsWith("news_"))) {
+            await refreshNewsState("settings");
+          }
+        }
+        updateSettingsCardState(msgId, cardId, (c) => ({
+          ...c,
+          resolved: Boolean(res.ok),
+          error: res.ok ? undefined : res.error ?? t("main.sc_err_confirm"),
+          resolution_note: res.ok ? res.message || t("main.sc_confirmed_note") : undefined,
+        }));
+        renderAllRegions();
+        showAppToast(
+          res.ok
+            ? res.message || t("main.sc_confirmed_note")
+            : `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_confirm")}`,
+          res.ok ? "info" : "danger"
+        );
+      });
     },
     onSettingsCardCancelGate: (msgId: string, cardId: string) => {
       updateSettingsCardState(msgId, cardId, (c) => ({
         ...c,
         resolved: true,
-        resolution_note: t("common.cancel"),
+        error: undefined,
+        resolution_note: t("main.sc_gate_cancelled_toast"),
       }));
       renderViewportRegion();
+      showAppToast(t("main.sc_gate_cancelled_toast"), "info");
     },
     onSettingsCardTranslateLanguage: async (msgId: string, cardId: string, lang: string, force = false) => {
       await handleTranslateUiLanguage(lang, force, false, { msgId, cardId });
@@ -6542,6 +7443,89 @@ function getChatActions() {
     onSettingsCardCancelLanguage: async (_msgId: string, _cardId: string, lang: string) => {
       await sidecarCancelI18nTranslate(lang);
       renderAllRegions();
+    },
+    onSettingsCardToggleAutoCheck: async (_msgId: string, _cardId: string, enabled: boolean) => {
+      setAutoUpdateCheckPref(enabled);
+      syncLocalAppPrefsToSidecar();
+      recordClientTelemetry("updater", "auto_check_toggle", { metrics: { enabled } });
+      if (!enabled && !state.appUpdateStatus.availableVersion && !state.appUpdateStatus.downloading) {
+        state.appUpdateStatus.message = "";
+        state.appUpdateStatus.error = "";
+      }
+      refreshUpdateUiSurface(false);
+      showAppToast(t("settings.saved_toast"));
+      if (enabled) {
+        await runAppUpdateCheck(true);
+      }
+    },
+    onSettingsCardToggleAutoDownload: async (_msgId: string, _cardId: string, enabled: boolean) => {
+      setAutoUpdateDownloadPref(enabled);
+      syncLocalAppPrefsToSidecar();
+      recordClientTelemetry("updater", "auto_download_toggle", { metrics: { enabled } });
+      refreshUpdateUiSurface(false);
+      showAppToast(t("settings.saved_toast"));
+      if (
+        enabled &&
+        getAutoUpdateCheckPref() &&
+        state.appUpdateStatus.availableVersion &&
+        !state.appUpdateStatus.downloadedVersion &&
+        !state.appUpdateStatus.downloading
+      ) {
+        await runBackgroundAppUpdateDownload(true);
+      }
+    },
+    onSettingsCardCheckUpdate: async () => {
+      await runAppUpdateCheck(false);
+    },
+    onSettingsCardInstallUpdate: async () => {
+      await runAppUpdateInstall();
+    },
+    onSettingsCardSetAppearance: (_msgId: string, _cardId: string, patch: { theme?: UiThemePref; layout?: UiLayoutPref }) => {
+      if (patch.theme) setUiThemePref(patch.theme);
+      if (patch.layout) setUiLayoutPref(patch.layout);
+      syncLocalAppPrefsToSidecar();
+      renderAllRegions();
+      scheduleWebviewLayoutSync();
+      showAppToast(t("settings.saved_toast"));
+    },
+    onSettingsCardOpenFeedback: (kind?: "bug" | "feature" | "support", subject?: string) => {
+      openFeedbackDialog({ kind: kind ?? "bug", subject, includeTelemetry: (kind ?? "bug") === "bug" });
+    },
+    onSettingsCardTelemetrySync: async (_msgId: string, _cardId: string, action: "refresh" | "sync" | "disable") => {
+      if (state.telemetryBusy) return;
+      state.telemetryBusy = true;
+      renderViewportRegion();
+      try {
+        if (action === "sync") {
+          const res = await sidecarSyncTelemetry(200);
+          showAppToast(
+            res.ok
+              ? tCount("settings.telemetry_synced_n", res.uploaded ?? 0, { remaining: res.remaining ?? 0 })
+              : `${t("common.error_prefix")} ${res.error ?? "failed"}`,
+            res.ok ? "info" : "danger"
+          );
+        } else if (action === "disable") {
+          await sidecarSetTelemetryConfig({ hosted_sync_enabled: false, hosted_endpoint: "" });
+        }
+        await refreshTelemetrySummaryState();
+      } finally {
+        state.telemetryBusy = false;
+        renderViewportRegion();
+      }
+    },
+    onSettingsCardUpdateContentTranslation: async (
+      _msgId: string,
+      _cardId: string,
+      patch: { auto_translate_mail?: boolean; mail_include_promos_pings?: boolean; auto_translate_news?: boolean }
+    ) => {
+      const res = await sidecarUpdateTranslationConfig(patch);
+      if (res && res.ok) {
+        state.contentTranslationConfig = res;
+        showAppToast(t("settings.tr_saved_msg"));
+      } else {
+        showAppToast(`${t("common.error_prefix")} ${res?.error ?? "failed"}`, "danger");
+      }
+      renderViewportRegion();
     },
     onNewsSettingsTrackTopic: async (
       _msgId: string,
@@ -6702,6 +7686,7 @@ function updateSettingsCardState(
   if (targetMsg) {
     targetMsg.ui_cards = next;
   }
+  void persistMessageExtrasPatch(msgId, { ui_cards: next });
 }
 
 async function handleToggleAttachmentPreview(
@@ -6749,10 +7734,16 @@ async function handleWatchTarget(
     state.watches = wList.watches;
     state.watchBadgeConvIds = wList.watch_badges;
     renderAllRegions();
+    showAppToast(
+      t("main.toast_watch_started", { title: res.watch.title || queryOrUrl }),
+      "info"
+    );
     setTimeout(() => {
       state.watchStatusNotice = "";
       renderViewportRegion();
     }, 5000);
+  } else if (!res.ok) {
+    showAppToast(`${t("common.error_prefix")} ${res.error ?? "watch failed"}`, "danger");
   }
 }
 
@@ -6799,10 +7790,10 @@ async function handleRunComparer(goal = "compare these"): Promise<void> {
     if (res.ok && res.table_md) {
       if (res.task) {
         const existing = state.conversationTasks[convId] ?? [];
-        state.conversationTasks[convId] = [
+        setConversationTasksAndNotify(convId, [
           ...existing.filter((t) => t.id !== res.task!.id),
           res.task,
-        ];
+        ]);
       }
       const savedMsg = await apiAddMessage(
         convId,
@@ -7013,6 +8004,7 @@ async function selectConversation(
     // Preserve active live stream state if user re-clicked current conv
   }
   state.activeDetail = detail;
+  syncTaskPollingForConv(conversationId);
   if (detail) {
     recordClientTelemetry("nav", "select_conversation", {
       metrics: { origin: detail.conversation.origin || "chat" },
@@ -7029,17 +8021,17 @@ async function selectConversation(
     const openTabs = detail.tabs.filter((t) => t.is_open);
     if (opts?.targetTabId) {
       state.activeTabId = opts.targetTabId;
-      state.agentRailOpen = true;
+      syncDefaultAgentRailForActiveView();
     } else if (detail.conversation.origin === "mail") {
       state.mailActiveLane = "inbox";
       state.activeTabId = "chat";
-      state.agentRailOpen = true;
+      syncDefaultAgentRailForActiveView();
     } else if (detail.conversation.origin === "news") {
       state.activeTabId = "chat";
-      state.agentRailOpen = true;
+      syncDefaultAgentRailForActiveView();
     } else if (detail.conversation.origin === "drives") {
       state.activeTabId = "chat";
-      state.agentRailOpen = true;
+      syncDefaultAgentRailForActiveView();
     } else if (
       detail.conversation.origin === "settings" ||
       detail.conversation.origin === "news_settings"
@@ -7051,10 +8043,10 @@ async function selectConversation(
       (detail.messages.length === 0 || detail.conversation.origin === "direct")
     ) {
       state.activeTabId = openTabs[0].id;
-      state.agentRailOpen = true;
+      syncDefaultAgentRailForActiveView();
     } else {
       state.activeTabId = "chat";
-      state.agentRailOpen = true;
+      syncDefaultAgentRailForActiveView();
     }
   }
   if (!opts?.skipRender) {
@@ -7066,7 +8058,7 @@ async function selectConversation(
     const bgTasks: Array<Promise<boolean>> = [];
     bgTasks.push(
       sidecarListTasks(conversationId).then((tasks) => {
-        state.conversationTasks[conversationId] = tasks;
+        setConversationTasksAndNotify(conversationId, tasks);
         return tasks.length > 0;
       })
     );
@@ -7117,6 +8109,7 @@ function handleToggleCommandBar(): void {
       "start-main-input"
     ) as HTMLInputElement | null;
     if (startInput) {
+      void apiFocusWebview(null);
       startInput.focus();
       startInput.select();
       return;
@@ -7125,6 +8118,9 @@ function handleToggleCommandBar(): void {
   state.commandBarOpen = !state.commandBarOpen;
   state.commandBarSelectedIdx = 0;
   state.commandModelMenuOpen = null;
+  if (state.commandBarOpen) {
+    void apiFocusWebview(null);
+  }
   renderCommandBarOverlay(getStartScreenActions());
   if (state.commandBarOpen) {
     void refreshDigest();
@@ -7388,7 +8384,7 @@ async function handleExecuteCommandRoute(
   state.showBrainView = false;
   state.showKnowledgeView = false;
   state.activeTabId = "chat";
-  state.agentRailOpen = true;
+  syncDefaultAgentRailForActiveView();
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
   await handleSendChatMessage(question, [], { routeOverride: route });
@@ -7423,7 +8419,7 @@ async function handleStartSubmission(raw: string): Promise<void> {
   const conv = await apiCreateConversation(title, "chat");
   state.activeDetail = await apiGetConversation(conv.id);
   state.activeTabId = "chat";
-  state.agentRailOpen = true;
+  syncDefaultAgentRailForActiveView();
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
   await handleSendChatMessage(question);
@@ -7443,7 +8439,7 @@ async function startDirectBrowsing(rawUrl: string, tabTitle?: string): Promise<v
   state.showKnowledgeView = false;
   state.compareMode = false;
   state.activeTabId = tab.id;
-  state.agentRailOpen = true;
+  syncDefaultAgentRailForActiveView();
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
 }
@@ -7478,9 +8474,12 @@ async function handleCreateNewTab(): Promise<void> {
   );
   state.compareMode = false;
   state.activeTabId = tab.id;
+  syncDefaultAgentRailForActiveView();
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
+  void apiFocusWebview(null);
   window.setTimeout(() => {
+    void apiFocusWebview(null);
     const input = document.getElementById(
       `address-input-${tab.id}`
     ) as HTMLInputElement | null;
@@ -7499,6 +8498,7 @@ async function handleCloseTab(tabId: string): Promise<void> {
   if (state.activeTabId === tabId) {
     const remaining = state.activeDetail?.tabs.filter((t) => t.is_open) ?? [];
     state.activeTabId = remaining.length > 0 ? remaining[0].id : "chat";
+    syncDefaultAgentRailForActiveView();
   }
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
@@ -7578,6 +8578,7 @@ function handleToggleCompareMode(): void {
   if (!state.activeDetail) return;
   if (state.compareMode) {
     state.compareMode = false;
+    syncDefaultAgentRailForActiveView();
     renderWorkspaceRegions();
     return;
   }
@@ -7587,6 +8588,7 @@ function handleToggleCompareMode(): void {
   }
   if (state.compareTabIds.length >= 2) {
     state.compareMode = true;
+    syncDefaultAgentRailForActiveView();
     void sidecarLogBehaviorEvent({
       event_type: "compare_run",
       domain: openTabs[0] ? extractDomain(openTabs[0].url) : "",
@@ -7641,7 +8643,11 @@ async function refreshTabsAndActivateAdded(cid: string): Promise<void> {
   const newestTab = addedSiteTabs[addedSiteTabs.length - 1];
   if (newestTab && !state.compareMode) {
     state.activeTabId = newestTab.id;
-    state.agentRailOpen = true;
+    if (isConvStreaming(cid)) {
+      state.agentRailOpen = true;
+    } else {
+      syncDefaultAgentRailForActiveView();
+    }
     renderAllRegions();
     return;
   }
@@ -7665,6 +8671,7 @@ async function handleOpenUrlAsTab(
   if (activate) {
     state.compareMode = false;
     state.activeTabId = tab.id;
+    syncDefaultAgentRailForActiveView();
   }
   await refreshLists();
   try {
@@ -7678,6 +8685,9 @@ async function handleOpenUrlAsTab(
   }
   if (activate) {
     renderAllRegions();
+    if (url !== "about:blank") {
+      focusSiteTabSoon(tab.id);
+    }
   } else {
     renderRailRegion();
     renderTopBarRegion();
@@ -7718,6 +8728,7 @@ async function handleCitationClick(
   if (byActiveTab) {
     state.compareMode = false;
     state.activeTabId = byActiveTab.tab.id;
+    syncDefaultAgentRailForActiveView();
     renderWorkspaceRegions();
     return;
   }
@@ -7762,6 +8773,7 @@ async function handleCitationClick(
   if (openTab) {
     state.compareMode = false;
     state.activeTabId = openTab.id;
+    syncDefaultAgentRailForActiveView();
     renderWorkspaceRegions();
   } else {
     const newTab = await apiOpenTab(
@@ -7774,6 +8786,7 @@ async function handleCitationClick(
     );
     state.compareMode = false;
     state.activeTabId = newTab.id;
+    syncDefaultAgentRailForActiveView();
     await refreshLists();
     renderAllRegions();
   }
@@ -8199,7 +9212,11 @@ async function handleSendChatMessage(
       state.showKnowledgeView = false;
       state.compareMode = false;
       state.activeTabId = navTab.id;
-      state.agentRailOpen = true;
+      if (isBareUrlOpen) {
+        syncDefaultAgentRailForActiveView();
+      } else {
+        state.agentRailOpen = true;
+      }
     }
     await refreshLists();
     if (state.activeDetail?.conversation.id === convId) {
@@ -8412,12 +9429,17 @@ async function handleSendChatMessage(
     }
 
     const readableSources = activeTabSources.filter((s) => s.textChars > 0);
+    const refersOpenMailTab =
+      /\b(?:this\s+(?:email|mail|message|tab|page)|attached\s+(?:email|tab|source))\b/i.test(
+        promptForModel
+      );
 
     if (
       !hasImages &&
       !isSettingsConv &&
       !isBareUrlOpen &&
       (!navTabId || readableSources.length > 0) &&
+      (!(useMailContext || convOrigin === "mail") || refersOpenMailTab) &&
       (chosenModel === "hertz (reader)" || chosenModel === "planck (reader)")
     ) {
       updateStreamingStatus(
@@ -8596,7 +9618,7 @@ async function handleSendChatMessage(
         if (idx >= 0) merged[idx] = nt;
         else merged.push(nt);
       }
-      state.conversationTasks[convId] = merged;
+      setConversationTasksAndNotify(convId, merged);
     }
 
     if (streamRes.source_stats) {
@@ -8669,6 +9691,7 @@ async function handleSendChatMessage(
     }
     if (streamRes.ui_cards && streamRes.ui_cards.length > 0) {
       state.messageUiCards[savedMsg.id] = streamRes.ui_cards;
+      applySettingsCardSideEffects(streamRes.ui_cards);
     }
     if (
       isCoreSettingsConv ||
@@ -8825,14 +9848,14 @@ async function openEmailMessageTab(
   state.mailActiveLane = "inbox";
   state.activeDetail = nextDetail;
   state.activeTabId = tab.id;
-  state.agentRailOpen = true;
+  syncDefaultAgentRailForActiveView();
   renderAllRegions();
 
   void Promise.all([
     refreshMailState(),
     refreshLists(),
     sidecarListTasks(mailConvId).then((tasks) => {
-      state.conversationTasks[mailConvId] = tasks;
+      setConversationTasksAndNotify(mailConvId, tasks);
     }),
     hydrateConversationPreviews(nextDetail),
   ]).then(() => {
@@ -8941,6 +9964,47 @@ function bindEmailTabHeaderEvents(
         body: `\n\n-----Forwarded message-----\n${origBody}`,
       });
     });
+
+  viewport.querySelectorAll("[data-email-save-contact]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const el = btn as HTMLElement;
+      const email = (el.getAttribute("data-contact-email") || "").trim().toLowerCase();
+      const name = (el.getAttribute("data-contact-name") || "").trim();
+      if (!email) return;
+      const existing = state.mailContactsByEmail[email];
+      const res = await sidecarSaveContact({
+        id: existing?.id,
+        display_name: name || existing?.display_name || email,
+        emails: [{ email, is_primary: true }],
+        status: "active",
+        source: existing ? existing.source : "manual",
+      });
+      if (res.ok && res.contact) {
+        state.mailContactsByEmail[email] = res.contact;
+        showAppToast(
+          t("mail.contacts_status_saved", { name: res.contact.display_name || email }),
+          "info"
+        );
+        renderViewportRegion();
+      } else {
+        showAppToast(res.error ?? t("mail.err_failed"), "danger");
+      }
+    });
+  });
+
+  viewport.querySelectorAll("[data-email-view-contact]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cid = (btn as HTMLElement).getAttribute("data-email-view-contact") || "";
+      state.mailContactsOpen = true;
+      state.mailContactsTab = "active";
+      state.mailContactsAddingNew = false;
+      state.mailContactsSelectedId = cid || null;
+      const mailLaneId = `lane:${state.mailActiveLane || "inbox"}`;
+      state.activeTabId = mailLaneId;
+      await refreshMailState();
+      renderAllRegions();
+    });
+  });
 
   viewport
     .querySelector(`[data-email-hide="${messageId}"]`)
@@ -9248,10 +10312,10 @@ async function handlePrepareUnsubscribeTask(
   });
   if (res.ok && res.task) {
     const existing = state.conversationTasks[cid] ?? [];
-    state.conversationTasks[cid] = [
+    setConversationTasksAndNotify(cid, [
       ...existing.filter((t) => t.id !== res.task!.id),
       res.task,
-    ];
+    ]);
     state.activeTabId = "chat";
     renderAllRegions();
     scheduleWebviewLayoutSync();
@@ -9268,7 +10332,7 @@ async function runBrowserUnsubscribeActorFlow(
     taskId,
     `Opening unsubscribe page in live tab: ${targetUrl}`
   );
-  state.conversationTasks[convId] = await sidecarListTasks(convId);
+  setConversationTasksAndNotify(convId, await sidecarListTasks(convId));
   if (state.activeDetail?.conversation.id === convId) {
     renderViewportRegion();
   }
@@ -9346,6 +10410,7 @@ async function runBrowserUnsubscribeActorFlow(
     await sidecarCompleteTask(taskId, msgTxt, `${reasonLbl} on ${pageDom}`);
     if (state.activeDetail?.conversation.id === convId) {
       state.activeTabId = tab.id;
+      syncDefaultAgentRailForActiveView();
     }
     await apiAddMessage(convId, "assistant", msgTxt, "actor (agent)", JSON.stringify([]));
   } else if (actorRes.status === "unavailable") {
@@ -9363,11 +10428,12 @@ async function runBrowserUnsubscribeActorFlow(
     );
     if (state.activeDetail?.conversation.id === convId) {
       state.activeTabId = tab.id;
+      syncDefaultAgentRailForActiveView();
     }
     await apiAddMessage(convId, "assistant", msgTxt, "actor (agent)", JSON.stringify([]));
   }
 
-  state.conversationTasks[convId] = await sidecarListTasks(convId);
+  setConversationTasksAndNotify(convId, await sidecarListTasks(convId));
   await refreshCompletedConversation(convId);
   scheduleWebviewLayoutSync();
 }
@@ -9385,25 +10451,34 @@ async function handleConfirmActorTaskStep(
   const preStep = preTask?.steps.find((s) => s.id === stepId);
 
   const res = await sidecarConfirmTaskStep(taskId, stepId, confirmToken);
-  if (!res.ok) return;
+  if (!res.ok) {
+    showAppToast(
+      `${t("common.error_prefix")} ${res.error ?? t("main.sc_err_confirm")}`,
+      "danger"
+    );
+    return;
+  }
 
   const updatedTask = res.task;
   const confirmedStep =
     updatedTask?.steps.find((s) => s.id === stepId) ?? preStep;
   const ap = (confirmedStep?.action_payload ?? {}) as Record<string, unknown>;
 
-  state.conversationTasks[cid] = await sidecarListTasks(cid);
+  setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
   renderViewportRegion();
 
   const actionType = String(ap.action_type || "");
   if (actionType === "archive_sender_fallback") {
     const sender = String(ap.sender || "");
     const hideRes = await sidecarHideMailSender(sender, taskId);
-    state.conversationTasks[cid] = await sidecarListTasks(cid);
+    setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
     if (hideRes.ok) {
       await refreshMailState();
       const note = `Archived ${hideRes.hidden_count ?? 0} email(s) from **${sender}** locally.`;
       await apiAddMessage(cid, "assistant", note, "actor (agent)", JSON.stringify([]));
+      showAppToast(t("chat.toast_sender_archived", { sender }), "info");
+    } else {
+      showAppToast(`${t("common.error_prefix")} ${hideRes.error ?? "failed"}`, "danger");
     }
     await refreshCompletedConversation(cid);
     return;
@@ -9414,6 +10489,10 @@ async function handleConfirmActorTaskStep(
     const senderName = String(ap.sender_name || "");
     if (url) {
       await runBrowserUnsubscribeActorFlow(cid, taskId, url, senderName);
+      showAppToast(
+        t("chat.toast_task_completed", { goal: preTask?.goal || senderName || actionType }),
+        "info"
+      );
     }
     return;
   }
@@ -9433,7 +10512,7 @@ async function handleConfirmActorTaskStep(
     });
 
     if (execRes.ok && execRes.executed) {
-      state.conversationTasks[cid] = await sidecarListTasks(cid);
+      setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
       const via =
         execRes.method === "one_click_post"
           ? `RFC 8058 One-Click POST (HTTP ${execRes.http_status ?? 200})`
@@ -9448,6 +10527,10 @@ async function handleConfirmActorTaskStep(
         "actor (agent)",
         JSON.stringify(mid ? [`mail:${mid}`] : [])
       );
+      showAppToast(
+        t("chat.toast_task_completed", { goal: preTask?.goal || senderName }),
+        "info"
+      );
       await refreshCompletedConversation(cid);
       return;
     }
@@ -9459,10 +10542,17 @@ async function handleConfirmActorTaskStep(
         execRes.url,
         senderName
       );
+      showAppToast(
+        t("chat.toast_task_completed", { goal: preTask?.goal || senderName }),
+        "info"
+      );
       return;
     }
 
-    state.conversationTasks[cid] = await sidecarListTasks(cid);
+    setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
+    if (!execRes.ok) {
+      showAppToast(`${t("common.error_prefix")} ${execRes.error ?? "failed"}`, "danger");
+    }
     renderViewportRegion();
   }
 
@@ -9484,7 +10574,7 @@ async function handleConfirmActorTaskStep(
       taskId,
       stepId
     );
-    state.conversationTasks[cid] = await sidecarListTasks(cid);
+    setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
     if (compRes.ok && compRes.table_md) {
       const extrasObj = {
         cited_sources: compRes.cited_sources ?? [],
@@ -9503,8 +10593,12 @@ async function handleConfirmActorTaskStep(
       if (compRes.cited_sources && compRes.cited_sources.length > 0) {
         state.messageCitedSources[savedMsg.id] = compRes.cited_sources;
       }
+      showAppToast(t("chat.toast_task_completed", { goal }), "info");
       await refreshCompletedConversation(cid, savedMsg.id);
       return;
+    }
+    if (!compRes.ok) {
+      showAppToast(`${t("common.error_prefix")} ${compRes.error ?? "failed"}`, "danger");
     }
     renderViewportRegion();
     return;
@@ -9520,7 +10614,7 @@ async function handleConfirmActorTaskStep(
       task_id: taskId,
       step_id: stepId,
     });
-    state.conversationTasks[cid] = await sidecarListTasks(cid);
+    setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
     if (watchRes.ok && watchRes.watch) {
       const wList = await sidecarListWatches();
       state.watches = wList.watches;
@@ -9532,8 +10626,15 @@ async function handleConfirmActorTaskStep(
       await apiAddMessage(cid, "assistant", doneNote, "watcher (agent)", JSON.stringify([]));
       await refreshCompletedConversation(cid);
       renderAllRegions();
+      showAppToast(
+        t("main.toast_watch_started", {
+          title: watchRes.watch.title || watchRes.watch.query_or_url,
+        }),
+        "info"
+      );
       return;
     }
+    showAppToast(`${t("common.error_prefix")} ${watchRes.error ?? "failed"}`, "danger");
     renderViewportRegion();
     return;
   }
@@ -9542,6 +10643,7 @@ async function handleConfirmActorTaskStep(
     const apBody = String(ap.body || "");
     const apInstructions = String(ap.instructions || "");
     const draftSeed: Partial<MailComposeDraft> = {
+      account_id: ap.account_id ? String(ap.account_id) : undefined,
       to: String(ap.to || ""),
       cc: String(ap.cc || ""),
       subject: String(ap.subject || ""),
@@ -9557,7 +10659,11 @@ async function handleConfirmActorTaskStep(
       `Opened editable email draft to ${draftSeed.to || "(recipient)"} (${draftSeed.subject || "no subject"}) - not sent yet.`,
       "Opened inline email draft card"
     );
-    state.conversationTasks[cid] = await sidecarListTasks(cid);
+    setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
+    showAppToast(
+      t("chat.toast_task_completed", { goal: preTask?.goal || draftSeed.subject || "Draft" }),
+      "info"
+    );
     renderViewportRegion();
     return;
   }
@@ -9577,21 +10683,23 @@ async function handleConfirmActorTaskStep(
       const summary = `Executed ${execRes.action_kind || ap.action_kind || "action"} on ${execRes.label || ap.element_label || execRes.eid || "control"}${execRes.new_value ? ` (value: ${execRes.new_value})` : ""}.`;
       await sidecarCompleteTask(taskId, summary, summary);
       await apiAddMessage(cid, "assistant", summary, "actor (agent)", JSON.stringify([]));
-      state.conversationTasks[cid] = await sidecarListTasks(cid);
+      setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
+      showAppToast(summary, "info");
       await refreshCompletedConversation(cid);
       scheduleWebviewLayoutSync();
       return;
     }
     const failMsg = `Tab action failed: ${execRes.error || "control not found or origin mismatch"}`;
     await sidecarCompleteTask(taskId, failMsg, failMsg);
-    state.conversationTasks[cid] = await sidecarListTasks(cid);
+    setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
+    showAppToast(failMsg, "danger");
     renderViewportRegion();
     return;
   }
 
   if (actionType === "set_default_provider") {
     const execRes = await sidecarExecuteSetDefaultProvider(taskId, stepId);
-    state.conversationTasks[cid] = await sidecarListTasks(cid);
+    setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
     const provReg = await sidecarGetProviders();
     if (provReg) state.providerRegistry = provReg;
     if (execRes.ok) {
@@ -9599,16 +10707,18 @@ async function handleConfirmActorTaskStep(
         execRes.message ||
         `Updated default provider for **${String(ap.category_id || "")}** to **${String(ap.display_name || "")}**.`;
       await apiAddMessage(cid, "assistant", doneNote, "providers (agent)", JSON.stringify([]));
+      showAppToast(doneNote.replace(/\*\*/g, ""), "info");
       await refreshCompletedConversation(cid);
       return;
     }
+    showAppToast(`${t("common.error_prefix")} ${execRes.error ?? "failed"}`, "danger");
     renderViewportRegion();
     return;
   }
 
   if (actionType === "skill_continue") {
     const contRes = await sidecarContinueSkill(taskId, stepId);
-    state.conversationTasks[cid] = await sidecarListTasks(cid);
+    setConversationTasksAndNotify(cid, await sidecarListTasks(cid));
     if (contRes.ok && contRes.task?.result_md && contRes.status === "completed") {
       await apiAddMessage(
         cid,
@@ -9618,8 +10728,15 @@ async function handleConfirmActorTaskStep(
         JSON.stringify([])
       );
       await refreshMailState();
+      showAppToast(
+        t("chat.toast_task_completed", { goal: contRes.task.goal || preTask?.goal || "Skill" }),
+        "info"
+      );
       await refreshCompletedConversation(cid);
       return;
+    }
+    if (!contRes.ok) {
+      showAppToast(`${t("common.error_prefix")} ${contRes.error ?? "failed"}`, "danger");
     }
     renderViewportRegion();
   }

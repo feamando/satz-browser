@@ -17,9 +17,11 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use webview_manager::{
     apply_tab_translation_segments_impl, autofill_tab_credentials_impl,
     capture_open_tabs_for_conversation, close_tab_webview, control_tab_webview_impl,
-    extract_tab_translation_dom_impl, navigate_and_capture_tab_impl, navigate_tab_webview_impl,
+    extract_tab_translation_dom_impl, focus_webview_impl, get_audio_state_snapshot,
+    navigate_and_capture_tab_impl, navigate_tab_webview_impl, resync_fullscreen_webview_bounds,
     run_tab_action_impl, run_tab_unsubscribe_actor_impl, start_webview_bridge,
-    sync_tab_webviews_impl, TabActionPayload, TabBoundsSpec, WebviewManagerState,
+    sync_tab_webviews_impl, AudioStateChangedPayload, TabActionPayload, TabBoundsSpec,
+    WebviewManagerState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +392,11 @@ async fn control_tab(app: AppHandle, tab_id: String, action: String) -> Result<(
 }
 
 #[tauri::command]
+fn focus_webview(app: AppHandle, target: Option<String>) -> Result<(), String> {
+    focus_webview_impl(&app, target.as_deref())
+}
+
+#[tauri::command]
 async fn sync_tab_webviews(
     app: AppHandle,
     wv_state: State<'_, WebviewManagerState>,
@@ -465,6 +472,16 @@ fn add_message(
 }
 
 #[tauri::command]
+fn update_message_extras(
+    db: State<'_, DbState>,
+    message_id: String,
+    extras_json: Option<String>,
+) -> Result<(), String> {
+    db.update_message_extras(&message_id, extras_json.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_bookmarks(db: State<'_, DbState>) -> Result<Vec<BookmarkItem>, String> {
     db.list_bookmarks().map_err(|e| e.to_string())
 }
@@ -498,6 +515,11 @@ fn remove_bookmark(db: State<'_, DbState>, bookmark_id: String) -> Result<(), St
 #[tauri::command]
 fn get_db_path(db: State<'_, DbState>) -> String {
     db.db_path.to_string_lossy().to_string()
+}
+
+#[tauri::command]
+fn get_audio_state(wv_state: State<'_, WebviewManagerState>) -> AudioStateChangedPayload {
+    get_audio_state_snapshot(&wv_state)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1423,19 +1445,47 @@ fn setup_app_menu_accelerators(app: &tauri::App) -> tauri::Result<()> {
         ("fill_login", "Fill Login Credentials", "CmdOrCtrl+Shift+L"),
     ];
 
-    let mut submenu = SubmenuBuilder::new(app, "satz");
+    let mut app_submenu_builder = SubmenuBuilder::new(app, "satz");
     for (id, label, accel) in shortcuts {
         let item = MenuItemBuilder::with_id(*id, *label)
             .accelerator(*accel)
             .build(app)?;
-        submenu = submenu.item(&item);
+        app_submenu_builder = app_submenu_builder.item(&item);
     }
+    let app_submenu = app_submenu_builder
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
 
-    let menu = MenuBuilder::new(app).item(&submenu.build()?).build()?;
+    // Keep Cocoa's standard Edit responders intact so Cmd+C/V/X/A/Z work in main UI and WKWebView tabs.
+    let edit_submenu = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+
+    let menu = MenuBuilder::new(app)
+        .items(&[&app_submenu, &edit_submenu])
+        .build()?;
     app.set_menu(menu)?;
 
+    let registered_ids: Vec<String> = shortcuts.iter().map(|(id, _, _)| (*id).to_string()).collect();
     app.on_menu_event(move |app_handle, event| {
-        let _ = app_handle.emit("menu-shortcut", event.id().0.as_str());
+        let ev_id = event.id().0.as_str();
+        if registered_ids.iter().any(|id| id == ev_id) {
+            if webview_manager::should_focus_main_for_shortcut(ev_id) {
+                let _ = focus_webview_impl(app_handle, None);
+            }
+            let _ = app_handle.emit("menu-shortcut", ev_id);
+        }
     });
 
     Ok(())
@@ -1776,17 +1826,20 @@ pub fn run() {
             extract_tab_translation_dom,
             apply_tab_translation_segments,
             control_tab,
+            focus_webview,
             sync_tab_webviews,
             capture_open_tabs,
             set_conversation_summary,
             autofill_tab_credentials,
             set_source_in_context,
             add_message,
+            update_message_extras,
             list_bookmarks,
             add_bookmark,
             set_bookmark_favicon,
             remove_bookmark,
             get_db_path,
+            get_audio_state,
             save_exported_file,
             open_external_mailto,
             get_sidecar_config,
@@ -1796,10 +1849,20 @@ pub fn run() {
         .expect("error while building satz application");
 
     app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            if let Some(sidecar) = app_handle.try_state::<SidecarState>() {
-                stop_sidecar_child(&sidecar);
+        match event {
+            RunEvent::WindowEvent {
+                ref label,
+                event: tauri::WindowEvent::Resized(_),
+                ..
+            } if label == "main" => {
+                resync_fullscreen_webview_bounds(app_handle);
             }
+            RunEvent::Exit => {
+                if let Some(sidecar) = app_handle.try_state::<SidecarState>() {
+                    stop_sidecar_child(&sidecar);
+                }
+            }
+            _ => {}
         }
     });
 }

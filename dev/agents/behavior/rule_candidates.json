@@ -10,5 +10,23 @@
     "ts": "2026-11-29T09:57:52Z",
     "source": "pre_tool_deny",
     "rule": "Blocked writing unredacted secret URL query parameters into workspace files; always anonymize tokens, PII, and user paths before writing."
+  },
+  {
+    "sig": "c400d48e6e48",
+    "ts": "2026-11-30T09:48:41Z",
+    "source": "user_instruction",
+    "rule": "In the browser ctrl/cmd + v and ctrl/cmd + c do not work on mac or windows"
+  },
+  {
+    "sig": "aad56d1ed419",
+    "ts": "2026-11-30T10:29:22Z",
+    "source": "user_instruction",
+    "rule": "Contacts, noticed that we don't store email contacts; please plan how to implement contacts - update, maintain, cleanup and expand contacts to be able to send emails easily within Satz."
+  },
+  {
+    "sig": "5b922b4c733d",
+    "ts": "2026-11-30T10:43:23Z",
+    "source": "pre_tool_deny",
+    "rule": "Blocked security/privacy leak (unanonymized_email) when writing dev/agents/evals/mail_news_search_eval_cases.json:11 (***@example.com). Anonymize PII/user paths and scrub keys before writing."
   }
 ]

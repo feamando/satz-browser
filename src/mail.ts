@@ -1,24 +1,36 @@
 import {
   apiEnsureMailConversation,
   sidecarAddMailAccount,
+  sidecarApplyContactsCleanup,
+  sidecarBackfillContacts,
   sidecarConfirmMailSend,
   sidecarConnectGmailOAuth,
+  sidecarDeleteContact,
   sidecarDraftMailReply,
+  sidecarExportContacts,
+  sidecarGetContactsCleanup,
   sidecarGetMailAccounts,
   sidecarGetMailEval,
   sidecarGetMailEvalReport,
   sidecarGetMailLane,
   sidecarGetMailMessage,
   sidecarGetMailMessageHtml,
+  sidecarGetMailOutboxStatus,
   sidecarGetMailTriage,
   sidecarHideMailMessage,
+  sidecarImportContacts,
+  sidecarImportGoogleContacts,
   sidecarLabelMailEval,
   sidecarLabelMailMessage,
+  sidecarListContacts,
+  sidecarMergeContacts,
   sidecarOpenMailMessage,
   sidecarPrepareMailSend,
   sidecarRemoveMailAccount,
+  sidecarSaveContact,
   sidecarSaveMailAttachment,
   sidecarSearchMail,
+  sidecarSuggestContacts,
   sidecarSyncMail,
   sidecarTestMailAccount,
   sidecarUndoMailSend,
@@ -41,7 +53,14 @@ import {
   MOD_LABEL,
   state,
 } from "./state";
-import type { BrowserTab, LocalModelId, MailComposeDraft, MailPreset } from "./types";
+import type {
+  BrowserTab,
+  ContactSuggestion,
+  LocalModelId,
+  MailComposeDraft,
+  MailContact,
+  MailPreset,
+} from "./types";
 
 const DEFAULT_PRESETS: MailPreset[] = [
   {
@@ -126,6 +145,7 @@ const DEFAULT_PRESETS: MailPreset[] = [
 export interface MailViewActions {
   onOpenEmailMessage: (messageId: string, subject: string) => void;
   onOpenComposeTab: (seed?: {
+    account_id?: string;
     to?: string;
     cc?: string;
     subject?: string;
@@ -147,8 +167,16 @@ export interface MailViewActions {
     client_secret_json?: string;
     scopes?: string[] | string;
     connect_gmail?: boolean;
+    connect_drive?: boolean;
+    connect_contacts?: boolean;
     redirect_port?: number;
   }) => Promise<void>;
+  onToast?: (msg: string, variant?: "info" | "danger") => void;
+  onExportContactsFile?: (
+    filename: string,
+    format: "vcard" | "csv",
+    content: string
+  ) => void | Promise<void>;
   onUnlockProfile?: (profileId: string, pin: string) => void | Promise<void>;
   onUnlockProfileKeychain?: (profileId: string) => void | Promise<void>;
   onCreateProfile?: (name: string, pin: string) => void | Promise<void>;
@@ -396,7 +424,11 @@ function getInitials(nameOrEmail: string): string {
   return cleaned.slice(0, 2).toUpperCase();
 }
 
-function renderStatusBannerHtml(msg: string): string {
+function renderStatusBannerHtml(
+  msg: string,
+  explicitVariant?: "info" | "good" | "danger",
+  bannerAttr?: string
+): string {
   const low = msg.toLowerCase();
   const localizedErrPrefixes = [
     t("common.error_prefix"),
@@ -410,15 +442,17 @@ function renderStatusBannerHtml(msg: string): string {
     t("mail.err_send_prepare", { error: "" }).trim(),
     t("mail.err_send_rejected", { error: "" }).trim(),
     t("mail.err_undo_failed", { error: "" }).trim(),
+    t("mail.err_send_failed_detail", { error: "" }).trim(),
   ].filter((p) => p.length > 0);
-  const variant =
+  const inferredDanger =
     low.includes("error") ||
     low.includes("failed") ||
     low.includes("rejected") ||
-    localizedErrPrefixes.some((p) => low.startsWith(p.toLowerCase()))
-      ? "banner danger"
-      : "banner";
-  return `<div class="${variant}">${escapeHtml(msg)}</div>`;
+    localizedErrPrefixes.some((p) => low.startsWith(p.toLowerCase()));
+  const variant = explicitVariant ?? (inferredDanger ? "danger" : "info");
+  const cls = variant === "danger" ? "banner danger" : variant === "good" ? "banner good" : "banner";
+  const lead = variant === "good" ? `<i class="dot"></i>` : "";
+  return `<div class="${cls}"${bannerAttr ? ` ${bannerAttr}` : ""}>${lead}<span>${escapeHtml(msg)}</span></div>`;
 }
 
 export async function refreshMailState(
@@ -464,7 +498,10 @@ export async function refreshMailState(
       state.mailInboxRows = laneRes.rows ?? [];
     }
     onProgress?.(t("profile.detail_mail_triage"), t("profile.status_loading_mail"));
-    const triageRes = await sidecarGetMailTriage(state.mailActiveAccountId);
+    const [triageRes] = await Promise.all([
+      sidecarGetMailTriage(state.mailActiveAccountId),
+      refreshContactsCache(),
+    ]);
     if (triageRes.ok) {
       state.mailTriageOverview = triageRes.overview ?? "";
       state.mailTriageSources = triageRes.sources ?? [];
@@ -476,6 +513,65 @@ export async function refreshMailState(
     state.mailOnboardingCandidates = [];
     state.mailTriageOverview = "";
     state.mailTriageSources = [];
+    state.mailContactsOpen = false;
+    state.mailContactsItems = [];
+    state.mailContactsCounts = { active: 0, pinned: 0, suggested: 0, hidden: 0 };
+    state.mailContactsCleanup = null;
+    state.mailContactsSelectedId = null;
+    state.mailContactsAddingNew = false;
+    state.mailContactsByEmail = {};
+    state.mailContactsNotice = "";
+  }
+}
+
+function indexContactsByEmail(contacts: MailContact[], reset = false): void {
+  if (reset) {
+    state.mailContactsByEmail = {};
+  }
+  for (const ct of contacts) {
+    for (const em of ct.emails ?? []) {
+      const key = String(em.email || "").trim().toLowerCase();
+      if (key) {
+        state.mailContactsByEmail[key] = ct;
+      }
+    }
+    const prim = String(ct.primary_email || "").trim().toLowerCase();
+    if (prim) {
+      state.mailContactsByEmail[prim] = ct;
+    }
+  }
+}
+
+export async function refreshContactsCache(): Promise<void> {
+  if (!state.knowledge.profile?.unlocked) return;
+  const tab = state.mailContactsTab;
+  const statusFilter =
+    tab === "suggested" ? "suggested" : tab === "pinned" || tab === "active" ? "active" : "all";
+  const [viewRes, allRes] = await Promise.all([
+    sidecarListContacts({
+      q: state.mailContactsQuery.trim(),
+      status: state.mailContactsOpen ? statusFilter : "active",
+      pinned: state.mailContactsOpen && tab === "pinned" ? true : undefined,
+      limit: 300,
+    }),
+    state.mailContactsOpen && tab !== "active"
+      ? Promise.resolve(null)
+      : sidecarListContacts({ status: "all", limit: 300 }),
+  ]);
+  if (allRes?.ok) {
+    state.mailContactsCounts = allRes.counts;
+    indexContactsByEmail(allRes.contacts, true);
+  }
+  if (viewRes.ok) {
+    state.mailContactsItems = viewRes.contacts;
+    state.mailContactsCounts = viewRes.counts;
+    indexContactsByEmail(viewRes.contacts, false);
+  }
+  if (state.mailContactsOpen && tab === "cleanup") {
+    const cleanRes = await sidecarGetContactsCleanup();
+    if (cleanRes) {
+      state.mailContactsCleanup = cleanRes;
+    }
   }
 }
 
@@ -1111,6 +1207,11 @@ function renderAcctBarHtml(
             ? `<button id="mail-onboarding-toggle-btn" type="button" class="btn ${state.mailOnboardingOpen ? "primary" : ""}">${escapeHtml(t("mail.sort_10"))}</button>`
             : ""
         }
+        <button id="mail-contacts-toggle-btn" type="button" class="btn ${state.mailContactsOpen ? "primary" : ""}" title="${escapeHtml(t("mail.contacts_title"))}">
+          ${icon("users", "ico-sm")}
+          <span>${escapeHtml(t("mail.contacts_btn"))}</span>
+          ${state.mailContactsCounts.suggested > 0 ? `<span class="badge soft">${state.mailContactsCounts.suggested}</span>` : ""}
+        </button>
         <button id="mail-compose-btn" type="button" class="btn" title="${escapeHtml(t("mail.compose_title"))}">
           ${icon("compose", "ico-sm")}
           <span>${escapeHtml(t("mail.compose_btn"))}</span>
@@ -1246,6 +1347,829 @@ function renderSplitReadingPaneHtml(
       }
     </div>
   `;
+}
+
+function formatContactRecipient(name: string, email: string): string {
+  const cleanEmail = (email || "").trim();
+  const cleanName = (name || "").trim();
+  if (!cleanEmail) return "";
+  if (!cleanName || cleanName.toLowerCase() === cleanEmail.toLowerCase()) {
+    return cleanEmail;
+  }
+  const safeName = /[,<>"]/.test(cleanName)
+    ? `"${cleanName.replace(/"/g, '\\"')}"`
+    : cleanName;
+  return `${safeName} <${cleanEmail}>`;
+}
+
+function renderMailContactsViewHtml(): string {
+  const counts = state.mailContactsCounts;
+  const tab = state.mailContactsTab;
+  const items = state.mailContactsItems ?? [];
+  const cleanup = state.mailContactsCleanup;
+  const googleConfigured = Boolean(state.googleOAuthStatus?.configured);
+  const accounts = state.mailAccounts ?? [];
+  let selectedContact = state.mailContactsAddingNew
+    ? null
+    : items.find((c) => c.id === state.mailContactsSelectedId) ?? items[0] ?? null;
+  if (!state.mailContactsAddingNew && selectedContact && !state.mailContactsSelectedId) {
+    state.mailContactsSelectedId = selectedContact.id;
+  }
+
+  const tabsHtml = `
+    <div class="contacts-tabs">
+      <button type="button" class="pill ${tab === "active" ? "on" : ""}" data-contacts-tab="active">${escapeHtml(t("mail.contacts_tab_active", { count: counts.active }))}</button>
+      <button type="button" class="pill ${tab === "pinned" ? "on" : ""}" data-contacts-tab="pinned">${escapeHtml(t("mail.contacts_tab_pinned", { count: counts.pinned }))}</button>
+      <button type="button" class="pill ${tab === "suggested" ? "on" : ""}" data-contacts-tab="suggested">${escapeHtml(t("mail.contacts_tab_suggested", { count: counts.suggested }))}</button>
+      <button type="button" class="pill ${tab === "cleanup" ? "on" : ""}" data-contacts-tab="cleanup">${escapeHtml(t("mail.contacts_tab_cleanup", { count: cleanup ? cleanup.total_issues : 0 }))}</button>
+    </div>
+  `;
+
+  const renderEmailEditorRow = (
+    idx: number,
+    emailVal: string,
+    labelVal: string,
+    isPrimary: boolean,
+    bouncedAt: number
+  ) => `
+    <div class="contacts-email-row" data-contact-email-row="${idx}">
+      <input class="input" type="email" data-contact-email-addr value="${escapeHtml(emailVal)}" placeholder="alice@example.com" />
+      <select class="select" data-contact-email-label>
+        <option value="work" ${labelVal === "work" ? "selected" : ""}>work</option>
+        <option value="personal" ${labelVal === "personal" ? "selected" : ""}>personal</option>
+        <option value="other" ${labelVal === "other" ? "selected" : ""}>other</option>
+      </select>
+      <label class="pill">
+        <input type="radio" name="contact_primary_email" data-contact-email-primary ${isPrimary ? "checked" : ""} />
+        <span>${escapeHtml(t("mail.contacts_primary_label"))}</span>
+      </label>
+      ${bouncedAt > 0 ? `<span class="badge bad">${escapeHtml(t("mail.contacts_bounced_badge"))}</span>` : ""}
+      <button type="button" class="icon-btn" data-contact-remove-email-row title="${escapeHtml(t("mail.contacts_remove_email_title"))}">${icon("x", "ico-sm")}</button>
+    </div>
+  `;
+
+  const renderDetailEditor = (ct: MailContact | null, isNew: boolean) => {
+    if (!ct && !isNew) {
+      return `<div class="contacts-detail"><div class="mail-empty">${escapeHtml(t("mail.contacts_select_prompt"))}</div></div>`;
+    }
+    const emailRows =
+      ct && ct.emails && ct.emails.length > 0
+        ? ct.emails
+        : [
+            {
+              id: "",
+              contact_id: ct?.id ?? "",
+              email: ct?.primary_email ?? "",
+              raw_display_name: "",
+              label: "other",
+              is_primary: true,
+              verified_human: true,
+              sent_count: 0,
+              received_count: 0,
+              last_used_at: 0,
+              bounced_at: 0,
+              created_at: 0,
+            },
+          ];
+    const otherMergeTargets = ct
+      ? items.filter((other) => other.id !== ct.id && other.status !== "hidden")
+      : [];
+
+    return `
+      <form id="contact-edit-form" class="contacts-detail" data-contact-edit-id="${escapeHtml(ct?.id ?? "")}">
+        <div class="card-h">
+          <b>${escapeHtml(isNew ? t("mail.contacts_new_heading") : ct?.display_name || ct?.primary_email || "")}</b>
+          ${ct?.status === "suggested" ? `<span class="badge soft">${escapeHtml(t("mail.contacts_suggested_badge"))}</span>` : ""}
+          ${ct?.pinned ? `<span class="badge">${icon("star", "ico-sm")}</span>` : ""}
+          <span class="end mail-chip-row">
+            ${
+              ct && ct.primary_email
+                ? `<button type="button" class="btn primary" data-contact-quick-email="${escapeHtml(ct.id)}" data-contact-to="${escapeHtml(formatContactRecipient(ct.display_name, ct.primary_email))}" data-contact-acct="${escapeHtml(ct.preferred_account_id || "")}">${icon("send", "ico-sm")}<span>${escapeHtml(t("mail.contacts_email_btn"))}</span></button>`
+                : ""
+            }
+            ${
+              ct
+                ? `<button type="button" class="btn" data-contact-pin-toggle="${escapeHtml(ct.id)}" data-contact-pinned="${ct.pinned ? "1" : "0"}">${escapeHtml(ct.pinned ? t("mail.contacts_unpin_btn") : t("mail.contacts_pin_btn"))}</button>
+                   <button type="button" class="btn" data-contact-hide-action="${escapeHtml(ct.id)}">${escapeHtml(t("mail.contacts_hide_btn"))}</button>
+                   <button type="button" class="btn danger" data-contact-delete-action="${escapeHtml(ct.id)}">${escapeHtml(t("mail.contacts_delete_btn"))}</button>`
+                : ""
+            }
+          </span>
+        </div>
+
+        ${
+          ct && ct.locked_fields && ct.locked_fields.length > 0
+            ? `<div class="muted">${escapeHtml(t("mail.contacts_locked_hint", { fields: ct.locked_fields.join(", ") }))}</div>`
+            : ""
+        }
+
+        <div class="contacts-form-grid">
+          <div class="contacts-field">
+            <label>${escapeHtml(t("mail.contacts_field_name"))}</label>
+            <input class="input" type="text" id="contact-f-display-name" value="${escapeHtml(ct?.display_name ?? "")}" />
+          </div>
+          <div class="contacts-field">
+            <label>${escapeHtml(t("mail.contacts_field_nickname"))}</label>
+            <input class="input" type="text" id="contact-f-nickname" value="${escapeHtml(ct?.nickname ?? "")}" />
+          </div>
+          <div class="contacts-field">
+            <label>${escapeHtml(t("mail.contacts_field_given"))}</label>
+            <input class="input" type="text" id="contact-f-given-name" value="${escapeHtml(ct?.given_name ?? "")}" />
+          </div>
+          <div class="contacts-field">
+            <label>${escapeHtml(t("mail.contacts_field_family"))}</label>
+            <input class="input" type="text" id="contact-f-family-name" value="${escapeHtml(ct?.family_name ?? "")}" />
+          </div>
+          <div class="contacts-field">
+            <label>${escapeHtml(t("mail.contacts_field_company"))}</label>
+            <input class="input" type="text" id="contact-f-company" value="${escapeHtml(ct?.company ?? "")}" />
+          </div>
+          <div class="contacts-field">
+            <label>${escapeHtml(t("mail.contacts_field_role"))}</label>
+            <input class="input" type="text" id="contact-f-role" value="${escapeHtml(ct?.role ?? "")}" />
+          </div>
+          <div class="contacts-field">
+            <label>${escapeHtml(t("mail.contacts_field_phone"))}</label>
+            <input class="input" type="text" id="contact-f-phone" value="${escapeHtml(ct?.phone ?? "")}" />
+          </div>
+          <div class="contacts-field">
+            <label>${escapeHtml(t("mail.contacts_field_pref_acct"))}</label>
+            <select class="select" id="contact-f-pref-acct">
+              <option value="">${escapeHtml(t("mail.contacts_pref_acct_auto"))}</option>
+              ${accounts
+                .map(
+                  (a) =>
+                    `<option value="${escapeHtml(a.id)}" ${(ct?.preferred_account_id ?? "") === a.id ? "selected" : ""}>${escapeHtml(a.label)} &lt;${escapeHtml(a.email)}&gt;</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
+
+        <div class="contacts-field">
+          <div class="card-h">
+            <label>${escapeHtml(t("mail.contacts_field_emails"))}</label>
+            <button type="button" id="contact-add-email-row-btn" class="btn-text end">${escapeHtml(t("mail.contacts_add_email_btn"))}</button>
+          </div>
+          <div id="contact-emails-container" class="contacts-email-rows">
+            ${emailRows
+              .map((em, idx) =>
+                renderEmailEditorRow(
+                  idx,
+                  em.email ?? "",
+                  em.label || "other",
+                  Boolean(em.is_primary) || idx === 0,
+                  Number(em.bounced_at || 0)
+                )
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div class="contacts-field">
+          <label>${escapeHtml(t("mail.contacts_field_aliases"))}</label>
+          <input class="input" type="text" id="contact-f-aliases" value="${escapeHtml((ct?.aliases ?? []).join(", "))}" />
+        </div>
+
+        <div class="contacts-field">
+          <label>${escapeHtml(t("mail.contacts_field_notes"))}</label>
+          <textarea class="textarea" rows="3" id="contact-f-notes">${escapeHtml(ct?.notes ?? "")}</textarea>
+        </div>
+
+        <div class="acts">
+          <button type="submit" class="btn primary">${escapeHtml(ct?.status === "suggested" ? t("mail.contacts_save_btn") : t("mail.contacts_save_changes_btn"))}</button>
+          ${
+            ct && otherMergeTargets.length > 0
+              ? `<select class="select" id="contact-merge-source-select">
+                  <option value="">${escapeHtml(t("mail.contacts_merge_btn"))}</option>
+                  ${otherMergeTargets
+                    .map(
+                      (o) =>
+                        `<option value="${escapeHtml(o.id)}">${escapeHtml(o.display_name || o.primary_email)} &lt;${escapeHtml(o.primary_email)}&gt;</option>`
+                    )
+                    .join("")}
+                </select>
+                <button type="button" id="contact-merge-apply-btn" class="btn">${escapeHtml(t("mail.contacts_merge_confirm"))}</button>`
+              : ""
+          }
+        </div>
+      </form>
+    `;
+  };
+
+  let contentHtml = "";
+  if (tab === "cleanup") {
+    const rep = cleanup;
+    if (!rep || rep.total_issues === 0) {
+      contentHtml = `<div class="card"><div class="mail-empty">${escapeHtml(t("mail.contacts_cleanup_none"))}</div></div>`;
+    } else {
+      const renderItem = (key: string, actionObj: Record<string, unknown>, title: string, desc: string) => `
+        <label class="contacts-cleanup-item">
+          <input type="checkbox" class="cleanup-action-chk" checked data-cleanup-action="${escapeHtml(JSON.stringify(actionObj))}" data-cleanup-key="${escapeHtml(key)}" />
+          <div class="contacts-row-meta">
+            <b>${escapeHtml(title)}</b>
+            <small>${escapeHtml(desc)}</small>
+          </div>
+        </label>
+      `;
+
+      const blocks: string[] = [];
+      if (rep.duplicate_groups.length > 0) {
+        blocks.push(`
+          <div class="card contacts-cleanup-group">
+            <div class="card-h"><b>${escapeHtml(t("mail.contacts_cleanup_dupes", { count: rep.duplicate_groups.length }))}</b></div>
+            ${rep.duplicate_groups
+              .map((g) => {
+                const targetId = g.suggested_target_id || g.contacts[0]?.id || "";
+                const sourceIds = g.contacts.map((c) => c.id).filter((id) => id && id !== targetId);
+                const labels = g.contacts
+                  .map((c) => `${c.display_name || c.primary_email} <${c.primary_email}>`)
+                  .join(" + ");
+                return renderItem(
+                  `dup:${g.group_key}`,
+                  { action: "merge", target_id: targetId, source_ids: sourceIds },
+                  labels,
+                  g.reason
+                );
+              })
+              .join("")}
+          </div>
+        `);
+      }
+      if (rep.automated_contacts.length > 0) {
+        blocks.push(`
+          <div class="card contacts-cleanup-group">
+            <div class="card-h"><b>${escapeHtml(t("mail.contacts_cleanup_auto", { count: rep.automated_contacts.length }))}</b></div>
+            ${rep.automated_contacts
+              .map((a) =>
+                renderItem(
+                  `auto:${a.contact_id}`,
+                  { action: "hide_contact", contact_id: a.contact_id },
+                  `${a.display_name || a.primary_email} <${a.primary_email}>`,
+                  a.reason
+                )
+              )
+              .join("")}
+          </div>
+        `);
+      }
+      if (rep.legacy_brain_noise.length > 0) {
+        blocks.push(`
+          <div class="card contacts-cleanup-group">
+            <div class="card-h"><b>${escapeHtml(t("mail.contacts_cleanup_brain", { count: rep.legacy_brain_noise.length }))}</b></div>
+            ${rep.legacy_brain_noise
+              .map((b) =>
+                renderItem(
+                  `brain:${b.slug}`,
+                  { action: "delete_brain", slug: b.slug },
+                  `${b.name}${b.email ? ` <${b.email}>` : ""}`,
+                  b.reason
+                )
+              )
+              .join("")}
+          </div>
+        `);
+      }
+      if (rep.bounced_emails.length > 0) {
+        blocks.push(`
+          <div class="card contacts-cleanup-group">
+            <div class="card-h"><b>${escapeHtml(t("mail.contacts_cleanup_bounced", { count: rep.bounced_emails.length }))}</b></div>
+            ${rep.bounced_emails
+              .map((b) =>
+                renderItem(
+                  `bounce:${b.email}`,
+                  { action: "remove_email", email: b.email },
+                  b.email,
+                  `${b.display_name} · ${t("mail.contacts_bounced_badge")}`
+                )
+              )
+              .join("")}
+          </div>
+        `);
+      }
+      if (rep.stale_suggestions.length > 0) {
+        blocks.push(`
+          <div class="card contacts-cleanup-group">
+            <div class="card-h"><b>${escapeHtml(t("mail.contacts_cleanup_stale", { count: rep.stale_suggestions.length }))}</b></div>
+            ${rep.stale_suggestions
+              .map((s) =>
+                renderItem(
+                  `stale:${s.contact_id}`,
+                  { action: "hide_contact", contact_id: s.contact_id },
+                  `${s.display_name || s.primary_email} <${s.primary_email}>`,
+                  `${s.received_count}`
+                )
+              )
+              .join("")}
+          </div>
+        `);
+      }
+      if (rep.missing_names.length > 0) {
+        blocks.push(`
+          <div class="card contacts-cleanup-group">
+            <div class="card-h"><b>${escapeHtml(t("mail.contacts_cleanup_names", { count: rep.missing_names.length }))}</b></div>
+            ${rep.missing_names
+              .map((m) =>
+                renderItem(
+                  `name:${m.contact_id}`,
+                  { action: "apply_name", contact_id: m.contact_id, display_name: m.inferred_name },
+                  `${m.primary_email} -> ${m.inferred_name}`,
+                  t("mail.contacts_field_name")
+                )
+              )
+              .join("")}
+          </div>
+        `);
+      }
+
+      contentHtml = `
+        <div class="acts">
+          <button type="button" id="contacts-cleanup-apply-btn" class="btn primary">${escapeHtml(t("mail.contacts_cleanup_apply_btn", { count: rep.total_issues }))}</button>
+        </div>
+        <div class="mail-cards-stack">
+          ${blocks.join("")}
+        </div>
+      `;
+    }
+  } else {
+    const listHtml =
+      items.length === 0
+        ? `<div class="mail-empty">${escapeHtml(t("mail.contacts_empty"))}</div>`
+        : items
+            .map((ct) => {
+              const isSel = !state.mailContactsAddingNew && selectedContact?.id === ct.id;
+              const hasBounced = (ct.emails ?? []).some((e) => Number(e.bounced_at || 0) > 0);
+              const subLine = [ct.primary_email, ct.company || ct.role].filter(Boolean).join(" · ");
+              return `
+                <div class="contacts-row ${isSel ? "on" : ""}" data-contact-select="${escapeHtml(ct.id)}">
+                  <span class="mail-avatar">${escapeHtml(getInitials(ct.display_name || ct.primary_email))}</span>
+                  <div class="contacts-row-meta">
+                    <b>${escapeHtml(ct.display_name || ct.primary_email)}</b>
+                    <small>${escapeHtml(subLine)}</small>
+                  </div>
+                  ${ct.pinned ? icon("star", "ico-sm") : ""}
+                  ${hasBounced ? `<span class="badge bad">${escapeHtml(t("mail.contacts_bounced_badge"))}</span>` : ""}
+                  ${
+                    ct.status === "suggested"
+                      ? `<button type="button" class="btn" data-contact-quick-save="${escapeHtml(ct.id)}">${escapeHtml(t("common.save"))}</button>
+                         <button type="button" class="btn-text" data-contact-quick-hide="${escapeHtml(ct.id)}">${escapeHtml(t("mail.contacts_hide_btn"))}</button>`
+                      : ct.primary_email
+                        ? `<button type="button" class="btn-text" data-contact-quick-email="${escapeHtml(ct.id)}" data-contact-to="${escapeHtml(formatContactRecipient(ct.display_name, ct.primary_email))}" data-contact-acct="${escapeHtml(ct.preferred_account_id || "")}">${escapeHtml(t("mail.contacts_email_btn"))}</button>`
+                        : ""
+                  }
+                </div>
+              `;
+            })
+            .join("");
+
+    contentHtml = `
+      <div class="contacts-split">
+        <div class="contacts-list">${listHtml}</div>
+        ${renderDetailEditor(selectedContact, state.mailContactsAddingNew)}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="contacts-shell">
+      ${state.mailContactsNotice ? renderStatusBannerHtml(state.mailContactsNotice) : ""}
+      <div class="contacts-toolbar">
+        <button type="button" id="contacts-back-mail-btn" class="btn">${icon("back", "ico-sm")}<span>${escapeHtml(t("mail.contacts_back_btn"))}</span></button>
+        <div class="input-wrap mail-search-wrap">
+          ${icon("search", "ico-sm")}
+          <input
+            id="contacts-search-input"
+            class="input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="${escapeHtml(t("mail.contacts_search_ph"))}"
+            value="${escapeHtml(state.mailContactsQuery)}"
+          />
+        </div>
+        <div class="contacts-toolbar-actions">
+          <button type="button" id="contacts-add-btn" class="btn primary">${escapeHtml(t("mail.contacts_add_btn"))}</button>
+          <button type="button" id="contacts-import-btn" class="btn">${escapeHtml(t("mail.contacts_import_btn"))}</button>
+          <input type="file" id="contacts-import-file" accept=".vcf,.vcard,.csv,text/vcard,text/csv" class="sr-only-copy" />
+          <button type="button" id="contacts-export-btn" class="btn">${escapeHtml(t("mail.contacts_export_btn"))}</button>
+          <button type="button" id="contacts-sync-btn" class="btn">${escapeHtml(t("mail.contacts_sync_btn"))}</button>
+          ${
+            googleConfigured
+              ? `<button type="button" id="contacts-google-btn" class="btn">${escapeHtml(t("mail.contacts_google_btn"))}</button>`
+              : ""
+          }
+        </div>
+      </div>
+      ${tabsHtml}
+      ${contentHtml}
+    </div>
+  `;
+}
+
+function bindMailContactsEvents(
+  container: HTMLElement,
+  actions: MailViewActions
+): void {
+  const rerender = async () => {
+    await refreshContactsCache();
+    renderMailLaneView(container, actions);
+  };
+
+  container
+    .querySelector("#contacts-back-mail-btn")
+    ?.addEventListener("click", () => {
+      state.mailContactsOpen = false;
+      renderMailLaneView(container, actions);
+    });
+
+  const searchEl = container.querySelector(
+    "#contacts-search-input"
+  ) as HTMLInputElement | null;
+  let cSearchTimer: number | null = null;
+  searchEl?.addEventListener("input", () => {
+    if (cSearchTimer !== null) window.clearTimeout(cSearchTimer);
+    cSearchTimer = window.setTimeout(async () => {
+      state.mailContactsQuery = searchEl.value;
+      await rerender();
+      const ref = document.getElementById(
+        "contacts-search-input"
+      ) as HTMLInputElement | null;
+      if (ref) {
+        ref.focus();
+        const len = ref.value.length;
+        ref.setSelectionRange(len, len);
+      }
+    }, 150);
+  });
+
+  container.querySelectorAll("[data-contacts-tab]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nextTab = (btn as HTMLElement).getAttribute("data-contacts-tab") as
+        | "active"
+        | "pinned"
+        | "suggested"
+        | "cleanup"
+        | null;
+      if (!nextTab) return;
+      state.mailContactsTab = nextTab;
+      state.mailContactsAddingNew = false;
+      state.mailContactsSelectedId = null;
+      await rerender();
+    });
+  });
+
+  container.querySelector("#contacts-add-btn")?.addEventListener("click", () => {
+    state.mailContactsAddingNew = true;
+    state.mailContactsSelectedId = null;
+    if (state.mailContactsTab === "cleanup") {
+      state.mailContactsTab = "active";
+    }
+    renderMailLaneView(container, actions);
+    (document.getElementById("contact-f-display-name") as HTMLInputElement | null)?.focus();
+  });
+
+  container.querySelectorAll("[data-contact-select]").forEach((rowEl) => {
+    rowEl.addEventListener("click", (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("button")) return;
+      const cid = (rowEl as HTMLElement).getAttribute("data-contact-select");
+      if (!cid) return;
+      state.mailContactsAddingNew = false;
+      state.mailContactsSelectedId = cid;
+      renderMailLaneView(container, actions);
+    });
+  });
+
+  container.querySelectorAll("[data-contact-quick-email]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = btn as HTMLElement;
+      const to = el.getAttribute("data-contact-to") || "";
+      const acct = el.getAttribute("data-contact-acct") || "";
+      actions.onOpenComposeTab({
+        to,
+        account_id: acct || undefined,
+      });
+    });
+  });
+
+  container.querySelectorAll("[data-contact-quick-save]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const cid = (btn as HTMLElement).getAttribute("data-contact-quick-save") || "";
+      const ct = state.mailContactsItems.find((x) => x.id === cid);
+      if (!ct) return;
+      const res = await sidecarSaveContact({
+        id: ct.id,
+        status: "active",
+      });
+      if (res.ok) {
+        const msg = t("mail.contacts_status_saved", {
+          name: res.contact?.display_name || ct.primary_email,
+        });
+        state.mailContactsNotice = msg;
+        actions.onToast?.(msg, "info");
+        await rerender();
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-contact-quick-hide]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const cid = (btn as HTMLElement).getAttribute("data-contact-quick-hide") || "";
+      if (!cid) return;
+      const res = await sidecarDeleteContact(cid, "hide");
+      if (res.ok) {
+        state.mailContactsNotice = t("mail.contacts_status_hidden");
+        actions.onToast?.(state.mailContactsNotice, "info");
+        await rerender();
+      }
+    });
+  });
+
+  const emailsContainer = container.querySelector("#contact-emails-container");
+  const bindEmailRowRemove = (rowEl: Element) => {
+    rowEl
+      .querySelector("[data-contact-remove-email-row]")
+      ?.addEventListener("click", () => {
+        if (!emailsContainer) return;
+        const rows = emailsContainer.querySelectorAll("[data-contact-email-row]");
+        if (rows.length <= 1) {
+          const inp = rowEl.querySelector("[data-contact-email-addr]") as HTMLInputElement | null;
+          if (inp) inp.value = "";
+          return;
+        }
+        rowEl.remove();
+        const checked = emailsContainer.querySelector("[data-contact-email-primary]:checked");
+        if (!checked) {
+          const firstRadio = emailsContainer.querySelector(
+            "[data-contact-email-primary]"
+          ) as HTMLInputElement | null;
+          if (firstRadio) firstRadio.checked = true;
+        }
+      });
+  };
+  emailsContainer?.querySelectorAll("[data-contact-email-row]").forEach(bindEmailRowRemove);
+
+  container
+    .querySelector("#contact-add-email-row-btn")
+    ?.addEventListener("click", () => {
+      if (!emailsContainer) return;
+      const div = document.createElement("div");
+      div.className = "contacts-email-row";
+      div.setAttribute("data-contact-email-row", String(Date.now()));
+      div.innerHTML = `
+        <input class="input" type="email" data-contact-email-addr value="" placeholder="alice@example.com" />
+        <select class="select" data-contact-email-label>
+          <option value="work">work</option>
+          <option value="personal">personal</option>
+          <option value="other" selected>other</option>
+        </select>
+        <label class="pill">
+          <input type="radio" name="contact_primary_email" data-contact-email-primary />
+          <span>${escapeHtml(t("mail.contacts_primary_label"))}</span>
+        </label>
+        <button type="button" class="icon-btn" data-contact-remove-email-row title="${escapeHtml(t("mail.contacts_remove_email_title"))}">${icon("x", "ico-sm")}</button>
+      `;
+      emailsContainer.appendChild(div);
+      bindEmailRowRemove(div);
+      (div.querySelector("[data-contact-email-addr]") as HTMLInputElement | null)?.focus();
+    });
+
+  const editForm = container.querySelector("#contact-edit-form") as HTMLFormElement | null;
+  editForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const editId = editForm.getAttribute("data-contact-edit-id") || undefined;
+    const disp = (container.querySelector("#contact-f-display-name") as HTMLInputElement | null)?.value.trim() || "";
+    const given = (container.querySelector("#contact-f-given-name") as HTMLInputElement | null)?.value.trim() || "";
+    const family = (container.querySelector("#contact-f-family-name") as HTMLInputElement | null)?.value.trim() || "";
+    const nick = (container.querySelector("#contact-f-nickname") as HTMLInputElement | null)?.value.trim() || "";
+    const company = (container.querySelector("#contact-f-company") as HTMLInputElement | null)?.value.trim() || "";
+    const role = (container.querySelector("#contact-f-role") as HTMLInputElement | null)?.value.trim() || "";
+    const phone = (container.querySelector("#contact-f-phone") as HTMLInputElement | null)?.value.trim() || "";
+    const prefAcct = (container.querySelector("#contact-f-pref-acct") as HTMLSelectElement | null)?.value || "";
+    const notes = (container.querySelector("#contact-f-notes") as HTMLTextAreaElement | null)?.value || "";
+    const aliasesRaw = (container.querySelector("#contact-f-aliases") as HTMLInputElement | null)?.value || "";
+    const aliases = aliasesRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const collectedEmails: Array<{ email: string; label: string; is_primary: boolean }> = [];
+    container.querySelectorAll("[data-contact-email-row]").forEach((r) => {
+      const addr = ((r.querySelector("[data-contact-email-addr]") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+      if (!addr) return;
+      const lbl = (r.querySelector("[data-contact-email-label]") as HTMLSelectElement | null)?.value || "other";
+      const isPrim = Boolean((r.querySelector("[data-contact-email-primary]") as HTMLInputElement | null)?.checked);
+      collectedEmails.push({ email: addr, label: lbl, is_primary: isPrim });
+    });
+    if (!disp && collectedEmails.length === 0) {
+      state.mailContactsNotice = t("mail.contacts_err_name_or_email");
+      renderMailLaneView(container, actions);
+      return;
+    }
+
+    const res = await sidecarSaveContact({
+      id: editId,
+      display_name: disp,
+      given_name: given,
+      family_name: family,
+      nickname: nick,
+      company,
+      role,
+      phone,
+      preferred_account_id: prefAcct,
+      notes,
+      aliases,
+      emails: collectedEmails,
+      replace_emails: Boolean(editId),
+      status: "active",
+    });
+    if (res.ok && res.contact) {
+      state.mailContactsAddingNew = false;
+      state.mailContactsSelectedId = res.contact.id;
+      const msg = t("mail.contacts_status_saved", {
+        name: res.contact.display_name || res.contact.primary_email,
+      });
+      state.mailContactsNotice = msg;
+      actions.onToast?.(msg, "info");
+      await rerender();
+    } else {
+      state.mailContactsNotice = res.error ?? t("mail.err_failed");
+      actions.onToast?.(state.mailContactsNotice, "danger");
+      renderMailLaneView(container, actions);
+    }
+  });
+
+  container.querySelectorAll("[data-contact-pin-toggle]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const el = btn as HTMLElement;
+      const cid = el.getAttribute("data-contact-pin-toggle") || "";
+      const isPinned = el.getAttribute("data-contact-pinned") === "1";
+      if (!cid) return;
+      const res = await sidecarSaveContact({ id: cid, pinned: !isPinned });
+      if (res.ok) {
+        await rerender();
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-contact-hide-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cid = (btn as HTMLElement).getAttribute("data-contact-hide-action") || "";
+      if (!cid) return;
+      const res = await sidecarDeleteContact(cid, "hide");
+      if (res.ok) {
+        state.mailContactsSelectedId = null;
+        state.mailContactsNotice = t("mail.contacts_status_hidden");
+        actions.onToast?.(state.mailContactsNotice, "info");
+        await rerender();
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-contact-delete-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cid = (btn as HTMLElement).getAttribute("data-contact-delete-action") || "";
+      if (!cid) return;
+      const res = await sidecarDeleteContact(cid, "delete");
+      if (res.ok) {
+        state.mailContactsSelectedId = null;
+        state.mailContactsNotice = t("mail.contacts_status_deleted");
+        actions.onToast?.(state.mailContactsNotice, "info");
+        await rerender();
+      }
+    });
+  });
+
+  container
+    .querySelector("#contact-merge-apply-btn")
+    ?.addEventListener("click", async () => {
+      const targetId = editForm?.getAttribute("data-contact-edit-id") || "";
+      const sourceSel = container.querySelector(
+        "#contact-merge-source-select"
+      ) as HTMLSelectElement | null;
+      const sourceId = sourceSel?.value || "";
+      if (!targetId || !sourceId) return;
+      const res = await sidecarMergeContacts(targetId, [sourceId]);
+      if (res.ok) {
+        state.mailContactsNotice = t("mail.contacts_status_merged", {
+          count: res.merged_count ?? 1,
+        });
+        actions.onToast?.(state.mailContactsNotice, "info");
+        await rerender();
+      }
+    });
+
+  const importFileInput = container.querySelector(
+    "#contacts-import-file"
+  ) as HTMLInputElement | null;
+  container.querySelector("#contacts-import-btn")?.addEventListener("click", () => {
+    importFileInput?.click();
+  });
+  importFileInput?.addEventListener("change", async () => {
+    const file = importFileInput.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    const fmt = file.name.toLowerCase().endsWith(".csv") ? "csv" : "vcard";
+    const res = await sidecarImportContacts(text, fmt);
+    importFileInput.value = "";
+    if (res.ok) {
+      state.mailContactsNotice = t("mail.contacts_status_imported", {
+        imported: res.imported ?? 0,
+        updated: res.updated ?? 0,
+        merged: res.merged ?? 0,
+      });
+      actions.onToast?.(state.mailContactsNotice, "info");
+      await rerender();
+    } else {
+      state.mailContactsNotice = res.error ?? t("mail.err_failed");
+      actions.onToast?.(state.mailContactsNotice, "danger");
+      renderMailLaneView(container, actions);
+    }
+  });
+
+  container.querySelector("#contacts-export-btn")?.addEventListener("click", async () => {
+    const res = await sidecarExportContacts("vcard");
+    if (res.ok && res.content !== undefined) {
+      const fname = res.filename || "satz-contacts.vcf";
+      if (actions.onExportContactsFile) {
+        await actions.onExportContactsFile(fname, "vcard", res.content);
+      } else {
+        const blob = new Blob([res.content], { type: "text/vcard" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fname;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    }
+  });
+
+  container.querySelector("#contacts-sync-btn")?.addEventListener("click", async () => {
+    const res = await sidecarBackfillContacts(true);
+    if (res.ok) {
+      state.mailContactsNotice = t("mail.contacts_status_backfilled", {
+        count: res.created_or_updated ?? 0,
+      });
+      actions.onToast?.(state.mailContactsNotice, "info");
+      await rerender();
+    }
+  });
+
+  container.querySelector("#contacts-google-btn")?.addEventListener("click", async () => {
+    const res = await sidecarImportGoogleContacts();
+    if (res.ok) {
+      state.mailContactsNotice = t("mail.contacts_status_imported", {
+        imported: res.imported ?? 0,
+        updated: res.updated ?? 0,
+        merged: res.merged ?? 0,
+      });
+      actions.onToast?.(state.mailContactsNotice, "info");
+      await rerender();
+    } else if (res.needs_scope) {
+      state.mailContactsNotice = t("mail.contacts_status_google_scope");
+      actions.onToast?.(state.mailContactsNotice, "info");
+      await actions.onStartGoogleOAuth?.({
+        scopes: res.suggested_scopes,
+        connect_gmail: true,
+        connect_contacts: true,
+      });
+      renderMailLaneView(container, actions);
+    } else {
+      state.mailContactsNotice = res.error ?? t("mail.err_failed");
+      actions.onToast?.(state.mailContactsNotice, "danger");
+      renderMailLaneView(container, actions);
+    }
+  });
+
+  container
+    .querySelector("#contacts-cleanup-apply-btn")
+    ?.addEventListener("click", async () => {
+      const selected: Array<Record<string, unknown>> = [];
+      container.querySelectorAll(".cleanup-action-chk").forEach((chk) => {
+        const inp = chk as HTMLInputElement;
+        if (!inp.checked) return;
+        const raw = inp.getAttribute("data-cleanup-action");
+        if (!raw) return;
+        try {
+          selected.push(JSON.parse(raw) as Record<string, unknown>);
+        } catch {
+          // Ignore malformed action payload
+        }
+      });
+      if (selected.length === 0) return;
+      const res = await sidecarApplyContactsCleanup(selected);
+      if (res.ok) {
+        state.mailContactsNotice = t("mail.contacts_status_cleaned", {
+          count: res.applied ?? selected.length,
+        });
+        actions.onToast?.(state.mailContactsNotice, "info");
+        await rerender();
+      }
+    });
 }
 
 export function renderMailLaneView(
@@ -1552,17 +2476,20 @@ export function renderMailLaneView(
           : t("top.mail_promos");
 
   const showEmptyAccountsSetupOnly =
+    !state.mailContactsOpen &&
     state.mailAccounts.length === 0 &&
     rows.length === 0 &&
     groups.length === 0 &&
     state.mailSearchRows === null;
 
   container.innerHTML = `
-    <div class="mail-view ${isSplitView && !showEmptyAccountsSetupOnly ? "mail-view-split" : ""}">
+    <div class="mail-view ${isSplitView && !showEmptyAccountsSetupOnly && !state.mailContactsOpen ? "mail-view-split" : ""}">
       ${renderAcctBarHtml(showOnboardingBtn)}
       ${
-        showEmptyAccountsSetupOnly
-          ? `
+        state.mailContactsOpen
+          ? renderMailContactsViewHtml()
+          : showEmptyAccountsSetupOnly
+            ? `
             <div class="banner">
               ${icon("mail", "ico-sm")}
               <span><b>${escapeHtml(t("mail.empty_setup_title"))}</b> - ${escapeHtml(t("mail.empty_setup_subtitle"))}</span>
@@ -1570,7 +2497,7 @@ export function renderMailLaneView(
             ${onboardingHtml}
             ${renderMailAccountsSectionHtml()}
           `
-          : `
+            : `
             <div class="mail-toolbar">
               <div class="input-wrap mail-search-wrap">
                 ${icon("search", "ico-sm")}
@@ -1599,6 +2526,41 @@ export function renderMailLaneView(
       }
     </div>
   `;
+
+  if (state.mailContactsOpen) {
+    container.querySelectorAll("[data-mail-acct-tab]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const acctVal = (el as HTMLElement).getAttribute("data-mail-acct-tab") ?? "all";
+        state.mailContactsOpen = false;
+        actions.onSelectMailAccount?.(acctVal === "all" ? null : acctVal);
+      });
+    });
+    container
+      .querySelector("#mail-add-account-btn")
+      ?.addEventListener("click", () => {
+        actions.onAddMailAccount?.();
+      });
+    container
+      .querySelector("#mail-contacts-toggle-btn")
+      ?.addEventListener("click", () => {
+        state.mailContactsOpen = false;
+        renderMailLaneView(container, actions);
+      });
+    container
+      .querySelector("#mail-compose-btn")
+      ?.addEventListener("click", () => {
+        actions.onOpenComposeTab();
+      });
+    container
+      .querySelector("#mail-lane-refresh-btn")
+      ?.addEventListener("click", async () => {
+        await sidecarSyncMail();
+        await refreshMailState();
+        await actions.onRefreshState();
+      });
+    bindMailContactsEvents(container, actions);
+    return;
+  }
 
   if (
     isSplitView &&
@@ -1750,6 +2712,17 @@ export function renderMailLaneView(
       state.mailSearchRows = null;
       state.mailSelectedRowIdx = 0;
       await actions.onRefreshState();
+    });
+
+  container
+    .querySelector("#mail-contacts-toggle-btn")
+    ?.addEventListener("click", async () => {
+      state.mailContactsOpen = !state.mailContactsOpen;
+      state.mailContactsAddingNew = false;
+      if (state.mailContactsOpen) {
+        await refreshContactsCache();
+      }
+      renderMailLaneView(container, actions);
     });
 
   container
@@ -2021,6 +2994,17 @@ export function renderEmailTabHeaderHtml(
         <button type="button" class="btn primary" data-email-reply="${escapeHtml(mid)}">${icon("reply", "ico-sm")}<span>${escapeHtml(t("mail.reply_badge"))}</span></button>
         <button type="button" class="btn" data-email-reply-all="${escapeHtml(mid)}">${escapeHtml(t("mail.reply_all"))}</button>
         <button type="button" class="btn" data-email-forward="${escapeHtml(mid)}">${escapeHtml(t("mail.forward"))}</button>
+        ${
+          fromAddr
+            ? (() => {
+                const knownCt = state.mailContactsByEmail[fromAddr.trim().toLowerCase()];
+                if (knownCt && knownCt.status === "active") {
+                  return `<button type="button" class="btn" data-email-view-contact="${escapeHtml(knownCt.id)}">${icon("users", "ico-sm")}<span>${escapeHtml(t("mail.contacts_view_btn"))}</span></button>`;
+                }
+                return `<button type="button" class="btn" data-email-save-contact="${escapeHtml(mid)}" data-contact-email="${escapeHtml(fromAddr)}" data-contact-name="${escapeHtml(fromName)}">${icon("users", "ico-sm")}<span>${escapeHtml(t("mail.contacts_save_btn"))}</span></button>`;
+              })()
+            : ""
+        }
         <button type="button" class="btn" data-email-hide="${escapeHtml(mid)}">${icon("archive", "ico-sm")}<span>${escapeHtml(t("common.archive"))}</span></button>
         ${
           canUnsub
@@ -2178,6 +3162,387 @@ export function renderEmailAgentRailCardsHtml(
   `;
 }
 
+export type MailOutboxStatusSnapshot = Awaited<
+  ReturnType<typeof sidecarGetMailOutboxStatus>
+>;
+
+export interface OutboxStatusWatcher {
+  cancel: () => void;
+}
+
+/**
+ * Polls `sidecarGetMailOutboxStatus` on a single active timer until an outbox
+ * send transitions out of `queued` (or disappears/times out).
+ */
+export function startOutboxStatusWatcher(
+  outboxId: string,
+  opts: {
+    pollIntervalMs?: number;
+    maxAttempts?: number;
+    initialDelayMs?: number;
+    isActive?: () => boolean;
+    onQueuedTick?: (remainingSeconds: number, res: MailOutboxStatusSnapshot) => void;
+    onSent: (res: MailOutboxStatusSnapshot) => void;
+    onFailed: (detail: string, res: MailOutboxStatusSnapshot) => void;
+    onUndone: (res: MailOutboxStatusSnapshot) => void;
+    onMissing?: (res: MailOutboxStatusSnapshot) => void;
+    onTimeout?: () => void;
+  }
+): OutboxStatusWatcher {
+  const intervalMs = opts.pollIntervalMs ?? 1000;
+  const maxAttempts = opts.maxAttempts ?? 40;
+  const initialDelayMs = opts.initialDelayMs ?? intervalMs;
+  let cancelled = false;
+  let timerId: number | null = null;
+  let attempts = 0;
+
+  const cancel = () => {
+    cancelled = true;
+    if (timerId !== null) {
+      window.clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+
+  const poll = async () => {
+    if (cancelled || (opts.isActive && !opts.isActive())) {
+      cancel();
+      return;
+    }
+    attempts += 1;
+    const res = await sidecarGetMailOutboxStatus(outboxId);
+    if (cancelled || (opts.isActive && !opts.isActive())) {
+      cancel();
+      return;
+    }
+
+    if (res.ok) {
+      if (res.status === "sent") {
+        cancel();
+        opts.onSent(res);
+        return;
+      }
+      if (res.status === "failed" || (res.status === "draft" && res.error)) {
+        cancel();
+        opts.onFailed(res.error || t("mail.err_failed"), res);
+        return;
+      }
+      if (res.status === "draft") {
+        cancel();
+        opts.onUndone(res);
+        return;
+      }
+      if (res.status === "queued") {
+        const rem = Math.max(
+          0,
+          Math.ceil((res.send_after ?? 0) - Date.now() / 1000)
+        );
+        opts.onQueuedTick?.(rem, res);
+      }
+    } else if (res.error === "Outbox item not found.") {
+      cancel();
+      opts.onMissing?.(res);
+      return;
+    }
+
+    if (attempts >= maxAttempts) {
+      cancel();
+      opts.onTimeout?.();
+      return;
+    }
+    timerId = window.setTimeout(() => {
+      void poll();
+    }, intervalMs);
+  };
+
+  timerId = window.setTimeout(() => {
+    void poll();
+  }, initialDelayMs);
+
+  return { cancel };
+}
+
+export interface ComposeEditorCallbacks {
+  onChanged: () => void;
+  onClose?: () => void;
+  onPopout?: (draft: MailComposeDraft) => void;
+  onToast?: (msg: string, variant?: "info" | "danger") => void;
+  onSent?: (draft: MailComposeDraft) => void;
+  onDraftUpdated?: (draft: MailComposeDraft) => void;
+}
+
+interface ActiveComposeOutboxEntry {
+  draft: MailComposeDraft;
+  callbacks: ComposeEditorCallbacks;
+  scopes: Set<string>;
+  watcher: OutboxStatusWatcher;
+}
+
+const activeComposeOutboxTrackers = new Map<string, ActiveComposeOutboxEntry>();
+
+export function stopComposeOutboxTracking(outboxId?: string): void {
+  if (outboxId) {
+    const entry = activeComposeOutboxTrackers.get(outboxId);
+    if (entry) {
+      entry.watcher.cancel();
+      activeComposeOutboxTrackers.delete(outboxId);
+    }
+    return;
+  }
+  for (const entry of activeComposeOutboxTrackers.values()) {
+    entry.watcher.cancel();
+  }
+  activeComposeOutboxTrackers.clear();
+}
+
+export function resetComposeOutboxTrackers(): void {
+  stopComposeOutboxTracking();
+}
+
+function resolveSentRecipientLabel(
+  draft: MailComposeDraft,
+  res?: MailOutboxStatusSnapshot
+): string {
+  return (
+    draft.to.trim() ||
+    draft.cc.trim() ||
+    draft.bcc.trim() ||
+    res?.from_email?.trim() ||
+    t("common.mail")
+  );
+}
+
+function markComposeDraftSent(
+  draft: MailComposeDraft,
+  res?: MailOutboxStatusSnapshot
+): string {
+  const recip = resolveSentRecipientLabel(draft, res);
+  draft.queued_outbox_id = undefined;
+  draft.undo_until = undefined;
+  draft.confirm_outbox_id = undefined;
+  draft.confirm_token = undefined;
+  draft.confirm_line = undefined;
+  draft.sent_at = res?.sent_at || Date.now() / 1000;
+  draft.sent_to = recip;
+  draft.status_variant = "good";
+  draft.status_msg = t("mail.status_sent_to", { to: recip });
+  return draft.status_msg;
+}
+
+function updateQueuedCountdownDom(scopes: Set<string>, remSeconds: number): void {
+  if (typeof document === "undefined") return;
+  const msg =
+    remSeconds > 0
+      ? t("mail.sending_countdown", { seconds: remSeconds })
+      : t("mail.delivering_now");
+  for (const sc of scopes) {
+    const el = document.querySelector(
+      `[data-compose-countdown="${CSS.escape(sc)}"]`
+    );
+    if (el) {
+      el.textContent = msg;
+    }
+  }
+}
+
+function ensureComposeOutboxTracking(
+  draft: MailComposeDraft,
+  scopeId: string,
+  callbacks: ComposeEditorCallbacks
+): void {
+  const outboxId = (draft.queued_outbox_id || "").trim();
+  if (!outboxId || draft.sent_at) return;
+
+  const existing = activeComposeOutboxTrackers.get(outboxId);
+  if (existing) {
+    existing.draft = draft;
+    existing.callbacks = callbacks;
+    existing.scopes.add(scopeId);
+    return;
+  }
+
+  const dueSoon =
+    typeof draft.undo_until === "number" &&
+    draft.undo_until > 0 &&
+    draft.undo_until * 1000 <= Date.now() + 250;
+
+  const entry: ActiveComposeOutboxEntry = {
+    draft,
+    callbacks,
+    scopes: new Set([scopeId]),
+    watcher: { cancel: () => undefined },
+  };
+
+  entry.watcher = startOutboxStatusWatcher(outboxId, {
+    initialDelayMs: dueSoon ? 150 : 750,
+    maxAttempts: 45,
+    onQueuedTick: (rem, res) => {
+      if (typeof res.send_after === "number" && res.send_after > 0) {
+        entry.draft.undo_until = res.send_after;
+      }
+      updateQueuedCountdownDom(entry.scopes, rem);
+    },
+    onSent: (res) => {
+      activeComposeOutboxTrackers.delete(outboxId);
+      const sentMsg = markComposeDraftSent(entry.draft, res);
+      entry.callbacks.onDraftUpdated?.(entry.draft);
+      entry.callbacks.onSent?.(entry.draft);
+      entry.callbacks.onToast?.(sentMsg, "info");
+      entry.callbacks.onChanged();
+    },
+    onFailed: (detail) => {
+      activeComposeOutboxTrackers.delete(outboxId);
+      entry.draft.queued_outbox_id = undefined;
+      entry.draft.undo_until = undefined;
+      entry.draft.sent_at = undefined;
+      entry.draft.sent_to = undefined;
+      entry.draft.status_variant = "danger";
+      entry.draft.status_msg = t("mail.err_send_failed_detail", { error: detail });
+      entry.callbacks.onDraftUpdated?.(entry.draft);
+      entry.callbacks.onToast?.(entry.draft.status_msg, "danger");
+      entry.callbacks.onChanged();
+    },
+    onUndone: () => {
+      activeComposeOutboxTrackers.delete(outboxId);
+      entry.draft.queued_outbox_id = undefined;
+      entry.draft.undo_until = undefined;
+      entry.draft.sent_at = undefined;
+      entry.draft.sent_to = undefined;
+      entry.draft.status_variant = "info";
+      entry.draft.status_msg = t("mail.status_send_undone");
+      entry.callbacks.onDraftUpdated?.(entry.draft);
+      entry.callbacks.onToast?.(entry.draft.status_msg, "info");
+      entry.callbacks.onChanged();
+    },
+    onMissing: () => {
+      activeComposeOutboxTrackers.delete(outboxId);
+      if (entry.draft.queued_outbox_id === outboxId) {
+        entry.draft.queued_outbox_id = undefined;
+        entry.draft.undo_until = undefined;
+        entry.callbacks.onDraftUpdated?.(entry.draft);
+        entry.callbacks.onChanged();
+      }
+    },
+  });
+
+  activeComposeOutboxTrackers.set(outboxId, entry);
+}
+
+interface ParsedRecipientChip {
+  raw: string;
+  display: string;
+  email: string;
+  bounced: boolean;
+}
+
+function splitRecipientRawTokens(raw: string): string[] {
+  const out: string[] = [];
+  let buf = "";
+  let inQuotes = false;
+  let angleDepth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '"' && raw[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+      buf += ch;
+    } else if (!inQuotes && ch === "<") {
+      angleDepth += 1;
+      buf += ch;
+    } else if (!inQuotes && ch === ">") {
+      angleDepth = Math.max(0, angleDepth - 1);
+      buf += ch;
+    } else if (!inQuotes && angleDepth === 0 && (ch === "," || ch === ";")) {
+      const tkn = buf.trim();
+      if (tkn) out.push(tkn);
+      buf = "";
+    } else {
+      buf += ch;
+    }
+  }
+  const tail = buf.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function parseRecipientEntries(raw: string): ParsedRecipientChip[] {
+  const out: ParsedRecipientChip[] = [];
+  const seen = new Set<string>();
+  for (const tok of splitRecipientRawTokens(raw || "")) {
+    const angleM = tok.match(/^(.*?)\s*<([^<>@\s]+@[^<>@\s]+\.[^<>@\s]+)>\s*$/);
+    let display = tok;
+    let email = "";
+    if (angleM) {
+      display = angleM[1].trim().replace(/^["']|["']$/g, "");
+      email = angleM[2].trim().toLowerCase();
+    } else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(tok)) {
+      email = tok.trim().toLowerCase();
+      display = email;
+    }
+    const dedupeKey = (email || tok).toLowerCase();
+    if (!dedupeKey || seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    let bounced = false;
+    if (email) {
+      const ct = state.mailContactsByEmail[email];
+      if (ct) {
+        bounced = (ct.emails ?? []).some(
+          (e) => e.email.toLowerCase() === email && Number(e.bounced_at || 0) > 0
+        );
+      }
+    }
+    out.push({
+      raw: email ? formatContactRecipient(display === email ? "" : display, email) : tok,
+      display: display || email || tok,
+      email,
+      bounced,
+    });
+  }
+  return out;
+}
+
+function renderComposeChipHtml(chip: ParsedRecipientChip, scopeId: string, field: string): string {
+  const bouncedCls = chip.bounced ? " bounced" : "";
+  const titleText = chip.bounced
+    ? `${chip.raw} · ${t("mail.contacts_suggest_bounced")}`
+    : chip.raw;
+  return `
+    <span class="compose-chip${bouncedCls}" data-chip-raw="${escapeHtml(chip.raw)}" title="${escapeHtml(titleText)}">
+      <span class="compose-chip-label">${escapeHtml(chip.display)}</span>
+      <button type="button" class="compose-chip-x" data-chip-remove="${escapeHtml(field)}" data-compose-scope="${escapeHtml(scopeId)}" data-chip-val="${escapeHtml(chip.raw)}" title="${escapeHtml(t("mail.contacts_chip_remove_title"))}">×</button>
+    </span>
+  `;
+}
+
+function renderComposeChipFieldHtml(
+  field: "to" | "cc" | "bcc",
+  rawVal: string,
+  scopeId: string,
+  labelText: string,
+  placeholderText: string
+): string {
+  const sc = escapeHtml(scopeId);
+  const chips = parseRecipientEntries(rawVal);
+  return `
+    <div class="compose-chip-field" data-chip-field="${field}" data-compose-scope="${sc}">
+      <span class="compose-chip-field-label">${escapeHtml(labelText)}</span>
+      <div class="compose-chip-list" data-chip-list="${field}" data-compose-scope="${sc}">
+        ${chips.map((ch) => renderComposeChipHtml(ch, scopeId, field)).join("")}
+        <input
+          class="compose-chip-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          data-compose-chip-input="${field}"
+          data-compose-scope="${sc}"
+          placeholder="${chips.length === 0 ? escapeHtml(placeholderText) : ""}"
+        />
+      </div>
+      <input type="hidden" data-compose-field="${field}" data-compose-scope="${sc}" value="${escapeHtml(rawVal)}" />
+      <div class="compose-suggest-menu hidden" data-compose-suggest="${field}" data-compose-scope="${sc}" role="listbox"></div>
+    </div>
+  `;
+}
+
 export function renderComposeEditorHtml(
   draft: MailComposeDraft,
   scopeId: string,
@@ -2199,6 +3564,18 @@ export function renderComposeEditorHtml(
   const heading =
     opts?.title || (draft.reply_to_message_id ? t("mail.reply_badge") : t("mail.compose_heading"));
   const showCcBcc = mode !== "inline" || Boolean(draft.cc || draft.bcc);
+  const isQueued = Boolean(draft.queued_outbox_id && !draft.sent_at);
+  const isSent = Boolean(draft.sent_at && !draft.queued_outbox_id);
+  const remSec =
+    isQueued && typeof draft.undo_until === "number" && draft.undo_until > 0
+      ? Math.max(0, Math.ceil(draft.undo_until - Date.now() / 1000))
+      : null;
+  const countdownText =
+    remSec !== null
+      ? remSec > 0
+        ? t("mail.sending_countdown", { seconds: remSec })
+        : t("mail.delivering_now")
+      : t("mail.queued_undo");
 
   return `
     <div class="compose-editor compose-mode-${mode}" data-compose-scope="${sc}">
@@ -2206,14 +3583,21 @@ export function renderComposeEditorHtml(
         ${icon("compose", "ico-sm")}
         <b>${escapeHtml(heading)}</b>
         <span class="muted">${escapeHtml(t("mail.compose_sub"))}</span>
+        ${
+          isSent
+            ? `<span class="badge good" data-compose-sent-badge="${sc}">${escapeHtml(t("mail.sent_badge"))}</span>`
+            : isQueued
+              ? `<span class="badge soft">${escapeHtml(t("mail.queued_badge"))}</span>`
+              : ""
+        }
         <span class="end">
           <button
             type="button"
             class="btn primary"
             data-compose-send="${sc}"
-            ${draft.ai_loading ? "disabled" : ""}
+            ${draft.ai_loading || isQueued ? "disabled" : ""}
             title="${escapeHtml(t("mail.prepare_send_title", { mod: MOD_LABEL }))}"
-          >${icon("send", "ico-sm")}<span>${escapeHtml(t("mail.send_btn"))}</span></button>
+          >${icon("send", "ico-sm")}<span>${escapeHtml(isSent ? t("mail.send_again_btn") : t("mail.send_btn"))}</span></button>
           ${
             mode === "inline"
               ? `<button type="button" class="btn" data-compose-popout="${sc}" title="${escapeHtml(t("mail.popout_title"))}">${icon("external", "ico-sm")}<span>${escapeHtml(t("mail.popout_btn"))}</span></button>`
@@ -2224,7 +3608,15 @@ export function renderComposeEditorHtml(
         </span>
       </div>
 
-      ${draft.status_msg ? renderStatusBannerHtml(draft.status_msg) : ""}
+      ${
+        draft.status_msg
+          ? renderStatusBannerHtml(
+              draft.status_msg,
+              draft.status_variant,
+              isSent ? `data-compose-sent-banner="${sc}"` : undefined
+            )
+          : ""
+      }
 
       ${
         draft.confirm_token && draft.confirm_line
@@ -2240,9 +3632,9 @@ export function renderComposeEditorHtml(
       }
 
       ${
-        draft.queued_outbox_id
+        isQueued
           ? `<div class="banner" data-compose-undo-bar="${sc}">
-              <span>${escapeHtml(t("mail.queued_undo"))}</span>
+              <span data-compose-countdown="${sc}">${escapeHtml(countdownText)}</span>
               <button type="button" class="btn" data-compose-undo-send="${sc}">${escapeHtml(t("mail.undo_btn"))}</button>
             </div>`
           : ""
@@ -2298,37 +3690,21 @@ export function renderComposeEditorHtml(
           </select>
         </div>
         <div class="form-row">
-          <input
-            class="input"
-            type="text"
-            data-compose-field="to"
-            data-compose-scope="${sc}"
-            placeholder="${escapeHtml(t("mail.to_ph"))}"
-            value="${escapeHtml(draft.to)}"
-          />
-          ${
-            showCcBcc
-              ? `
-            <input
-              class="input"
-              type="text"
-              data-compose-field="cc"
-              data-compose-scope="${sc}"
-              placeholder="${escapeHtml(t("mail.cc_ph"))}"
-              value="${escapeHtml(draft.cc)}"
-            />
-            <input
-              class="input"
-              type="text"
-              data-compose-field="bcc"
-              data-compose-scope="${sc}"
-              placeholder="${escapeHtml(t("mail.bcc_ph"))}"
-              value="${escapeHtml(draft.bcc)}"
-            />
-          `
-              : ""
-          }
+          ${renderComposeChipFieldHtml("to", draft.to, scopeId, "To", t("mail.to_ph"))}
         </div>
+        ${
+          showCcBcc
+            ? `
+        <div class="form-row">
+          ${renderComposeChipFieldHtml("cc", draft.cc, scopeId, t("mail.cc_ph"), t("mail.cc_ph"))}
+          ${renderComposeChipFieldHtml("bcc", draft.bcc, scopeId, t("mail.bcc_ph"), t("mail.bcc_ph"))}
+        </div>
+        `
+            : `
+        <input type="hidden" data-compose-field="cc" data-compose-scope="${sc}" value="${escapeHtml(draft.cc)}" />
+        <input type="hidden" data-compose-field="bcc" data-compose-scope="${sc}" value="${escapeHtml(draft.bcc)}" />
+        `
+        }
         <div class="form-row">
           <input
             class="input"
@@ -2355,23 +3731,36 @@ export function bindComposeEditorEvents(
   container: HTMLElement,
   draft: MailComposeDraft,
   scopeId: string,
-  callbacks: {
-    onChanged: () => void;
-    onClose?: () => void;
-    onPopout?: (draft: MailComposeDraft) => void;
-  }
+  callbacks: ComposeEditorCallbacks
 ): void {
   const root = container.querySelector(
     `[data-compose-scope="${CSS.escape(scopeId)}"]`
   ) as HTMLElement | null;
   if (!root) return;
 
+  ensureComposeOutboxTracking(draft, scopeId, callbacks);
+
   const getField = <T extends HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
     field: string
   ): T | null =>
     root.querySelector(`[data-compose-field="${field}"]`) as T | null;
 
-  const syncFields = () => {
+  const getPendingFieldRaw = (field: "to" | "cc" | "bcc", currentHidden: string): string => {
+    const inp = root.querySelector(
+      `[data-compose-chip-input="${field}"]`
+    ) as HTMLInputElement | null;
+    const typed = inp?.value.trim() || "";
+    if (!typed) return currentHidden;
+    const existing = parseRecipientEntries(currentHidden).map((c) => c.raw);
+    return existing.length > 0 ? `${existing.join(", ")}, ${typed}` : typed;
+  };
+
+  const syncFields = (includePendingChipInputs = false) => {
+    const prevTo = draft.to;
+    const prevCc = draft.cc;
+    const prevBcc = draft.bcc;
+    const prevSubj = draft.subject;
+    const prevBody = draft.body;
     const acctEl = getField<HTMLSelectElement>("account_id");
     if (acctEl) draft.account_id = acctEl.value;
     const modelEl = getField<HTMLSelectElement>("ai_model");
@@ -2379,31 +3768,379 @@ export function bindComposeEditorEvents(
     const aiPromptEl = getField<HTMLInputElement>("ai_prompt");
     if (aiPromptEl) draft.ai_prompt = aiPromptEl.value;
     const toEl = getField<HTMLInputElement>("to");
-    if (toEl) draft.to = toEl.value;
+    if (toEl) {
+      draft.to = includePendingChipInputs ? getPendingFieldRaw("to", toEl.value) : toEl.value;
+    }
     const ccEl = getField<HTMLInputElement>("cc");
-    if (ccEl) draft.cc = ccEl.value;
+    if (ccEl) {
+      draft.cc = includePendingChipInputs ? getPendingFieldRaw("cc", ccEl.value) : ccEl.value;
+    }
     const bccEl = getField<HTMLInputElement>("bcc");
-    if (bccEl) draft.bcc = bccEl.value;
+    if (bccEl) {
+      draft.bcc = includePendingChipInputs ? getPendingFieldRaw("bcc", bccEl.value) : bccEl.value;
+    }
     const subjEl = getField<HTMLInputElement>("subject");
     if (subjEl) draft.subject = subjEl.value;
     const bodyEl = getField<HTMLTextAreaElement>("body");
     if (bodyEl) draft.body = bodyEl.value;
+
+    if (
+      draft.sent_at &&
+      (draft.to !== prevTo ||
+        draft.cc !== prevCc ||
+        draft.bcc !== prevBcc ||
+        draft.subject !== prevSubj ||
+        draft.body !== prevBody)
+    ) {
+      draft.sent_at = undefined;
+      draft.sent_to = undefined;
+      draft.status_msg = undefined;
+      draft.status_variant = undefined;
+      root.querySelector(`[data-compose-sent-badge="${CSS.escape(scopeId)}"]`)?.remove();
+      root.querySelector(`[data-compose-sent-banner="${CSS.escape(scopeId)}"]`)?.remove();
+      const sendLabel = root.querySelector(
+        `[data-compose-send="${CSS.escape(scopeId)}"] > span`
+      );
+      if (sendLabel) sendLabel.textContent = t("mail.send_btn");
+      callbacks.onDraftUpdated?.(draft);
+    }
   };
 
   root.querySelectorAll("[data-compose-field]").forEach((el) => {
-    el.addEventListener("input", syncFields);
-    el.addEventListener("change", syncFields);
+    el.addEventListener("input", () => syncFields(false));
+    el.addEventListener("change", () => syncFields(false));
   });
 
+  const bindChipRecipientField = (field: "to" | "cc" | "bcc") => {
+    const fieldWrap = root.querySelector(`[data-chip-field="${field}"]`) as HTMLElement | null;
+    const chipList = root.querySelector(`[data-chip-list="${field}"]`) as HTMLElement | null;
+    const chipInput = root.querySelector(
+      `[data-compose-chip-input="${field}"]`
+    ) as HTMLInputElement | null;
+    const hiddenEl = getField<HTMLInputElement>(field);
+    const suggestMenu = root.querySelector(
+      `[data-compose-suggest="${field}"]`
+    ) as HTMLElement | null;
+    if (!fieldWrap || !chipList || !chipInput || !hiddenEl || !suggestMenu) return;
+
+    let suggestions: ContactSuggestion[] = [];
+    let activeIdx = 0;
+    let debounceTimer: number | null = null;
+    let abortCtrl: AbortController | null = null;
+    let blurTimer: number | null = null;
+
+    const refreshChipListDom = () => {
+      const chips = parseRecipientEntries(hiddenEl.value);
+      chipList.querySelectorAll(".compose-chip").forEach((node) => node.remove());
+      for (const ch of chips) {
+        const tmp = document.createElement("div");
+        tmp.innerHTML = renderComposeChipHtml(ch, scopeId, field).trim();
+        const chipEl = tmp.firstElementChild as HTMLElement | null;
+        if (chipEl) {
+          chipEl
+            .querySelector("[data-chip-remove]")
+            ?.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              const next = parseRecipientEntries(hiddenEl.value)
+                .filter((x) => x.raw !== ch.raw)
+                .map((x) => x.raw);
+              hiddenEl.value = next.join(", ");
+              syncFields(false);
+              callbacks.onDraftUpdated?.(draft);
+              refreshChipListDom();
+              chipInput.focus();
+            });
+          chipList.insertBefore(chipEl, chipInput);
+        }
+      }
+      chipInput.placeholder = chips.length === 0 ? t(field === "to" ? "mail.to_ph" : field === "cc" ? "mail.cc_ph" : "mail.bcc_ph") : "";
+    };
+
+    const bindExistingChipButtons = () => {
+      chipList.querySelectorAll("[data-chip-remove]").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const valToRm = (btn as HTMLElement).getAttribute("data-chip-val") || "";
+          const next = parseRecipientEntries(hiddenEl.value)
+            .filter((x) => x.raw !== valToRm)
+            .map((x) => x.raw);
+          hiddenEl.value = next.join(", ");
+          syncFields(false);
+          callbacks.onDraftUpdated?.(draft);
+          refreshChipListDom();
+          chipInput.focus();
+        });
+      });
+    };
+    bindExistingChipButtons();
+
+    const closeSuggest = () => {
+      suggestions = [];
+      activeIdx = 0;
+      suggestMenu.classList.add("hidden");
+      suggestMenu.innerHTML = "";
+    };
+
+    const renderSuggestMenu = () => {
+      if (suggestions.length === 0) {
+        closeSuggest();
+        return;
+      }
+      suggestMenu.classList.remove("hidden");
+      suggestMenu.innerHTML = suggestions
+        .map((s, idx) => {
+          const isAct = idx === activeIdx;
+          const isBounced = Number(s.bounced_at || 0) > 0;
+          const subMeta = [s.email, s.company || s.role].filter(Boolean).join(" · ");
+          return `
+            <button
+              type="button"
+              class="compose-suggest-item ${isAct ? "active" : ""}"
+              role="option"
+              aria-selected="${isAct ? "true" : "false"}"
+              data-suggest-idx="${idx}"
+              title="${escapeHtml(isBounced ? `${s.email} · ${t("mail.contacts_suggest_bounced")}` : s.email)}"
+            >
+              <div class="compose-suggest-main">
+                <div class="compose-suggest-name-row">
+                  <span class="compose-suggest-name">${escapeHtml(s.display_name || s.email)}</span>
+                  ${s.nickname ? `<span class="muted">(${escapeHtml(s.nickname)})</span>` : ""}
+                </div>
+                <span class="compose-suggest-email">${escapeHtml(subMeta)}</span>
+              </div>
+              <div class="compose-suggest-meta">
+                ${s.pinned ? icon("star", "ico-sm") : ""}
+                ${s.status === "suggested" ? `<span class="badge soft">${escapeHtml(t("mail.contacts_suggested_badge"))}</span>` : ""}
+                ${isBounced ? `<span class="badge bad">${escapeHtml(t("mail.contacts_bounced_badge"))}</span>` : ""}
+              </div>
+            </button>
+          `;
+        })
+        .join("");
+
+      suggestMenu.querySelectorAll("[data-suggest-idx]").forEach((optBtn) => {
+        optBtn.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          const i = Number((optBtn as HTMLElement).getAttribute("data-suggest-idx") || 0);
+          const chosen = suggestions[i];
+          if (chosen) {
+            commitRecipientValue(
+              formatContactRecipient(chosen.display_name, chosen.email),
+              chosen.preferred_account_id
+            );
+          }
+        });
+      });
+    };
+
+    const commitRecipientValue = (rawCandidate: string, preferredAccountId?: string) => {
+      const parsedNew = parseRecipientEntries(rawCandidate);
+      if (parsedNew.length === 0) {
+        const trimmed = rawCandidate.trim();
+        if (!trimmed) return;
+        parsedNew.push({ raw: trimmed, display: trimmed, email: "", bounced: false });
+      }
+      const existing = parseRecipientEntries(hiddenEl.value);
+      const wasFirstTo = field === "to" && existing.length === 0 && !draft.reply_to_message_id;
+      const seen = new Set(existing.map((c) => (c.email || c.raw).toLowerCase()));
+      const merged = [...existing];
+      for (const item of parsedNew) {
+        const k = (item.email || item.raw).toLowerCase();
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        merged.push(item);
+      }
+      hiddenEl.value = merged.map((c) => c.raw).join(", ");
+      chipInput.value = "";
+
+      if (
+        wasFirstTo &&
+        preferredAccountId &&
+        state.mailAccounts.some((a) => a.id === preferredAccountId)
+      ) {
+        draft.account_id = preferredAccountId;
+        const acctSel = getField<HTMLSelectElement>("account_id");
+        if (acctSel) acctSel.value = preferredAccountId;
+      }
+
+      syncFields(false);
+      callbacks.onDraftUpdated?.(draft);
+      refreshChipListDom();
+      closeSuggest();
+    };
+
+    const triggerSuggestFetch = (query: string) => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(async () => {
+        if (abortCtrl) abortCtrl.abort();
+        abortCtrl = new AbortController();
+        const existingEmails = new Set(
+          parseRecipientEntries(hiddenEl.value)
+            .map((c) => c.email.toLowerCase())
+            .filter(Boolean)
+        );
+        const list = await sidecarSuggestContacts(query, {
+          limit: 7,
+          includeSuggested: true,
+          accountId: draft.account_id,
+          signal: abortCtrl.signal,
+        });
+        suggestions = list.filter((s) => !existingEmails.has(s.email.toLowerCase()));
+        activeIdx = 0;
+        renderSuggestMenu();
+      }, 90);
+    };
+
+    fieldWrap.addEventListener("click", () => {
+      chipInput.focus();
+    });
+
+    chipInput.addEventListener("focus", () => {
+      if (blurTimer !== null) {
+        window.clearTimeout(blurTimer);
+        blurTimer = null;
+      }
+      if (chipInput.value.trim().length >= 1) {
+        triggerSuggestFetch(chipInput.value.trim());
+      }
+    });
+
+    chipInput.addEventListener("blur", () => {
+      blurTimer = window.setTimeout(() => {
+        const pending = chipInput.value.trim();
+        if (pending && pending.includes("@")) {
+          commitRecipientValue(pending);
+        }
+        closeSuggest();
+      }, 140);
+    });
+
+    chipInput.addEventListener("input", () => {
+      const val = chipInput.value;
+      if (val.includes(",") && !val.includes("<")) {
+        const parts = splitRecipientRawTokens(val);
+        if (val.trim().endsWith(",")) {
+          for (const p of parts) commitRecipientValue(p);
+          return;
+        }
+      }
+      const q = val.trim();
+      if (!q) {
+        closeSuggest();
+        return;
+      }
+      triggerSuggestFetch(q);
+    });
+
+    chipInput.addEventListener("keydown", (e) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === "ArrowDown") {
+        ke.preventDefault();
+        if (suggestions.length === 0) {
+          triggerSuggestFetch(chipInput.value.trim());
+        } else {
+          activeIdx = (activeIdx + 1) % suggestions.length;
+          renderSuggestMenu();
+          suggestMenu
+            .querySelector(`[data-suggest-idx="${activeIdx}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+      if (ke.key === "ArrowUp") {
+        if (suggestions.length > 0) {
+          ke.preventDefault();
+          activeIdx = (activeIdx - 1 + suggestions.length) % suggestions.length;
+          renderSuggestMenu();
+          suggestMenu
+            .querySelector(`[data-suggest-idx="${activeIdx}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+      if (ke.key === "Enter") {
+        if (suggestions.length > 0 && suggestions[activeIdx]) {
+          ke.preventDefault();
+          const chosen = suggestions[activeIdx];
+          commitRecipientValue(
+            formatContactRecipient(chosen.display_name, chosen.email),
+            chosen.preferred_account_id
+          );
+          return;
+        }
+        const raw = chipInput.value.trim();
+        if (raw) {
+          ke.preventDefault();
+          if (raw.includes("@")) {
+            commitRecipientValue(raw);
+          } else {
+            triggerSuggestFetch(raw);
+          }
+        }
+        return;
+      }
+      if (ke.key === "Tab") {
+        if (suggestions.length > 0 && suggestions[activeIdx]) {
+          ke.preventDefault();
+          const chosen = suggestions[activeIdx];
+          commitRecipientValue(
+            formatContactRecipient(chosen.display_name, chosen.email),
+            chosen.preferred_account_id
+          );
+          return;
+        }
+        const raw = chipInput.value.trim();
+        if (raw && raw.includes("@")) {
+          commitRecipientValue(raw);
+        }
+        return;
+      }
+      if (ke.key === ",") {
+        const raw = chipInput.value.trim();
+        if (raw && raw.includes("@")) {
+          ke.preventDefault();
+          commitRecipientValue(raw);
+        }
+        return;
+      }
+      if (ke.key === "Backspace" && chipInput.value === "") {
+        const cur = parseRecipientEntries(hiddenEl.value);
+        if (cur.length > 0) {
+          ke.preventDefault();
+          cur.pop();
+          hiddenEl.value = cur.map((c) => c.raw).join(", ");
+          syncFields(false);
+          callbacks.onDraftUpdated?.(draft);
+          refreshChipListDom();
+        }
+        return;
+      }
+      if (ke.key === "Escape") {
+        if (!suggestMenu.classList.contains("hidden")) {
+          ke.stopPropagation();
+          closeSuggest();
+        }
+      }
+    });
+  };
+
+  bindChipRecipientField("to");
+  bindChipRecipientField("cc");
+  bindChipRecipientField("bcc");
+
   const handleGenerate = async () => {
-    syncFields();
+    syncFields(true);
     if (draft.ai_loading) return;
     const model = draft.ai_model || getDefaultComposeModelId();
     draft.ai_loading = true;
+    draft.sent_at = undefined;
+    draft.sent_to = undefined;
+    draft.status_variant = "info";
     draft.status_msg = t("mail.status_generating_draft", { model });
     callbacks.onChanged();
     try {
       const res = await sidecarDraftMailReply({
+        account_id: draft.account_id,
         message_id: draft.reply_to_message_id,
         to: draft.to,
         cc: draft.cc,
@@ -2416,18 +4153,37 @@ export function bindComposeEditorEvents(
       if (res.ok) {
         if (res.draft_id) draft.ai_draft_id = res.draft_id;
         if (res.to && !draft.to.trim()) draft.to = res.to;
+        if (
+          res.preferred_account_id &&
+          !draft.reply_to_message_id &&
+          state.mailAccounts.some((a) => a.id === res.preferred_account_id)
+        ) {
+          draft.account_id = res.preferred_account_id;
+        }
         if (res.subject && !draft.subject.trim()) draft.subject = res.subject;
         if (res.body !== undefined) draft.body = res.body;
-        const styleNote = res.style_applied ? t("mail.style_applied_suffix") : "";
-        draft.status_msg = t("mail.status_draft_ready", {
-          model: res.model || model,
-          style: styleNote,
-        });
+        if (res.ambiguous && Array.isArray(res.candidates) && res.candidates.length > 0) {
+          const candStr = res.candidates
+            .slice(0, 4)
+            .map((c) => `${String(c.display_name || "")} <${String(c.email || "")}>`)
+            .join(", ");
+          draft.status_variant = "info";
+          draft.status_msg = t("mail.contacts_ambiguous_prompt", { candidates: candStr });
+        } else {
+          const styleNote = res.style_applied ? t("mail.style_applied_suffix") : "";
+          draft.status_variant = "info";
+          draft.status_msg = t("mail.status_draft_ready", {
+            model: res.model || model,
+            style: styleNote,
+          });
+        }
       } else {
+        draft.status_variant = "danger";
         draft.status_msg = t("mail.err_draft", {
           error: res.error ?? t("mail.err_failed"),
         });
       }
+      callbacks.onDraftUpdated?.(draft);
     } finally {
       draft.ai_loading = false;
       callbacks.onChanged();
@@ -2435,30 +4191,45 @@ export function bindComposeEditorEvents(
   };
 
   const handlePrepare = async () => {
-    syncFields();
-    const res = await sidecarPrepareMailSend({
-      account_id: draft.account_id,
-      to: draft.to,
-      cc: draft.cc,
-      bcc: draft.bcc,
-      subject: draft.subject,
-      body: draft.body,
-      in_reply_to: draft.in_reply_to,
-      references: draft.references,
-      reply_to_message_id: draft.reply_to_message_id,
-      ai_draft_id: draft.ai_draft_id ?? "",
-    });
-    if (res.ok && res.confirm_token && res.outbox_id) {
-      draft.confirm_outbox_id = res.outbox_id;
-      draft.confirm_token = res.confirm_token;
-      draft.confirm_line = res.confirm_line;
-      draft.status_msg = "";
-    } else {
-      draft.status_msg = t("mail.err_send_prepare", {
-        error: res.error ?? t("mail.err_failed"),
+    syncFields(true);
+    if (draft.queued_outbox_id && !draft.sent_at) return;
+    const sendBtn = root.querySelector(
+      `[data-compose-send="${CSS.escape(scopeId)}"]`
+    ) as HTMLButtonElement | null;
+    if (sendBtn) sendBtn.disabled = true;
+    try {
+      const res = await sidecarPrepareMailSend({
+        account_id: draft.account_id,
+        to: draft.to,
+        cc: draft.cc,
+        bcc: draft.bcc,
+        subject: draft.subject,
+        body: draft.body,
+        in_reply_to: draft.in_reply_to,
+        references: draft.references,
+        reply_to_message_id: draft.reply_to_message_id,
+        ai_draft_id: draft.ai_draft_id ?? "",
       });
+      if (res.ok && res.confirm_token && res.outbox_id) {
+        draft.confirm_outbox_id = res.outbox_id;
+        draft.confirm_token = res.confirm_token;
+        draft.confirm_line = res.confirm_line;
+        draft.sent_at = undefined;
+        draft.sent_to = undefined;
+        draft.status_msg = "";
+        draft.status_variant = undefined;
+      } else {
+        draft.status_variant = "danger";
+        draft.status_msg = t("mail.err_send_prepare", {
+          error: res.error ?? t("mail.err_failed"),
+        });
+        callbacks.onToast?.(draft.status_msg, "danger");
+      }
+      callbacks.onDraftUpdated?.(draft);
+      callbacks.onChanged();
+    } finally {
+      if (sendBtn) sendBtn.disabled = false;
     }
-    callbacks.onChanged();
   };
 
   getField<HTMLInputElement>("ai_prompt")?.addEventListener("keydown", (e) => {
@@ -2490,8 +4261,15 @@ export function bindComposeEditorEvents(
 
   root
     .querySelector(`[data-compose-confirm-send="${CSS.escape(scopeId)}"]`)
-    ?.addEventListener("click", async () => {
+    ?.addEventListener("click", async (ev) => {
       if (!draft.confirm_outbox_id || !draft.confirm_token) return;
+      const confirmBtn = ev.currentTarget as HTMLButtonElement | null;
+      const cancelBtn = root.querySelector(
+        `[data-compose-cancel-send="${CSS.escape(scopeId)}"]`
+      ) as HTMLButtonElement | null;
+      if (confirmBtn) confirmBtn.disabled = true;
+      if (cancelBtn) cancelBtn.disabled = true;
+
       const outboxId = draft.confirm_outbox_id;
       const tok = draft.confirm_token;
       draft.confirm_outbox_id = undefined;
@@ -2499,12 +4277,30 @@ export function bindComposeEditorEvents(
       draft.confirm_line = undefined;
       const res = await sidecarConfirmMailSend(outboxId, tok);
       if (res.ok) {
-        draft.queued_outbox_id = outboxId;
-        draft.status_msg = t("mail.status_sending_10s");
+        if (res.status === "sent") {
+          const sentMsg = markComposeDraftSent(draft);
+          callbacks.onDraftUpdated?.(draft);
+          callbacks.onSent?.(draft);
+          callbacks.onToast?.(sentMsg, "info");
+        } else {
+          draft.queued_outbox_id = outboxId;
+          draft.undo_until =
+            typeof res.send_after === "number" && res.send_after > 0
+              ? res.send_after
+              : Date.now() / 1000 + (res.undo_window_seconds ?? 10);
+          draft.sent_at = undefined;
+          draft.sent_to = undefined;
+          draft.status_msg = undefined;
+          draft.status_variant = undefined;
+          callbacks.onDraftUpdated?.(draft);
+        }
       } else {
+        draft.status_variant = "danger";
         draft.status_msg = t("mail.err_send_rejected", {
           error: res.error ?? t("mail.err_failed"),
         });
+        callbacks.onToast?.(draft.status_msg, "danger");
+        callbacks.onDraftUpdated?.(draft);
       }
       callbacks.onChanged();
     });
@@ -2515,23 +4311,44 @@ export function bindComposeEditorEvents(
       draft.confirm_outbox_id = undefined;
       draft.confirm_token = undefined;
       draft.confirm_line = undefined;
+      draft.status_variant = "info";
       draft.status_msg = t("mail.status_send_cancelled");
+      callbacks.onDraftUpdated?.(draft);
       callbacks.onChanged();
     });
 
   root
     .querySelector(`[data-compose-undo-send="${CSS.escape(scopeId)}"]`)
-    ?.addEventListener("click", async () => {
+    ?.addEventListener("click", async (ev) => {
       if (!draft.queued_outbox_id) return;
-      const res = await sidecarUndoMailSend(draft.queued_outbox_id);
+      const undoBtn = ev.currentTarget as HTMLButtonElement | null;
+      if (undoBtn) undoBtn.disabled = true;
+      const outboxId = draft.queued_outbox_id;
+      stopComposeOutboxTracking(outboxId);
+      const res = await sidecarUndoMailSend(outboxId);
       if (res.ok) {
         draft.queued_outbox_id = undefined;
+        draft.undo_until = undefined;
+        draft.status_variant = "info";
         draft.status_msg = t("mail.status_send_undone");
+        callbacks.onToast?.(draft.status_msg, "info");
       } else {
-        draft.status_msg = t("mail.err_undo_failed", {
-          error: res.error ?? t("mail.err_already_sent"),
-        });
+        const st = await sidecarGetMailOutboxStatus(outboxId);
+        if (st.ok && st.status === "sent") {
+          const sentMsg = markComposeDraftSent(draft, st);
+          callbacks.onSent?.(draft);
+          callbacks.onToast?.(sentMsg, "info");
+        } else {
+          draft.queued_outbox_id = undefined;
+          draft.undo_until = undefined;
+          draft.status_variant = "danger";
+          draft.status_msg = t("mail.err_undo_failed", {
+            error: (st.ok && st.error) || res.error || t("mail.err_already_sent"),
+          });
+          callbacks.onToast?.(draft.status_msg, "danger");
+        }
       }
+      callbacks.onDraftUpdated?.(draft);
       callbacks.onChanged();
     });
 
@@ -2553,6 +4370,8 @@ export function bindComposeEditorEvents(
 export function renderMailComposeModalOverlay(actions: {
   onChanged: () => void;
   onClose: () => void;
+  onToast?: (msg: string, variant?: "info" | "danger") => void;
+  onSent?: (draft: MailComposeDraft) => void;
 }): void {
   let overlay = document.getElementById("mail-compose-overlay");
   const draft = state.mailComposeModalDraft;
@@ -2596,12 +4415,15 @@ export function renderMailComposeModalOverlay(actions: {
   bindComposeEditorEvents(overlay, draft, scopeId, {
     onChanged: actions.onChanged,
     onClose: actions.onClose,
+    onToast: actions.onToast,
+    onSent: actions.onSent,
   });
 
   if (!draft.ai_loading && !draft.confirm_token) {
     const focusEl = (
       !draft.to.trim()
-        ? overlay.querySelector('[data-compose-field="to"]')
+        ? overlay.querySelector('[data-compose-chip-input="to"]') ??
+          overlay.querySelector('[data-compose-field="to"]')
         : overlay.querySelector('[data-compose-field="body"]')
     ) as HTMLElement | null;
     if (focusEl && !overlay.contains(document.activeElement)) {
@@ -2613,7 +4435,11 @@ export function renderMailComposeModalOverlay(actions: {
 export function renderComposeTabView(
   container: HTMLElement,
   tab: BrowserTab,
-  onChanged: () => void
+  onChanged: () => void,
+  extraCallbacks?: {
+    onToast?: (msg: string, variant?: "info" | "danger") => void;
+    onSent?: (draft: MailComposeDraft) => void;
+  }
 ): void {
   const accounts = state.mailAccounts;
   const defaultAcct = accounts[0]?.id ?? "";
@@ -2637,7 +4463,11 @@ export function renderComposeTabView(
     </div>
   `;
 
-  bindComposeEditorEvents(container, draft, tab.id, { onChanged });
+  bindComposeEditorEvents(container, draft, tab.id, {
+    onChanged,
+    onToast: extraCallbacks?.onToast,
+    onSent: extraCallbacks?.onSent,
+  });
 }
 
 export {
@@ -2646,6 +4476,7 @@ export {
   sidecarHideMailMessage,
   sidecarLabelMailMessage,
   sidecarOpenMailMessage,
+  sidecarSaveContact,
   sidecarSaveMailAttachment,
   sidecarUpdateMailSettings,
 };

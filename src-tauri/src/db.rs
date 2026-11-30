@@ -1462,6 +1462,29 @@ impl DbState {
         })
     }
 
+    pub fn update_message_extras(
+        &self,
+        message_id: &str,
+        extras_json: Option<&str>,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET extras_json = ?2 WHERE id = ?1",
+            params![message_id, extras_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_tab_conversation_id(&self, tab_id: &str) -> SqlResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT conversation_id FROM tabs WHERE id = ?1",
+            params![tab_id],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
     pub fn list_bookmarks(&self) -> SqlResult<Vec<BookmarkItem>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1842,6 +1865,16 @@ mod tests {
             detail.messages[0].citation_check_json.as_deref(),
             Some(check_json)
         );
+
+        let updated_extras = r#"{"email_draft":{"to":"a@example.com","sent_at":1700000010}}"#;
+        state
+            .update_message_extras(&detail.messages[0].id, Some(updated_extras))
+            .unwrap();
+        let detail_after = state.get_conversation("conv-m10").unwrap();
+        assert_eq!(
+            detail_after.messages[0].extras_json.as_deref(),
+            Some(updated_extras)
+        );
     }
 
     #[test]
@@ -1928,6 +1961,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(compose_tab.kind, "compose");
+        assert_eq!(
+            state.get_tab_conversation_id(&compose_tab.id).unwrap(),
+            Some(mail_conv.id.clone())
+        );
+        assert_eq!(
+            state.get_tab_conversation_id("missing-tab").unwrap(),
+            None
+        );
     }
 
     #[test]

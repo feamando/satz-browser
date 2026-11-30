@@ -2,6 +2,22 @@
 
 Auto-updated by `python scripts/dev_brain.py snapshot`.
 
+## `v0.5.5` (`2886a06`, captured `2026-11-30T12:33:02Z`)
+- Snapshot: [v0.5.5_2886a06.json](snapshots/v0.5.5_2886a06.json)
+- `src-tauri/target/release/satz-browser.exe` — `15.67 MB` (`16429056` B, sha256 `effe0f70c7aab7bc...`, mtime `2026-11-30T10:58:31Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.0_x64_en-US.msi` — `518.77 MB` (`543969712` B, sha256 `ad2c054a2bddff10...`, mtime `2026-11-26T16:13:03Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.0_x64_en-US.msi.sig` — `0.0 MB` (`412` B, sha256 `58af669e34fce5b8...`, mtime `2026-11-26T16:26:16Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.3_x64_en-US.msi` — `518.99 MB` (`544203756` B, sha256 `e725dd44a3de55d9...`, mtime `2026-11-29T14:41:17Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.3_x64_en-US.msi.sig` — `0.0 MB` (`412` B, sha256 `d2797800a607ab16...`, mtime `2026-11-29T14:53:56Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.4_x64_en-US.msi` — `519.01 MB` (`544224236` B, sha256 `21ec34d129352b1b...`, mtime `2026-11-29T22:18:59Z`)
+- `src-tauri/target/release/bundle/msi/satz_0.5.4_x64_en-US.msi.sig` — `0.0 MB` (`412` B, sha256 `5c5f5db5efa1f755...`, mtime `2026-11-29T22:31:49Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.0_x64-setup.exe` — `402.07 MB` (`421595808` B, sha256 `4806ff4ff2a1c88f...`, mtime `2026-11-26T16:26:15Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.0_x64-setup.exe.sig` — `0.0 MB` (`412` B, sha256 `53b5470bbec61728...`, mtime `2026-11-26T16:26:16Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.3_x64-setup.exe` — `402.26 MB` (`421802980` B, sha256 `fde4be154a57e581...`, mtime `2026-11-29T14:53:56Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.3_x64-setup.exe.sig` — `0.0 MB` (`412` B, sha256 `8c4aee8b47338917...`, mtime `2026-11-29T14:53:57Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.4_x64-setup.exe` — `402.24 MB` (`421779004` B, sha256 `4ce36bb18609f1a5...`, mtime `2026-11-29T22:31:48Z`)
+- `src-tauri/target/release/bundle/nsis/satz_0.5.4_x64-setup.exe.sig` — `0.0 MB` (`412` B, sha256 `e44b899e5a41628d...`, mtime `2026-11-29T22:31:50Z`)
+
 ## `v0.5.4` (`0f27ce1`, captured `2026-11-29T22:37:14Z`)
 - Snapshot: [v0.5.4_0f27ce1.json](snapshots/v0.5.4_0f27ce1.json)
 - `src-tauri/target/release/satz-browser.exe` — `15.55 MB` (`16306688` B, sha256 `7fa0c41a75c1771c...`, mtime `2026-11-29T22:24:04Z`)

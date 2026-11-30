@@ -295,3 +295,114 @@ def settings_set_ui_translation_override(
     if res.get("ok"):
         res["side_effects"] = ["i18n"]
     return {"model_payload": res}
+
+
+@satz_tool(
+    name="settings_manage_content_translation",
+    domain="settings",
+    mode="write",
+    mcp_safe=True,
+    description=(
+        "Inspect or update Mail and News content translation settings (known languages, primary language, "
+        "auto_translate_mail, mail_include_promos_pings, auto_translate_news, model_preference)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "add_language": {
+                "type": "string",
+                "description": "Language name or code you already read fluently (skipped when auto-translating).",
+            },
+            "remove_language": {
+                "type": "string",
+                "description": "Known language code to remove.",
+            },
+            "primary_language": {
+                "type": "string",
+                "description": "Preferred target translation language code or name (e.g. 'en', 'de').",
+            },
+            "auto_translate_mail": {
+                "type": "boolean",
+                "description": "Automatically translate foreign incoming emails.",
+            },
+            "mail_include_promos_pings": {
+                "type": "boolean",
+                "description": "Include promotion and ping emails in automatic mail translation.",
+            },
+            "auto_translate_news": {
+                "type": "boolean",
+                "description": "Automatically translate foreign News articles.",
+            },
+            "model_preference": {
+                "type": "string",
+                "description": "Model selector for content translation (e.g. 'auto_cheapest' or model id).",
+            },
+        },
+        "required": [],
+    },
+)
+def settings_manage_content_translation(
+    runtime: Any,
+    session: Any = None,
+    add_language: str = "",
+    remove_language: str = "",
+    primary_language: str = "",
+    auto_translate_mail: bool | None = None,
+    mail_include_promos_pings: bool | None = None,
+    auto_translate_news: bool | None = None,
+    model_preference: str = "",
+) -> dict[str, Any]:
+    patch: dict[str, Any] = {}
+    if str(add_language or "").strip():
+        patch["add_language"] = str(add_language).strip()
+    if str(remove_language or "").strip():
+        patch["remove_language"] = str(remove_language).strip()
+    if str(primary_language or "").strip():
+        patch["primary_language"] = str(primary_language).strip()
+    if auto_translate_mail is not None:
+        patch["auto_translate_mail"] = bool(auto_translate_mail)
+    if mail_include_promos_pings is not None:
+        patch["mail_include_promos_pings"] = bool(mail_include_promos_pings)
+    if auto_translate_news is not None:
+        patch["auto_translate_news"] = bool(auto_translate_news)
+    if str(model_preference or "").strip():
+        patch["model_preference"] = str(model_preference).strip()
+
+    try:
+        prefs = (
+            runtime.translator.update_preferences(patch)
+            if patch
+            else runtime.translator.get_preferences()
+        )
+    except PermissionError as pe:
+        return {"model_payload": {"ok": False, "error": str(pe)}}
+    except Exception as exc:
+        return {"model_payload": {"ok": False, "error": str(exc)}}
+
+    card = {
+        "id": f"card_{secrets.token_hex(4)}",
+        "kind": "content_translation_card",
+        "title": "Mail & News auto-translation",
+        "subtitle": (
+            f"Primary: {prefs.get('primary_language', 'en')} · "
+            f"Mail: {'on' if prefs.get('auto_translate_mail') else 'off'} · "
+            f"News: {'on' if prefs.get('auto_translate_news') else 'off'}"
+        ),
+        "data": {
+            "unlocked": bool(prefs.get("unlocked")),
+            "primary_language": str(prefs.get("primary_language") or "en"),
+            "known_languages": list(prefs.get("known_languages") or ["en"]),
+            "auto_translate_mail": bool(prefs.get("auto_translate_mail")),
+            "mail_include_promos_pings": bool(prefs.get("mail_include_promos_pings")),
+            "auto_translate_news": bool(prefs.get("auto_translate_news")),
+            "model_preference": str(prefs.get("model_preference") or "auto_cheapest"),
+        },
+    }
+    return {
+        "model_payload": {
+            "ok": True,
+            "preferences": card["data"],
+            "ui_card_emitted": "content_translation_card",
+        },
+        "ui_cards": [card],
+    }

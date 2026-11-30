@@ -36,6 +36,7 @@ export interface RailActions {
   onLockProfile?: () => void;
   onReplayOnboardingTour?: () => void;
   onOpenFeedbackModal?: () => void;
+  onInstallAppUpdate?: () => void;
 }
 
 function paintWordmark(): void {
@@ -279,6 +280,17 @@ export function renderRail(actions: RailActions): void {
               }
             </div>
             <div class="sep"></div>
+            ${
+              state.appUpdateStatus.downloadedVersion
+                ? `
+                  <button class="menu-item" type="button" data-prof-action="install-update" ${state.appUpdateStatus.installing ? "disabled" : ""}>
+                    ${icon("spark", "ico-sm")}
+                    <span>${escapeHtml(t("rail.update_ready_menu", { version: state.appUpdateStatus.downloadedVersion }))}</span>
+                    <span class="badge soft end">${escapeHtml(t("rail.update_ready_badge"))}</span>
+                  </button>
+                `
+                : ""
+            }
             <button class="menu-item" type="button" data-prof-action="settings">
               ${icon("settings", "ico-sm")}
               <span>${escapeHtml(t("rail.settings_appearance"))}</span>
@@ -317,9 +329,22 @@ export function renderRail(actions: RailActions): void {
           data-onboard-anchor="settings"
           class="icon-btn ${state.showKnowledgeView || state.activeDetail?.conversation.origin === "settings" ? "active on" : ""}"
           type="button"
-          title="${escapeHtml(t("rail.settings_title"))}"
+          title="${escapeHtml(
+            state.appUpdateStatus.downloadedVersion
+              ? `${t("rail.settings_title")} - ${t("settings.app_update_ready", { version: state.appUpdateStatus.downloadedVersion })}`
+              : state.appUpdateStatus.availableVersion
+                ? `${t("rail.settings_title")} - ${t("settings.app_update_available", { version: state.appUpdateStatus.availableVersion })}`
+                : t("rail.settings_title")
+          )}"
         >
           ${icon("settings")}
+          ${
+            state.appUpdateStatus.downloadedVersion
+              ? `<i class="dot accent" aria-hidden="true"></i>`
+              : state.appUpdateStatus.availableVersion
+                ? `<i class="dot warn" aria-hidden="true"></i>`
+                : ""
+          }
         </button>
         <button
           id="rail-telemetry-btn"
@@ -428,6 +453,7 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
     !isMail && isActive && !state.showKnowledgeView && !state.showBrainView;
 
   const convRunning = isConvStreaming(c.id);
+  const isAudible = state.audibleConvIds.includes(c.id);
   const leadIcon = isMail
     ? icon("mail", "ico-sm")
     : isNews
@@ -481,6 +507,7 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
             ? `<input id="rail-rename-input-${escapeHtml(c.id)}" class="input row-rename-input" type="text" value="${escapeHtml(c.title)}" />`
             : `<span class="row-title">${escapeHtml(displayTitle)}</span>`
         }
+        ${isAudible ? `<span class="conv-audio-ico" title="${escapeHtml(t("rail.playing_audio"))}">${icon("sound", "ico-sm")}</span>` : ""}
         <span class="row-meta">${escapeHtml(countLabel)}</span>
         ${
           isPinnedSystem
@@ -615,6 +642,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       state.profileMenuOpen = false;
       if (action === "settings") {
         actions.onOpenKnowledgeView();
+      } else if (action === "install-update") {
+        actions.onInstallAppUpdate?.();
       } else if (action === "replay-tour") {
         actions.onReplayOnboardingTour?.();
       } else if (action === "toggle-lock") {

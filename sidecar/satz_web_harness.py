@@ -40,7 +40,7 @@ import httpx
 
 MAX_CLOUD_TOOL_ROUNDS = 4
 MAX_LOCAL_TOOL_ROUNDS = 3
-CLOUD_HTTP_TIMEOUT_S = 28.0
+CLOUD_HTTP_TIMEOUT_S = 45.0
 DEFAULT_WEB_SEARCH_RESULTS = 5
 MAX_WEB_SEARCH_RESULTS = 8
 AUTO_FETCH_TOP_N = 2
@@ -157,6 +157,12 @@ def shared_http_get_json(
 ) -> Any:
     """Pooled keep-alive JSON GET (auto-defers to urllib when `urlopen` is monkeypatched)."""
     return _shared_http_json("GET", url, headers, timeout=timeout)
+
+
+def _wrap_cloud_timeout_exc(provider_label: str, slug: str, timeout_s: float, exc: Exception) -> Exception:
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)) or "timed out" in str(exc).lower():
+        return RuntimeError(f"{provider_label} request timed out after {int(timeout_s)}s on {slug}: {exc}")
+    return exc
 
 
 def parse_retry_after_secs(exc: urllib.error.HTTPError, default: float = 35.0) -> float:
@@ -730,6 +736,23 @@ MAIL_TOOLS_SPEC: list[dict[str, Any]] = [
                 },
             },
             "required": ["message_ids"],
+        },
+    },
+    {
+        "name": "search_contacts",
+        "description": (
+            "Search the active profile's local address book (`contacts`, aliases, companies, emails) to resolve a person's "
+            "email address, multiple work/personal addresses, nickname, or preferred sending account before drafting an email."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Name, nickname, alias, company, or partial email to look up (empty string lists top contacts).",
+                },
+            },
+            "required": ["query"],
         },
     },
 ]
@@ -1392,6 +1415,7 @@ def build_local_tool_system_addendum(
             '  * Google secret file attached: <tool_call>{"name": "settings_configure_google_oauth", "arguments": {"staging_id": "stg_a1b2c3d4"}}</tool_call>\n'
             '  * New profile request: <tool_call>{"name": "settings_prepare_create_profile", "arguments": {"profile_name": "ngorshkov"}}</tool_call>\n'
             "- ZERO-SECRET BOUNDARY: Never ask the user to paste raw PINs, API keys, passwords, or OAuth client_secret text into chat! Call `settings_prepare_create_profile`, `settings_prepare_unlock_or_switch_profile`, `settings_stage_api_key_or_env`, `settings_configure_google_oauth`, or `settings_prepare_add_mail_account` so the inline UI card gathers secrets directly into encrypted vault.enc.\n"
+            "- APP-WIDE & RECENT SETTINGS: Use `settings_manage_app_updates` (auto-check, background update downloads, manual update check/install), `settings_manage_appearance` (theme/layout), `settings_manage_telemetry_and_feedback` (analytics, hosted sync, bug report/feedback modal, routing telemetry reset), and `settings_manage_content_translation` (Mail/News translation).\n"
             "- When a tool succeeds and emits an inline UI card, concisely tell the user what card is ready below and what button/input to use next."
         )
     sigs = "\n".join(_compact_tool_sig(t) for t in tools_spec)
@@ -1445,6 +1469,7 @@ def build_cloud_web_system_addendum(
             f"SATZ SETTINGS WORKSPACE HARNESS (local date: {today_str}):\n"
             "- You are inside Satz Browser's encrypted Settings conversation. Use the provided `settings_*` function tools directly instead of telling the user to hunt through menus.\n"
             "- ZERO-SECRET BOUNDARY: Never ask the user to type or paste raw 6-digit PINs, API keys, app passwords, or OAuth client_secret strings into chat messages. Always call `settings_prepare_*` / `settings_stage_api_key_or_env` / `settings_configure_google_oauth` / `settings_start_google_oauth` so the inline interactive UI card captures secrets out-of-band into encrypted `vault.enc`.\n"
+            "- APP-WIDE & RECENT CONTROLS: Use `settings_manage_app_updates` (toggle automatic update checks / background update downloads, trigger checks), `settings_manage_appearance` (theme/layout), `settings_manage_telemetry_and_feedback` (telemetry summary, opt-in sync, bug report popup, routing reset confirmation), and `settings_manage_content_translation` (Mail/News translation).\n"
             "- When staged files are listed below (from dropping `.json` or `.env` files), reference their exact `staging_id` when calling `settings_inspect_staged_file`, `settings_configure_google_oauth`, or `settings_stage_api_key_or_env`.\n"
             "- For destructive actions (disconnecting Google OAuth, deleting profiles/accounts/providers, importing staged `.env`), tools emit a single-use `confirm_gate_card`; explain clearly what will happen once they click Confirm."
         ]
@@ -1485,9 +1510,9 @@ def build_cloud_web_system_addendum(
             "- **Action Providers**: Before guessing websites for search (general/knowledge/travel/accommodation), maps/navigation, or e-commerce (tech/clothing/food), call `get_default_providers(category, intent, query)` to retrieve the user's prioritized `#1` / `#2` providers, ready URLs, and constraints (unless the user explicitly names a different provider for this turn)."
             + prov_hint_note
         )
-    if not active_tools or "search_mail" in active_names or "read_mail_message" in active_names:
+    if not active_tools or "search_mail" in active_names or "read_mail_message" in active_names or "search_contacts" in active_names:
         local_lines.append(
-            "- **Mail**: Call `search_mail(query, lane, sender, days)` and `read_mail_message(message_id)` when pre-loaded sources do not include older emails/invoices/messages or full bodies."
+            "- **Mail & Contacts**: Call `search_contacts(query)` to look up a person's email/nickname/company before drafting; call `search_mail(query, lane, sender, days)` and `read_mail_message(message_id)` when pre-loaded sources do not include older emails/invoices/messages or full bodies."
         )
     if not active_tools or "search_brain" in active_names or "get_brain_entity" in active_names:
         local_lines.append(
@@ -2767,6 +2792,34 @@ class WebSearchSessionHarness:
                 _add_tab(cs)
         return merged
 
+    def execute_search_contacts(self, query: str = "") -> dict[str, Any]:
+        """Read-only contact lookup across local address book (`contacts`, aliases, emails)."""
+        if not self._mail_unlocked():
+            return {"ok": False, "error": "Satz Mail store is locked or unavailable."}
+        with self._state_lock:
+            if self.mail_tool_calls >= self.max_mail_tools:
+                return {"ok": False, "error": "Per-turn mail tool budget reached."}
+            self.mail_tool_calls += 1
+
+        q_val = str(query or "").strip()
+        contacts_mgr = getattr(self.runtime.mail, "contacts", None)
+        if contacts_mgr is None:
+            return {"ok": False, "error": "Contacts manager unavailable."}
+        self._emit_status(f"searching contacts ({q_val or 'recent'})...", "mail_search")
+        try:
+            items = contacts_mgr.suggest(q_val, limit=8, include_suggested=True)
+            res_info = contacts_mgr.resolve_recipient(q_val) if q_val else {"status": "not_found", "candidates": []}
+            return {
+                "ok": True,
+                "query": q_val,
+                "resolution": res_info.get("status") or "not_found",
+                "contacts": items,
+                "candidates": res_info.get("candidates") or items,
+            }
+        except Exception as exc:
+            self.runtime.record_error("harness_search_contacts", exc)
+            return {"ok": False, "error": str(exc)}
+
     def execute_search_mail(
         self,
         query: str = "",
@@ -3563,6 +3616,9 @@ class WebSearchSessionHarness:
             "task_id": task_obj.get("id") if isinstance(task_obj, dict) else "",
             "status": task_obj.get("status") if isinstance(task_obj, dict) else "",
             "summary": prep.get("summary") or "",
+            "preferred_account_id": prep.get("preferred_account_id") or "",
+            "ambiguous": bool(prep.get("ambiguous")),
+            "candidates": prep.get("candidates") or [],
             "error": prep.get("error") or "",
         }
 
@@ -3706,6 +3762,8 @@ class WebSearchSessionHarness:
             raw_mids = args.get("message_ids")
             mids = [str(x) for x in raw_mids] if isinstance(raw_mids, list) else []
             return self.execute_read_mail_messages(mids)
+        if name == "search_contacts":
+            return self.execute_search_contacts(query=str(args.get("query") or ""))
         if name == "search_brain":
             return self.execute_search_brain(query=str(args.get("query") or ""))
         if name == "get_brain_entity":
@@ -4465,11 +4523,12 @@ class WebSearchSessionHarness:
                         log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt)
                         raise RuntimeError(f"Gemini API error ({he.code} on {try_slug}): {err_body or he}") from he
                     except Exception as exc:
+                        wrapped = _wrap_cloud_timeout_exc("Gemini", try_slug, req_timeout, exc)
                         self._slug_cache_clear_if_stale("gemini", slug, try_slug)
-                        reason_txt = format_http_error_summary(exc)
+                        reason_txt = format_http_error_summary(wrapped)
                         attempt_reasons.append(f"{try_slug} -> {reason_txt}")
                         log_gemini_slug_event(self.runtime, log_scope, try_slug, reason_txt, next_slug)
-                        last_err = exc
+                        last_err = wrapped
                         break
                 if raw is not None:
                     break
@@ -4538,7 +4597,7 @@ class WebSearchSessionHarness:
         max_tokens: int | None = None,
     ) -> str:
         norm_images = self._normalize_cloud_images(images)
-        req_timeout = 60.0 if norm_images else 30.0
+        req_timeout = 60.0 if norm_images else CLOUD_HTTP_TIMEOUT_S
         active_spec = [] if disable_tools else self._active_tools_spec(allow_web_tools, allow_actor_tools)
         anth_tools = [
             {
@@ -4665,6 +4724,11 @@ class WebSearchSessionHarness:
                     raw = _post_anth(payload, use_sse)
                 else:
                     raise RuntimeError(f"Anthropic API error ({he.code}): {err_body or he}") from he
+            except Exception as exc:
+                wrapped = _wrap_cloud_timeout_exc("Anthropic", slug, req_timeout, exc)
+                if wrapped is not exc:
+                    raise wrapped from exc
+                raise
 
             if "thinking" in payload:
                 self.thinking_mode_used = "anthropic_thinking"
@@ -4714,7 +4778,7 @@ class WebSearchSessionHarness:
         max_tokens: int | None = None,
     ) -> str:
         norm_images = self._normalize_cloud_images(images)
-        req_timeout = 60.0 if norm_images else 30.0
+        req_timeout = 60.0 if norm_images else CLOUD_HTTP_TIMEOUT_S
         endpoint = (
             "https://api.openai.com/v1/chat/completions"
             if provider_id == "openai"
@@ -4833,6 +4897,11 @@ class WebSearchSessionHarness:
                         raw = self._json_post(endpoint, payload, headers, timeout=req_timeout)
                 else:
                     raise RuntimeError(f"{provider_id} API error ({he.code}): {err_body or he}") from he
+            except Exception as exc:
+                wrapped = _wrap_cloud_timeout_exc(provider_id.title(), slug, req_timeout, exc)
+                if wrapped is not exc:
+                    raise wrapped from exc
+                raise
 
             if "reasoning_effort" in payload:
                 self.thinking_mode_used = "reasoning_effort"

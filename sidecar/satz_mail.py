@@ -13,6 +13,7 @@ import html as html_lib
 from html.parser import HTMLParser
 import imaplib
 import json
+import math
 import os
 import poplib
 import re
@@ -775,6 +776,10 @@ class SatzMailManager:
         self._brain_synced_accounts_sig: Any = None
         self.style_distiller_fn: Callable[[list[dict[str, Any]], dict[str, Any]], str] | None = None
 
+        from satz_contacts import ContactsManager
+
+        self.contacts = ContactsManager(self)
+
         self._ensure_connection()
         from satz_mail_pipeline import SatzMailPipeline
 
@@ -823,6 +828,12 @@ class SatzMailManager:
         if self.pipeline is not None:
             try:
                 self.pipeline.stop_worker()
+            except Exception:
+                pass
+        if getattr(self, "contacts", None) is not None and self.contacts._backfill_thread is not None:
+            try:
+                if self.contacts._backfill_thread.is_alive():
+                    self.contacts._backfill_thread.join(timeout=1.5)
             except Exception:
                 pass
         with self.db_lock:
@@ -1074,6 +1085,15 @@ class SatzMailManager:
                 from_addr,
                 new_text
             );
+
+            CREATE TABLE IF NOT EXISTS mail_embeddings (
+                message_id TEXT PRIMARY KEY,
+                model_tag TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                vec BLOB NOT NULL,
+                updated_at REAL NOT NULL DEFAULT 0.0,
+                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+            );
             """
         )
         msg_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
@@ -1146,6 +1166,9 @@ class SatzMailManager:
             END;
             """
         )
+        from satz_contacts import ContactsManager
+
+        ContactsManager.ensure_schema(conn)
         conn.commit()
 
     # ── Settings Helpers ─────────────────────────────────────────────────
@@ -1923,6 +1946,11 @@ class SatzMailManager:
         if not self.passwords.unlocked:
             return
         self.repair_calendar_pings_if_needed()
+        if getattr(self, "contacts", None) is not None:
+            try:
+                self.contacts.schedule_backfill_if_needed()
+            except Exception:
+                pass
         with self.db_lock:
             conn = self._ensure_connection()
             rows = conn.execute("SELECT id FROM accounts").fetchall()
@@ -2418,6 +2446,8 @@ class SatzMailManager:
         seen: int,
         answered: int,
         flagged: int,
+        *,
+        _record_contacts: bool = True,
     ) -> str | None:
         msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
         raw_msg_id = str(msg.get("Message-ID") or msg.get("Message-Id") or "").strip()
@@ -2644,6 +2674,49 @@ class SatzMailManager:
                 )
 
             conn.commit()
+
+        if _record_contacts and self.passwords.unlocked and getattr(self, "contacts", None) is not None:
+            try:
+                folder_low = folder_name.strip().lower()
+                is_sent_folder = (str(role or "").lower() == "sent") or (
+                    folder_low in (
+                        "sent",
+                        "sent items",
+                        "sent messages",
+                        "[gmail]/sent mail",
+                        "[google mail]/sent mail",
+                        "gesendet",
+                        "inbox.sent",
+                    )
+                )
+                if not is_sent_folder and from_addr:
+                    with self.db_lock:
+                        c_check = self._ensure_connection()
+                        own_row = c_check.execute(
+                            "SELECT 1 FROM accounts WHERE LOWER(email) = ? LIMIT 1",
+                            (from_addr.strip().lower(),),
+                        ).fetchone()
+                        if own_row is not None:
+                            is_sent_folder = True
+                if is_sent_folder:
+                    if existing is None:
+                        self.contacts.record_sent_recipients(
+                            account_id,
+                            to_list,
+                            cc_list,
+                            timestamp=msg_ts,
+                            project_brain=True,
+                        )
+                else:
+                    self.contacts.mark_bounced_if_dsn(
+                        sender_email=from_addr,
+                        display_name=from_name,
+                        subject=subject,
+                        body_text=body_text,
+                        timestamp=msg_ts,
+                    )
+            except Exception as ct_exc:
+                self.runtime.record_error("mail_contacts_sync", ct_exc)
 
         return local_id
 
@@ -3917,72 +3990,520 @@ class SatzMailManager:
 
         where_sql = " AND ".join(where_parts)
         lim = max(1, min(100, int(limit or 50)))
+    def _get_mail_encoder_and_tag(self) -> tuple[Any, str]:
+        brain = getattr(self.runtime, "brain", None)
+        if brain is None or not callable(getattr(brain, "_get_encoder", None)):
+            return None, ""
+        try:
+            enc = brain._get_encoder()
+        except Exception:
+            return None, ""
+        if enc is None:
+            return None, ""
+        tag = f"{type(enc).__name__}:{getattr(enc, 'dim', '')}"
+        return enc, tag
+
+    @staticmethod
+    def _mail_embed_text_and_hash(subj: str, from_name: str, from_addr: str, body_txt: str, tr_subj: str = "", tr_body: str = "") -> tuple[str, str]:
+        lead_subj = f"{subj} / {tr_subj}".strip(" /") if tr_subj and tr_subj != subj else subj
+        lead_body = f"{tr_body[:300]} {body_txt[:500]}".strip() if tr_body else body_txt[:600]
+        blob = f"{lead_subj} | {from_name} {from_addr} | {lead_body}".strip()
+        ch = hashlib.sha1(blob.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        return blob[:640], ch
+
+    def backfill_embeddings(self, batch_limit: int = 80, *, message_ids: list[str] | None = None) -> int:
+        """Incrementally encodes unembedded or stale non-hidden emails into `mail_embeddings`."""
+        self.passwords._check_autolock()
+        if not self.passwords.unlocked:
+            return 0
+        enc, tag = self._get_mail_encoder_and_tag()
+        if enc is None or not tag:
+            return 0
+
+        from satz_brain import _SHARED_ENCODER_LOCK
+        from satz_search import encode_texts_normalized, encode_vec_i8
+
+        lim = max(1, min(500, int(batch_limit or 80)))
+        t_target = self._primary_translation_target()
+        with self.db_lock:
+            conn = self._ensure_connection()
+            id_filter_sql = ""
+            params: list[Any] = [t_target]
+            if message_ids:
+                clean_mids = [str(m).strip() for m in message_ids if str(m).strip()]
+                if not clean_mids:
+                    return 0
+                ph = ",".join("?" for _ in clean_mids)
+                id_filter_sql = f" AND m.id IN ({ph}) "
+                params.extend(clean_mids)
+            rows = conn.execute(
+                f"""
+                SELECT m.id, COALESCE(m.subject, '') AS subject,
+                       COALESCE(m.from_name, '') AS from_name,
+                       COALESCE(m.from_addr, '') AS from_addr,
+                       COALESCE(m.snippet, '') AS snippet,
+                       COALESCE(p.text, m.body_text, '') AS new_text,
+                       COALESCE(l.label, 'email') AS label,
+                       COALESCE(mt.subject_tr, '') AS subject_tr,
+                       COALESCE(mt.new_text_tr, '') AS new_text_tr,
+                       COALESCE(me.model_tag, '') AS emb_tag,
+                       COALESCE(me.content_hash, '') AS emb_hash
+                FROM messages m
+                LEFT JOIN parts p ON p.message_id = m.id AND p.kind = 'new'
+                LEFT JOIN labels l ON l.message_id = m.id
+                LEFT JOIN message_translations mt ON mt.message_id = m.id AND mt.target_lang = ?
+                LEFT JOIN mail_embeddings me ON me.message_id = m.id
+                WHERE m.hidden = 0 {id_filter_sql}
+                ORDER BY (CASE WHEN me.message_id IS NULL THEN 0 WHEN me.model_tag != ? THEN 1 ELSE 2 END) ASC,
+                         (CASE WHEN COALESCE(l.label, 'email') IN ('email', 'information') THEN 0 ELSE 1 END) ASC,
+                         m.date DESC
+                LIMIT ?
+                """,
+                (*params, tag, lim * 2),
+            ).fetchall()
+
+        todo: list[tuple[str, str, str]] = []
+        for r in rows:
+            txt, ch = self._mail_embed_text_and_hash(
+                str(r["subject"] or ""),
+                str(r["from_name"] or ""),
+                str(r["from_addr"] or ""),
+                str(r["new_text"] or r["snippet"] or ""),
+                str(r["subject_tr"] or ""),
+                str(r["new_text_tr"] or ""),
+            )
+            if str(r["emb_tag"] or "") == tag and str(r["emb_hash"] or "") == ch:
+                continue
+            todo.append((str(r["id"]), txt, ch))
+            if len(todo) >= lim:
+                break
+
+        if not todo:
+            return 0
+
+        with _SHARED_ENCODER_LOCK:
+            vecs = encode_texts_normalized(enc, [item[1] for item in todo])
+        if vecs is None:
+            return 0
+
+        now_ts = time.time()
+        with self.db_lock:
+            conn = self._ensure_connection()
+            for idx, (mid, _txt, ch) in enumerate(todo):
+                blob = encode_vec_i8(vecs[idx])
+                if not blob:
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO mail_embeddings (message_id, model_tag, content_hash, vec, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (mid, tag, ch, blob, now_ts),
+                )
+            conn.commit()
+        return len(todo)
+
+    def search_messages(
+        self,
+        query: str = "",
+        limit: int = 50,
+        account_id: str | None = None,
+        *,
+        lane: str = "",
+        sender: str = "",
+        days: float | int | None = None,
+        _query_info: dict[str, Any] | None = None,
+        _extra_ignore: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Pre-generation hybrid Mail search:
+        rarity-first FTS5 + exact uppercase acronym sender/subject recall + Planck13 semantic cosine +
+        IDF/word-boundary/fuzzy scoring + calendar/ping/promo suppression and relevance gate.
+        """
+        from satz_brain import _SHARED_ENCODER_LOCK
+        from satz_search import (
+            analyze_search_query,
+            cosine_top_k,
+            encode_texts_normalized,
+            fuse_hybrid_candidates,
+            score_lexical_idf,
+        )
+
+        self.passwords._check_autolock()
+        if not self.passwords.unlocked:
+            return {"ok": False, "unlocked": False, "rows": []}
+        q = (query or "").strip()
+        lane_l = (lane or "").strip().lower()
+        sender_q = (sender or "").strip().lower()
+        days_val: float | None = None
+        if days is not None and str(days).strip() != "":
+            try:
+                days_f = float(days)
+                if days_f > 0:
+                    days_val = days_f
+            except (TypeError, ValueError):
+                days_val = None
+
+        if not q and not lane_l and not sender_q and days_val is None:
+            return {"ok": True, "unlocked": True, "rows": []}
+        beh = getattr(self.runtime, "behavior", None)
+        if q and beh is not None:
+            beh.log_event("mail_search", query=q)
+
+        eff_acct = (account_id or "").strip()
+        if eff_acct.lower() == "all":
+            eff_acct = ""
+
+        where_parts = ["m.hidden = 0"]
+        filter_params: list[Any] = []
+        if eff_acct:
+            where_parts.append("m.account_id = ?")
+            filter_params.append(eff_acct)
+
+        if lane_l and lane_l != "all":
+            if lane_l in ("inbox", "email"):
+                where_parts.append("COALESCE(l.label, 'email') = 'email'")
+                if lane_l == "inbox":
+                    where_parts.append("UPPER(m.folder) = 'INBOX'")
+            elif lane_l in ("pings", "ping"):
+                where_parts.append("l.label = 'ping'")
+            elif lane_l in ("orders", "order", "information"):
+                where_parts.append("l.label = 'information'")
+            elif lane_l in ("promos", "promo", "promotion"):
+                where_parts.append("l.label = 'promotion'")
+
+        if sender_q:
+            sender_pat = f"%{sender_q}%"
+            where_parts.append("(LOWER(m.from_addr) LIKE ? OR LOWER(m.from_name) LIKE ?)")
+            filter_params.extend([sender_pat, sender_pat])
+
+        if days_val is not None:
+            cutoff_ts = time.time() - days_val * 86400.0
+            where_parts.append("m.date >= ?")
+            filter_params.append(cutoff_ts)
+
+        where_sql = " AND ".join(where_parts)
+        lim = max(1, min(100, int(limit or 50)))
         t_target = self._primary_translation_target()
 
         select_cols = (
             "SELECT m.id, m.account_id, COALESCE(ac.email, '') AS account_email, "
             "COALESCE(ac.label, '') AS account_label, "
             "m.thread_id, m.from_name, m.from_addr, m.subject, m.snippet, m.date, "
-            "m.seen, m.has_attachments, COALESCE(l.label, 'email') AS label, "
+            "m.seen, m.has_attachments, COALESCE(m.is_calendar, 0) AS is_calendar, "
+            "COALESCE(l.label, 'email') AS label, "
             "COALESCE(a.needs_reply, 0) AS needs_reply, COALESCE(a.ask, '') AS ask, a.due_date AS due_date, "
             "COALESCE(mt.source_lang, '') AS translation_source_lang, "
             "COALESCE(mt.target_lang, '') AS translation_target_lang, "
             "COALESCE(mt.subject_tr, '') AS translated_subject, "
-            "COALESCE(mt.snippet_tr, '') AS translated_snippet "
+            "COALESCE(mt.snippet_tr, '') AS translated_snippet, "
+            "SUBSTR(COALESCE(p.text, m.body_text, ''), 1, 1600) AS _body_head, "
+            "SUBSTR(COALESCE(mt.new_text_tr, ''), 1, 1200) AS _tr_body_head "
         )
         joins_sql = (
             "LEFT JOIN accounts ac ON ac.id = m.account_id "
             "LEFT JOIN labels l ON l.message_id = m.id "
             "LEFT JOIN actions a ON a.message_id = m.id "
+            "LEFT JOIN parts p ON p.message_id = m.id AND p.kind = 'new' "
             "LEFT JOIN message_translations mt ON mt.message_id = m.id AND mt.target_lang = ? "
         )
 
-        with self.db_lock:
-            conn = self._ensure_connection()
-            if not q:
+        if not q:
+            with self.db_lock:
+                conn = self._ensure_connection()
                 rows = conn.execute(
                     f"{select_cols} FROM messages m {joins_sql} "
                     f"WHERE {where_sql} ORDER BY m.date DESC LIMIT ?",
                     (t_target, *filter_params, lim),
                 ).fetchall()
-            else:
-                tokens = [re.sub(r'[^A-Za-z0-9@._äöüÄÖÜß-]+', "", t) for t in q.split()]
-                tokens = [t for t in tokens if t]
-                if not tokens:
-                    return {"ok": True, "unlocked": True, "rows": []}
-                fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
-                rows = []
+                out_rows: list[dict[str, Any]] = []
+                for r in rows:
+                    rd = dict(r)
+                    rd.pop("_body_head", None)
+                    rd.pop("_tr_body_head", None)
+                    out_rows.append(rd)
+            return {"ok": True, "unlocked": True, "query": q, "rows": out_rows}
+
+        qa = dict(_query_info) if _query_info is not None else analyze_search_query(q, domain="mail", extra_ignore=_extra_ignore)
+        raw_lit_tokens = [
+            re.sub(r"[^A-Za-z0-9@._äöüÄÖÜß-]+", "", t)
+            for t in q.split()
+        ]
+        raw_lit_tokens = [t for t in raw_lit_tokens if len(t) >= 2]
+        if _query_info is None and not qa["content_tokens"] and not qa["acronyms"] and raw_lit_tokens:
+            qa = dict(qa)
+            qa["content_tokens"] = raw_lit_tokens
+            qa["all_search_terms"] = list(raw_lit_tokens)
+
+        primary_tokens = list(qa.get("content_tokens") or [])
+        acronyms = list(qa.get("acronyms") or [])
+        expanded_terms = list(qa.get("expanded_terms") or [])
+        if not primary_tokens and not acronyms:
+            return {
+                "ok": True,
+                "unlocked": True,
+                "query": q,
+                "rows": [],
+                "retrieval_meta": {"lexical_hits": 0, "semantic_hits": 0, "final_hits": 0, "top_relevance": 0.0, "used_semantic": False},
+            }
+
+        t_ret_start = time.perf_counter()
+        cand_rows_by_id: dict[str, dict[str, Any]] = {}
+        df_map: dict[str, int] = {}
+        total_docs = 100
+        emb_pairs: list[tuple[str, bytes]] = []
+        enc, enc_tag = self._get_mail_encoder_and_tag()
+        emb_need_sync = False
+
+        with self.db_lock:
+            conn = self._ensure_connection()
+            tot_row = conn.execute("SELECT COUNT(*) AS c FROM messages WHERE hidden = 0").fetchone()
+            total_docs = max(1, int(tot_row["c"] or 1)) if tot_row else 1
+
+            for tok in primary_tokens[:6]:
+                clean_tok = re.sub(r'[^A-Za-z0-9@._äöüÄÖÜß-]+', "", tok)
+                if not clean_tok:
+                    continue
                 try:
-                    rows = conn.execute(
+                    c_r = conn.execute(
+                        "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH ?",
+                        (f'"{clean_tok}"*',),
+                    ).fetchone()
+                    df_map[tok.lower()] = int(c_r["c"] or 0) if c_r else 0
+                except Exception:
+                    df_map[tok.lower()] = 0
+
+            rare_tokens = sorted(primary_tokens, key=lambda t: (df_map.get(t.lower(), total_docs), len(t) * -1))
+
+            def _add_sql_rows(sql_rows: list[Any], ladder: int) -> None:
+                for sr in sql_rows:
+                    sd = dict(sr)
+                    mid = str(sd.get("id") or "")
+                    if not mid:
+                        continue
+                    if mid not in cand_rows_by_id:
+                        sd["_ladder"] = ladder
+                        cand_rows_by_id[mid] = sd
+                    elif ladder > int(cand_rows_by_id[mid].get("_ladder") or 0):
+                        cand_rows_by_id[mid]["_ladder"] = ladder
+
+            def _run_fts(expr: str, max_n: int, ladder: int) -> None:
+                if not expr:
+                    return
+                try:
+                    r_list = conn.execute(
                         f"{select_cols} FROM messages_fts f "
                         f"JOIN messages m ON m.id = f.message_id {joins_sql} "
                         f"WHERE messages_fts MATCH ? AND {where_sql} "
-                        f"ORDER BY m.date DESC LIMIT ?",
-                        (t_target, fts_expr, *filter_params, lim),
+                        f"ORDER BY bm25(messages_fts, 0.0, 2.0, 1.5, 1.0, 1.0) ASC, m.date DESC LIMIT ?",
+                        (t_target, expr, *filter_params, max_n),
                     ).fetchall()
+                    _add_sql_rows(r_list, ladder)
                 except Exception:
-                    rows = []
-                if not rows and 2 <= len(tokens) <= 6:
-                    fts_or = " OR ".join(f'"{t}"*' for t in tokens)
-                    try:
-                        rows = conn.execute(
-                            f"{select_cols} FROM messages_fts f "
-                            f"JOIN messages m ON m.id = f.message_id {joins_sql} "
-                            f"WHERE messages_fts MATCH ? AND {where_sql} "
-                            f"ORDER BY m.date DESC LIMIT ?",
-                            (t_target, fts_or, *filter_params, lim),
-                        ).fetchall()
-                    except Exception:
-                        rows = []
-                if not rows and len(q) <= 48:
-                    like_pat = f"%{q}%"
-                    rows = conn.execute(
+                    pass
+
+            clean_rare = [re.sub(r'[^A-Za-z0-9@._äöüÄÖÜß-]+', "", t) for t in rare_tokens]
+            clean_rare = [t for t in clean_rare if t]
+
+            # Ladder 1: All primary content_tokens (never 2-letter acronyms like "IT"*)
+            if clean_rare:
+                _run_fts(" AND ".join(f'"{t}"*' for t in clean_rare[:6]), max(lim * 3, 30), ladder=4)
+
+            # Ladder 2: Top 2 rarest primary tokens (catches query + typo pairs)
+            if len(cand_rows_by_id) < lim and len(clean_rare) >= 2:
+                _run_fts(" AND ".join(f'"{t}"*' for t in clean_rare[:2]), max(lim * 3, 30), ladder=3)
+
+            # Ladder 3: Primary OR (bounded 60) + expanded synonym OR (bounded 30) + exact uppercase acronyms in headers
+            if len(cand_rows_by_id) < max(lim * 2, 16) and clean_rare:
+                _run_fts(" OR ".join(f'"{t}"*' for t in clean_rare[:6]), 60, ladder=2)
+
+            if len(cand_rows_by_id) < max(lim * 2, 16) and expanded_terms:
+                syn_parts: list[str] = []
+                for syn in expanded_terms[:6]:
+                    s_clean = re.sub(r'[^A-Za-z0-9@._äöüÄÖÜß\s-]+', "", syn).strip()
+                    if s_clean:
+                        syn_parts.append(f'"{s_clean}"*' if " " not in s_clean else f'"{s_clean}"')
+                if syn_parts:
+                    _run_fts(" OR ".join(syn_parts), 30, ladder=1)
+
+            if acronyms:
+                for acr in acronyms[:4]:
+                    acr_pat = f"%{acr}%"
+                    acr_rows = conn.execute(
                         f"{select_cols} FROM messages m {joins_sql} "
-                        f"WHERE {where_sql} AND (m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? OR m.body_text LIKE ? OR COALESCE(mt.subject_tr, '') LIKE ? OR COALESCE(mt.new_text_tr, '') LIKE ?) "
-                        f"ORDER BY m.date DESC LIMIT ?",
-                        (t_target, *filter_params, like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, lim),
+                        f"WHERE {where_sql} AND (m.from_name LIKE ? OR m.from_addr LIKE ? OR m.subject LIKE ? OR COALESCE(mt.subject_tr, '') LIKE ?) "
+                        f"ORDER BY m.date DESC LIMIT 30",
+                        (t_target, *filter_params, acr_pat, f"%{acr.lower()}%", acr_pat, acr_pat),
                     ).fetchall()
-        return {"ok": True, "unlocked": True, "query": q, "rows": [dict(r) for r in rows]}
+                    _add_sql_rows(acr_rows, ladder=2)
+
+            # Ladder 4: SQLite LIKE safety net if FTS rows were unpopulated or hyphen/literal needed
+            if not cand_rows_by_id and clean_rare:
+                sub_toks = clean_rare[:4]
+                like_clauses = [
+                    "(m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? OR m.body_text LIKE ? OR COALESCE(p.text, '') LIKE ? OR COALESCE(mt.subject_tr, '') LIKE ? OR COALESCE(mt.new_text_tr, '') LIKE ?)"
+                    for _ in sub_toks
+                ]
+                like_params: list[Any] = []
+                for tok in sub_toks:
+                    pat = f"%{tok}%"
+                    like_params.extend([pat, pat, pat, pat, pat, pat, pat])
+                like_rows = conn.execute(
+                    f"{select_cols} FROM messages m {joins_sql} "
+                    f"WHERE {where_sql} AND ({' OR '.join(like_clauses)}) "
+                    f"ORDER BY m.date DESC LIMIT 40",
+                    (t_target, *filter_params, *like_params),
+                ).fetchall()
+                _add_sql_rows(like_rows, ladder=1)
+
+            if enc is not None and enc_tag and len(q) >= 4:
+                emb_sql_rows = conn.execute(
+                    f"SELECT me.message_id, me.vec FROM mail_embeddings me "
+                    f"JOIN messages m ON m.id = me.message_id "
+                    f"{'LEFT JOIN labels l ON l.message_id = m.id ' if lane_l and lane_l != 'all' else ''}"
+                    f"WHERE {where_sql} AND me.model_tag = ? "
+                    f"ORDER BY m.date DESC LIMIT 6000",
+                    (*filter_params, enc_tag),
+                ).fetchall()
+                emb_pairs = [(str(er["message_id"]), bytes(er["vec"])) for er in emb_sql_rows if er["vec"]]
+                if total_docs <= 120 and len(emb_pairs) < total_docs:
+                    emb_need_sync = True
+
+        if emb_need_sync:
+            self.backfill_embeddings(batch_limit=120)
+            with self.db_lock:
+                conn = self._ensure_connection()
+                emb_sql_rows = conn.execute(
+                    f"SELECT me.message_id, me.vec FROM mail_embeddings me "
+                    f"JOIN messages m ON m.id = me.message_id "
+                    f"{'LEFT JOIN labels l ON l.message_id = m.id ' if lane_l and lane_l != 'all' else ''}"
+                    f"WHERE {where_sql} AND me.model_tag = ? "
+                    f"ORDER BY m.date DESC LIMIT 6000",
+                    (*filter_params, enc_tag),
+                ).fetchall()
+                emb_pairs = [(str(er["message_id"]), bytes(er["vec"])) for er in emb_sql_rows if er["vec"]]
+
+        sem_hits: list[tuple[str, float]] = []
+        if enc is not None and emb_pairs and len(q) >= 4:
+            try:
+                with _SHARED_ENCODER_LOCK:
+                    q_vecs = encode_texts_normalized(enc, [q])
+                if q_vecs is not None and len(q_vecs) > 0:
+                    sem_hits = cosine_top_k(q_vecs[0], emb_pairs, top_k=30, min_sim=0.14)
+            except Exception:
+                sem_hits = []
+
+        sem_rank_map = {mid: (idx + 1, sc) for idx, (mid, sc) in enumerate(sem_hits)}
+        missing_sem_ids = [mid for mid, _sc in sem_hits if mid not in cand_rows_by_id]
+        if missing_sem_ids:
+            ph_sem = ",".join("?" for _ in missing_sem_ids)
+            with self.db_lock:
+                conn = self._ensure_connection()
+                sem_rows = conn.execute(
+                    f"{select_cols} FROM messages m {joins_sql} WHERE m.id IN ({ph_sem})",
+                    (t_target, *missing_sem_ids),
+                ).fetchall()
+            for sr in sem_rows:
+                sd = dict(sr)
+                sd["_ladder"] = 0
+                cand_rows_by_id[str(sd["id"])] = sd
+
+        if not cand_rows_by_id:
+            return {
+                "ok": True,
+                "unlocked": True,
+                "query": q,
+                "rows": [],
+                "retrieval_meta": {"lexical_hits": 0, "semantic_hits": len(sem_hits), "final_hits": 0, "top_relevance": 0.0, "used_semantic": bool(sem_hits)},
+            }
+
+        now_ts = time.time()
+        scored_pre: list[dict[str, Any]] = []
+        sender_hints = list(qa.get("sender_hints") or [])
+
+        for mid, raw_r in cand_rows_by_id.items():
+            row = dict(raw_r)
+            ladder_val = int(row.pop("_ladder", 0) or 0)
+            body_h = str(row.pop("_body_head", "") or "")
+            tr_body_h = str(row.pop("_tr_body_head", "") or "")
+            doc_fields = {
+                "subject": f"{row.get('subject') or ''} {row.get('translated_subject') or ''}".strip(),
+                "sender": f"{row.get('from_name') or ''} {row.get('from_addr') or ''}".strip(),
+                "snippet": f"{row.get('snippet') or ''} {row.get('translated_snippet') or ''}".strip(),
+                "body": f"{body_h} {tr_body_h}".strip(),
+            }
+            lex_info = score_lexical_idf(doc_fields, qa, doc_freq=df_map, total_docs=total_docs, fuzzy_enable=True)
+            sender_hit = any(sh.lower() in doc_fields["sender"].lower() for sh in sender_hints)
+            sem_entry = sem_rank_map.get(mid)
+            sem_rank = sem_entry[0] if sem_entry else None
+            sem_score = float(sem_entry[1]) if sem_entry else 0.0
+
+            age_days = max(0.0, (now_ts - float(row.get("date") or now_ts)) / 86400.0)
+            recency_boost = 0.08 * math.exp(-age_days / 30.0)
+            hdr_boost = 0.22 if (lex_info["header_hits"] > 0 and (lex_info["rare_hits"] > 0 or lex_info["acronym_hits"] > 0 or sender_hit)) else 0.0
+            if sender_hit and lex_info["header_hits"] == 0:
+                hdr_boost += 0.14
+
+            penalty = 0.0
+            lbl_low = str(row.get("label") or "email").lower()
+            is_cal = bool(row.get("is_calendar"))
+            if (is_cal or lbl_low == "ping") and not qa["wants_calendar"] and not qa["wants_pings"]:
+                penalty += 0.35
+            if lbl_low == "promotion" and not qa["wants_promos"]:
+                penalty += 0.25
+
+            scored_pre.append(
+                {
+                    "row": row,
+                    "id": mid,
+                    "date": float(row.get("date") or 0.0),
+                    "lex_score": float(lex_info["lex_score"]),
+                    "primary_hits": int(lex_info["primary_hits"]),
+                    "acronym_hits": int(lex_info["acronym_hits"]),
+                    "synonym_hits": int(lex_info["synonym_hits"]),
+                    "header_hits": int(lex_info["header_hits"]),
+                    "has_strong_match": bool(lex_info["has_strong_match"] or sender_hit),
+                    "allow_sem_only": bool(not acronyms or lex_info["acronym_hits"] > 0 or lex_info["synonym_hits"] > 0),
+                    "_ladder": ladder_val,
+                    "sem_rank": sem_rank,
+                    "sem_score": sem_score,
+                    "extra_boost": round(hdr_boost + recency_boost, 4),
+                    "penalty": penalty,
+                }
+            )
+
+        lex_ranked = sorted(
+            [x for x in scored_pre if x["lex_score"] > 0.0 or x["has_strong_match"]],
+            key=lambda x: (x["lex_score"], x["primary_hits"] + x["acronym_hits"], x["_ladder"], x["header_hits"], x["date"]),
+            reverse=True,
+        )
+        lex_rank_by_id = {x["id"]: idx + 1 for idx, x in enumerate(lex_ranked)}
+        for item in scored_pre:
+            item["lex_rank"] = lex_rank_by_id.get(item["id"])
+
+        fused = fuse_hybrid_candidates(scored_pre, limit=lim, min_relevance=0.22, min_sem_only=0.62)
+        out_rows = []
+        for f_item in fused:
+            r_obj = dict(f_item["row"])
+            r_obj["relevance_score"] = f_item["relevance_score"]
+            out_rows.append(r_obj)
+
+        ret_ms = int((time.perf_counter() - t_ret_start) * 1000)
+        return {
+            "ok": True,
+            "unlocked": True,
+            "query": q,
+            "rows": out_rows,
+            "retrieval_meta": {
+                "retrieval_ms": ret_ms,
+                "lexical_hits": len(lex_rank_by_id),
+                "semantic_hits": len(sem_hits),
+                "final_hits": len(out_rows),
+                "top_relevance": float(fused[0]["relevance_score"]) if fused else 0.0,
+                "used_semantic": bool(sem_hits),
+                "query_analysis": qa,
+            },
+        }
 
     def get_compact_mail_contexts(
         self,
@@ -4108,18 +4629,29 @@ class SatzMailManager:
             }
         return out
 
-    def query_mail_for_chat_context(self, user_msg: str, *, limit: int = 6) -> list[dict[str, Any]]:
+    def query_mail_for_chat_context(
+        self,
+        user_msg: str,
+        *,
+        limit: int = 6,
+        return_meta: bool = False,
+    ) -> Any:
         """
-        Intent- & account-aware Mail pre-retrieval for chat turns:
+        Intent- & account-aware hybrid Mail pre-retrieval for chat turns:
         - Filters by mentioned account label (`work`, `personal`) or domain if unambiguous.
-        - Routes action/unread/summary/order prompts to indexed SQLite queries instead of failing full-sentence FTS `AND`.
+        - Runs hybrid FTS5 + Planck13 semantic search for specific queries (with thread-sibling expansion).
+        - Runs indexed INBOX/action triage ordering strictly on genuine triage queries.
         """
+        from satz_search import analyze_search_query
+
         self.passwords._check_autolock()
         if not self.passwords.unlocked:
-            return []
+            empty_meta = {"is_triage_query": False, "matched_count": 0, "thread_expanded": False, "query_analysis": {}}
+            return ([], empty_meta) if return_meta else []
         q_raw = (user_msg or "").strip()
         if not q_raw:
-            return []
+            empty_meta = {"is_triage_query": True, "matched_count": 0, "thread_expanded": False, "query_analysis": {}}
+            return ([], empty_meta) if return_meta else []
         low = q_raw.lower()
         lim = max(1, min(12, int(limit or 6)))
 
@@ -4177,49 +4709,108 @@ class SatzMailManager:
         )
         wants_recent = bool(re.search(r"\b(latest|newest|recent|today|this\s+week|morning|yesterday)\b", low))
 
-        stopwords = {
-            "give", "get", "find", "show", "tell", "check", "read", "summarize", "summary",
-            "latest", "newest", "recent", "current", "today", "yesterday", "week",
-            "work", "personal", "home", "email", "emails", "mail", "mails", "inbox",
-            "message", "messages", "thread", "threads", "action", "actions", "item", "items",
-            "task", "tasks", "deal", "with", "from", "about", "what", "when", "where",
-            "which", "who", "whom", "whose", "have", "has", "had", "need", "needs",
-            "does", "did", "are", "was", "were", "your", "mine", "that", "this", "these", "those", "please",
-        }
         acct_words: set[str] = set()
         for ac in acct_rows:
             for tok in re.findall(r"[a-z0-9]{3,}", str(ac["label"] or "").lower()):
                 acct_words.add(tok)
-        raw_tokens = re.findall(r"[A-Za-z0-9@._äöüÄÖÜß-]{3,}", q_raw)
-        content_tokens = [
-            tok for tok in raw_tokens if tok.lower() not in stopwords and tok.lower() not in acct_words
-        ]
+        qa = analyze_search_query(q_raw, domain="mail", extra_ignore=acct_words)
+        is_triage_q = bool(qa.get("is_triage_query"))
+        content_tokens = list(qa.get("all_search_terms") or [])
 
         candidates: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
+        ret_meta: dict[str, Any] = {
+            "is_triage_query": is_triage_q,
+            "query_analysis": qa,
+            "lexical_hits": 0,
+            "semantic_hits": 0,
+            "top_relevance": 0.0,
+            "used_semantic": False,
+            "thread_expanded": False,
+            "retrieval_ms": 0,
+        }
 
-        def _append_rows(rows_in: list[dict[str, Any]]) -> None:
+        def _append_rows(rows_in: list[dict[str, Any]], cap: int | None = None) -> None:
+            max_cap = cap if cap is not None else lim
             for r in rows_in:
                 rid = str(r.get("id") or "")
                 if rid and rid not in seen_ids:
                     seen_ids.add(rid)
                     candidates.append(r)
-                    if len(candidates) >= lim:
+                    if len(candidates) >= max_cap:
                         break
 
         if content_tokens:
-            kw_query = " ".join(content_tokens[:4])
-            res_kw = self.search_messages(kw_query, limit=lim, account_id=acct_id or None)
+            res_kw = self.search_messages(
+                q_raw,
+                limit=lim,
+                account_id=acct_id or None,
+                _query_info=qa,
+                _extra_ignore=acct_words,
+            )
+            rm = res_kw.get("retrieval_meta") or {}
+            ret_meta.update({k: v for k, v in rm.items() if k in ret_meta})
             _append_rows(list(res_kw.get("rows") or []))
             if not candidates and acct_id:
-                res_all = self.search_messages(kw_query, limit=lim)
+                res_all = self.search_messages(
+                    q_raw,
+                    limit=lim,
+                    _query_info=qa,
+                    _extra_ignore=acct_words,
+                )
+                rm2 = res_all.get("retrieval_meta") or {}
+                ret_meta.update({k: v for k, v in rm2.items() if k in ret_meta})
                 _append_rows(list(res_all.get("rows") or []))
 
-        if wants_orders and not candidates:
+            # Thread-sibling expansion for reply/status queries & multi-message threads (top 3 seeds)
+            if candidates and (qa.get("wants_reply_status") or any(str(c.get("thread_id") or "").strip() for c in candidates[:3])):
+                tids_seen: list[str] = []
+                for c in candidates[:3]:
+                    tid = str(c.get("thread_id") or "").strip()
+                    if tid and tid not in tids_seen:
+                        tids_seen.append(tid)
+                if tids_seen:
+                    expanded_cap = max(lim, 8)
+                    before_cnt = len(candidates)
+                    with self.db_lock:
+                        conn = self._ensure_connection()
+                        for tid in tids_seen:
+                            sibs = conn.execute(
+                                """
+                                SELECT m.id, m.account_id, COALESCE(ac.email, '') AS account_email,
+                                       COALESCE(ac.label, '') AS account_label,
+                                       m.thread_id, m.from_name, m.from_addr, m.subject, m.snippet, m.date,
+                                       m.seen, m.has_attachments, COALESCE(m.is_calendar, 0) AS is_calendar,
+                                       COALESCE(l.label, 'email') AS label,
+                                       COALESCE(a.needs_reply, 0) AS needs_reply, COALESCE(a.ask, '') AS ask, a.due_date AS due_date
+                                FROM messages m
+                                LEFT JOIN accounts ac ON ac.id = m.account_id
+                                LEFT JOIN labels l ON l.message_id = m.id
+                                LEFT JOIN actions a ON a.message_id = m.id
+                                WHERE m.hidden = 0 AND m.thread_id = ?
+                                ORDER BY m.date DESC
+                                LIMIT 4
+                                """,
+                                (tid,),
+                            ).fetchall()
+                            added_for_thread = 0
+                            for s_row in sibs:
+                                sd = dict(s_row)
+                                sid = str(sd.get("id") or "")
+                                if sid and sid not in seen_ids and len(candidates) < expanded_cap:
+                                    seen_ids.add(sid)
+                                    candidates.append(sd)
+                                    added_for_thread += 1
+                                    if added_for_thread >= 2:
+                                        break
+                    if len(candidates) > before_cnt:
+                        ret_meta["thread_expanded"] = True
+
+        if wants_orders and not candidates and is_triage_q:
             ord_res = self.search_messages("", limit=lim, account_id=acct_id or None, lane="orders", days=30)
             _append_rows(list(ord_res.get("rows") or []))
 
-        if len(candidates) < lim and (wants_actions or wants_recent or not content_tokens):
+        if len(candidates) < lim and is_triage_q and (wants_actions or wants_recent or wants_orders or not content_tokens):
             acct_sql = " AND m.account_id = ? " if acct_id else ""
             acct_params: tuple[Any, ...] = (acct_id,) if acct_id else ()
             cutoff_ts = time.time() - 21 * 86400.0
@@ -4271,7 +4862,12 @@ class SatzMailManager:
                         (lim,),
                     ).fetchall()
                 _append_rows([dict(r) for r in fallback_rows])
-        return candidates[:lim]
+
+        out_list = candidates[: max(lim, 8) if ret_meta["thread_expanded"] else lim]
+        ret_meta["matched_count"] = len(out_list)
+        if return_meta:
+            return out_list, ret_meta
+        return out_list
 
     def draft_reply(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
@@ -4311,25 +4907,52 @@ class SatzMailManager:
             if email_match:
                 to_addr = ", ".join(dict.fromkeys(email_match))
 
-        if not to_addr and instructions:
-            # Resolve contact email from recent local messages if user named a person (e.g. "email Alice")
+        resolved_account_id = str(payload.get("account_id") or "").strip()
+        recipient_candidates: list[dict[str, Any]] = []
+        ambiguous_recipient = False
+
+        # Resolve named recipient via ContactsManager (respects hidden/automated quarantine & aliases)
+        cand_query = ""
+        if to_addr and "@" not in to_addr:
+            cand_query = to_addr
+        elif not to_addr and instructions:
             name_m = re.search(
-                r"\b(?:to|email|write(?:\s+to)?|reply\s+to|message)\s+([A-Z][A-Za-z0-9._-]+(?:\s+[A-Z][A-Za-z0-9._-]+)?)",
+                r"\b(?:to|email|write(?:\s+to)?|reply\s+to|message)\s+([A-Za-zÀ-ÖØ-öø-ÿ0-9._-]+(?:\s+[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ0-9._-]+)?)",
                 instructions,
             )
             if name_m:
-                cand_name = name_m.group(1).strip()
-                try:
+                cand_query = name_m.group(1).strip()
+
+        if cand_query and getattr(self, "contacts", None) is not None:
+            try:
+                res_ct = self.contacts.resolve_recipient(cand_query)
+                if res_ct.get("status") == "resolved":
+                    to_addr = str(res_ct.get("email") or to_addr).strip()
+                    if not resolved_account_id and res_ct.get("preferred_account_id"):
+                        resolved_account_id = str(res_ct.get("preferred_account_id") or "")
+                elif res_ct.get("status") == "ambiguous":
+                    ambiguous_recipient = True
+                    recipient_candidates = list(res_ct.get("candidates") or [])
+                    if to_addr and "@" not in to_addr:
+                        to_addr = ""
+                elif res_ct.get("status") == "not_found" and not to_addr:
+                    from satz_contacts import is_automated_address
+
                     with self.db_lock:
                         conn = self._ensure_connection()
                         row = conn.execute(
-                            "SELECT from_addr FROM messages WHERE from_name LIKE ? OR from_addr LIKE ? ORDER BY date DESC LIMIT 1",
-                            (f"%{cand_name}%", f"%{cand_name}%"),
+                            "SELECT from_addr, from_name FROM messages WHERE from_name LIKE ? OR from_addr LIKE ? ORDER BY date DESC LIMIT 1",
+                            (f"%{cand_query}%", f"%{cand_query}%"),
                         ).fetchone()
                         if row and row["from_addr"]:
-                            to_addr = str(row["from_addr"]).strip()
-                except Exception:
-                    pass
+                            cand_em = str(row["from_addr"]).strip().lower()
+                            existing_ct = self.contacts.get_contact_by_email(cand_em)
+                            is_hidden = existing_ct is not None and existing_ct.get("status") == "hidden"
+                            is_auto, _ = is_automated_address(cand_em, str(row["from_name"] or ""))
+                            if not is_hidden and not is_auto:
+                                to_addr = cand_em
+            except Exception:
+                pass
 
         default_cfg_model = ""
         try:
@@ -4501,6 +5124,9 @@ class SatzMailManager:
             "draft_id": draft_id,
             "to": to_addr,
             "cc": cc_addr,
+            "preferred_account_id": resolved_account_id,
+            "ambiguous": ambiguous_recipient,
+            "candidates": recipient_candidates,
             "subject": subject,
             "body": full_body,
             "model": chosen_model,
@@ -4912,6 +5538,7 @@ class SatzMailManager:
                 seen=1,
                 answered=0,
                 flagged=0,
+                _record_contacts=False,
             )
 
             with self.db_lock:
@@ -4933,6 +5560,19 @@ class SatzMailManager:
                 self._record_outbox_style_diff(outbox_id=outbox_id, ob_dict=ob_dict, to_list=to_list)
             except Exception as style_exc:
                 self.runtime.record_error("mail_style_diff", style_exc)
+
+            if self.passwords.unlocked and getattr(self, "contacts", None) is not None:
+                try:
+                    self.contacts.record_sent_recipients(
+                        str(acct_dict.get("id") or ""),
+                        to_list,
+                        cc_list,
+                        bcc_list,
+                        timestamp=now_ts,
+                        project_brain=True,
+                    )
+                except Exception as ct_exc:
+                    self.runtime.record_error("mail_contacts_outbox", ct_exc)
 
             # Server writes allowed by Section 4.4:
             # 1) Set `\Answered` on the original message on IMAP server
@@ -6177,8 +6817,10 @@ class SatzMailManager:
         mid_clean = (message_id or "").strip()
         q_clean = re.sub(r"\s+", " ", (query or "").strip())
         candidate_mids: list[str] = []
+        tier_by_id: dict[str, int] = {}
         if mid_clean:
             candidate_mids.append(mid_clean)
+            tier_by_id[mid_clean] = 0
 
         if q_clean:
             with self.db_lock:
@@ -6207,22 +6849,32 @@ class SatzMailManager:
                     (like_tok, like_tok, like_tok, max(3, int(limit) * 2)),
                 ).fetchall()
                 for r in rows:
-                    if r["id"] not in candidate_mids:
-                        candidate_mids.append(str(r["id"]))
+                    rid = str(r["id"])
+                    if rid not in candidate_mids:
+                        candidate_mids.append(rid)
+                    tier_by_id.setdefault(rid, 1)
 
-            if len(candidate_mids) < limit:
+            if not mid_clean and len(candidate_mids) < limit:
                 fts_res = self.search_messages(q_clean, limit=max(5, int(limit) * 2))
                 for sr in fts_res.get("rows") or []:
                     smid = str(sr.get("id") or "")
                     if smid and smid not in candidate_mids:
                         candidate_mids.append(smid)
+                    if smid:
+                        tier_by_id.setdefault(smid, 2)
 
         out: list[dict[str, Any]] = []
         for cid in candidate_mids[: max(6, int(limit) * 2)]:
             info = self.extract_unsubscribe_info(cid)
             if info.get("ok"):
                 out.append(info)
-        out.sort(key=lambda x: (0 if x.get("available") else 1, 0 if x.get("one_click_post") else 1))
+        out.sort(
+            key=lambda x: (
+                0 if x.get("available") else 1,
+                tier_by_id.get(str(x.get("message_id") or ""), 2),
+                0 if x.get("one_click_post") else 1,
+            )
+        )
         return out[:limit]
 
     def _send_unsubscribe_mailto(self, account_id: str, to_addr: str, subject: str, body: str) -> dict[str, Any]:

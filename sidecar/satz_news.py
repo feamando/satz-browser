@@ -625,6 +625,27 @@ class SatzNewsEngine:
             CREATE INDEX IF NOT EXISTS idx_news_followed_upd_story
                 ON satz_news_followed_story_updates(story_id, published_at DESC);
             CREATE INDEX IF NOT EXISTS idx_news_tr_lang ON satz_news_translations(target_lang, updated_at DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS satz_news_fts USING fts5(
+                article_id UNINDEXED,
+                title,
+                title_tr,
+                snippet,
+                snippet_tr,
+                body_text,
+                domain,
+                topic_tags
+            );
+
+            CREATE TABLE IF NOT EXISTS satz_news_embeddings (
+                article_id TEXT PRIMARY KEY,
+                model_tag TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                vec BLOB NOT NULL,
+                updated_at REAL NOT NULL DEFAULT 0.0
+            );
+            CREATE INDEX IF NOT EXISTS idx_news_emb_tag
+                ON satz_news_embeddings(model_tag, updated_at DESC);
             """
         )
         feed_cols = {
@@ -1056,8 +1077,238 @@ class SatzNewsEngine:
                     entity=domain,
                     question=f"[conv:conv-news] news feed {domain}",
                 )
+            self._sync_news_fts_rows_conn(self.runtime.store.db, [art_id])
             self.runtime.store.db.commit()
         return art_id
+
+    def _sync_news_fts_rows_conn(
+        self,
+        db_conn: sqlite3.Connection,
+        article_ids: list[str] | None = None,
+        *,
+        target_lang: str = "",
+        max_rows: int = 2000,
+    ) -> int:
+        """Upserts `satz_news_fts` rows for given articles or backfills unindexed rows under `store_lock`."""
+        t_target = target_lang or self._primary_translation_target()
+        if article_ids is not None:
+            clean_ids = [str(aid).strip() for aid in article_ids if str(aid).strip()]
+            if not clean_ids:
+                return 0
+            rows: list[sqlite3.Row] = []
+            for start in range(0, len(clean_ids), 200):
+                chunk = clean_ids[start : start + 200]
+                ph = ",".join("?" for _ in chunk)
+                rows.extend(
+                    db_conn.execute(
+                        f"""
+                        SELECT a.article_id, a.title, a.snippet, a.body_text, a.translated_text, a.domain,
+                               COALESCE(nt.title_tr, '') AS title_tr,
+                               COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                               COALESCE(nt.body_tr, '') AS body_tr,
+                               COALESCE(c.topic_tags_json, '[]') AS topic_tags_json
+                        FROM satz_news_articles a
+                        LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
+                        LEFT JOIN satz_news_clusters c ON c.cluster_id = a.cluster_id
+                        WHERE a.article_id IN ({ph})
+                        """,
+                        (t_target, *chunk),
+                    ).fetchall()
+                )
+        else:
+            lim = max(1, int(max_rows or 2000))
+            rows = db_conn.execute(
+                """
+                SELECT a.article_id, a.title, a.snippet, a.body_text, a.translated_text, a.domain,
+                       COALESCE(nt.title_tr, '') AS title_tr,
+                       COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                       COALESCE(nt.body_tr, '') AS body_tr,
+                       COALESCE(c.topic_tags_json, '[]') AS topic_tags_json
+                FROM satz_news_articles a
+                LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
+                LEFT JOIN satz_news_clusters c ON c.cluster_id = a.cluster_id
+                WHERE NOT EXISTS (SELECT 1 FROM satz_news_fts f WHERE f.article_id = a.article_id)
+                LIMIT ?
+                """,
+                (t_target, lim),
+            ).fetchall()
+
+        synced = 0
+        for r in rows:
+            aid = str(r["article_id"] or "").strip()
+            if not aid:
+                continue
+            try:
+                tags_raw = json.loads(str(r["topic_tags_json"] or "[]"))
+                topic_tags = " ".join(str(t).strip() for t in tags_raw if str(t).strip()) if isinstance(tags_raw, list) else ""
+            except Exception:
+                topic_tags = ""
+            b_orig = str(r["body_text"] or "")
+            b_tr = str(r["body_tr"] or r["translated_text"] or "")
+            eff_body = f"{b_orig}\n{b_tr}".strip()[:24000] if (b_tr and b_tr != b_orig) else b_orig[:24000]
+            db_conn.execute("DELETE FROM satz_news_fts WHERE article_id = ?", (aid,))
+            db_conn.execute(
+                """
+                INSERT INTO satz_news_fts
+                  (article_id, title, title_tr, snippet, snippet_tr, body_text, domain, topic_tags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    aid,
+                    str(r["title"] or ""),
+                    str(r["title_tr"] or ""),
+                    str(r["snippet"] or ""),
+                    str(r["snippet_tr"] or ""),
+                    eff_body,
+                    str(r["domain"] or ""),
+                    topic_tags,
+                ),
+            )
+            synced += 1
+        return synced
+
+    def _get_news_encoder_and_tag(self) -> tuple[Any, str]:
+        brain = getattr(self.runtime, "brain", None)
+        if brain is None or not callable(getattr(brain, "_get_encoder", None)):
+            return None, ""
+        try:
+            enc = brain._get_encoder()
+        except Exception:
+            return None, ""
+        if enc is None:
+            return None, ""
+        return enc, f"{type(enc).__name__}:{getattr(enc, 'dim', '')}"
+
+    @staticmethod
+    def _news_embed_text_and_hash(
+        title: str,
+        title_tr: str,
+        snippet: str,
+        snippet_tr: str,
+        body_text: str,
+        body_tr: str,
+        domain: str,
+        topic_tags: str,
+    ) -> tuple[str, str]:
+        lead_t = f"{title} / {title_tr}".strip(" /") if title_tr and title_tr != title else title
+        lead_s = f"{snippet} {snippet_tr}".strip() if snippet_tr and snippet_tr != snippet else snippet
+        lead_b = (body_tr[:400] + " " + body_text[:600]).strip() if body_tr else body_text[:700]
+        blob = f"{lead_t} | {domain} {topic_tags} | {lead_s[:360]} | {lead_b[:600]}".strip()
+        ch = hashlib.sha1(blob.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        return blob[:640], ch
+
+    def backfill_news_search_indexes(
+        self,
+        batch_limit: int = 150,
+        *,
+        article_ids: list[str] | None = None,
+        fts_limit: int = 2000,
+    ) -> dict[str, int]:
+        """Idempotently backfills missing `satz_news_fts` rows and quantized Planck13 `satz_news_embeddings`."""
+        from satz_brain import _SHARED_ENCODER_LOCK
+        from satz_search import encode_texts_normalized, encode_vec_i8
+
+        t_target = self._primary_translation_target()
+        lim = max(1, min(600, int(batch_limit or 150)))
+        fts_synced = 0
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            fts_synced = self._sync_news_fts_rows_conn(db, article_ids=article_ids, target_lang=t_target, max_rows=max(lim, fts_limit))
+            if article_ids is None:
+                db.execute("DELETE FROM satz_news_fts WHERE article_id NOT IN (SELECT article_id FROM satz_news_articles)")
+            if fts_synced > 0:
+                db.commit()
+
+        enc, tag = self._get_news_encoder_and_tag()
+        if enc is None or not tag:
+            return {"fts_synced": fts_synced, "embedded": 0}
+
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            id_filter_sql = ""
+            params: list[Any] = [t_target]
+            if article_ids:
+                clean_ids = [str(aid).strip() for aid in article_ids if str(aid).strip()]
+                if not clean_ids:
+                    return {"fts_synced": fts_synced, "embedded": 0}
+                ph = ",".join("?" for _ in clean_ids)
+                id_filter_sql = f"WHERE a.article_id IN ({ph})"
+                params.extend(clean_ids)
+            rows = db.execute(
+                f"""
+                SELECT a.article_id, a.title, a.snippet, a.body_text, a.domain, a.published_at,
+                       COALESCE(nt.title_tr, '') AS title_tr,
+                       COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                       COALESCE(nt.body_tr, '') AS body_tr,
+                       COALESCE(c.topic_tags_json, '[]') AS topic_tags_json,
+                       COALESCE(ne.model_tag, '') AS emb_tag,
+                       COALESCE(ne.content_hash, '') AS emb_hash
+                FROM satz_news_articles a
+                LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
+                LEFT JOIN satz_news_clusters c ON c.cluster_id = a.cluster_id
+                LEFT JOIN satz_news_embeddings ne ON ne.article_id = a.article_id
+                {id_filter_sql}
+                ORDER BY (CASE WHEN ne.article_id IS NULL THEN 0 WHEN ne.model_tag != ? THEN 1 ELSE 2 END) ASC,
+                         a.published_at DESC
+                LIMIT ?
+                """,
+                (*params, tag, lim * 2),
+            ).fetchall()
+
+        todo: list[tuple[str, str, str]] = []
+        for r in rows:
+            try:
+                tags_raw = json.loads(str(r["topic_tags_json"] or "[]"))
+                tags_str = " ".join(str(t).strip() for t in tags_raw if str(t).strip()) if isinstance(tags_raw, list) else ""
+            except Exception:
+                tags_str = ""
+            txt, ch = self._news_embed_text_and_hash(
+                str(r["title"] or ""),
+                str(r["title_tr"] or ""),
+                str(r["snippet"] or ""),
+                str(r["snippet_tr"] or ""),
+                str(r["body_text"] or ""),
+                str(r["body_tr"] or ""),
+                str(r["domain"] or ""),
+                tags_str,
+            )
+            if str(r["emb_tag"] or "") == tag and str(r["emb_hash"] or "") == ch:
+                continue
+            todo.append((str(r["article_id"]), txt, ch))
+            if len(todo) >= lim:
+                break
+
+        if not todo:
+            return {"fts_synced": fts_synced, "embedded": 0}
+
+        try:
+            with _SHARED_ENCODER_LOCK:
+                vecs = encode_texts_normalized(enc, [x[1] for x in todo])
+        except Exception:
+            return {"fts_synced": fts_synced, "embedded": 0}
+        if vecs is None or len(vecs) != len(todo):
+            return {"fts_synced": fts_synced, "embedded": 0}
+
+        now_ts = time.time()
+        stored = 0
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            for idx_i, (aid, _txt, ch) in enumerate(todo):
+                blob = encode_vec_i8(vecs[idx_i])
+                if not blob:
+                    continue
+                db.execute(
+                    """
+                    INSERT OR REPLACE INTO satz_news_embeddings
+                      (article_id, model_tag, content_hash, vec, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (aid, tag, ch, sqlite3.Binary(blob), now_ts),
+                )
+                stored += 1
+            if stored > 0:
+                db.commit()
+        return {"fts_synced": fts_synced, "embedded": stored}
 
     def _get_meta_float(self, key: str, default: float = 0.0) -> float:
         with self.runtime.store_lock:
@@ -1466,6 +1717,10 @@ class SatzNewsEngine:
         )
         if due_feeds or fetched_feeds > 0 or not_modified > 0:
             self._set_meta_float("news_last_sync_at", now_ts)
+        try:
+            self.backfill_news_search_indexes(batch_limit=80)
+        except Exception:
+            pass
         return {
             "ok": True,
             "fetched_feeds": fetched_feeds,
@@ -1572,6 +1827,7 @@ class SatzNewsEngine:
         model_id = str(tr_res.get("model") or resolved["model_id"])
         now_ts = time.time()
         updated = 0
+        updated_ids: list[str] = []
         with self.runtime.store_lock:
             for aid, info in art_meta.items():
                 t_tr = str(tr_dict.get(f"t:{aid}") or "").strip()
@@ -1605,7 +1861,10 @@ class SatzNewsEngine:
                         entity=info["domain"],
                         question=f"[conv:conv-news] news feed translated {info['source_lang']}->{tgt}",
                     )
+                updated_ids.append(aid)
                 updated += 1
+            if updated_ids:
+                self._sync_news_fts_rows_conn(self.runtime.store.db, updated_ids, target_lang=tgt)
             self.runtime.store.db.commit()
 
         if recluster and updated > 0:
@@ -1889,6 +2148,11 @@ class SatzNewsEngine:
                         "UPDATE satz_news_articles SET cluster_id = ?, trust_effective = ?, trust_system = ? WHERE article_id = ?",
                         (cid, a["trust_effective"], a["trust_system"], a["article_id"]),
                     )
+            self._sync_news_fts_rows_conn(
+                self.runtime.store.db,
+                [str(r["article_id"]) for r in art_rows if r["article_id"]],
+                target_lang=t_target,
+            )
             self.runtime.store.db.commit()
         try:
             self.sync_followed_stories(synthesize_new=True, allow_llm_in_bg=False)
@@ -2100,18 +2364,447 @@ class SatzNewsEngine:
             "stories": stories_out,
         }
 
+    def hybrid_search_articles(
+        self,
+        query: str,
+        *,
+        limit: int = 12,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        include_web_fallback: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Hybrid News retrieval combining `satz_news_fts` BM25 (all fields incl. `body_text` and translations),
+        exact uppercase acronym matching (`GLOB` + word-boundary check so `"AI"` never matches `"said"`),
+        quantized Planck13 semantic search (`satz_news_embeddings`), and RRF relevance gating.
+        """
+        from satz_brain import _SHARED_ENCODER_LOCK
+        from satz_search import analyze_search_query, cosine_top_k, encode_texts_normalized, fuse_hybrid_candidates, score_lexical_idf
+
+        q = (query or "").strip()
+        lim = max(1, min(60, int(limit or 12)))
+        t_target = self._primary_translation_target()
+        t_start = time.perf_counter()
+
+        if not q:
+            return {
+                "ok": True,
+                "query": "",
+                "articles": [],
+                "retrieval_meta": {"retrieval_ms": 0, "lexical_hits": 0, "semantic_hits": 0, "final_hits": 0, "top_relevance": 0.0, "used_semantic": False},
+            }
+
+        # Ensure FTS + recent embeddings are populated even when tests/tools wrote articles directly to SQLite.
+        need_fts_sync = False
+        need_emb_sync = False
+        enc, enc_tag = self._get_news_encoder_and_tag()
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            tot_arts = int(db.execute("SELECT COUNT(*) FROM satz_news_articles").fetchone()[0] or 0)
+            if tot_arts > 0:
+                fts_cnt = int(db.execute("SELECT COUNT(*) FROM satz_news_fts").fetchone()[0] or 0)
+                if fts_cnt < tot_arts:
+                    need_fts_sync = True
+                if enc is not None and enc_tag and len(q) >= 4:
+                    emb_cnt = int(
+                        db.execute("SELECT COUNT(*) FROM satz_news_embeddings WHERE model_tag = ?", (enc_tag,)).fetchone()[0] or 0
+                    )
+                    if emb_cnt < min(tot_arts, 120):
+                        need_emb_sync = True
+
+        if need_fts_sync or need_emb_sync:
+            try:
+                self.backfill_news_search_indexes(
+                    batch_limit=max(150, min(500, tot_arts)) if need_emb_sync else 40,
+                    fts_limit=max(2000, tot_arts),
+                )
+            except Exception:
+                pass
+
+        qa = analyze_search_query(q, domain="news")
+        base_toks = {t.lower() for t in (qa.get("content_tokens") or []) if len(t) >= 3}
+        extra_news_syns = _expand_news_topic_tokens(base_toks) - base_toks
+        if extra_news_syns:
+            qa = dict(qa)
+            exp_list = list(qa.get("expanded_terms") or [])
+            seen_exp = {x.lower() for x in exp_list}
+            for es in sorted(extra_news_syns):
+                if es.lower() not in seen_exp:
+                    seen_exp.add(es.lower())
+                    exp_list.append(es)
+            qa["expanded_terms"] = exp_list
+            qa["all_search_terms"] = list(dict.fromkeys([*(qa.get("all_search_terms") or []), *exp_list]))
+
+        primary_tokens = list(qa.get("content_tokens") or [])
+        acronyms = list(qa.get("acronyms") or [])
+        expanded_terms = list(qa.get("expanded_terms") or [])
+        if not primary_tokens and not acronyms:
+            return {
+                "ok": True,
+                "query": q,
+                "articles": [],
+                "retrieval_meta": {"retrieval_ms": 0, "lexical_hits": 0, "semantic_hits": 0, "final_hits": 0, "top_relevance": 0.0, "used_semantic": False},
+            }
+
+        where_parts = ["1 = 1"]
+        filter_params: list[Any] = []
+        if start_ts is not None:
+            where_parts.append("(a.published_at <= 0 OR a.published_at >= ?)")
+            filter_params.append(float(start_ts))
+        if end_ts is not None:
+            where_parts.append("(a.published_at <= 0 OR a.published_at <= ?)")
+            filter_params.append(float(end_ts))
+        where_sql = " AND ".join(where_parts)
+
+        select_cols = (
+            "SELECT a.*, "
+            "COALESCE(nt.title_tr, '') AS title_tr, "
+            "COALESCE(nt.snippet_tr, '') AS snippet_tr, "
+            "COALESCE(nt.body_tr, '') AS body_tr, "
+            "COALESCE(c.topic_tags_json, '[]') AS topic_tags_json "
+        )
+        joins_sql = (
+            "LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ? "
+            "LEFT JOIN satz_news_clusters c ON c.cluster_id = a.cluster_id "
+        )
+
+        cand_by_id: dict[str, dict[str, Any]] = {}
+        df_map: dict[str, int] = {}
+        total_docs = 100
+        emb_pairs: list[tuple[str, bytes]] = []
+
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            total_docs = max(1, int(db.execute("SELECT COUNT(*) FROM satz_news_articles").fetchone()[0] or 1))
+
+            for tok in primary_tokens[:6]:
+                clean_t = re.sub(r"[^A-Za-z0-9äöüÄÖÜß-]+", "", tok)
+                if not clean_t:
+                    continue
+                try:
+                    c_r = db.execute(
+                        "SELECT COUNT(*) AS c FROM satz_news_fts WHERE satz_news_fts MATCH ?",
+                        (f'"{clean_t}"*',),
+                    ).fetchone()
+                    df_map[tok.lower()] = int(c_r["c"] or 0) if c_r else 0
+                except Exception:
+                    df_map[tok.lower()] = 0
+
+            rare_tokens = sorted(primary_tokens, key=lambda t: (df_map.get(t.lower(), total_docs), -len(t)))
+            clean_rare = [re.sub(r"[^A-Za-z0-9äöüÄÖÜß-]+", "", t) for t in rare_tokens]
+            clean_rare = [t for t in clean_rare if t]
+
+            def _add_rows(sql_rows: list[Any], ladder: int) -> None:
+                for sr in sql_rows:
+                    sd = dict(sr)
+                    aid = str(sd.get("article_id") or "")
+                    if not aid:
+                        continue
+                    if aid not in cand_by_id:
+                        sd["_ladder"] = ladder
+                        cand_by_id[aid] = sd
+                    elif ladder > int(cand_by_id[aid].get("_ladder") or 0):
+                        cand_by_id[aid]["_ladder"] = ladder
+
+            def _run_fts(expr: str, max_n: int, ladder: int) -> None:
+                if not expr:
+                    return
+                try:
+                    r_list = db.execute(
+                        f"{select_cols} FROM satz_news_fts f "
+                        f"JOIN satz_news_articles a ON a.article_id = f.article_id {joins_sql} "
+                        f"WHERE satz_news_fts MATCH ? AND {where_sql} "
+                        f"ORDER BY bm25(satz_news_fts, 0.0, 2.5, 2.5, 1.4, 1.4, 1.0, 1.2, 1.5) ASC, a.published_at DESC LIMIT ?",
+                        (t_target, expr, *filter_params, max_n),
+                    ).fetchall()
+                    _add_rows(r_list, ladder)
+                except Exception:
+                    pass
+
+            if clean_rare:
+                _run_fts(" AND ".join(f'"{t}"*' for t in clean_rare[:6]), max(lim * 3, 36), ladder=4)
+            if len(cand_by_id) < lim and len(clean_rare) >= 2:
+                _run_fts(" AND ".join(f'"{t}"*' for t in clean_rare[:2]), max(lim * 3, 36), ladder=3)
+            if len(cand_by_id) < max(lim * 2, 18) and clean_rare:
+                _run_fts(" OR ".join(f'"{t}"*' for t in clean_rare[:6]), 60, ladder=2)
+
+            if len(cand_by_id) < max(lim * 2, 18) and expanded_terms:
+                syn_parts: list[str] = []
+                for syn in expanded_terms[:8]:
+                    sc_tok = re.sub(r"[^A-Za-z0-9äöüÄÖÜß\s-]+", "", syn).strip()
+                    if sc_tok:
+                        syn_parts.append(f'"{sc_tok}"*' if " " not in sc_tok else f'"{sc_tok}"')
+                if syn_parts:
+                    _run_fts(" OR ".join(syn_parts), 36, ladder=1)
+
+            if acronyms:
+                for acr in acronyms[:4]:
+                    glob_pat = f"*{acr}*"
+                    acr_rows = db.execute(
+                        f"{select_cols} FROM satz_news_articles a {joins_sql} "
+                        f"WHERE {where_sql} AND ("
+                        f"a.title GLOB ? OR a.snippet GLOB ? OR a.body_text GLOB ? OR a.domain GLOB ? "
+                        f"OR COALESCE(nt.title_tr, '') GLOB ? OR COALESCE(nt.snippet_tr, '') GLOB ? OR COALESCE(nt.body_tr, '') GLOB ?"
+                        f") ORDER BY a.published_at DESC LIMIT 40",
+                        (t_target, *filter_params, glob_pat, glob_pat, glob_pat, glob_pat, glob_pat, glob_pat, glob_pat),
+                    ).fetchall()
+                    _add_rows(acr_rows, ladder=3)
+
+            if not cand_by_id and clean_rare:
+                sub_toks = clean_rare[:4]
+                like_clauses = [
+                    "(a.title LIKE ? OR a.snippet LIKE ? OR a.body_text LIKE ? OR COALESCE(nt.title_tr, '') LIKE ? OR COALESCE(nt.snippet_tr, '') LIKE ? OR COALESCE(nt.body_tr, '') LIKE ?)"
+                    for _ in sub_toks
+                ]
+                like_params: list[Any] = []
+                for tok in sub_toks:
+                    pat = f"%{tok}%"
+                    like_params.extend([pat, pat, pat, pat, pat, pat])
+                like_rows = db.execute(
+                    f"{select_cols} FROM satz_news_articles a {joins_sql} "
+                    f"WHERE {where_sql} AND ({' OR '.join(like_clauses)}) "
+                    f"ORDER BY a.published_at DESC LIMIT 40",
+                    (t_target, *filter_params, *like_params),
+                ).fetchall()
+                _add_rows(like_rows, ladder=1)
+
+            if enc is not None and enc_tag and len(q) >= 4:
+                emb_rows = db.execute(
+                    f"SELECT ne.article_id, ne.vec FROM satz_news_embeddings ne "
+                    f"JOIN satz_news_articles a ON a.article_id = ne.article_id "
+                    f"WHERE {where_sql} AND ne.model_tag = ? "
+                    f"ORDER BY a.published_at DESC LIMIT 6000",
+                    (*filter_params, enc_tag),
+                ).fetchall()
+                emb_pairs = [(str(er["article_id"]), bytes(er["vec"])) for er in emb_rows if er["vec"]]
+
+        sem_hits: list[tuple[str, float]] = []
+        if enc is not None and emb_pairs and len(q) >= 4:
+            try:
+                with _SHARED_ENCODER_LOCK:
+                    q_vecs = encode_texts_normalized(enc, [q])
+                if q_vecs is not None and len(q_vecs) > 0:
+                    sem_hits = cosine_top_k(q_vecs[0], emb_pairs, top_k=36, min_sim=0.14)
+            except Exception:
+                sem_hits = []
+
+        sem_rank_map = {aid: (idx + 1, sc) for idx, (aid, sc) in enumerate(sem_hits)}
+        missing_sem = [aid for aid, _sc in sem_hits if aid not in cand_by_id]
+        if missing_sem:
+            ph_s = ",".join("?" for _ in missing_sem)
+            with self.runtime.store_lock:
+                db = self.runtime.store.db
+                sem_rows = db.execute(
+                    f"{select_cols} FROM satz_news_articles a {joins_sql} WHERE a.article_id IN ({ph_s})",
+                    (t_target, *missing_sem),
+                ).fetchall()
+            for sr in sem_rows:
+                sd = dict(sr)
+                sd["_ladder"] = 0
+                cand_by_id[str(sd["article_id"])] = sd
+
+        if not cand_by_id:
+            ret_ms = int((time.perf_counter() - t_start) * 1000)
+            return {
+                "ok": True,
+                "query": q,
+                "articles": [],
+                "retrieval_meta": {"retrieval_ms": ret_ms, "lexical_hits": 0, "semantic_hits": len(sem_hits), "final_hits": 0, "top_relevance": 0.0, "used_semantic": bool(sem_hits)},
+            }
+
+        now_ts = time.time()
+        scored_pre: list[dict[str, Any]] = []
+        for aid, raw_r in cand_by_id.items():
+            row = dict(raw_r)
+            ladder_val = int(row.pop("_ladder", 0) or 0)
+            try:
+                tags_raw = json.loads(str(row.get("topic_tags_json") or "[]"))
+                tags_str = " ".join(str(t).strip() for t in tags_raw if str(t).strip()) if isinstance(tags_raw, list) else ""
+            except Exception:
+                tags_str = ""
+            b_all = f"{row.get('body_text') or ''} {row.get('body_tr') or ''} {row.get('translated_text') or ''}".strip()
+            doc_fields = {
+                "title": str(row.get("title") or ""),
+                "title_tr": str(row.get("title_tr") or ""),
+                "domain": str(row.get("domain") or ""),
+                "topic_tags": tags_str,
+                "snippet": str(row.get("snippet") or ""),
+                "snippet_tr": str(row.get("snippet_tr") or ""),
+                "body_text": b_all[:12000],
+            }
+            lex_info = score_lexical_idf(doc_fields, qa, doc_freq=df_map, total_docs=total_docs, fuzzy_enable=True)
+            sem_entry = sem_rank_map.get(aid)
+            sem_rank = sem_entry[0] if sem_entry else None
+            sem_score = float(sem_entry[1]) if sem_entry else 0.0
+
+            pub_ts = float(row.get("published_at") or now_ts)
+            age_h = max(0.0, (now_ts - pub_ts) / 3600.0) if pub_ts > 0 else 48.0
+            rec_boost = 0.07 * math.exp(-age_h / 36.0)
+            hdr_boost = 0.22 if (lex_info["header_hits"] > 0 and (lex_info["rare_hits"] > 0 or lex_info["acronym_hits"] > 0)) else (0.10 if lex_info["header_hits"] > 0 else 0.0)
+
+            scored_pre.append(
+                {
+                    "row": row,
+                    "id": aid,
+                    "published_at": pub_ts,
+                    "lex_score": float(lex_info["lex_score"]),
+                    "primary_hits": int(lex_info["primary_hits"]),
+                    "acronym_hits": int(lex_info["acronym_hits"]),
+                    "synonym_hits": int(lex_info["synonym_hits"]),
+                    "header_hits": int(lex_info["header_hits"]),
+                    "has_strong_match": bool(lex_info["has_strong_match"]),
+                    "allow_sem_only": bool(not acronyms or lex_info["acronym_hits"] > 0 or lex_info["synonym_hits"] > 0),
+                    "_ladder": ladder_val,
+                    "sem_rank": sem_rank,
+                    "sem_score": sem_score,
+                    "extra_boost": round(hdr_boost + rec_boost, 4),
+                    "penalty": 0.0,
+                }
+            )
+
+        lex_ranked = sorted(
+            [x for x in scored_pre if x["lex_score"] > 0.0 or x["has_strong_match"]],
+            key=lambda x: (x["lex_score"], x["primary_hits"] + x["acronym_hits"], x["_ladder"], x["header_hits"], x["published_at"]),
+            reverse=True,
+        )
+        lex_rank_by_id = {x["id"]: idx + 1 for idx, x in enumerate(lex_ranked)}
+        for item in scored_pre:
+            item["lex_rank"] = lex_rank_by_id.get(item["id"])
+
+        fused = fuse_hybrid_candidates(scored_pre, limit=lim, min_relevance=0.20, min_sem_only=0.62)
+        articles_out: list[dict[str, Any]] = []
+        for f_item in fused:
+            a_obj = dict(f_item["row"])
+            a_obj["relevance_score"] = float(f_item["relevance_score"])
+            articles_out.append(a_obj)
+
+        if include_web_fallback and len(articles_out) < 2:
+            web_obj = getattr(self.runtime, "web", None)
+            if web_obj is not None and getattr(getattr(web_obj, "cache", None), "online", False):
+                seen_u = {str(a.get("url") or "") for a in articles_out}
+                try:
+                    from src.planck3.web import domain_of
+
+                    for wh in (web_obj.search(q) or [])[:4]:
+                        wu = str(wh.get("url") or "").strip()
+                        if not wu or wu in seen_u:
+                            continue
+                        seen_u.add(wu)
+                        wdom = str(wh.get("domain") or domain_of(wu) or "").lower().removeprefix("www.")
+                        fam, wire_org = self.resolve_article_family(wdom, str(wh.get("snippet") or ""))
+                        t_rec = self._trust_for_domain(wdom, use_personal=True)
+                        t_sys = self._trust_for_domain(wdom, use_personal=False)
+                        articles_out.append(
+                            {
+                                "article_id": f"web-{hashlib.sha1(wu.encode('utf-8')).hexdigest()[:12]}",
+                                "url": wu,
+                                "domain": wdom,
+                                "family": fam,
+                                "wire_origin": wire_org,
+                                "title": str(wh.get("title") or wdom),
+                                "snippet": str(wh.get("snippet") or ""),
+                                "body_text": str(wh.get("snippet") or ""),
+                                "published_at": now_ts,
+                                "trust_system": float(t_sys["system"]),
+                                "trust_effective": float(t_rec["effective"]),
+                                "relevance_score": 0.45,
+                                "is_web_fallback": True,
+                            }
+                        )
+                except Exception:
+                    pass
+
+        ret_ms = int((time.perf_counter() - t_start) * 1000)
+        top_rel = float(articles_out[0]["relevance_score"]) if articles_out else 0.0
+        meta = {
+            "domain": "news",
+            "retrieval_ms": ret_ms,
+            "lexical_hits": len(lex_rank_by_id),
+            "semantic_hits": len(sem_hits),
+            "final_hits": len(articles_out),
+            "top_relevance": top_rel,
+            "used_semantic": bool(sem_hits),
+        }
+        try:
+            tel = getattr(self.runtime, "telemetry", None)
+            if tel is not None:
+                tel.record(
+                    "search",
+                    "pregen_retrieval",
+                    duration_ms=ret_ms,
+                    metrics={
+                        "domain": "news",
+                        "lexical_hits": len(lex_rank_by_id),
+                        "semantic_hits": len(sem_hits),
+                        "final_hits": len(articles_out),
+                        "top_relevance": top_rel,
+                        "used_semantic": bool(sem_hits),
+                    },
+                )
+        except Exception:
+            pass
+        return {"ok": True, "query": q, "articles": articles_out[:lim], "retrieval_meta": meta}
+
+    def _build_article_story_card(self, ar: dict[str, Any]) -> dict[str, Any]:
+        """Builds a cluster-shaped story card around a standalone matched article."""
+        from src.planck3.registry import BAND_LABEL, band
+
+        dom = str(ar.get("domain") or "")
+        t_rec = self._trust_for_domain(dom, use_personal=True)
+        t_sys = self._trust_for_domain(dom, use_personal=False)
+        conf10 = round(max(1.0, min(9.5, float(t_rec["effective"]) * 0.85)), 1)
+        b_code = band(conf10)
+        eff_title = str(ar.get("title_tr") or ar.get("title") or dom)
+        eff_snip = str(ar.get("snippet_tr") or ar.get("snippet") or ar.get("body_text") or "")[:360]
+        return {
+            "cluster_id": str(ar.get("cluster_id") or ar.get("article_id") or ""),
+            "headline": eff_title,
+            "translated_headline": str(ar.get("title_tr") or ""),
+            "summary_md": eff_snip,
+            "translated_summary_md": str(ar.get("snippet_tr") or ""),
+            "confidence10": conf10,
+            "band": b_code,
+            "band_label": BAND_LABEL.get(b_code, b_code),
+            "independent_families": 1,
+            "collapsed_mirrors": 0,
+            "topic_tags": [],
+            "brain_match_reasons": [],
+            "outside_usual": False,
+            "story_rank": conf10,
+            "updated_at": float(ar.get("published_at") or time.time()),
+            "is_read": False,
+            "has_conflict": False,
+            "lead_image": str(ar.get("image_url") or ""),
+            "families": [
+                {
+                    "family": str(ar.get("family") or t_rec["family"] or dom),
+                    "domain": dom,
+                    "url": str(ar.get("url") or ""),
+                    "trust_system": round(float(t_sys["system"]), 1),
+                    "trust_effective": round(float(t_rec["effective"]), 1),
+                    "category": str(t_rec["category"] or ""),
+                    "conflict": bool(t_rec["conflict"]),
+                    "language": str(ar.get("language") or "en"),
+                }
+            ],
+            "articles": [ar],
+            "relevance_score": float(ar.get("relevance_score") or 0.0),
+        }
+
     def search_stories(
         self,
         query: str = "",
         lane: str = "top",
         limit: int = 10,
     ) -> dict[str, Any]:
-        """Searches synced news clusters & articles by keyword/topic and lane."""
+        """Searches synced news clusters & articles using hybrid FTS5 (`body_text`) + Planck13 search."""
+        from satz_search import analyze_search_query, score_lexical_idf
+
         lane_raw = (lane or "top").strip().lower()
         eff_lane = "top" if lane_raw in ("", "stories", "all") else lane_raw
         lim = max(1, min(30, int(limit or 10)))
         q = (query or "").strip()
-        base = self.get_stories(lane=eff_lane, limit=60)
+        base = self.get_stories(lane=eff_lane, limit=80)
         all_stories = list(base.get("stories") or [])
 
         if not q:
@@ -2123,28 +2816,63 @@ class SatzNewsEngine:
                 "stories": all_stories[:lim],
             }
 
-        q_low = q.lower()
-        q_tokens = [
-            t
-            for t in re.findall(r"[a-z0-9äöüß]{2,}", q_low)
-            if t not in {"the", "and", "for", "with", "about", "news", "latest", "recent", "today", "stories"}
-        ]
+        h_res = self.hybrid_search_articles(q, limit=max(lim * 3, 24))
+        best_rel_by_cid: dict[str, float] = {}
+        extra_arts: list[dict[str, Any]] = []
+        for ar in h_res.get("articles") or []:
+            cid = str(ar.get("cluster_id") or "").strip()
+            rel = float(ar.get("relevance_score") or 0.0)
+            if cid:
+                if rel > best_rel_by_cid.get(cid, 0.0):
+                    best_rel_by_cid[cid] = rel
+            if rel >= 0.22:
+                extra_arts.append(ar)
+
+        qa = analyze_search_query(q, domain="news")
         scored: list[tuple[float, dict[str, Any]]] = []
+        matched_cids: set[str] = set()
         for card in all_stories:
+            cid = str(card.get("cluster_id") or "")
+            art_rel = best_rel_by_cid.get(cid, 0.0)
             art_hay = " ".join(
-                f"{a.get('title') or ''} {a.get('snippet') or ''} {a.get('domain') or ''}"
+                f"{a.get('title') or ''} {a.get('title_tr') or ''} {a.get('snippet') or ''} {a.get('domain') or ''}"
                 for a in (card.get("articles") or [])[:6]
             )
-            hay = f"{card.get('headline') or ''} {card.get('summary_md') or ''} {' '.join(card.get('topic_tags') or [])} {art_hay}".lower()
-            sc = 0.0
-            if q_low in hay:
-                sc += 5.0
-            for tok in q_tokens:
-                if tok in hay:
-                    sc += 2.0
-            if sc > 0.0:
-                sc += min(1.5, float(card.get("story_rank") or 0.0) * 0.1)
-                scored.append((sc, card))
+            lex = score_lexical_idf(
+                {
+                    "title": f"{card.get('headline') or ''} {card.get('translated_headline') or ''}".strip(),
+                    "topic_tags": " ".join(card.get("topic_tags") or []),
+                    "snippet": f"{card.get('summary_md') or ''} {card.get('translated_summary_md') or ''} {art_hay}".strip(),
+                },
+                qa,
+                total_docs=max(10, len(all_stories)),
+                fuzzy_enable=True,
+            )
+            card_rel = max(art_rel, float(lex.get("lex_score") or 0.0) * 0.9)
+            if card_rel >= 0.20 or art_rel > 0.0:
+                matched_cids.add(cid)
+                sc = card_rel * 10.0 + min(1.5, float(card.get("story_rank") or 0.0) * 0.1)
+                card_copy = dict(card)
+                card_copy["relevance_score"] = round(card_rel, 4)
+                scored.append((sc, card_copy))
+
+        seen_extra_urls = {
+            str(a.get("url") or "")
+            for _, c in scored
+            for a in (c.get("articles") or [])
+        }
+        for ar in extra_arts:
+            cid = str(ar.get("cluster_id") or "").strip()
+            url_a = str(ar.get("url") or "")
+            if (cid and cid in matched_cids) or (url_a and url_a in seen_extra_urls):
+                continue
+            if cid:
+                matched_cids.add(cid)
+            if url_a:
+                seen_extra_urls.add(url_a)
+            card_a = self._build_article_story_card(ar)
+            rel = float(ar.get("relevance_score") or 0.0)
+            scored.append((rel * 10.0 + float(ar.get("trust_effective") or 5.0) * 0.08, card_a))
 
         scored.sort(key=lambda pair: (-pair[0], -float(pair[1].get("updated_at") or 0.0)))
         matched = [c for _, c in scored[:lim]]
@@ -2154,6 +2882,7 @@ class SatzNewsEngine:
             "lane": eff_lane,
             "total": len(matched),
             "stories": matched,
+            "retrieval_meta": h_res.get("retrieval_meta") or {},
         }
 
     # ── M28 + Content Translation: Non-Allowed Article Translation ────────────
@@ -2251,6 +2980,7 @@ class SatzNewsEngine:
                 """,
                 (article_id, eff_target, src_lang, title_tr, snippet_tr, translated, model_used, now_ts),
             )
+            self._sync_news_fts_rows_conn(self.runtime.store.db, [article_id], target_lang=eff_target)
             self.runtime.store.db.commit()
         return {
             "ok": True,
@@ -2538,38 +3268,44 @@ class SatzNewsEngine:
                         pass
 
             eff_query = clean_topic or cluster_headline
-            q_terms = list(dict.fromkeys([*_tokenize_title(eff_query), *_tokenize_title(" ".join(topic_keywords))]))
-            all_rows = self.runtime.store.db.execute(
-                """
-                SELECT a.*,
-                       COALESCE(nt.title_tr, '') AS title_tr,
-                       COALESCE(nt.snippet_tr, '') AS snippet_tr,
-                       COALESCE(nt.body_tr, '') AS body_tr
-                FROM satz_news_articles a
-                LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
-                ORDER BY a.published_at DESC
-                LIMIT 260
-                """,
-                (t_target,),
-            ).fetchall()
+            uniq_kw = list(dict.fromkeys(str(k).strip() for k in topic_keywords if str(k).strip()))[:6]
+            eff_search_q = " ".join(x for x in [eff_query, " ".join(uniq_kw)] if x).strip()
 
         scored_local: list[tuple[float, dict[str, Any]]] = []
         seen_urls = {str(r.get("url") or "") for r in seed_rows}
         for sr in seed_rows:
             scored_local.append((100.0 + float(sr.get("trust_effective") or 5.0), sr))
-        for ar in all_rows:
-            d = dict(ar)
-            u = str(d.get("url") or "")
-            if not u or u in seen_urls:
-                continue
-            title_hay = f"{d.get('title_tr') or ''} {d.get('title') or ''}".lower()
-            body_hay = f"{d.get('snippet_tr') or ''} {d.get('snippet') or ''} {d.get('body_tr') or ''} {d.get('body_text') or ''}".lower()
-            t_hits = sum(1 for tok in q_terms if tok in title_hay)
-            b_hits = sum(1 for tok in q_terms if tok in body_hay)
-            if q_terms and (t_hits == 0 and b_hits == 0):
-                continue
-            score = t_hits * 8.0 + b_hits * 2.5 + float(d.get("trust_effective") or 5.0) * 0.4
-            scored_local.append((score, d))
+
+        if eff_search_q:
+            h_res = self.hybrid_search_articles(eff_search_q, limit=24)
+            for ar in h_res.get("articles") or []:
+                u = str(ar.get("url") or "")
+                if not u or u in seen_urls:
+                    continue
+                rel_sc = float(ar.get("relevance_score") or 0.0)
+                score = rel_sc * 20.0 + float(ar.get("trust_effective") or 5.0) * 0.4
+                scored_local.append((score, ar))
+        else:
+            with self.runtime.store_lock:
+                recent_rows = self.runtime.store.db.execute(
+                    """
+                    SELECT a.*,
+                           COALESCE(nt.title_tr, '') AS title_tr,
+                           COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                           COALESCE(nt.body_tr, '') AS body_tr
+                    FROM satz_news_articles a
+                    LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
+                    ORDER BY a.published_at DESC
+                    LIMIT 24
+                    """,
+                    (t_target,),
+                ).fetchall()
+            for ar in recent_rows:
+                d = dict(ar)
+                u = str(d.get("url") or "")
+                if not u or u in seen_urls:
+                    continue
+                scored_local.append((float(d.get("trust_effective") or 5.0) * 0.4, d))
 
         # Translate top local candidates if non-allowed language lacks translation yet
         scored_local.sort(key=lambda x: -x[0])
@@ -3011,6 +3747,10 @@ class SatzNewsEngine:
         seen_urls: set[str] = set()
         docs: list[dict[str, Any]] = []
 
+        from satz_search import analyze_search_query, score_lexical_idf
+
+        qa_news = analyze_search_query(scrubbed_q, domain="news") if not is_briefing else {}
+
         if open_sources:
             cached_src_texts: dict[str, str] = {}
             open_urls = [str(src.get("url") or "").strip() for src in open_sources if str(src.get("url") or "").strip()]
@@ -3042,21 +3782,37 @@ class SatzNewsEngine:
                 if txt:
                     seen_urls.add(u)
                     dom = str(src.get("domain") or domain_of(u) or "")
+                    title_s = str(src.get("title") or dom)
+                    if is_briefing:
+                        open_rel = 1.0
+                    else:
+                        lx = score_lexical_idf(
+                            {"title": title_s, "domain": dom, "snippet": txt[:400], "body_text": txt[:2500]},
+                            qa_news,
+                            total_docs=20,
+                            fuzzy_enable=True,
+                        )
+                        open_rel = float(lx["lex_score"]) if lx["has_strong_match"] else float(lx["lex_score"]) * 0.6
                     results.append(
                         {
                             "url": u,
                             "domain": dom,
-                            "title": str(src.get("title") or dom),
+                            "title": title_s,
                             "snippet": txt[:400],
                             "capture_mode": "dom",
+                            "relevance_score": round(open_rel, 4),
                         }
                     )
-                    docs.append({"url": u, "domain": dom, "title": str(src.get("title") or dom), "text": txt, "capture_mode": "dom"})
+                    docs.append({"url": u, "domain": dom, "title": title_s, "text": txt, "capture_mode": "dom"})
 
         yield {"status": "checking synced local news index...", "phase": "news_weigh"}
         with self.runtime.store_lock:
             art_cnt = self.runtime.store.db.execute("SELECT COUNT(*) FROM satz_news_articles").fetchone()[0]
-        if art_cnt == 0 and getattr(self.runtime.web.cache, "online", True):
+        if (
+            art_cnt == 0
+            and not getattr(self.runtime, "_news_sync_disabled", False)
+            and getattr(self.runtime.web.cache, "online", True)
+        ):
             try:
                 yield {"status": "warming starter RSS news feeds...", "phase": "news_weigh"}
                 try:
@@ -3083,96 +3839,101 @@ class SatzNewsEngine:
         last_sync_at = self._get_meta_float("news_last_sync_at")
         has_fresh_sync = bool(last_sync_at > 0 and (time.time() - last_sync_at) <= max(interval_secs, 3600.0))
 
-        q_toks = _expand_news_topic_tokens(_tokenize_title(scrubbed_q))
         t_target = self._primary_translation_target()
-        with self.runtime.store_lock:
-            local_arts = self.runtime.store.db.execute(
-                """
-                SELECT ar.article_id, ar.url, ar.domain, ar.title, ar.snippet, ar.body_text,
-                       ar.image_url, ar.published_at, ar.trust_effective, ar.language,
-                       COALESCE(nt.title_tr, '') AS title_tr,
-                       COALESCE(nt.snippet_tr, '') AS snippet_tr,
-                       COALESCE(nt.body_tr, '') AS body_tr
-                FROM satz_news_articles ar
-                LEFT JOIN satz_news_translations nt
-                  ON nt.article_id = ar.article_id AND nt.target_lang = ?
-                ORDER BY ar.published_at DESC, ar.trust_effective DESC
-                LIMIT 200
-                """,
-                (t_target,),
-            ).fetchall()
+        local_candidates: list[dict[str, Any]] = []
+        if is_briefing:
+            with self.runtime.store_lock:
+                local_rows = self.runtime.store.db.execute(
+                    """
+                    SELECT ar.article_id, ar.url, ar.domain, ar.title, ar.snippet, ar.body_text,
+                           ar.image_url, ar.published_at, ar.trust_effective, ar.language,
+                           COALESCE(nt.title_tr, '') AS title_tr,
+                           COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                           COALESCE(nt.body_tr, '') AS body_tr
+                    FROM satz_news_articles ar
+                    LEFT JOIN satz_news_translations nt
+                      ON nt.article_id = ar.article_id AND nt.target_lang = ?
+                    ORDER BY ar.published_at DESC, ar.trust_effective DESC
+                    LIMIT 60
+                    """,
+                    (t_target,),
+                ).fetchall()
+            now_news = time.time()
+            for ar in local_rows:
+                d = dict(ar)
+                d["relevance_score"] = 1.0
+                local_candidates.append(d)
+        else:
+            yield {"status": "searching synced local news index (FTS5 + Planck13)...", "phase": "news_weigh"}
+            h_news = self.hybrid_search_articles(
+                scrubbed_q,
+                limit=12,
+                start_ts=temporal["start_ts"],
+                end_ts=temporal["end_ts"],
+            )
+            local_candidates = list(h_news.get("articles") or [])
+            yield {
+                "status": (
+                    f"found {len(local_candidates)} matching synced news article(s)"
+                    if local_candidates
+                    else "0 matching synced news articles found; checking live sources..."
+                ),
+                "phase": "news_weigh",
+            }
 
-        scored_local: list[tuple[int, float, float, sqlite3.Row]] = []
-        now_news = time.time()
-        for ar in local_arts:
-            a_toks = _tokenize_title(f"{ar['title']} {ar['title_tr']} {ar['snippet']} {ar['snippet_tr']}")
-            pub_ts = float(ar["published_at"] or 0.0)
-            if temporal["start_ts"] is not None and pub_ts > 0:
-                end_b = temporal["end_ts"] if temporal["end_ts"] is not None else (now_news + 600.0)
-                if not (temporal["start_ts"] <= pub_ts <= end_b) and not is_briefing:
-                    continue
-            if not q_toks:
-                overlap = 0
-            else:
-                overlap = sum(
-                    1
-                    for qt_tok in q_toks
-                    if qt_tok in a_toks
-                    or (len(qt_tok) >= 5 and any(at_tok.startswith(qt_tok[:5]) or qt_tok.startswith(at_tok[:5]) for at_tok in a_toks))
-                )
-            if overlap >= 1 or is_briefing:
-                age_h = max(0.0, (now_news - pub_ts) / 3600.0) if pub_ts > 0 else 48.0
-                rec_bonus = math.exp(-age_h / 24.0) * 2.0 + float(ar["trust_effective"] or 5.0) * 0.25
-                scored_local.append((overlap, rec_bonus, pub_ts, ar))
-
-        scored_local.sort(key=lambda item: (-item[0], -item[1], -item[2]))
-        high_overlap_rss = 0
-        for ov, _rec, pub_ts, ar in scored_local:
-            if not is_briefing and ov == 0:
-                continue
+        strong_rel_rss = 0
+        for ar in local_candidates:
             if len(results) >= (8 if is_briefing else 6):
                 break
-            u = ar["url"]
-            if u in seen_urls:
+            u = str(ar.get("url") or "")
+            if not u or u in seen_urls:
                 continue
             seen_urls.add(u)
-            eff_title = str(ar["title_tr"] or "").strip() or str(ar["title"] or "")
-            eff_snip_raw = str(ar["snippet_tr"] or "").strip() or str(ar["snippet"] or "")
-            eff_body_raw = str(ar["body_tr"] or "").strip() or str(ar["body_text"] or "")
+            pub_ts = float(ar.get("published_at") or 0.0)
+            rel_sc = float(ar.get("relevance_score") or 0.0)
+            eff_title = str(ar.get("title_tr") or "").strip() or str(ar.get("title") or "")
+            eff_snip_raw = str(ar.get("snippet_tr") or "").strip() or str(ar.get("snippet") or "")
+            eff_body_raw = str(ar.get("body_tr") or "").strip() or str(ar.get("body_text") or "")
             body_or_snip = eff_body_raw or eff_snip_raw or ""
             pub_lbl = _utc_iso_from_ts(pub_ts)[:16].replace("T", " ") + "Z" if pub_ts > 0 else ""
             raw_snip = eff_snip_raw or body_or_snip[:400]
             dated_snip = f"[{pub_lbl}] {raw_snip}" if (pub_lbl and raw_snip) else raw_snip
             results.append(
                 {
-                    "article_id": str(ar["article_id"] or ""),
+                    "article_id": str(ar.get("article_id") or ""),
                     "url": u,
-                    "domain": ar["domain"],
+                    "domain": ar.get("domain") or "",
                     "title": eff_title,
                     "snippet": dated_snip,
-                    "image_url": ar["image_url"] or "",
+                    "image_url": ar.get("image_url") or "",
                     "published_at": pub_ts,
-                    "language": str(ar["language"] or "en"),
-                    "already_translated": bool(str(ar["title_tr"] or "").strip() or str(ar["snippet_tr"] or "").strip()),
+                    "language": str(ar.get("language") or "en"),
+                    "already_translated": bool(str(ar.get("title_tr") or "").strip() or str(ar.get("snippet_tr") or "").strip()),
                     "capture_mode": "rss",
+                    "relevance_score": rel_sc,
                 }
             )
             if body_or_snip:
                 docs.append(
                     {
                         "url": u,
-                        "domain": ar["domain"],
+                        "domain": ar.get("domain") or "",
                         "title": eff_title,
                         "text": f"[{pub_lbl}] {body_or_snip}" if pub_lbl else body_or_snip,
                         "capture_mode": "rss",
                     }
                 )
-                if ov >= 2:
-                    high_overlap_rss += 1
+                if rel_sc >= 0.35:
+                    strong_rel_rss += 1
 
+        open_strong_rel = sum(
+            1
+            for r in results
+            if r.get("capture_mode") == "dom" and float(r.get("relevance_score") or 0.0) >= 0.35
+        )
         need_live_web = not (
             (is_briefing and len(docs) >= 4 and (has_fresh_sync or not getattr(self.runtime.web.cache, "online", True)))
-            or (not is_briefing and high_overlap_rss >= 2 and len(docs) >= 2)
+            or (not is_briefing and (strong_rel_rss + open_strong_rel) >= 2 and len(docs) >= 2)
         )
         if need_live_web:
             yield {"status": f"searching web for '{search_queries[0][:40]}'...", "phase": "web_search"}
@@ -3184,6 +3945,16 @@ class SatzNewsEngine:
                         seen_urls.add(u)
                         d_r = dict(r)
                         d_r.setdefault("capture_mode", "snippet")
+                        if is_briefing:
+                            d_r["relevance_score"] = 1.0
+                        else:
+                            wlx = score_lexical_idf(
+                                {"title": str(d_r.get("title") or ""), "domain": str(d_r.get("domain") or ""), "snippet": str(d_r.get("snippet") or "")},
+                                qa_news,
+                                total_docs=30,
+                                fuzzy_enable=True,
+                            )
+                            d_r["relevance_score"] = round(max(float(wlx["lex_score"]), 0.25 if wlx["has_strong_match"] else float(wlx["lex_score"])), 4)
                         results.append(d_r)
             except Exception as e:
                 steps.append(f"2. Web search note: {e} (using {len(results)} local news source(s))")
@@ -3226,8 +3997,11 @@ class SatzNewsEngine:
                 results,
                 key=lambda r: (
                     not _is_section_index_url(str(r.get("url") or "")),
+                    round(float(r.get("relevance_score") or 0.0), 3) * 0.65
+                    + (float(r["trust_record"]["effective"]) / 10.0) * 0.35
+                    if not is_briefing
+                    else (float(r["trust_record"]["effective"]) / 10.0),
                     title_aboutness(planned_q, r.get("title", "")) >= 0.3,
-                    r["trust_record"]["effective"],
                 ),
                 reverse=True,
             )
@@ -3321,12 +4095,19 @@ class SatzNewsEngine:
                 f"({div['system_value']} at {div['system_confidence']}/10 -> {cons['value']} at {cons['confidence']}/10)"
             )
 
+        rel_results = [r for r in results if float(r.get("relevance_score") or 0.0) >= 0.15]
+        cand_for_order = results if (is_briefing or not rel_results) else rel_results
         ordered_sources = sorted(
-            results,
+            cand_for_order,
             key=lambda r: (
                 not _is_section_index_url(str(r.get("url") or "")),
+                (
+                    round(float(r.get("relevance_score") or 0.0), 3) * 0.65
+                    + (float(r["trust_record"]["effective"]) / 10.0) * 0.35
+                )
+                if not is_briefing
+                else (float(r["trust_record"]["effective"]) / 10.0),
                 r.get("capture_mode") in ("dom", "rss", "fetch"),
-                r["trust_record"]["effective"],
             ),
             reverse=True,
         )[:6]
@@ -3419,6 +4200,11 @@ class SatzNewsEngine:
                                         """,
                                         upd,
                                     )
+                                self._sync_news_fts_rows_conn(
+                                    self.runtime.store.db,
+                                    [str(upd[0]) for upd in db_updates if upd[0]],
+                                    target_lang=tgt_lang,
+                                )
                                 self.runtime.store.db.commit()
                 elif can_tr and any(src_o.get("article_id") and not src_o.get("already_translated") for src_o in ordered_sources):
                     def _bg_translate_news() -> None:

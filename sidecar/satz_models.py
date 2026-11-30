@@ -5938,6 +5938,7 @@ class SatzSidecarRuntime:
         brain_sources: list[dict[str, Any]],
         active_images: list[dict[str, Any]],
         should_run_web: bool,
+        mail_no_match_terms: str = "",
     ) -> str:
         """Handles non-Settings chat turns on shipped Planck without loading Gemma."""
         if active_images:
@@ -5945,6 +5946,9 @@ class SatzSidecarRuntime:
                 "Planck is text-only and cannot analyze attached images. "
                 "Add Gemma 4, a multimodal local model, or a Cloud API key in Settings -> Models to analyze images."
             )
+
+        if mail_no_match_terms and not any(str(hs.get("id") or "").startswith("mail:") for hs in hydrated_sources):
+            return f"No matching emails were found in your local mailbox for '{mail_no_match_terms}'."
 
         if hydrated_sources and not should_run_web:
             if user_msg and is_factual_question(user_msg):
@@ -6198,6 +6202,8 @@ class SatzSidecarRuntime:
 
         # Section 4.1 & 4.8 (M14): Inject mail sources from `mail.sqlite` when `mail_enabled` is on
         # or when `is_personal_or_tab_query` / explicit unsubscribe matches and mail accounts exist.
+        mail_no_match_terms = ""
+        mail_search_note = ""
         if not is_any_settings_origin and getattr(self, "mail", None) is not None and self.passwords.unlocked:
             existing_sids = {str(s.get("id") or "") for s in combined_sources}
             mail_candidates: list[dict[str, Any]] = []
@@ -6231,40 +6237,88 @@ class SatzSidecarRuntime:
                         )
             is_explicit_mail_query = bool(
                 re.search(
-                    r"\b(email|emails|mail|mails|inbox|thread|unread|action\s+items?|deal\s+with\s+today)\b",
+                    r"\b(e-?mails?|mail|mails|inbox|thread|unread|action\s+items?|deal\s+with\s+today|"
+                    r"(?:answer|reply|heard\s+back)\s+from)\b",
                     user_msg,
                     re.IGNORECASE,
                 )
             )
-            if (mail_enabled or is_explicit_mail_query) and user_msg:
+            mail_meta: dict[str, Any] = {}
+            is_mail_search_turn = bool((mail_enabled or is_explicit_mail_query or norm_origin == "mail") and user_msg)
+            if is_mail_search_turn:
                 if hasattr(self.mail, "query_mail_for_chat_context"):
-                    mail_candidates = list(self.mail.query_mail_for_chat_context(user_msg, limit=6) or [])
-                if not mail_candidates:
-                    search_res = self.mail.search_messages(user_msg, limit=5)
-                    mail_candidates = list(search_res.get("rows") or [])
-                if not mail_candidates:
-                    # Fallback to token search over non-stopwords
-                    q_words = [
-                        w
-                        for w in re.findall(r"[A-Za-z0-9äöüÄÖÜß]{3,}", user_msg)
-                        if w.lower() not in {"what", "when", "where", "does", "with", "from", "have", "need", "deal", "today", "your", "this", "that", "give", "latest", "work", "action", "items", "email", "emails", "mail", "mails"}
-                    ]
-                    for qw in q_words[:3]:
-                        sub_res = self.mail.search_messages(qw, limit=5)
-                        for sr in sub_res.get("rows") or []:
-                            if not any(x["id"] == sr["id"] for x in mail_candidates):
-                                mail_candidates.append(sr)
-                                if len(mail_candidates) >= 5:
-                                    break
-                        if len(mail_candidates) >= 5:
-                            break
-            if (mail_enabled or is_explicit_mail_query) and not mail_candidates:
-                triage = self.mail.get_triage_set()
-                for ts in (triage.get("sources") or [])[:5]:
-                    if ts["id"] not in existing_sids:
-                        existing_sids.add(ts["id"])
-                        combined_sources.append(ts)
-            for mc in mail_candidates[:6]:
+                    try:
+                        q_out = self.mail.query_mail_for_chat_context(user_msg, limit=6, return_meta=True)
+                        if isinstance(q_out, tuple) and len(q_out) == 2:
+                            mail_candidates, mail_meta = list(q_out[0] or []), dict(q_out[1] or {})
+                        else:
+                            mail_candidates = list(q_out or [])
+                    except TypeError:
+                        mail_candidates = list(self.mail.query_mail_for_chat_context(user_msg, limit=6) or [])
+                if mail_candidates:
+                    tids_matched = {
+                        str(mc.get("thread_id") or mc.get("id") or "")
+                        for mc in mail_candidates
+                    }
+                    yield {
+                        "status": f"found {len(mail_candidates)} relevant email(s) across {max(1, len(tids_matched))} thread(s)",
+                        "phase": "mail_search",
+                    }
+                else:
+                    is_triage_q = bool(mail_meta.get("is_triage_query"))
+                    if not mail_meta and user_msg:
+                        from satz_search import analyze_search_query
+                        qa_fallback = analyze_search_query(user_msg, domain="mail")
+                        is_triage_q = bool(qa_fallback.get("is_triage_query"))
+                        mail_meta["query_analysis"] = qa_fallback
+                    if is_triage_q:
+                        triage = self.mail.get_triage_set()
+                        triage_srcs = list((triage.get("sources") or [])[:5])
+                        for ts in triage_srcs:
+                            if ts["id"] not in existing_sids:
+                                existing_sids.add(ts["id"])
+                                combined_sources.append(ts)
+                        mail_meta["triage_fallback"] = True
+                    else:
+                        qa_terms = list(((mail_meta.get("query_analysis") or {}).get("all_search_terms")) or [])
+                        mail_no_match_terms = ", ".join(qa_terms[:6]) or user_msg[:48]
+                        mail_search_note = f"[MAIL SEARCH: Searched local mailbox for '{mail_no_match_terms}' - 0 matching messages found.]"
+                        refers_explicit_open = bool(
+                            re.search(
+                                r"\b(?:this\s+(?:email|mail|message|tab|page)|attached\s+(?:email|tab|source))\b",
+                                user_msg,
+                                re.IGNORECASE,
+                            )
+                        )
+                        if (norm_origin == "mail" or mail_enabled) and not refers_explicit_open:
+                            # Suppress unrelated open tabs/calendar pings when a specific Mail search yielded 0 hits
+                            combined_sources = [
+                                s for s in combined_sources
+                                if not (str(s.get("domain") or "").lower() == "mail" or str(s.get("url") or "").startswith("satzmail://"))
+                            ]
+                        yield {
+                            "status": "no matching emails found in local mailbox",
+                            "phase": "mail_search",
+                        }
+                try:
+                    self.telemetry.record(
+                        "search",
+                        "pregen_retrieval",
+                        duration_ms=int(mail_meta.get("retrieval_ms") or 0),
+                        metrics={
+                            "domain": "mail",
+                            "lexical_hits": int(mail_meta.get("lexical_hits") or 0),
+                            "semantic_hits": int(mail_meta.get("semantic_hits") or 0),
+                            "final_hits": len(mail_candidates),
+                            "top_relevance": float(mail_meta.get("top_relevance") or 0.0),
+                            "used_semantic": bool(mail_meta.get("used_semantic")),
+                            "triage_fallback": bool(mail_meta.get("triage_fallback")),
+                            "thread_expanded": bool(mail_meta.get("thread_expanded")),
+                        },
+                    )
+                except Exception:
+                    pass
+            for mc in mail_candidates[:8]:
                 mid = str(mc.get("id") or "")
                 sid = f"mail:{mid}"
                 if mid and sid not in existing_sids:
@@ -6586,6 +6640,8 @@ class SatzSidecarRuntime:
                     brain_context = f"{brain_context}\n\n{recipe_hints}" if brain_context else recipe_hints
             except Exception:
                 pass
+        if mail_search_note:
+            context_str = f"{mail_search_note}\n\n{context_str}".strip() if context_str else mail_search_note
         t_context_ms = int((time.perf_counter() - t_ctx_start) * 1000)
         if not is_any_settings_origin and (not is_bare_url_fast or str(effort_override or "").strip() or str(min_effort or "").strip()):
             bump_val = int(route_decision.get("effort_bump") or 0)
@@ -6653,6 +6709,7 @@ class SatzSidecarRuntime:
                     brain_sources=brain_sources,
                     active_images=active_images,
                     should_run_web=bool(should_run_web),
+                    mail_no_match_terms=mail_no_match_terms,
                 )
                 full_raw = planck_ans
                 in_brain_tag = True
@@ -10600,6 +10657,7 @@ class SatzSidecarRuntime:
         instr_val = (instructions or "").strip()
         mid_val = (reply_to_message_id or "").strip()
         body_val = (body or "").strip()
+        pref_acct_id = ""
 
         if mid_val:
             det = self.mail.get_message_detail(mid_val)
@@ -10610,6 +10668,44 @@ class SatzSidecarRuntime:
                 if not subj_val:
                     raw_s = str(m.get("subject") or "").strip()
                     subj_val = raw_s if raw_s.lower().startswith("re:") else f"Re: {raw_s}"
+
+        if getattr(self.mail, "contacts", None) is not None and not mid_val:
+            cand_q = ""
+            if to_val and "@" not in to_val:
+                cand_q = to_val
+            elif not to_val and instr_val:
+                name_m = re.search(
+                    r"\b(?:to|email|write(?:\s+to)?|reply\s+to|message)\s+([A-Za-zÀ-ÖØ-öø-ÿ0-9._-]+(?:\s+[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ0-9._-]+)?)",
+                    instr_val,
+                )
+                if name_m:
+                    cand_q = name_m.group(1).strip()
+            if cand_q:
+                try:
+                    res_ct = self.mail.contacts.resolve_recipient(cand_q)
+                    if res_ct.get("status") == "resolved":
+                        to_val = str(res_ct.get("email") or to_val).strip()
+                        pref_acct_id = str(res_ct.get("preferred_account_id") or "")
+                    elif res_ct.get("status") == "ambiguous":
+                        cands = list(res_ct.get("candidates") or [])[:5]
+                        cand_desc = ", ".join(
+                            f"{c.get('display_name') or c.get('email')} <{c.get('email')}>" for c in cands
+                        )
+                        return {
+                            "ok": False,
+                            "ambiguous": True,
+                            "candidates": cands,
+                            "error": f"Multiple contacts match '{cand_q}'. Ask the user which address to use: {cand_desc}",
+                        }
+                except Exception:
+                    pass
+            elif to_val and "@" in to_val:
+                try:
+                    ct_direct = self.mail.contacts.get_contact_by_email(to_val)
+                    if ct_direct and ct_direct.get("preferred_account_id"):
+                        pref_acct_id = str(ct_direct["preferred_account_id"])
+                except Exception:
+                    pass
 
         if not to_val and not instr_val and not mid_val:
             return {"ok": False, "error": "Specify recipient `to`, `reply_to_message_id`, or `instructions`."}
@@ -10637,9 +10733,10 @@ class SatzSidecarRuntime:
                 "instructions": instr_val,
                 "reply_to_message_id": mid_val,
                 "body": body_val,
+                "account_id": pref_acct_id,
             },
         )
-        return {"ok": True, "task": t_pub, "summary": gate_summary}
+        return {"ok": True, "task": t_pub, "summary": gate_summary, "preferred_account_id": pref_acct_id}
 
     def prepare_tab_action_task(
         self,
@@ -11649,6 +11746,8 @@ def make_sidecar_server(
                 return self._json(runtime.providers.list_registry())
             if route_path == "/translation/config":
                 return self._json(runtime.translator.get_preferences())
+            if route_path == "/settings/app-prefs":
+                return self._json({"ok": True, **runtime.telemetry.get_app_preferences()})
             if route_path == "/i18n/status":
                 lang = query_params.get("lang")
                 return self._json(runtime.i18n.get_status(lang=lang))
@@ -11759,6 +11858,59 @@ def make_sidecar_server(
                 return self._json(runtime.mail.search_messages(q, account_id=acct_id))
             if route_path == "/mail/style":
                 return self._json(runtime.mail.get_writing_style_status())
+            if route_path == "/mail/contacts/suggest":
+                runtime.passwords.touch_activity()
+                if not runtime.passwords.unlocked:
+                    return self._json({"ok": True, "contacts": [], "items": []})
+                q = query_params.get("q", "")
+                lim = int(query_params.get("limit", "10") or 10)
+                inc_sug = str(query_params.get("include_suggested", "1")).lower() not in ("0", "false", "no")
+                acct_id = query_params.get("account_id", "")
+                items = runtime.mail.contacts.suggest(
+                    q,
+                    limit=lim,
+                    include_suggested=inc_sug,
+                    account_id=acct_id,
+                )
+                return self._json({"ok": True, "contacts": items, "items": items})
+            if route_path == "/mail/contacts":
+                runtime.passwords.touch_activity()
+                if not runtime.passwords.unlocked:
+                    return self._json({"ok": True, "contacts": [], "total": 0, "counts": {}})
+                q = query_params.get("q", "")
+                status_f = query_params.get("status", "all")
+                pinned_raw = str(query_params.get("pinned", "")).strip().lower()
+                pinned_only = pinned_raw in ("1", "true", "yes")
+                lim = int(query_params.get("limit", "200") or 200)
+                off = int(query_params.get("offset", "0") or 0)
+                return self._json(
+                    runtime.mail.contacts.list_contacts(
+                        q=q,
+                        status=status_f,
+                        pinned=(True if pinned_only else None),
+                        limit=lim,
+                        offset=off,
+                    )
+                )
+            if route_path == "/mail/contacts/cleanup":
+                runtime.passwords.touch_activity()
+                if not runtime.passwords.unlocked:
+                    return self._json({"ok": False, "error": "Profile is locked."}, 403)
+                return self._json(runtime.mail.contacts.analyze_cleanup())
+            if route_path == "/mail/contacts/export":
+                runtime.passwords.touch_activity()
+                if not runtime.passwords.unlocked:
+                    return self._json({"ok": False, "error": "Profile is locked."}, 403)
+                fmt = str(query_params.get("format", "vcard") or "vcard").strip().lower()
+                raw_ids = str(query_params.get("ids", "") or "").strip()
+                cids = [x.strip() for x in raw_ids.split(",") if x.strip()] if raw_ids else None
+                if fmt == "csv":
+                    content = runtime.mail.contacts.export_csv(contact_ids=cids)
+                    fname = "satz-contacts.csv"
+                else:
+                    content = runtime.mail.contacts.export_vcard(contact_ids=cids)
+                    fname = "satz-contacts.vcf"
+                return self._json({"ok": True, "format": fmt, "filename": fname, "content": content})
             if route_path == "/routing/policy":
                 return self._json(runtime.get_routing_policy())
             if route_path == "/skills":
@@ -12407,6 +12559,7 @@ def make_sidecar_server(
                         scopes=data.get("scopes"),
                         connect_gmail=bool(data.get("connect_gmail", True)),
                         connect_drive=bool(data.get("connect_drive", False)),
+                        connect_contacts=bool(data.get("connect_contacts", False)),
                         login_hint=str(data.get("login_hint") or ""),
                         hd=str(data.get("hd") or ""),
                         redirect_port=int(data["redirect_port"]) if data.get("redirect_port") else None,
@@ -12646,6 +12799,90 @@ def make_sidecar_server(
             if self.path == "/mail/style/distill":
                 force = bool(data.get("force", True))
                 return self._json(runtime.mail.distill_writing_style(force=force))
+
+            if self.path == "/mail/contacts":
+                runtime.passwords.touch_activity()
+                try:
+                    res = runtime.mail.contacts.upsert_manual_contact(data)
+                    return self._json(res, 200 if res.get("ok") else 400)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/mail/contacts/delete":
+                runtime.passwords.touch_activity()
+                try:
+                    res = runtime.mail.contacts.delete_or_hide_contact(
+                        contact_id=str(data.get("contact_id") or data.get("id") or ""),
+                        mode=str(data.get("mode") or "hide"),
+                    )
+                    return self._json(res, 200 if res.get("ok") else 404)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/mail/contacts/merge":
+                runtime.passwords.touch_activity()
+                try:
+                    target_id = str(data.get("target_id") or "")
+                    raw_sources = data.get("source_ids")
+                    source_ids = [str(x) for x in raw_sources] if isinstance(raw_sources, list) else []
+                    res = runtime.mail.contacts.merge_contacts(target_id, source_ids)
+                    return self._json(res)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/mail/contacts/cleanup/apply":
+                runtime.passwords.touch_activity()
+                try:
+                    raw_actions = data.get("actions")
+                    actions = list(raw_actions) if isinstance(raw_actions, list) else []
+                    return self._json(runtime.mail.contacts.apply_cleanup(actions))
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/mail/contacts/backfill":
+                runtime.passwords.touch_activity()
+                try:
+                    force = bool(data.get("force", True))
+                    return self._json(runtime.mail.contacts.backfill_contacts_from_mail(force=force))
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/mail/contacts/import":
+                runtime.passwords.touch_activity()
+                try:
+                    fmt = str(data.get("format") or "").strip().lower()
+                    content = str(data.get("content") or "")
+                    if not fmt:
+                        fmt = "vcard" if "BEGIN:VCARD" in content.upper() else "csv"
+                    if fmt in ("vcard", "vcf"):
+                        res = runtime.mail.contacts.import_vcard(content)
+                    else:
+                        res = runtime.mail.contacts.import_csv(content)
+                    return self._json(res)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/mail/contacts/import/google":
+                runtime.passwords.touch_activity()
+                try:
+                    res = runtime.mail.contacts.import_google_contacts()
+                    return self._json(res, 200 if (res.get("ok") or res.get("needs_scope") or res.get("needs_oauth_setup")) else 400)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
 
             if self.path == "/telemetry/signal":
                 res = runtime.record_harness_signal(
@@ -13549,6 +13786,13 @@ def make_sidecar_server(
                     action_payload=data.get("action_payload") if isinstance(data.get("action_payload"), dict) else None,
                 )
                 return self._json(res, 200 if res.get("ok") else 400)
+
+            if self.path == "/settings/app-prefs":
+                try:
+                    prefs = runtime.telemetry.update_app_preferences(data if isinstance(data, dict) else {})
+                    return self._json({"ok": True, **prefs})
+                except ValueError as ve:
+                    return self._json({"ok": False, "error": str(ve)}, 400)
 
             if self.path == "/chat":
                 runtime.passwords.touch_activity()

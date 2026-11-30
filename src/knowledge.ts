@@ -25,10 +25,14 @@ import {
 import {
   escapeHtml,
   formatRelativeTime,
+  getAutoUpdateCheckPref,
+  getAutoUpdateDownloadPref,
   getUiLayoutPref,
   getUiThemePref,
   IS_MAC,
   MOD_LABEL,
+  setAutoUpdateCheckPref,
+  setAutoUpdateDownloadPref,
   setUiLayoutPref,
   setUiThemePref,
   state,
@@ -51,6 +55,8 @@ export interface KnowledgeActions {
   onOpenOnboarding?: () => void;
   onCheckAppUpdate?: () => Promise<void>;
   onInstallAppUpdate?: () => Promise<void>;
+  onToggleAutoUpdateCheck?: (enabled: boolean) => Promise<void> | void;
+  onToggleAutoDownloadUpdates?: (enabled: boolean) => Promise<void> | void;
   onOpenSettingsChat?: () => void;
   onTogglePauseLearning: (paused: boolean) => void;
   onDeletePassage: (passageId: string) => void;
@@ -1575,33 +1581,64 @@ export function renderKnowledgeView(
             </div>
           </div>
           ${renderAppLanguageSectionHtml()}
+          ${(() => {
+            const up = state.appUpdateStatus;
+            const autoCheck = getAutoUpdateCheckPref();
+            const autoDownload = getAutoUpdateDownloadPref();
+            const targetVer = up.downloadedVersion || up.availableVersion;
+            const showInstallBtn = Boolean(targetVer);
+            const installLabel = up.installing
+              ? t("settings.app_installing_update")
+              : up.downloadedVersion
+                ? t("settings.app_restart_install_btn", { version: up.downloadedVersion })
+                : targetVer
+                  ? t("settings.app_install_update_btn", { version: targetVer })
+                  : "";
+            const showProgress = up.downloading || up.installing;
+            const statusText = up.error || up.message;
+            return `
           <div class="form-row">
             <span class="muted">${escapeHtml(t("settings.app_updates_title"))}</span>
-            <span class="badge soft">${escapeHtml(t("settings.app_version_label", { version: state.appUpdateStatus.currentVersion || "0.5.2" }))}</span>
-            <button id="kb-check-update-btn" type="button" class="btn" ${state.appUpdateStatus.checking || state.appUpdateStatus.installing ? "disabled" : ""}>${escapeHtml(state.appUpdateStatus.checking ? t("settings.app_checking_update") : t("settings.app_check_update_btn"))}</button>
+            <span class="badge soft">${escapeHtml(t("settings.app_version_label", { version: up.currentVersion || "0.5.3" }))}</span>
+            ${
+              up.downloadedVersion
+                ? `<span class="badge accent">${escapeHtml(t("settings.app_update_ready_badge", { version: up.downloadedVersion }))}</span>`
+                : ""
+            }
+            <button id="kb-check-update-btn" type="button" class="btn" ${up.checking || up.installing ? "disabled" : ""}>${escapeHtml(up.checking ? t("settings.app_checking_update") : t("settings.app_check_update_btn"))}</button>
             <button id="kb-replay-tour-btn" type="button" class="btn">${escapeHtml(t("settings.replay_tour_btn"))}</button>
             ${
-              state.appUpdateStatus.availableVersion
-                ? `<button id="kb-install-update-btn" type="button" class="btn primary" ${state.appUpdateStatus.installing ? "disabled" : ""}>${escapeHtml(
-                    state.appUpdateStatus.installing
-                      ? t("settings.app_updating_progress", { pct: state.appUpdateStatus.progressPct })
-                      : t("settings.app_install_update_btn", { version: state.appUpdateStatus.availableVersion })
-                  )}</button>`
+              showInstallBtn
+                ? `<button id="kb-install-update-btn" type="button" class="btn primary" ${up.installing ? "disabled" : ""}>${escapeHtml(installLabel)}</button>`
                 : ""
             }
             ${
-              state.appUpdateStatus.error
-                ? `<span class="muted">${escapeHtml(state.appUpdateStatus.error)}</span>`
-                : state.appUpdateStatus.message
-                  ? `<span class="muted">${escapeHtml(state.appUpdateStatus.message)}</span>`
-                  : ""
+              statusText
+                ? `<span id="kb-app-update-status-text" class="muted">${escapeHtml(statusText)}</span>`
+                : `<span id="kb-app-update-status-text" class="muted"></span>`
             }
           </div>
           ${
-            state.appUpdateStatus.installing
-              ? `<div class="lm-progress-track"><div class="lm-progress-fill" style="width:${Math.max(0, Math.min(100, state.appUpdateStatus.progressPct))}%"></div></div>`
+            showProgress
+              ? `<div class="lm-progress-track"><div id="kb-app-update-progress-fill" class="lm-progress-fill" style="width:${Math.max(0, Math.min(100, up.progressPct))}%"></div></div>`
               : ""
           }
+          <div class="kb-update-toggles">
+            <label class="kb-tel-toggle">
+              <input id="kb-auto-check-updates-toggle" type="checkbox" ${autoCheck ? "checked" : ""} />
+              <span>${escapeHtml(t("settings.app_auto_check_label"))}</span>
+            </label>
+            <label class="kb-tel-toggle ${!autoCheck ? "muted" : ""}">
+              <input id="kb-auto-download-updates-toggle" type="checkbox" ${autoDownload ? "checked" : ""} ${!autoCheck ? "disabled" : ""} />
+              <span>${escapeHtml(t("settings.app_auto_download_label"))}</span>
+            </label>
+            ${
+              !autoCheck
+                ? `<span class="muted">${escapeHtml(t("settings.app_auto_updates_off_hint"))}</span>`
+                : ""
+            }
+          </div>`;
+          })()}
         </div>
         <div class="label">${escapeHtml(isUnlocked && activeProfile ? t("settings.profile_scope_unlocked", { name: activeProfile.name }) : t("settings.profile_scope_locked"))}</div>
         `
@@ -2311,6 +2348,26 @@ export function renderKnowledgeView(
   container.querySelector("#kb-install-update-btn")?.addEventListener("click", () => {
     if (actions.onInstallAppUpdate) {
       void actions.onInstallAppUpdate();
+    }
+  });
+
+  container.querySelector("#kb-auto-check-updates-toggle")?.addEventListener("change", (ev) => {
+    const enabled = (ev.currentTarget as HTMLInputElement).checked;
+    setAutoUpdateCheckPref(enabled);
+    if (actions.onToggleAutoUpdateCheck) {
+      void actions.onToggleAutoUpdateCheck(enabled);
+    } else {
+      renderKnowledgeView(container, actions);
+    }
+  });
+
+  container.querySelector("#kb-auto-download-updates-toggle")?.addEventListener("change", (ev) => {
+    const enabled = (ev.currentTarget as HTMLInputElement).checked;
+    setAutoUpdateDownloadPref(enabled);
+    if (actions.onToggleAutoDownloadUpdates) {
+      void actions.onToggleAutoDownloadUpdates(enabled);
+    } else {
+      renderKnowledgeView(container, actions);
     }
   });
 

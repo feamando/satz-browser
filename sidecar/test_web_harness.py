@@ -1775,6 +1775,32 @@ class TestCloudWebSearchHarness(unittest.TestCase):
         self.assertEqual("".join(streamed_deltas), "Shown delta")
         self.assertEqual(res_sse["content"][0]["signature"], "SIG123")
 
+        # 6. Cloud HTTP timeout threshold >= 45s & explicit provider/model attribution on ReadTimeout
+        import httpx  # noqa: E402
+
+        self.assertGreaterEqual(swh.CLOUD_HTTP_TIMEOUT_S, 45.0)
+        self.rt._gemini_thinking_caps.clear()
+        self.rt._gemini_thinking_mode.clear()
+
+        def fake_timeout_post(self_h, url, payload, headers, timeout=20.0):
+            raise httpx.ReadTimeout("The read operation timed out")
+
+        with mock.patch.object(swh, "_using_patched_urlopen", return_value=False), mock.patch.object(
+            swh.WebSearchSessionHarness, "_json_post", new=fake_timeout_post
+        ):
+            h_to = self._new_harness()
+            with self.assertRaises(RuntimeError) as ctx_to:
+                h_to._run_gemini_with_tools(
+                    "gemini-4-hydrogen",
+                    "fake-key",
+                    "System",
+                    "did I get an answer from IT?",
+                    allow_web_tools=False,
+                    disable_tools=True,
+                )
+        self.assertIn("Gemini request timed out", str(ctx_to.exception))
+        self.assertIn("gemini-4-hydrogen", str(ctx_to.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

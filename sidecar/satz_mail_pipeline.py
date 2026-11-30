@@ -1326,6 +1326,11 @@ class SatzMailPipeline:
                             self.is_processing = True
                     else:
                         self.is_processing = False
+                        if self.mail.passwords.unlocked:
+                            try:
+                                self.mail.backfill_embeddings(batch_limit=40)
+                            except Exception:
+                                pass
                         break
                 if cooldown_wait > 0.0:
                     self._stop_event.wait(timeout=cooldown_wait)
@@ -2128,6 +2133,12 @@ class SatzMailPipeline:
             profile_id=bound_profile_id,
         )
 
+        # 6.5 Encode vector into `mail_embeddings` incrementally
+        try:
+            self.mail.backfill_embeddings(batch_limit=4, message_ids=[message_id])
+        except Exception:
+            pass
+
         return {
             "message_id": message_id,
             "label": label,
@@ -2244,7 +2255,9 @@ class SatzMailPipeline:
                 actor="mail/pipeline",
             )
 
-        # Person creation: ONLY if user replied to sender OR >= 2 `email`-labelled messages from sender
+        # Person / contact routing: human contacts enter `contacts` (`suggested` after >=2 unreplied
+        # inbound emails; `active` when replied or sent), and ONLY `status='active'` non-automated
+        # humans project into SatzBrain (`Entities/People`).
         person_created_name: str | None = None
         if from_addr and from_addr != account_email and not is_automated_sender:
             with self.mail.db_lock:
@@ -2271,7 +2284,27 @@ class SatzMailPipeline:
                 ).fetchone()
                 user_replied = replied_row is not None
 
-            if user_replied or email_msg_count >= 2:
+            contacts_mgr = getattr(self.mail, "contacts", None)
+            if contacts_mgr is not None:
+                ct = contacts_mgr.upsert_contact_from_mail(
+                    from_addr,
+                    from_name,
+                    direction="inbound",
+                    account_id=acct_id,
+                    sig_meta=sig_meta,
+                    headers={
+                        "list_unsubscribe": str(msg.get("list_unsubscribe") or ""),
+                        "sender": str(msg.get("sender_header") or ""),
+                    },
+                    is_email_label=(label == "email"),
+                    user_replied=user_replied,
+                    message_count_hint=email_msg_count,
+                    timestamp=float(msg["date"] or time.time()),
+                    project_brain=True,
+                )
+                if ct and ct.get("status") == "active":
+                    person_created_name = str(ct.get("display_name") or from_name or local_part)
+            elif user_replied or email_msg_count >= 2:
                 person_name = from_name or local_part
                 person_created_name = person_name
                 last_contact_iso = datetime.datetime.fromtimestamp(

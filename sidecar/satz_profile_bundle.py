@@ -807,6 +807,27 @@ def _collect_mail_snapshot(conn: sqlite3.Connection, mail_model_dir: Path) -> tu
     for ac in accounts_rows:
         max_ts = max(max_ts, _to_epoch(ac.get("updated_at")))
 
+    contacts_rows = _fetch_table_dicts(conn, "contacts")
+    for ct in contacts_rows:
+        max_ts = max(
+            max_ts,
+            _to_epoch(ct.get("updated_at")),
+            _to_epoch(ct.get("last_sent_at")),
+            _to_epoch(ct.get("last_received_at")),
+            _to_epoch(ct.get("first_seen_at")),
+        )
+    contact_email_rows = _fetch_table_dicts(conn, "contact_emails")
+    for ce in contact_email_rows:
+        max_ts = max(
+            max_ts,
+            _to_epoch(ce.get("last_used_at")),
+            _to_epoch(ce.get("bounced_at")),
+            _to_epoch(ce.get("created_at")),
+        )
+    contact_alias_rows = _fetch_table_dicts(conn, "contact_aliases")
+    for ca in contact_alias_rows:
+        max_ts = max(max_ts, _to_epoch(ca.get("created_at")))
+
     tombstones = _fetch_table_dicts(conn, "mail_sync_tombstones")
     for tb in tombstones:
         max_ts = max(max_ts, _to_epoch(tb.get("deleted_at")))
@@ -818,6 +839,9 @@ def _collect_mail_snapshot(conn: sqlite3.Connection, mail_model_dir: Path) -> tu
     return {
         "mail_settings": settings_rows,
         "accounts": accounts_rows,
+        "contacts": contacts_rows,
+        "contact_emails": contact_email_rows,
+        "contact_aliases": contact_alias_rows,
         "tombstones": tombstones,
         "mail_model_files": model_files,
     }, max_ts
@@ -938,6 +962,172 @@ def _merge_mail_snapshot(
                 loc_ac = loc_accts.get(del_id)
                 if loc_ac and dts > _to_epoch(loc_ac.get("updated_at")):
                     conn.execute("DELETE FROM accounts WHERE id = ?", (del_id,))
+
+    # contacts + contact_emails + contact_aliases (with tombstone sync & email dedupe)
+    from satz_contacts import ContactsManager
+
+    ContactsManager.ensure_schema(conn)
+    ct_cols = _table_columns(conn, "contacts")
+    ce_cols = _table_columns(conn, "contact_emails")
+    ca_cols = _table_columns(conn, "contact_aliases")
+    if ct_cols:
+        loc_contacts = {str(r["id"]): dict(r) for r in _fetch_table_dicts(conn, "contacts")}
+        loc_emails_all = [dict(r) for r in _fetch_table_dicts(conn, "contact_emails")]
+        loc_emails_by_addr = {
+            str(r.get("email") or "").strip().lower(): r
+            for r in loc_emails_all
+            if str(r.get("email") or "").strip()
+        }
+        loc_aliases = {
+            (str(r.get("contact_id") or ""), str(r.get("alias_norm") or "").strip().lower()): dict(r)
+            for r in _fetch_table_dicts(conn, "contact_aliases")
+        }
+
+        inc_emails_by_cid: dict[str, list[str]] = {}
+        for raw_ce in snap.get("contact_emails") or []:
+            em_k = str(raw_ce.get("email") or "").strip().lower()
+            cid_k = str(raw_ce.get("contact_id") or "")
+            if em_k and cid_k:
+                inc_emails_by_cid.setdefault(cid_k, []).append(em_k)
+
+        cid_remap: dict[str, str] = {}
+        for raw_ct in snap.get("contacts") or []:
+            ct = dict(raw_ct)
+            orig_cid = str(ct.get("id") or "")
+            if not orig_cid:
+                continue
+            its = _to_epoch(ct.get("updated_at"))
+            if is_merge:
+                ldel = loc_tb.get("contacts", {}).get(orig_cid, 0.0)
+                if ldel > its and ldel > 0.0:
+                    continue
+
+            target_cid = orig_cid
+            if orig_cid not in loc_contacts:
+                for em_k in inc_emails_by_cid.get(orig_cid, []):
+                    matched_ce = loc_emails_by_addr.get(em_k)
+                    if matched_ce and str(matched_ce.get("contact_id") or "") in loc_contacts:
+                        target_cid = str(matched_ce["contact_id"])
+                        break
+            if is_merge:
+                ldel_target = loc_tb.get("contacts", {}).get(target_cid, 0.0)
+                if ldel_target > its and ldel_target > 0.0:
+                    continue
+
+            cid_remap[orig_cid] = target_cid
+            if target_cid not in loc_contacts:
+                ct["id"] = target_cid
+                _upsert_row_dict(conn, "contacts", ("id",), ct, ct_cols)
+                loc_contacts[target_cid] = ct
+            else:
+                loc_ct = loc_contacts[target_cid]
+                lts = _to_epoch(loc_ct.get("updated_at"))
+                merged_ct = dict(ct) if (not is_merge or its > lts) else dict(loc_ct)
+                merged_ct["id"] = target_cid
+                merged_ct["sent_count"] = max(int(loc_ct.get("sent_count") or 0), int(ct.get("sent_count") or 0))
+                merged_ct["received_count"] = max(int(loc_ct.get("received_count") or 0), int(ct.get("received_count") or 0))
+                merged_ct["last_sent_at"] = max(_to_epoch(loc_ct.get("last_sent_at")), _to_epoch(ct.get("last_sent_at")))
+                merged_ct["last_received_at"] = max(_to_epoch(loc_ct.get("last_received_at")), _to_epoch(ct.get("last_received_at")))
+                fs_vals = [v for v in (_to_epoch(loc_ct.get("first_seen_at")), _to_epoch(ct.get("first_seen_at"))) if v > 0.0]
+                merged_ct["first_seen_at"] = min(fs_vals) if fs_vals else 0.0
+                merged_ct["updated_at"] = max(lts, its)
+                _upsert_row_dict(conn, "contacts", ("id",), merged_ct, ct_cols)
+                loc_contacts[target_cid] = merged_ct
+
+        for raw_ce in snap.get("contact_emails") or []:
+            ce = dict(raw_ce)
+            em_k = str(ce.get("email") or "").strip().lower()
+            orig_cid = str(ce.get("contact_id") or "")
+            target_cid = cid_remap.get(orig_cid, orig_cid)
+            if not em_k or target_cid not in loc_contacts:
+                continue
+            ce_ts = max(_to_epoch(ce.get("last_used_at")), _to_epoch(ce.get("created_at")))
+            if is_merge:
+                ldel_em = loc_tb.get("contact_emails", {}).get(em_k, 0.0)
+                if ldel_em > ce_ts and ldel_em > 0.0:
+                    continue
+            if em_k in loc_emails_by_addr:
+                loc_ce = loc_emails_by_addr[em_k]
+                loc_ce_ts = max(_to_epoch(loc_ce.get("last_used_at")), _to_epoch(loc_ce.get("created_at")))
+                merged_ce = dict(ce) if (not is_merge or ce_ts > loc_ce_ts) else dict(loc_ce)
+                merged_ce["id"] = loc_ce["id"]
+                merged_ce["contact_id"] = target_cid if (not is_merge or ce_ts > loc_ce_ts) else loc_ce["contact_id"]
+                merged_ce["email"] = em_k
+                merged_ce["sent_count"] = max(int(loc_ce.get("sent_count") or 0), int(ce.get("sent_count") or 0))
+                merged_ce["received_count"] = max(int(loc_ce.get("received_count") or 0), int(ce.get("received_count") or 0))
+                merged_ce["last_used_at"] = max(_to_epoch(loc_ce.get("last_used_at")), _to_epoch(ce.get("last_used_at")))
+                merged_ce["bounced_at"] = max(_to_epoch(loc_ce.get("bounced_at")), _to_epoch(ce.get("bounced_at")))
+                _upsert_row_dict(conn, "contact_emails", ("id",), merged_ce, ce_cols)
+                loc_emails_by_addr[em_k] = merged_ce
+            else:
+                ce["email"] = em_k
+                ce["contact_id"] = target_cid
+                _upsert_row_dict(conn, "contact_emails", ("id",), ce, ce_cols)
+                loc_emails_by_addr[em_k] = ce
+
+        for raw_ca in snap.get("contact_aliases") or []:
+            ca = dict(raw_ca)
+            orig_cid = str(ca.get("contact_id") or "")
+            target_cid = cid_remap.get(orig_cid, orig_cid)
+            alias_norm = str(ca.get("alias_norm") or "").strip().lower()
+            if not alias_norm or target_cid not in loc_contacts:
+                continue
+            ca_ts = _to_epoch(ca.get("created_at"))
+            if is_merge:
+                ldel_ca = max(
+                    loc_tb.get("contact_aliases", {}).get(f"{target_cid}|{alias_norm}", 0.0),
+                    loc_tb.get("contact_aliases", {}).get(f"{orig_cid}|{alias_norm}", 0.0),
+                )
+                if ldel_ca > ca_ts and ldel_ca > 0.0:
+                    continue
+            if (target_cid, alias_norm) not in loc_aliases:
+                ca["contact_id"] = target_cid
+                ca["alias_norm"] = alias_norm
+                _upsert_row_dict(conn, "contact_aliases", ("id",), ca, ca_cols)
+                loc_aliases[(target_cid, alias_norm)] = ca
+
+        if is_merge:
+            for del_id, dts in inc_tb.get("contacts", {}).items():
+                cid_cand = cid_remap.get(del_id, del_id)
+                for chk_id in dict.fromkeys((del_id, cid_cand)):
+                    loc_ct = loc_contacts.get(chk_id)
+                    if loc_ct and dts > _to_epoch(loc_ct.get("updated_at")):
+                        conn.execute("DELETE FROM contacts WHERE id = ?", (chk_id,))
+                        loc_contacts.pop(chk_id, None)
+                conn.execute(
+                    "INSERT INTO mail_sync_tombstones (table_name, row_key, deleted_at) VALUES ('contacts', ?, ?) "
+                    "ON CONFLICT(table_name, row_key) DO UPDATE SET deleted_at = MAX(mail_sync_tombstones.deleted_at, excluded.deleted_at)",
+                    (del_id, float(dts)),
+                )
+            for del_em, dts in inc_tb.get("contact_emails", {}).items():
+                norm_em = del_em.strip().lower()
+                loc_ce = loc_emails_by_addr.get(norm_em)
+                if loc_ce and dts > max(_to_epoch(loc_ce.get("last_used_at")), _to_epoch(loc_ce.get("created_at"))):
+                    conn.execute("DELETE FROM contact_emails WHERE LOWER(email) = ?", (norm_em,))
+                    loc_emails_by_addr.pop(norm_em, None)
+                conn.execute(
+                    "INSERT INTO mail_sync_tombstones (table_name, row_key, deleted_at) VALUES ('contact_emails', ?, ?) "
+                    "ON CONFLICT(table_name, row_key) DO UPDATE SET deleted_at = MAX(mail_sync_tombstones.deleted_at, excluded.deleted_at)",
+                    (norm_em, float(dts)),
+                )
+            for del_key, dts in inc_tb.get("contact_aliases", {}).items():
+                if "|" in del_key:
+                    dcid, dalias = del_key.split("|", 1)
+                    for chk_cid in dict.fromkeys((dcid, cid_remap.get(dcid, dcid))):
+                        loc_ca = loc_aliases.get((chk_cid, dalias))
+                        if loc_ca and dts > _to_epoch(loc_ca.get("created_at")):
+                            conn.execute(
+                                "DELETE FROM contact_aliases WHERE contact_id = ? AND alias_norm = ?",
+                                (chk_cid, dalias),
+                            )
+                            loc_aliases.pop((chk_cid, dalias), None)
+                conn.execute(
+                    "INSERT INTO mail_sync_tombstones (table_name, row_key, deleted_at) VALUES ('contact_aliases', ?, ?) "
+                    "ON CONFLICT(table_name, row_key) DO UPDATE SET deleted_at = MAX(mail_sync_tombstones.deleted_at, excluded.deleted_at)",
+                    (del_key, float(dts)),
+                )
+
+        ContactsManager.rebuild_fts(conn)
 
     conn.commit()
 

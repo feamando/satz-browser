@@ -165,91 +165,93 @@ class TestHarnessLearning(unittest.TestCase):
 
         self.runtime._complete_role_prompt = fake_complete
 
-        # Simulate 10 real sent replies with consistent personal edits:
-        # - @hellofresh.de -> German informal ("Hallo ..., ... Viele Grüße, Nikita")
-        # - @partner.com   -> English crisp ("Hi ..., ... Best, Nikita")
-        # - Both cut verbose "I hope this email finds you well" filler.
-        samples = [
-            ("m-de-1", "Anna Weber", "anna@hellofresh.de", "Hallo Anna,\n\npasst perfekt, lass uns morgen um 14 Uhr sprechen.\n\nViele Grüße,\nNikita"),
-            ("m-de-2", "Jonas Becker", "jonas@hellofresh.de", "Hallo Jonas,\n\ndanke dir, schicke das Update bis 16 Uhr.\n\nViele Grüße,\nNikita"),
-            ("m-de-3", "Lena Wolf", "lena@hellofresh.de", "Hallo Lena,\n\neinverstanden, bitte so freigeben.\n\nViele Grüße,\nNikita"),
-            ("m-de-4", "Tim Klein", "tim@hellofresh.de", "Hallo Tim,\n\nschauen wir uns im Sync kurz an.\n\nViele Grüße,\nNikita"),
-            ("m-de-5", "Mia Bauer", "mia@hellofresh.de", "Hallo Mia,\n\nklingt gut, bin dabei.\n\nViele Grüße,\nNikita"),
-            ("m-en-1", "Sam Taylor", "sam@partner.com", "Hi Sam,\n\nSounds good, let us ship it tomorrow.\n\nBest,\nNikita"),
-            ("m-en-2", "Chris Lee", "chris@partner.com", "Hi Chris,\n\nConfirmed on my side, thanks.\n\nBest,\nNikita"),
-            ("m-en-3", "Pat Morgan", "pat@partner.com", "Hi Pat,\n\nAgreed, please proceed with v2.\n\nBest,\nNikita"),
-            ("m-en-4", "Alex Diaz", "alex@partner.com", "Hi Alex,\n\nReviewed and approved.\n\nBest,\nNikita"),
-            ("m-en-5", "Jordan Kim", "jordan@partner.com", "Hi Jordan,\n\nLet us meet at 10am UTC.\n\nBest,\nNikita"),
-        ]
+        # CI runners do not download local Gemma weights; ensure `draft_reply` exercises the prompt path deterministically.
+        with mock.patch.object(self.runtime.local_models, "has_ready_local_llm", return_value=True):
+            # Simulate 10 real sent replies with consistent personal edits:
+            # - @hellofresh.de -> German informal ("Hallo ..., ... Viele Grüße, Nikita")
+            # - @partner.com   -> English crisp ("Hi ..., ... Best, Nikita")
+            # - Both cut verbose "I hope this email finds you well" filler.
+            samples = [
+                ("m-de-1", "Anna Weber", "anna@hellofresh.de", "Hallo Anna,\n\npasst perfekt, lass uns morgen um 14 Uhr sprechen.\n\nViele Grüße,\nNikita"),
+                ("m-de-2", "Jonas Becker", "jonas@hellofresh.de", "Hallo Jonas,\n\ndanke dir, schicke das Update bis 16 Uhr.\n\nViele Grüße,\nNikita"),
+                ("m-de-3", "Lena Wolf", "lena@hellofresh.de", "Hallo Lena,\n\neinverstanden, bitte so freigeben.\n\nViele Grüße,\nNikita"),
+                ("m-de-4", "Tim Klein", "tim@hellofresh.de", "Hallo Tim,\n\nschauen wir uns im Sync kurz an.\n\nViele Grüße,\nNikita"),
+                ("m-de-5", "Mia Bauer", "mia@hellofresh.de", "Hallo Mia,\n\nklingt gut, bin dabei.\n\nViele Grüße,\nNikita"),
+                ("m-en-1", "Sam Taylor", "sam@partner.com", "Hi Sam,\n\nSounds good, let us ship it tomorrow.\n\nBest,\nNikita"),
+                ("m-en-2", "Chris Lee", "chris@partner.com", "Hi Chris,\n\nConfirmed on my side, thanks.\n\nBest,\nNikita"),
+                ("m-en-3", "Pat Morgan", "pat@partner.com", "Hi Pat,\n\nAgreed, please proceed with v2.\n\nBest,\nNikita"),
+                ("m-en-4", "Alex Diaz", "alex@partner.com", "Hi Alex,\n\nReviewed and approved.\n\nBest,\nNikita"),
+                ("m-en-5", "Jordan Kim", "jordan@partner.com", "Hi Jordan,\n\nLet us meet at 10am UTC.\n\nBest,\nNikita"),
+            ]
 
-        for mid, fname, faddr, edited_body in samples:
-            self._insert_inbox_message(mid, fname, faddr, f"Subject {mid}", "Can we confirm the plan for tomorrow?")
-            draft_res = self.runtime.mail.draft_reply(
+            for mid, fname, faddr, edited_body in samples:
+                self._insert_inbox_message(mid, fname, faddr, f"Subject {mid}", "Can we confirm the plan for tomorrow?")
+                draft_res = self.runtime.mail.draft_reply(
+                    {
+                        "message_id": mid,
+                        "to": faddr,
+                        "subject": f"Re: Subject {mid}",
+                        "instructions": "confirm",
+                        "model": "gemma-4-e4b",
+                    }
+                )
+                self.assertTrue(draft_res.get("ok"))
+                draft_id = draft_res.get("draft_id")
+                self.assertTrue(draft_id)
+
+                prep = self.runtime.mail.prepare_send(
+                    {
+                        "account_id": "acct-test",
+                        "to": faddr,
+                        "subject": f"Re: Subject {mid}",
+                        "body": edited_body,
+                        "reply_to_message_id": mid,
+                        "ai_draft_id": draft_id,
+                    }
+                )
+                self.assertTrue(prep.get("ok"), prep)
+                self._send_outbox_sync(prep["outbox_id"], prep["confirm_token"])
+
+            # After 10 sent edited replies, Brain note should be distilled automatically
+            status = self.runtime.mail.get_writing_style_status()
+            self.assertEqual(status["diff_count"], 10)
+            self.assertTrue(status["has_note"])
+            self.assertTrue(any("concise" in r.lower() or "greeting" in r.lower() or "german" in r.lower() for r in status["rules"]))
+
+            ent = self.runtime.brain.get_entity_by_slug("email-writing-style-preferences")
+            self.assertIsNotNone(ent)
+            body_md = str(ent.get("body") or ent.get("content") or "")
+            self.assertIn("hellofresh.de", body_md.lower())
+            self.assertIn("partner.com", body_md.lower())
+            self.assertIn("viele grüße", body_md.lower())
+
+            # Now draft to a German hellofresh recipient & English partner recipient: style must inject!
+            captured_prompts.clear()
+            next_de = self.runtime.mail.draft_reply(
                 {
-                    "message_id": mid,
-                    "to": faddr,
-                    "subject": f"Re: Subject {mid}",
-                    "instructions": "confirm",
+                    "message_id": "m-de-1",
+                    "to": "katharina@hellofresh.de",
+                    "subject": "Re: Roadmap",
+                    "instructions": "confirm friday",
                     "model": "gemma-4-e4b",
                 }
             )
-            self.assertTrue(draft_res.get("ok"))
-            draft_id = draft_res.get("draft_id")
-            self.assertTrue(draft_id)
+            self.assertTrue(next_de.get("style_applied"))
+            self.assertIn("PERSONAL WRITING STYLE", captured_prompts[-1])
+            self.assertIn("German", captured_prompts[-1])
 
-            prep = self.runtime.mail.prepare_send(
+            captured_prompts.clear()
+            next_en = self.runtime.mail.draft_reply(
                 {
-                    "account_id": "acct-test",
-                    "to": faddr,
-                    "subject": f"Re: Subject {mid}",
-                    "body": edited_body,
-                    "reply_to_message_id": mid,
-                    "ai_draft_id": draft_id,
+                    "message_id": "m-en-1",
+                    "to": "taylor@partner.com",
+                    "subject": "Re: Contract",
+                    "instructions": "approve",
+                    "model": "gemma-4-e4b",
                 }
             )
-            self.assertTrue(prep.get("ok"), prep)
-            self._send_outbox_sync(prep["outbox_id"], prep["confirm_token"])
-
-        # After 10 sent edited replies, Brain note should be distilled automatically
-        status = self.runtime.mail.get_writing_style_status()
-        self.assertEqual(status["diff_count"], 10)
-        self.assertTrue(status["has_note"])
-        self.assertTrue(any("concise" in r.lower() or "greeting" in r.lower() or "german" in r.lower() for r in status["rules"]))
-
-        ent = self.runtime.brain.get_entity_by_slug("email-writing-style-preferences")
-        self.assertIsNotNone(ent)
-        body_md = str(ent.get("body") or ent.get("content") or "")
-        self.assertIn("hellofresh.de", body_md.lower())
-        self.assertIn("partner.com", body_md.lower())
-        self.assertIn("viele grüße", body_md.lower())
-
-        # Now draft to a German hellofresh recipient & English partner recipient: style must inject!
-        captured_prompts.clear()
-        next_de = self.runtime.mail.draft_reply(
-            {
-                "message_id": "m-de-1",
-                "to": "katharina@hellofresh.de",
-                "subject": "Re: Roadmap",
-                "instructions": "confirm friday",
-                "model": "gemma-4-e4b",
-            }
-        )
-        self.assertTrue(next_de.get("style_applied"))
-        self.assertIn("PERSONAL WRITING STYLE", captured_prompts[-1])
-        self.assertIn("German", captured_prompts[-1])
-
-        captured_prompts.clear()
-        next_en = self.runtime.mail.draft_reply(
-            {
-                "message_id": "m-en-1",
-                "to": "taylor@partner.com",
-                "subject": "Re: Contract",
-                "instructions": "approve",
-                "model": "gemma-4-e4b",
-            }
-        )
-        self.assertTrue(next_en.get("style_applied"))
-        self.assertIn("English", captured_prompts[-1])
+            self.assertTrue(next_en.get("style_applied"))
+            self.assertIn("English", captured_prompts[-1])
 
     # ── Part 2: Harness Failure Signals & Learned Routing ───────────────
 

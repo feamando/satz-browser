@@ -23,6 +23,8 @@ import type {
   CitedSourcePreview,
   CommandBarActionId,
   CommandBarRoute,
+  ContactSuggestion,
+  ContactsCleanupReport,
   ContentTranslationConfig,
   ConvStreamState,
   Conversation,
@@ -49,6 +51,7 @@ import type {
   LocalModelId,
   MailAccountItem,
   MailComposeDraft,
+  MailContact,
   MailLaneCounts,
   MailPreset,
   ModelManagementConfig,
@@ -121,7 +124,52 @@ export type RailAccordionKey = "pinned" | "conversations" | "sources" | "archive
 
 const RAIL_ACCORDION_KEY = "satz.ui.railAccordion";
 const AGENT_FOLDED_KEY = "satz.ui.agentFolded";
+const TAB_AGENT_FOLDED_KEY = "satz.ui.tabAgentFolded";
+const RAIL_WIDTH_KEY = "satz.ui.railWidth";
+const AGENT_WIDTH_KEY = "satz.ui.agentWidth";
 const ONBOARDING_TOUR_DONE_KEY = "satz.ui.onboardingTourDone";
+
+export const DEFAULT_RAIL_WIDTH_PX = 232;
+export const DEFAULT_AGENT_WIDTH_PX = 318;
+export const MIN_RAIL_WIDTH_PX = 180;
+export const MAX_RAIL_WIDTH_PX = 480;
+export const MIN_AGENT_WIDTH_PX = 240;
+export const MAX_AGENT_WIDTH_PX = 760;
+const MIN_CENTER_PANE_WIDTH_PX = 340;
+const AUTO_UPDATE_CHECK_KEY = "satz.app.autoCheckUpdates";
+const AUTO_UPDATE_DOWNLOAD_KEY = "satz.app.autoDownloadUpdates";
+
+export function getAutoUpdateCheckPref(): boolean {
+  try {
+    return window.localStorage.getItem(AUTO_UPDATE_CHECK_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function setAutoUpdateCheckPref(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(AUTO_UPDATE_CHECK_KEY, enabled ? "1" : "0");
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function getAutoUpdateDownloadPref(): boolean {
+  try {
+    return window.localStorage.getItem(AUTO_UPDATE_DOWNLOAD_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function setAutoUpdateDownloadPref(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(AUTO_UPDATE_DOWNLOAD_KEY, enabled ? "1" : "0");
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 export type OnboardingStep = "welcome" | "models" | null;
 export type OnboardingMode = "create" | "upload" | "demo";
@@ -196,6 +244,108 @@ export function setUiAgentFoldedPref(folded: boolean): void {
   }
 }
 
+export function getUiTabAgentFoldedPref(): boolean {
+  try {
+    const raw = window.localStorage.getItem(TAB_AGENT_FOLDED_KEY);
+    if (raw === "0" || raw === "1") return raw === "1";
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function setUiTabAgentFoldedPref(folded: boolean): void {
+  try {
+    window.localStorage.setItem(TAB_AGENT_FOLDED_KEY, folded ? "1" : "0");
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export type SidebarPanelKind = "rail" | "agent";
+
+export function clampSidebarWidth(
+  kind: SidebarPanelKind,
+  requestedPx: number,
+  viewportWidth?: number,
+  otherSidebarPx?: number
+): number {
+  const minW = kind === "rail" ? MIN_RAIL_WIDTH_PX : MIN_AGENT_WIDTH_PX;
+  const hardMaxW = kind === "rail" ? MAX_RAIL_WIDTH_PX : MAX_AGENT_WIDTH_PX;
+  const fallbackW = kind === "rail" ? DEFAULT_RAIL_WIDTH_PX : DEFAULT_AGENT_WIDTH_PX;
+  const base = Number.isFinite(requestedPx) ? Math.round(requestedPx) : fallbackW;
+  let maxW = hardMaxW;
+  if (typeof viewportWidth === "number" && Number.isFinite(viewportWidth) && viewportWidth > 0) {
+    const reserveOther =
+      typeof otherSidebarPx === "number" && Number.isFinite(otherSidebarPx)
+        ? Math.max(0, otherSidebarPx)
+        : kind === "rail"
+          ? DEFAULT_AGENT_WIDTH_PX
+          : DEFAULT_RAIL_WIDTH_PX;
+    maxW = Math.min(hardMaxW, Math.max(minW, Math.floor(viewportWidth - reserveOther - MIN_CENTER_PANE_WIDTH_PX)));
+  }
+  return Math.max(minW, Math.min(maxW, base));
+}
+
+function readStoredSidebarWidth(kind: SidebarPanelKind): number {
+  const key = kind === "rail" ? RAIL_WIDTH_KEY : AGENT_WIDTH_KEY;
+  const fallback = kind === "rail" ? DEFAULT_RAIL_WIDTH_PX : DEFAULT_AGENT_WIDTH_PX;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function getUiSidebarWidthPref(kind: SidebarPanelKind): number {
+  const vw = typeof window !== "undefined" ? window.innerWidth : undefined;
+  const folded = getUiAgentFoldedPref();
+  const otherRaw =
+    kind === "rail"
+      ? folded
+        ? 0
+        : readStoredSidebarWidth("agent")
+      : readStoredSidebarWidth("rail");
+  return clampSidebarWidth(kind, readStoredSidebarWidth(kind), vw, otherRaw);
+}
+
+export function applyUiSidebarWidths(agentFolded?: boolean): { railW: number; agentW: number } {
+  const folded = agentFolded ?? getUiAgentFoldedPref();
+  const vw = typeof window !== "undefined" ? window.innerWidth : undefined;
+  const rawRail = readStoredSidebarWidth("rail");
+  const rawAgent = readStoredSidebarWidth("agent");
+  const railW = clampSidebarWidth("rail", rawRail, vw, folded ? 0 : rawAgent);
+  const agentW = clampSidebarWidth("agent", rawAgent, vw, railW);
+  if (typeof document !== "undefined") {
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--rail-w", `${railW}px`);
+    rootStyle.setProperty("--agent-w", `${agentW}px`);
+  }
+  return { railW, agentW };
+}
+
+export function setUiSidebarWidthPref(kind: SidebarPanelKind, widthPx: number): number {
+  const folded = getUiAgentFoldedPref();
+  const vw = typeof window !== "undefined" ? window.innerWidth : undefined;
+  const otherW =
+    kind === "rail"
+      ? folded
+        ? 0
+        : getUiSidebarWidthPref("agent")
+      : getUiSidebarWidthPref("rail");
+  const clamped = clampSidebarWidth(kind, widthPx, vw, otherW);
+  try {
+    window.localStorage.setItem(kind === "rail" ? RAIL_WIDTH_KEY : AGENT_WIDTH_KEY, String(clamped));
+  } catch {
+    // Ignore storage access errors
+  }
+  applyUiSidebarWidths();
+  return clamped;
+}
+
 export function getResolvedTheme(): "light" | "dark" {
   const pref = getUiThemePref();
   if (pref === "light" || pref === "dark") return pref;
@@ -221,6 +371,7 @@ export function applyUiPreferences(): void {
   }
   root.setAttribute("data-layout", layout);
   applyUiLocalePreferences();
+  applyUiSidebarWidths();
 }
 
 const FAVICONS_STORAGE_KEY = "satz.siteFavicons";
@@ -309,6 +460,7 @@ export interface AppState {
   pendingChatImagesByConv: Record<string, ChatImageAttachment[]>;
   pendingStagedFilesByConv: Record<string, StagedSettingsFile[]>;
   messageUiCards: Record<string, SettingsUiCard[]>;
+  pendingSettingsCardIds: Record<string, boolean>;
   settingsActiveLane: SettingsLane;
   chatImagePreview: ChatImageAttachment | null;
   chatImageNotice: string;
@@ -384,13 +536,31 @@ export interface AppState {
   };
   mailOnboardingCandidates: Array<Record<string, unknown>>;
   mailOnboardingOpen: boolean;
+  mailContactsOpen: boolean;
+  mailContactsTab: "active" | "pinned" | "suggested" | "cleanup";
+  mailContactsQuery: string;
+  mailContactsItems: MailContact[];
+  mailContactsCounts: {
+    active: number;
+    pinned: number;
+    suggested: number;
+    hidden: number;
+  };
+  mailContactsCleanup: ContactsCleanupReport | null;
+  mailContactsSelectedId: string | null;
+  mailContactsAddingNew: boolean;
+  mailContactsByEmail: Record<string, MailContact>;
+  mailContactsNotice: string;
   mailComposeDrafts: Record<string, MailComposeDraft>;
   mailComposeModalOpen: boolean;
   mailComposeModalDraft: MailComposeDraft | null;
   inlineChatDrafts: Record<string, MailComposeDraft>;
   conversationTasks: Record<string, AgentTaskCard[]>;
+  pendingTaskIds: Record<string, boolean>;
   watches: WatchItem[];
   watchBadgeConvIds: string[];
+  audibleTabIds: string[];
+  audibleConvIds: string[];
   watchStatusNotice: string;
   messageEmailCards: Record<string, ChatEmailCard[]>;
   expandedChatEmails: Record<string, boolean>;
@@ -420,10 +590,13 @@ export interface AppState {
   appUpdateStatus: {
     currentVersion: string;
     checking: boolean;
+    downloading: boolean;
     installing: boolean;
     availableVersion: string | null;
+    downloadedVersion: string | null;
     notes: string;
     progressPct: number;
+    lastCheckedAt: number | null;
     message: string;
     error: string;
   };
@@ -519,6 +692,7 @@ export interface AppState {
   feedbackDraft: FeedbackDraftState;
   i18nStatus: I18nStatusResponse | null;
   i18nTranslating: boolean;
+  i18nTranslatingLang: string;
   i18nTranslateCompleted: number;
   i18nTranslateTotal: number;
   i18nStatusMsg: string;
@@ -586,6 +760,7 @@ export const state: AppState = {
   pendingChatImagesByConv: {},
   pendingStagedFilesByConv: {},
   messageUiCards: {},
+  pendingSettingsCardIds: {},
   settingsActiveLane: "profiles",
   chatImagePreview: null,
   chatImageNotice: "",
@@ -681,13 +856,26 @@ export const state: AppState = {
   },
   mailOnboardingCandidates: [],
   mailOnboardingOpen: false,
+  mailContactsOpen: false,
+  mailContactsTab: "active",
+  mailContactsQuery: "",
+  mailContactsItems: [],
+  mailContactsCounts: { active: 0, pinned: 0, suggested: 0, hidden: 0 },
+  mailContactsCleanup: null,
+  mailContactsSelectedId: null,
+  mailContactsAddingNew: false,
+  mailContactsByEmail: {},
+  mailContactsNotice: "",
   mailComposeDrafts: {},
   mailComposeModalOpen: false,
   mailComposeModalDraft: null,
   inlineChatDrafts: {},
   conversationTasks: {},
+  pendingTaskIds: {},
   watches: [],
   watchBadgeConvIds: [],
+  audibleTabIds: [],
+  audibleConvIds: [],
   watchStatusNotice: "",
   messageEmailCards: {},
   expandedChatEmails: {},
@@ -716,12 +904,15 @@ export const state: AppState = {
   localModelSlotDraft: "chat_llm",
   localModelPathDraft: "",
   appUpdateStatus: {
-    currentVersion: "0.5.2",
+    currentVersion: "0.5.3",
     checking: false,
+    downloading: false,
     installing: false,
     availableVersion: null,
+    downloadedVersion: null,
     notes: "",
     progressPct: 0,
+    lastCheckedAt: null,
     message: "",
     error: "",
   },
@@ -794,6 +985,7 @@ export const state: AppState = {
   },
   i18nStatus: null,
   i18nTranslating: false,
+  i18nTranslatingLang: "",
   i18nTranslateCompleted: 0,
   i18nTranslateTotal: 0,
   i18nStatusMsg: "",
@@ -1609,11 +1801,40 @@ export function formatPlainErrorMessage(raw: string): {
   summary: string;
   rawDetail: string;
 } {
-  const cleanRaw = raw.replace(/^\[err\]\s*/i, "").replace(/^\[error:\s*/i, "").trim();
+  const trimmedRaw = raw.trim();
+  const hadErrorPrefix = /^\[error:\s*/i.test(trimmedRaw);
+  let cleanRaw = trimmedRaw
+    .replace(/^\[err\]\s*/i, "")
+    .replace(/^\[error:\s*/i, "")
+    .trim();
+  if (hadErrorPrefix && cleanRaw.endsWith("]")) {
+    const openCnt = (cleanRaw.match(/\[/g) ?? []).length;
+    const closeCnt = (cleanRaw.match(/\]/g) ?? []).length;
+    if (closeCnt > openCnt) {
+      cleanRaw = cleanRaw.slice(0, -1).trim();
+    }
+  }
   const lower = cleanRaw.toLowerCase();
   if (lower.includes("stopped responding after 30 s")) {
     return {
       summary: t("err.gemma_timeout"),
+      rawDetail: cleanRaw,
+    };
+  }
+  if (
+    lower.includes("503") ||
+    lower.includes("high demand") ||
+    lower.includes("unavailable") ||
+    lower.includes("overloaded")
+  ) {
+    return {
+      summary: t("err.cloud_overloaded"),
+      rawDetail: cleanRaw,
+    };
+  }
+  if (lower.includes("timed out")) {
+    return {
+      summary: t("err.cloud_timeout"),
       rawDetail: cleanRaw,
     };
   }

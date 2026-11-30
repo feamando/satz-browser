@@ -6,6 +6,7 @@ from satz_tools.registry import REGISTRY, ToolRegistry, ToolSpec, satz_tool
 # Register all built-in Settings domain tools on import.
 from satz_tools import (  # noqa: F401
     news_settings,
+    settings_app,
     settings_i18n,
     settings_mail,
     settings_models,

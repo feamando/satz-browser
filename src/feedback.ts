@@ -8,6 +8,7 @@ import {
 } from "./api";
 import { icon } from "./design-system/icons";
 import { t, tCount } from "./i18n";
+import { startOutboxStatusWatcher, type OutboxStatusWatcher } from "./mail";
 import { escapeHtml, state } from "./state";
 import { scheduleWebviewLayoutSync } from "./tabs";
 import {
@@ -34,14 +35,12 @@ export interface FeedbackModalActions {
   onSaveReportTxt?: (filename: string, content: string) => Promise<void> | void;
 }
 
-let outboxPollTimer: number | null = null;
-let outboxPollToken = 0;
+let outboxWatcher: OutboxStatusWatcher | null = null;
 
 function stopOutboxPolling(): void {
-  outboxPollToken += 1;
-  if (outboxPollTimer !== null) {
-    window.clearTimeout(outboxPollTimer);
-    outboxPollTimer = null;
+  if (outboxWatcher) {
+    outboxWatcher.cancel();
+    outboxWatcher = null;
   }
 }
 
@@ -51,71 +50,57 @@ function startOutboxPolling(
   actions: FeedbackModalActions
 ): void {
   stopOutboxPolling();
-  const myToken = outboxPollToken;
-  let attempts = 0;
-  const poll = async () => {
-    if (myToken !== outboxPollToken) return;
-    attempts += 1;
-    const res = await sidecarGetMailOutboxStatus(outboxId);
-    if (myToken !== outboxPollToken) return;
-    const draft = state.feedbackDraft;
-
-    if (res.ok) {
-      if (res.status === "sent") {
-        stopOutboxPolling();
-        if (draft.queuedOutboxId === outboxId) {
-          draft.queuedOutboxId = undefined;
-        }
-        const okMsg = t("feedback.sent_delivered_ok", { to: recipient });
-        draft.statusMsg = okMsg;
-        draft.statusTone = "info";
-        actions.onToast?.(okMsg, "info");
-        if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
-        return;
+  const draft = state.feedbackDraft;
+  const watcher = startOutboxStatusWatcher(outboxId, {
+    maxAttempts: 35,
+    onQueuedTick: (rem) => {
+      if (!state.feedbackModalOpen) return;
+      const countdownEl = document.getElementById("feedback-undo-countdown");
+      if (countdownEl) {
+        countdownEl.textContent = t("feedback.sent_queued_countdown", {
+          seconds: rem,
+        });
       }
-      if (res.status === "failed" || (res.status === "draft" && res.error)) {
-        stopOutboxPolling();
-        if (draft.queuedOutboxId === outboxId) {
-          draft.queuedOutboxId = undefined;
-        }
-        const detail = res.error || t("mail.err_failed");
-        const errMsg = t("feedback.send_failed_detail", { error: detail });
-        draft.statusMsg = errMsg;
-        draft.statusTone = "danger";
-        draft.externalPanelOpen = true;
-        actions.onToast?.(errMsg, "danger");
-        if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
-        return;
+    },
+    onSent: () => {
+      if (outboxWatcher === watcher) outboxWatcher = null;
+      if (draft.queuedOutboxId === outboxId) {
+        draft.queuedOutboxId = undefined;
       }
-      if (res.status === "draft") {
-        stopOutboxPolling();
-        if (draft.queuedOutboxId === outboxId) {
-          draft.queuedOutboxId = undefined;
-        }
-        if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
-        return;
+      const okMsg = t("feedback.sent_delivered_ok", { to: recipient });
+      draft.statusMsg = okMsg;
+      draft.statusTone = "info";
+      actions.onToast?.(okMsg, "info");
+      if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+    },
+    onFailed: (detail) => {
+      if (outboxWatcher === watcher) outboxWatcher = null;
+      if (draft.queuedOutboxId === outboxId) {
+        draft.queuedOutboxId = undefined;
       }
-      if (res.status === "queued" && state.feedbackModalOpen) {
-        const rem = Math.max(0, Math.ceil((res.send_after ?? 0) - Date.now() / 1000));
-        const countdownEl = document.getElementById("feedback-undo-countdown");
-        if (countdownEl) {
-          countdownEl.textContent = t("feedback.sent_queued_countdown", { seconds: rem });
-        }
+      const errMsg = t("feedback.send_failed_detail", { error: detail });
+      draft.statusMsg = errMsg;
+      draft.statusTone = "danger";
+      draft.externalPanelOpen = true;
+      actions.onToast?.(errMsg, "danger");
+      if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+    },
+    onUndone: () => {
+      if (outboxWatcher === watcher) outboxWatcher = null;
+      if (draft.queuedOutboxId === outboxId) {
+        draft.queuedOutboxId = undefined;
       }
-    }
-
-    if (attempts >= 35) {
-      stopOutboxPolling();
-      return;
-    }
-    outboxPollTimer = window.setTimeout(() => {
-      void poll();
-    }, 1000);
-  };
-
-  outboxPollTimer = window.setTimeout(() => {
-    void poll();
-  }, 1000);
+      if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+    },
+    onMissing: () => {
+      if (outboxWatcher === watcher) outboxWatcher = null;
+      if (draft.queuedOutboxId === outboxId) {
+        draft.queuedOutboxId = undefined;
+      }
+      if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+    },
+  });
+  outboxWatcher = watcher;
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -549,7 +534,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
     }
   }
 
-  if (draft.queuedOutboxId && outboxPollTimer === null) {
+  if (draft.queuedOutboxId && outboxWatcher === null) {
     startOutboxPolling(draft.queuedOutboxId, recipient, actions);
   }
 

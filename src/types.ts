@@ -129,7 +129,10 @@ export interface MailComposeDraft {
   new_recipients?: string[];
   queued_outbox_id?: string;
   undo_until?: number;
+  sent_at?: number;
+  sent_to?: string;
   status_msg?: string;
+  status_variant?: "info" | "good" | "danger";
 }
 
 export interface ChatEmailCard {
@@ -177,6 +180,10 @@ export interface SettingsUiCard {
     | "provider_preview_card"
     | "confirm_gate_card"
     | "locale_translate_card"
+    | "app_updates_card"
+    | "appearance_card"
+    | "telemetry_feedback_card"
+    | "content_translation_card"
     | "settings_status_card"
     | "news_settings_status_card"
     | "news_topic_suggestions_card"
@@ -195,6 +202,7 @@ export interface SettingsUiCard {
   resolution_note?: string;
   resolution_note_key?: string;
   resolution_note_vars?: Record<string, string | number>;
+  error?: string;
 }
 
 export interface CitedSourcePreview {
@@ -1624,4 +1632,116 @@ export interface FeedbackDraftState {
   sending: boolean;
   statusMsg: string;
   statusTone: "info" | "danger";
+}
+
+export interface ContactEmailEntry {
+  id: string;
+  contact_id: string;
+  email: string;
+  raw_display_name: string;
+  label: "work" | "personal" | "other" | string;
+  is_primary: boolean;
+  verified_human: boolean;
+  sent_count: number;
+  received_count: number;
+  last_used_at: number;
+  bounced_at: number;
+  created_at: number;
+}
+
+export interface MailContact {
+  id: string;
+  display_name: string;
+  given_name: string;
+  family_name: string;
+  nickname: string;
+  company: string;
+  role: string;
+  phone: string;
+  notes: string;
+  preferred_account_id: string;
+  status: "active" | "suggested" | "hidden" | "merged" | string;
+  pinned: boolean;
+  source: string;
+  brain_slug: string;
+  locked_fields: string[];
+  merged_into_id: string;
+  sent_count: number;
+  received_count: number;
+  last_sent_at: number;
+  last_received_at: number;
+  first_seen_at: number;
+  updated_at: number;
+  primary_email: string;
+  emails: ContactEmailEntry[];
+  aliases: string[];
+}
+
+export interface ContactSuggestion {
+  contact_id: string;
+  display_name: string;
+  email: string;
+  label: string;
+  company: string;
+  role: string;
+  nickname: string;
+  pinned: boolean;
+  status: "active" | "suggested" | string;
+  preferred_account_id: string;
+  sent_count: number;
+  received_count: number;
+  bounced_at: number;
+  aliases: string[];
+  emails: Array<{
+    email: string;
+    label: string;
+    is_primary: boolean;
+    bounced_at: number;
+    sent_count: number;
+  }>;
+  score: number;
+}
+
+export interface ContactsCleanupReport {
+  ok: boolean;
+  automated_contacts: Array<{
+    contact_id: string;
+    display_name: string;
+    primary_email: string;
+    reason: string;
+    sent_count: number;
+    received_count: number;
+  }>;
+  duplicate_groups: Array<{
+    group_key: string;
+    reason: string;
+    suggested_target_id: string;
+    contacts: MailContact[];
+  }>;
+  bounced_emails: Array<{
+    contact_id: string;
+    display_name: string;
+    email: string;
+    bounced_at: number;
+  }>;
+  stale_suggestions: Array<{
+    contact_id: string;
+    display_name: string;
+    primary_email: string;
+    received_count: number;
+    last_received_at: number;
+  }>;
+  missing_names: Array<{
+    contact_id: string;
+    display_name: string;
+    primary_email: string;
+    inferred_name: string;
+  }>;
+  legacy_brain_noise: Array<{
+    slug: string;
+    name: string;
+    email: string;
+    reason: string;
+  }>;
+  total_issues: number;
 }
