@@ -1,209 +1,163 @@
-# Satz (`feamando/satz-browser`)
+<div align="center">
 
-**Satz** is a local-first AI-native desktop browser where **conversations are the workspace**, **tabs live inside a conversation**, and **Search, Mail, News, Cloud Drives, and Brain** are first-class surfaces powered by local models on your machine (with opt-in BYOK cloud support).
+# Satz
 
-Built on **Tauri v2** (`WebView2` on Windows 11, `WKWebView` on macOS) with a modular **TypeScript** frontend, **Rust** backend, and local **Python** AI sidecar bundling **Planck 3.0** (`planck_vendor/` + sharded `planck13` encoder and `xreader_planck` reader weights), **Gemma / Qwen / HuggingFace** local models (`satz_local_models.py`), and a local **DistilBERT** 4-label mail classifier, Satz turns browsed pages, synced emails, news clusters, cloud drive metadata, and Brain entities into grounded sources cited inline with `[1]`, `[2]` and `[B1]`, `[B2]`.
+### The browser that reads with you, not for advertisers.
 
-![Satz Home & Command Bar](docs/screenshots/m1.png)
+**Conversations instead of tab chaos. Local AI that cites its sources. News you can't bend to agree with you.**
+
+[![Latest release](https://img.shields.io/github/v/release/feamando/satz-browser?label=release&color=7c5cff)](https://github.com/feamando/satz-browser/releases/latest)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows-1f1f2e)
+![Local first](https://img.shields.io/badge/AI-local%20first-2e7d5b)
+![Built with Tauri v2](https://img.shields.io/badge/Tauri-v2-24c8db)
+
+[**Download**](https://github.com/feamando/satz-browser/releases/latest) · [What makes it different](#why-satz) · [What's new](#whats-new-in-056) · [Build from source](#build-from-source)
+
+![Satz Home: one command bar for URLs, questions, mail, and your Brain](docs/screenshots/m1.png)
+
+</div>
+
+## Why Satz
+
+Most browsers bolt a chatbot onto a tab bar. Satz starts from the other end: **every intent is a conversation**, and the web pages, emails, and notes you gather for it live inside that conversation as its sources. The assistant reads them with you, answers with inline citations, and never acts on your behalf without asking.
+
+| | |
+| :--- | :--- |
+| 💬 **Conversations are the workspace** | Tabs, emails, drafts, and side-by-side Compare View (`Mod+M`, 2 to 4 panes) live inside a conversation. Your "research on night trains" stays together instead of drowning in 40 tabs. |
+| 🧠 **Local AI that shows its work** | Ships with **Planck 3.0** on-device (reader + encoder weights included, no download needed). Every answer cites `[1]` `[2]` for pages and mail, `[B1]` for your Brain, and citations are checked against what was actually read. Empty pages are never quoted. |
+| 🔌 **Your models, your call** | Every model role is selectable: bundled Planck, local Gemma / Qwen / any Hugging Face model, or bring-your-own-key cloud (Gemini, Claude, OpenAI, Mistral). Local by default; adaptive effort routing picks how hard each turn needs to think. |
+| ⚖️ **News with a 30% trust cap** | Satz News clusters stories across **independent source families**, collapses wire copies (AP, Reuters, AFP, DPA), and scores confidence. You can tune how much you trust a source, but your personal weight is hard-capped at 30% (`0.7 × system + 0.3 × personal`), so you can't tune the news into an echo chamber. |
+| 🗞️ **Follow stories, compare perspectives** | Pin an evolving story and Satz keeps its timeline updated from every synced source. Ask Perspectives how outlets in different countries frame the same event, and see who's missing from the conversation. |
+| ✉️ **Mail that sorts itself** | A built-in client (IMAP + POP3) with an on-device classifier that sorts **Inbox · Pings · Orders · Promos**, learns from your corrections, extracts tracking numbers and promo codes, and resolves contacts. Sending always goes through a confirm-and-undo gate. |
+| 🛡️ **Agents that ask first** | Page, email, and drive text can never authorize an action. Every state-changing step (send, unsubscribe, delete) needs a single-use confirmation, and the agent stack is red-teamed against prompt injection. |
+| 🔐 **Encrypted, portable profiles** | Each profile is its own world: vault, mail, Brain, and browsing store, sealed with AES-256-GCM (Argon2id PIN + OS keychain, Touch ID on macOS). Export a PIN-encrypted `.satzprofile`, carry it to another machine, and merge. |
+| 🌍 **Speaks your language** | The whole UI translates with your chosen model, with RTL support. News, emails, and open pages translate on demand. |
+
+## Satz News
+
+<div align="center">
+
+![Satz News: stories clustered by independent source families with corroborated confidence](docs/screenshots/news_preview.png)
+
+</div>
+
+Top Stories, For You, Followed Stories, Perspectives, and a chat-driven **News Settings** where you just say what you care about:
+
+> *"Add gaming, especially RPGs and 4X strategy. Tech scaleups and funding rounds. Cyberpunk. Japanese culture and history. Sci-fi movies."*
+
+Satz turns that into six tracked topics with their own keywords, discovers verified RSS feeds for each beat (from a curated directory or live on the web), and offers them with one-click enable. It all keeps working when your cloud model is down.
+
+## What's new in 0.5.6
+
+- **Multi-intent News Settings.** One message can add topics, discover sources, set trust, follow a story, and open a perspective comparison. Typos like *"hitstory"* are handled.
+- **Dynamic source discovery.** Real RSS/Atom autodiscovery for any niche, behind a hardened SSRF guard (no private IPs, no cloud-metadata hosts, no DNS-rebinding, safe redirects) and strict 4s / 5.5s time budgets.
+- **Smarter For You.** Topic matching now uses word boundaries plus on-device semantic similarity with per-topic thresholds, so *"AI"* no longer matches *"said"* and a *Baldur's Gate* patch lands under your RPG topic.
+- **Followed stories, upgraded.** New coverage is matched with hybrid full-text + semantic search, and every Settings change refreshes the lanes immediately.
+
+Full history in [`dev/versions/CHANGELOG.md`](dev/versions/CHANGELOG.md).
+
+## Download
+
+Grab the latest build from [**Releases**](https://github.com/feamando/satz-browser/releases/latest). Installed copies update themselves through signed updates.
+
+| Platform | File | First launch |
+| :--- | :--- | :--- |
+| **macOS** (Apple Silicon) | `satz_<version>_aarch64.dmg` | Drag `satz.app` to Applications, then run once: `xattr -cr /Applications/satz.app` (preview builds are unsigned) |
+| **Windows 10 / 11** (x64) | `satz_<version>_x64-setup.exe` or `.msi` | If SmartScreen appears: **More info → Run anyway** |
+
+Everything runs on your machine. No account and no cloud key are required, and nothing leaves your device unless you turn on web search or a cloud model.
 
 <details>
-<summary>Satz News: Corroborated clusters, pinned Stories, Perspectives & News Settings</summary>
+<summary><b>Keyboard shortcuts</b> (<code>Mod</code> = <code>Cmd</code> on macOS, <code>Ctrl</code> on Windows)</summary>
 
-![Satz News](docs/screenshots/news_preview.png)
+### Browser
+| Shortcut | Action |
+| :--- | :--- |
+| `Mod+K` | Command Bar: URL, question, `mail:` search, `brain:` search, or command |
+| `Mod+B` | Satz Brain: entities, passages, timeline, domain trust |
+| `Mod+N` / `Mod+T` | New conversation / new tab in this conversation |
+| `Mod+W` / `Mod+Shift+W` | Close tab / archive conversation |
+| `Mod+1` to `Mod+9` | Jump to tab 1 to 9 |
+| `Mod+L` | Focus the address bar |
+| `Mod+Shift+L` | Fill credentials from the unlocked vault (exact host match, never auto-submits) |
+| `Mod+J` | Toggle the assistant rail |
+| `Mod+M` | Toggle Compare View (2 to 4 panes) |
+| `Mod+D` | Bookmark and index the current page |
+| `Mod+F` | Find in page |
+| `Mod+Shift+H` | Home |
+| `Esc` | Close overlay or exit Compare View |
+
+### Mail (when no input is focused)
+| Shortcut | Action |
+| :--- | :--- |
+| `j` / `k` | Next / previous message |
+| `Enter` | Open message |
+| `r` / `c` | Reply / compose |
+| `e` | Archive locally (never deletes on the server) |
+| `1` to `4` | Relabel: Inbox, Pings, Orders, Promos |
+| `/` | Search mail |
+| `Mod+Enter` | Prepare send (confirm gate) |
 
 </details>
 
----
-
-## Core Capabilities
-
-1. **Conversations-as-Tabs Browser Shell & Design System**
-   - **Unified Workspace:** Conversations replace scattered tab bars; open web tabs, `satzmail://` emails, compose drafts, and Compare View (`Mod+M`) live inside each conversation with a collapsible AI agent side rail (`Mod+J`).
-   - **Design System (`src/design-system/`):** Built on tokenized light, dark, and system themes (`Besley`, `Inter`, `JetBrains Mono`) with switchable `floating` and `flush` layouts (`docs/design/DESIGN_SYSTEM.md`).
-   - **Command Bar (`Mod+K`) & Start Screen:** Ranks navigation (`dw.com`), page Q&A, mail/brain search, and workspace commands with explicit privacy disclosures before execution.
-   - **Agents & Send Gates:** Typed **Task Cards** with `[stop]` cancellation, **Comparer** agent (cited 2–4 tab comparison tables), **Watcher** agent (value/price monitoring surfaced in Home digest and rail badges), and single-use `confirm_token` send gates (`[confirm] [cancel]`) before any state-changing action.
-
-2. **Encrypted Profiles, Vault & Offline Profile Portability**
-   - **Hardware-Bound Local Vaults (`vault.enc`):** Protected by `AES-256-GCM` with `HKDF-SHA256(Argon2id(6-digit PIN, salt16) || OS_keychain_device_key)`, exponential wrong-PIN lockout (`30s` to `1h`), 30-minute inactivity autolock, and optional OS keychain / macOS Touch ID unlock (`POST /profile/unlock_keychain`).
-   - **Strictly Profile-Scoped Storage:** Each unlocked profile isolates `profiles/<id>/planck_store.sqlite`, `mail.sqlite`, `drives.sqlite`, `mail_model/`, and `brain/`. When locked, the Planck store is `:memory:` and `SatzBrain` refuses reads and writes.
-   - **Offline Profile Export & Upload (`satz_profile_bundle.py`):**
-     - **Export** (Settings -> Profiles) generates an encrypted `.satzprofile` backup sealed solely with the profile's 6-digit PIN (`Argon2id` + `HKDF-SHA256` + `AES-256-GCM` over zlib-compressed JSON) without exposing plaintext metadata or depending on the source machine's OS keychain.
-     - **Upload profile** (available from the Unlock Modal, Start card, inline Mail/News/Drive gates, and Settings -> Profiles) decrypts the bundle with its PIN and installs it as a local profile—excluding bulky re-fetchable caches (mail HTML/attachments, drive item trees, cached news articles) so bundles remain compact.
-     - **UUID Most-Recently-Updated Merge:** Distinct profile UUIDs install alongside existing profiles (deduplicating directory slugs automatically). Matching UUIDs merge vault credentials/tombstones, `SatzBrain` Markdown entities & `registry.yaml`, trust overrides, news topics/feeds, providers, and mail/drive account configs by taking whichever edit is more recent (prompting for the local PIN if the two machines used different PINs).
-
-3. **SatzBrain (`Mod+B`) & 30% Trust Rules**
-   - **Human-Readable Memory Graph:** Stores entities (`person`, `company`, `project`, `story`, `claim`, `topic`, `source`, etc.), alias indexes, and pipe-delimited `BRAIN.md` summaries under `profiles/<id>/brain/`.
-   - **PII Scrubber & Honest Citations:** Automatically strips private Brain names/emails/booking tokens before external web queries (`scrub_pii_for_external_query`). Empty (`0 char`) captures are excluded and checked via `check_citations` against `[n]` web/mail sources and `[Bn]` Brain entities.
-   - **Domain Trust Sliders:** Blends system trust and personal trust with a hard 30% personal cap (`0.7 * system + 0.3 * personal`), highlighting divergence badges and offering a counterfactual system-only view.
-
-4. **Mail & Local Classifier (`satz_mail.py`)**
-   - **Pinned `conv-mail` Workspace:** Syncs IMAP (`BODY.PEEK`) and POP3 (forced leave-on-server), classifying into `Inbox`, `Pings`, `Orders`, and `Promos` via cold-start heuristics + DistilBERT + Gemma confidence fallback, retraining on user corrections (`1`–`4`).
-   - **Structured Extraction:** Extracts tracking/order cards, shipping status, unsubscribe targets (`satz_unsubscribe`), and promotional/verification codes (`[codes (N)]` in shopping tabs).
-
-5. **Satz News, Followed Stories & Perspectives (`satz_news.py`)**
-   - **Five News Surfaces (`conv-news`):** `Chat`, `Top stories`, `Stories`, `Perspectives`, and `Settings`.
-   - **Conditional RSS & Wire Collapsing:** Polls RSS/Atom feeds with `ETag`/`If-Modified-Since`, clusters articles, collapses syndicated wire stories (`AP`, `Reuters`, `AFP`, `DPA`, `DW`), and scores with your 30%-capped trust rules.
-   - **Pinned Evolving Stories:** Pin any cluster to **Stories** so future auto-indexed articles append to its timeline and refresh a multi-source evolution overview.
-   - **Streaming Perspectives & Conversational News Settings:** Select tracked topics, recent clusters, or pinned stories in **Perspectives** for streamed cross-source comparisons, or manage feeds, topics, and trust overrides via natural chat or manual accordions in News Settings.
-
-6. **Zero-Disk Cloud Drives (`satz_drives.py`)**
-   - Connects Google Drive (`satz_google_auth.py`) and Microsoft OneDrive in zero-disk metadata/index mode, syncing searchable summaries directly into `drives.sqlite` and Brain.
-
-7. **Conversational Settings, App-Wide Localization & Self-Contained Packaging**
-   - **Settings (`conv-settings`):** Switch seamlessly between **Chat** (powered by the declarative `satz_tools/` registry with RAM-only file staging and secret redaction) and **Manual settings** accordions (Profiles, Vault, Cloud/Local models & Model Doctor, Providers, Mail, Drives, Indexing, Appearance & Language).
-   - **App-Wide i18n & Translation (`satz_i18n.py`, `satz_translate.py`):** Translates all UI strings across profiles (`scripts/i18n_extract.mjs`) using your selected local/cloud model, supports RTL layout mirroring, and translates Home digests, News stories, Emails, and open tabs on demand.
-   - **Bundled Sidecar & Auto-Updater (`src/updater.ts`, `scripts/prepare_sidecar_bundle.py`):** Stages shipped Planck weights and Python runtime for standalone Tauri bundles (`src-tauri/tauri.bundle.conf.json`) with signed GitHub Release update checks via `@tauri-apps/plugin-updater`.
-
----
-
-## Keyboard Shortcuts (`Mod` = `Ctrl` on Windows, `Cmd` on macOS)
-
-### Global Browser Shortcuts
-| Shortcut | Action |
-| :--- | :--- |
-| `Mod+K` | Open Command Bar (route URL, Q&A, mail, brain, or workspace command) |
-| `Mod+B` | Open Satz Brain view (`Mod+B`: search entities/passages/mail, timeline, trust sliders) |
-| `Mod+Shift+H` | Jump to Home / Start screen |
-| `Mod+N` | New conversation |
-| `Mod+T` | New site tab in active conversation (focuses address bar) |
-| `Mod+W` | Close active site, email, or compose tab (`chat` tab stays pinned) |
-| `Mod+Shift+W` | Archive active conversation |
-| `Mod+1` .. `Mod+9` | Switch to tab `1` .. `9` |
-| `Mod+L` | Focus address bar of the active site tab |
-| `Mod+Shift+L` | Fill credentials from unlocked vault on exact host match (never auto-submits) |
-| `Mod+J` | Toggle collapsible assistant/context side rail |
-| `Mod+M` | Toggle Compare View (tile 2–4 tabs) |
-| `Mod+D` | Bookmark active page (queues background indexing) |
-| `Mod+F` | Native find-in-page |
-| `Esc` | Close active overlay or exit Compare View |
-
-### Mail Lane & Message Shortcuts (when no input is focused)
-| Shortcut | Action |
-| :--- | :--- |
-| `j` / `k` | Move selection down / up in the active mail lane |
-| `Enter` | Open selected email in a `satzmail://` tab |
-| `r` | Reply in a `compose` tab |
-| `c` | Open a new blank `compose` tab |
-| `e` | Archive locally in `mail.sqlite` (never deletes from server) |
-| `1` / `2` / `3` / `4` | Relabel message to `Inbox`, `Pings`, `Orders`, or `Promos` |
-| `/` | Focus FTS5 mail search bar |
-| `Mod+Enter` | Prepare send confirmation gate (`[confirm] [cancel]`) in `compose` |
-
----
-
-## Security & Trust Model Summary
+<details>
+<summary><b>Security & trust model</b></summary>
 
 | Boundary | Enforcement |
 | :--- | :--- |
-| **Local Sidecar (`127.0.0.1:8020`)** | Per-launch CSPRNG `X-Satz-Token`, `Host` allowlist (`127.0.0.1:<port>`, `localhost:<port>`), and strict `Origin` allowlist (`tauri://localhost`, `http://tauri.localhost`, `http://localhost:1420`). |
-| **Vault (`vault.enc`) & Export (`.satzprofile`)** | Local vaults bind PIN to OS keychain `device_key`; `.satzprofile` exports encrypt with standalone PIN-derived Argon2id + HKDF (`info=b"satz-profile-export-v1"`) + AES-256-GCM without storing plaintext headers or secrets on disk. |
-| **Zero-Secret LLM & Staging Boundary** | Staging files (`POST /settings/stage_file`) strips/holds raw credentials in RAM only, wipes on lock/switch, and never echoes secrets into `satz.db`, HTTP error logs, or LLM prompts. |
-| **30% Personal Trust Cap** | Domain trust blends `0.7 * system + 0.3 * personal`, preserving counterfactual system-only results and conflict indicators. |
-| **Read / Act Separation** | Page, email, and drive text never authorizes mutations. `<brain_store>` directives in untrusted text are neutralized, and mutations/emails/unsubscribe actions require single-use `confirm_token` confirmation. |
+| **Local sidecar** (`127.0.0.1`) | Per-launch CSPRNG `X-Satz-Token`, strict `Host` and `Origin` allowlists. |
+| **Vault & exports** | `vault.enc` binds your PIN to an OS-keychain device key (AES-256-GCM, HKDF-SHA256 over Argon2id). `.satzprofile` exports use a standalone PIN-derived key with no plaintext headers. Wrong-PIN lockout and inactivity autolock. |
+| **Zero-secret boundary** | API keys and app passwords are staged in RAM only, wiped on lock or profile switch, and never written to chat history, logs, or prompts. |
+| **Private by default** | Names, emails, and booking codes from your Brain are scrubbed before any external web query. Telemetry stays local unless you opt in, and is scrubbed of tokens, emails, IBANs, and home paths. |
+| **Safe fetching** | Dynamic feed discovery only reaches public hosts: private, loopback, link-local, and metadata addresses are blocked, DNS is checked fail-closed, and every redirect is re-validated. |
+| **30% personal trust cap** | `effective = 0.7 × system + 0.3 × personal`, with a counterfactual system-only view and divergence badges. |
+| **Read / act separation** | Untrusted page, email, and drive text never authorizes mutations. Sends, unsubscribes, and deletions need single-use confirmation. |
 
----
+</details>
 
-## Repository Structure
+<details>
+<summary><b>Under the hood</b></summary>
+
+- **Shell:** Tauri v2 with native webviews (WKWebView on macOS, WebView2 on Windows), a Rust core, and a TypeScript frontend on a tokenized design system (light / dark / system themes, floating or flush layouts).
+- **AI sidecar:** a bundled, relocatable Python runtime serving Planck 3.0 (sharded weights under 90 MB per file, no Git LFS), local LLMs, a DistilBERT mail classifier, and a bounded multi-step web + tool harness with adaptive effort routing across five tiers.
+- **Storage:** per-profile SQLite stores with FTS5 and quantized Planck13 embeddings for hybrid search across mail, news, and your Brain. The Brain itself is human-readable Markdown plus a registry you can open in any editor.
+- **Engineering hub:** [`dev/`](dev/README.md) holds architecture docs, versioned plans, release notes, agent instructions, hooks, skills, evals, and a searchable Dev Brain index of the project itself.
 
 ```text
 satz-browser/
-├── .github/workflows/release.yml     # Cross-platform signed preview release workflow (Windows & macOS)
-├── .agents/                          # Antigravity workspace skills & lifecycle hooks (.agents/hooks.json)
-├── .claude/                          # Claude Code lifecycle hooks (.claude/settings.json)
-├── dev/                              # Core engineering hub (see dev/README.md)
-│   ├── docs/SYSTEM_OVERVIEW.md       # High-level surface separation & harness overview (+ ARCHITECTURE, PLATFORMS, RELEASE_RUNBOOK)
-│   ├── versions/                     # NOTES_v0.3.md .. NOTES_v0.9.md, CHANGELOG.md, BINARY_RELEASES.md, snapshots/
-│   ├── analytics/                    # Build sizes/timings, Dev Brain eval history & harness telemetry notes
-│   ├── agents/                       # Antigravity/Claude instructions, hooks/, skills/, behavior/, roles/, evals/
-│   ├── plans/                        # Versioned implementation plans (v0.2 .. v0.13) & tasks.md per plan
-│   └── brain/                        # Committed Dev Brain Graph DB (BRAIN.md, registry.yaml, brain_index.sqlite)
-├── docs/
-│   ├── design/DESIGN_SYSTEM.md       # UI tokens, typography, layout & hygiene rules
-│   ├── evals/                        # Replayable harness & prompt-injection evals
-│   ├── screenshots/                  # Current shell & News screenshots (`m1.png`, `news_preview.png`)
-│   └── smoke/                        # Fixtures & verification captures
-├── scripts/
-│   ├── dev_brain.py                  # Dev Brain indexer, search, monitor, eval & binary release snapshot CLI
-│   ├── release_version.py            # Semver (major/minor/fix) & shipped model revision CLI
-│   ├── agent_background_worker.py    # Detached behavior-to-skill synthesizer & error-to-eval worker
-│   ├── prepare_sidecar_bundle.py     # Stages sidecar, shipped Planck models & Python runtime for release bundles
-│   ├── build_preview.ps1             # Local Windows preview installer build script
-│   ├── build_preview.sh              # Local macOS preview installer build script
-│   ├── i18n_extract.mjs              # TypeScript AST i18n catalog & key audit
-│   └── build_components_gallery.py   # Design system component gallery builder
-├── sidecar/
-│   ├── satz_models.py                # Sidecar HTTP/SSE server, routing, model runtime & chat loop
-│   ├── satz_passwords.py             # Profile registry, OS keychain + PIN vault.enc & portable bundle crypto
-│   ├── satz_profile_bundle.py        # Offline .satzprofile export/import & UUID timestamp merge
-│   ├── satz_brain.py                 # Profile-scoped SatzBrain graph, PII scrubber & [Bn] citations
-│   ├── satz_news.py                  # News RSS poller, wire collapsing, followed stories & perspectives
-│   ├── satz_mail.py                  # IMAP/POP3 sync, FTS5 search, lanes & SMTP send gate
-│   ├── satz_mail_pipeline.py         # EN/DE splitter, cold-start rules, DistilBERT + Gemma classifier & extractors
-│   ├── satz_drives.py                # Google Drive & OneDrive zero-disk metadata indexer
-│   ├── satz_local_models.py          # Bundled Planck discovery, HF catalog/downloader & local model config
-│   ├── satz_google_auth.py           # Loopback OAuth flow & credential storage
-│   ├── satz_providers.py             # Configurable search/commerce/maps providers
-│   ├── satz_skills.py                # Behavior miner, domain recipes & skill DAG runner
-│   ├── satz_i18n.py                  # App-wide UI string translation & custom language packs
-│   ├── satz_translate.py             # Persistent article/mail/tab content translation cache
-│   ├── satz_web_harness.py           # Bounded multi-step web + tool search harness
-│   ├── satz_evals.py                 # Automated red-team & regression eval runner
-│   ├── satz_telemetry.py             # Per-instance local <app_data_dir>/dev/ analytics & hosted-ready telemetry
-│   ├── satz_tools/                   # Declarative Settings & News Settings tool registry
-│   ├── planck_vendor/                # Vendored Planck 3.0 core primitives
-│   ├── models/planck/                # Sharded shipped Planck weights (planck13 & xreader_planck) + tokenizer
-│   └── test_*.py                     # Sidecar unit & integration suites
-├── src/
-│   ├── main.ts                       # Workspace shell orchestration & region bindings
-│   ├── api.ts                        # Tauri IPC + authenticated HTTP/SSE sidecar client
-│   ├── state.ts                      # Frontend state & URL/command routing
-│   ├── types.ts                      # Shared TypeScript interfaces
-│   ├── start.ts                      # Home screen, For You digest, Command Bar & Unlock modal
-│   ├── profile_prompt.ts             # Shared inline profile gate & offline bundle upload UI
-│   ├── knowledge.ts                  # Split Brain view (Mod+B) & Manual Settings accordions
-│   ├── chat.ts                       # Chat thread, Task Cards, UI cards & citations
-│   ├── mail.ts                       # Mail lanes, order cards & compose view
-│   ├── news.ts                       # News lanes, pinned Stories, Perspectives & News settings
-│   ├── drives.ts                     # Cloud Drives connection & status panel
-│   ├── sources.ts                    # Page/source context side rail
-│   ├── tabs.ts                       # Tab strip, navigation bar & mode switches
-│   ├── rail.ts                       # Left workspace rail, pinned apps & profile menu
-│   ├── status.ts                     # Status telemetry popover & error log
-│   ├── keys.ts                       # Cross-platform keyboard shortcuts
-│   ├── updater.ts                    # Tauri updater check & install helper
-│   ├── favicon.ts                    # Safe favicon resolution helpers
-│   ├── i18n/                         # Canonical EN_CATALOG & runtime localization loader
-│   └── design-system/                # tokens.css, components.css, icons.ts, brand.ts
-└── src-tauri/
-    ├── tauri.conf.json               # Primary Tauri v2 configuration & updater endpoints
-    ├── tauri.bundle.conf.json        # Release resource bundling overlay
-    ├── capabilities/                 # Tauri ACL capability permissions
-    └── src/                          # Rust core (db.rs, webview_manager.rs, lib.rs, main.rs)
+├── src/            TypeScript shell: chat, mail, news, brain, design system, i18n
+├── src-tauri/      Rust core: webview manager, IPC, updater, native dialogs
+├── sidecar/        Python AI sidecar: models, news, mail, brain, tools, tests
+├── scripts/        Build, release, i18n, security audit, Dev Brain CLIs
+├── dev/            Engineering hub: docs, plans, versions, agents, brain
+└── docs/           Design system, evals, screenshots, smoke captures
 ```
 
----
+</details>
 
-## Building, Testing & Packaging
+## Build from source
 
-```powershell
-# 1. Frontend TypeScript check + Vite build + i18n AST check
-npx tsc --noEmit
-npm run build
-node scripts/i18n_extract.mjs --check
+Requires Node.js, a stable Rust toolchain, and Python 3.12 (`uv` recommended).
 
-# 2. Rust check & unit tests (16 tests)
-cargo check --manifest-path src-tauri/Cargo.toml
+```bash
+# Sidecar runtime
+uv venv .venv --python 3.12 && uv pip install -r sidecar/requirements-runtime.txt
+
+# Frontend + Rust
+npm install
+npm run build && node scripts/i18n_extract.mjs --check
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# 3. Release binary build (after stopping any running satz-browser.exe)
-cargo build --release --manifest-path src-tauri/Cargo.toml
+# Full pre-release gate (build, i18n, Rust, sidecar suites, isolated runtime smoke, Dev Brain eval)
+.venv/bin/python dev/agents/hooks/release_gate.py
 
-# 4. Python sidecar tests (run suites sequentially on Windows)
-..\sgs\.venv\Scripts\python.exe -m pytest sidecar/test_profile_transfer.py -v
-..\sgs\.venv\Scripts\python.exe -m pytest sidecar/test_settings_tools.py -q
-..\sgs\.venv\Scripts\python.exe -m pytest sidecar/test_web_harness.py -q
-
-# 5. Stage sidecar + runtime resources & build preview installer
-..\sgs\.venv\Scripts\python.exe scripts/prepare_sidecar_bundle.py
-# Or run .\scripts\build_preview.ps1 (Windows) / ./scripts/build_preview.sh (macOS)
+# Local installers
+./scripts/build_preview.sh                    # macOS: .app, .dmg, updater bundle
+pwsh -File scripts/build_preview.ps1          # Windows: setup.exe, .msi
 ```
+
+Contributor and agent workflows (plans, release gates, hooks, skills) live in [`dev/agents/INSTRUCTIONS.md`](dev/agents/INSTRUCTIONS.md).
+
+<div align="center">
+<sub>Satz is a prototype under active development. Built on Planck 3.0 from the SGS research line.</sub>
+</div>
