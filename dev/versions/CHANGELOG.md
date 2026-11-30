@@ -1,6 +1,15 @@
 # Changelog
 
-All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.21.md`.
+All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.22.md`.
+
+## [0.5.6] - 2026-11-30
+### Added
+- **News Settings Multi-Intent Orchestration (`v0.22`):** Batch `news_settings_manage_topic(topics=[{name, keywords[]}])` with conservative typo cleanup and a `news_settings_status_card`, an expanded 15-beat `_TOPIC_CATALOG` (no catch-all `general` tag) with word-boundary matching, new `news_settings_manage_followed_story` (follow / list / refresh / confirm-gated unpin via `delete_followed_story`) and `news_settings_compare_perspectives` tools, multi-intent cloud + local harness instructions, `"low"` effort for multi-clause `news_settings` prompts, and a deterministic multi-intent fallback that handles topics, dynamic sources, trust, story follows, and perspectives in one turn when the cloud model is unavailable.
+- **Dynamic Source Discovery (`v0.22`):** SSRF-safe `discover_rss_feeds_for_url` (direct feed, `<link rel="alternate">`, `/feed` `/rss` `/rss.xml` probes, `parse_feed_xml` validation, 4s per-probe cap) and `discover_sources_for_topics` (27 live-verified beat seed feeds plus scrubbed web search and parallel autodiscovery under a 5.5s batch cap), `topic_tags_json` / `source_origin` feed columns, homepage/domain autodiscovery in `add_or_toggle_feed`, batch `feeds[]` enabling, and matched-topic badges with 1-click enable, followed stories, and `[Open Perspectives]` on News Settings cards (`src/chat.ts`, `src/main.ts`).
+### Fixed
+- Hardened `_is_safe_http_url` to block private, loopback, link-local (`169.254.169.254` metadata), CGNAT, reserved, and numeric-encoded IPs, embedded credentials, and `.internal` / `.lan` hosts, with fail-closed public DNS and redirect re-validation for discovery.
+- Settings / News Settings turns no longer attach unrelated open browser tabs, cloud fallbacks report the real reason (`HTTP 503 overloaded`, `request timed out`) instead of `(RuntimeError)`, and `_resolve_ready_cloud_model` prefers the live `cloud_models_<pid>` list over the stale cache.
+- Satz News indexes (FTS5 + Planck13) before clustering, matches topics on word boundaries plus Planck13 semantic similarity over a 500-article window (`"ai"` no longer matches `"said"`), matches followed stories via `hybrid_search_articles` (relevance >= 0.30), rotates topic discovery queries fairly, and reclusters immediately after topic and trust changes; `sidecar.test_news_orchestration` (18 tests) added to `release_gate.py` and `.github/workflows/ci.yml`.
 
 ## [0.5.5] - 2026-11-30
 ### Added

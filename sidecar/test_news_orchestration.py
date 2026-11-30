@@ -434,7 +434,13 @@ class TestNewsOrchestration(unittest.TestCase):
         with mock.patch.object(news, "backfill_news_search_indexes", side_effect=lambda *a, **k: calls.append("index") or {}), mock.patch.object(
             news, "recluster_and_rank", side_effect=lambda *a, **k: calls.append("cluster") or 0
         ), mock.patch.object(news, "sync_followed_stories", side_effect=lambda *a, **k: calls.append("followed") or {}):
-            news.refresh_news_feeds(force=True, include_topic_search=False, process_to_brain=False, translate_recent=False)
+            news.refresh_news_feeds(
+                force=True,
+                include_topic_search=False,
+                process_to_brain=False,
+                translate_recent=False,
+                fetcher=lambda url, etag=None, last_modified=None: {"status": 200, "not_modified": False, "text": RSS_XML},
+            )
         self.assertIn("index", calls)
         self.assertIn("cluster", calls)
         self.assertLess(calls.index("index"), calls.index("cluster"))

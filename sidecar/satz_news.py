@@ -2558,7 +2558,8 @@ class SatzNewsEngine:
         return queries[:lim]
 
     # ── v0.22 N4: word-boundary + Planck13 semantic topic matching helpers ──
-    TOPIC_SEMANTIC_MIN_COSINE = 0.42
+    TOPIC_SEMANTIC_MIN_COSINE = 0.42  # absolute floor; the effective bar is per-topic (top-5% in window)
+    TOPIC_SEMANTIC_MIN_MARGIN = 0.03  # semantic-only match must beat the runner-up topic by this much
     FOLLOWED_STORY_MIN_RELEVANCE = 0.30
 
     def _semantic_encoder(self) -> tuple[Any, str]:
@@ -2735,6 +2736,16 @@ class SatzNewsEngine:
         # v0.22 N4: semantic topic vectors + lead-article embeddings (Planck13 only; hash encoder never used for matching)
         topic_vecs = self._topic_signal_vectors(signals)
         art_vecs = self._article_vectors([a["article_id"] for a in articles]) if topic_vecs else {}
+        # Planck13 cosines are dominated by source style (every techcrunch.com story scores ~0.6-0.8 against both
+        # "Startups" and "Gaming"), so semantic-only matches use a per-topic relative bar: the topic's own top-5%
+        # cosine over this window (floor 0.42), plus argmax + margin across topics, evaluated per cluster below.
+        topic_sem_bar: dict[str, float] = {}
+        if topic_vecs and art_vecs:
+            all_vecs = list(art_vecs.values())
+            for term, tvec in topic_vecs.items():
+                cs = sorted(self._cosine(v, tvec) for v in all_vecs)
+                p95 = cs[min(len(cs) - 1, int(0.95 * len(cs)))] if cs else 1.0
+                topic_sem_bar[term] = max(self.TOPIC_SEMANTIC_MIN_COSINE, p95)
 
         with self.runtime.store_lock:
             for cl in clusters:
@@ -2761,15 +2772,24 @@ class SatzNewsEngine:
                     for a in arts[:4]
                 )
                 lead_vecs = [art_vecs[a["article_id"]] for a in arts[:3] if a["article_id"] in art_vecs]
+                sem_best_term = ""
+                if lead_vecs and topic_vecs:
+                    sem_scores = {
+                        term: max(self._cosine(lv, tvec) for lv in lead_vecs) for term, tvec in topic_vecs.items()
+                    }
+                    ranked_sem = sorted(sem_scores.items(), key=lambda kv: -kv[1])
+                    top_term, top_cos = ranked_sem[0]
+                    runner_up = ranked_sem[1][1] if len(ranked_sem) > 1 else -1.0
+                    if top_cos >= topic_sem_bar.get(top_term, 1.0) and (top_cos - runner_up) >= self.TOPIC_SEMANTIC_MIN_MARGIN:
+                        sem_best_term = top_term
                 match_reasons: list[str] = []
                 brain_boost = 0.0
                 matched_tags: list[str] = []
                 for sig in signals:
                     kws = sig["keywords"]
                     hit = self._signal_lexical_hit(kws, cluster_hay)
-                    if not hit and lead_vecs and sig["term"] in topic_vecs:
-                        tv = topic_vecs[sig["term"]]
-                        hit = max(self._cosine(lv, tv) for lv in lead_vecs) >= self.TOPIC_SEMANTIC_MIN_COSINE
+                    if not hit and sem_best_term and sig["term"] == sem_best_term:
+                        hit = True
                     if hit:
                         match_reasons.append(sig["source"])
                         matched_tags.append(sig["term"])
