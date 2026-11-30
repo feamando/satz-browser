@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-11-30T13:23:28Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-11-30T13:45:20Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
