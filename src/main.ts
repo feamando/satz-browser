@@ -1,4 +1,12 @@
-import { deviceAuthEnroll, deviceAuthErrorMessage, deviceAuthRemove, deviceUnlockLabel, refreshDeviceAuth } from "./device_unlock";
+import {
+  deviceAuthAvailable,
+  deviceAuthEnroll,
+  deviceAuthErrorMessage,
+  deviceAuthRemove,
+  deviceUnlockLabel,
+  deviceUnlockReady,
+  refreshDeviceAuth,
+} from "./device_unlock";
 import { listen } from "@tauri-apps/api/event";
 import {
   apiAddBookmark,
@@ -871,6 +879,7 @@ function openProfileGateOrOnboarding(): void {
   state.profilePromptOpen = true;
   renderProfilePromptOrOnboarding();
   scheduleWebviewLayoutSync();
+  maybeAutoOfferDeviceUnlock();
 }
 
 function enterOnboardingDemoMode(): void {
@@ -1510,12 +1519,40 @@ async function refreshDeviceAuthStatus(): Promise<void> {
   const ids = (state.knowledge?.profile?.profiles ?? []).map((p) => p.id);
   try {
     if (await refreshDeviceAuth(ids)) renderAllRegions();
+    maybeAutoOfferDeviceUnlock();
   } catch {
     /* status is best-effort; buttons stay hidden on failure */
   }
 }
 
+// Offer Touch ID / Windows Hello by default (once per lock) when an unlock surface is shown; PIN stays the fallback.
+let deviceAutoOfferedFor = "";
+let lastManualLockAt = 0;
+
+function preferredDeviceUnlockProfileId(): string {
+  const profiles = state.knowledge.profile?.profiles ?? [];
+  return profiles.find((p) => deviceUnlockReady(p.id))?.id ?? "";
+}
+
+function maybeAutoOfferDeviceUnlock(): void {
+  const prof = state.knowledge.profile;
+  if (!prof || prof.unlocked) {
+    deviceAutoOfferedFor = "";
+    return;
+  }
+  if (state.profileUnlocking || !deviceAuthAvailable()) return;
+  if (Date.now() - lastManualLockAt < 4000) return; // never pop a prompt right after the user locked on purpose
+  if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+  const pid = preferredDeviceUnlockProfileId();
+  if (!pid || deviceAutoOfferedFor === pid) return;
+  deviceAutoOfferedFor = pid;
+  void performProfileUnlockOrCreate({ mode: "keychain", profileId: pid, closeModalOnSuccess: true }).then((res) => {
+    if (res.ok) showAppToast(state.profileStatusMessage);
+  });
+}
+
 async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
+  if (unlocked) deviceAutoOfferedFor = "";
   void refreshDeviceAuthStatus();
   state.digestRevision = null;
   startupSyncKey = "";
@@ -4391,6 +4428,7 @@ function renderRailRegion(): void {
     },
     onLockProfile: async () => {
       state.revealedPasswords = {};
+      lastManualLockAt = Date.now();
       await sidecarLockProfile();
       state.profileStatusMessage = t("main.profile_locked");
       await syncAfterProfileAuthChange(false);
@@ -5388,7 +5426,8 @@ function getKnowledgeActions(): KnowledgeActions {
       onLockProfile: async () => {
         state.revealedPasswords = {};
         state.profileImportDraft = null;
-        await sidecarLockProfile();
+        lastManualLockAt = Date.now();
+      await sidecarLockProfile();
         state.profileStatusMessage = t("main.profile_locked");
         await syncAfterProfileAuthChange(false);
         renderAllRegions();
@@ -8194,6 +8233,9 @@ function getProfilePromptActions() {
         closeModalOnSuccess: true,
       });
     },
+    onUnlockProfileKeychain: (profileId: string) => {
+      void performProfileUnlockOrCreate({ mode: "keychain", profileId, closeModalOnSuccess: true });
+    },
     onCreateProfile: (name: string, pin: string) => {
       void performProfileUnlockOrCreate({
         mode: "create",
@@ -8265,6 +8307,10 @@ function getStartScreenActions() {
         closeModalOnSuccess: true,
       });
     },
+    onUnlockProfileKeychain: async (profileId: string) => {
+      const res = await performProfileUnlockOrCreate({ mode: "keychain", profileId, closeModalOnSuccess: true });
+      if (res.ok) showAppToast(state.profileStatusMessage);
+    },
     onCreateProfile: async (name: string, pin: string) => {
       await performProfileUnlockOrCreate({
         mode: "create",
@@ -8318,6 +8364,7 @@ async function handleExecuteCommandRoute(
     }
     if (cid === "lock") {
       state.revealedPasswords = {};
+      lastManualLockAt = Date.now();
       await sidecarLockProfile();
       state.profileStatusMessage = t("main.profile_locked");
       await syncAfterProfileAuthChange(false);

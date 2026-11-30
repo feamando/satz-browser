@@ -1,5 +1,6 @@
 import { startDitherLoaderAnimation } from "./design-system/brand";
 import { icon, type IconName } from "./design-system/icons";
+import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { formatLocaleDateLine, t, tCount } from "./i18n";
 import {
   bindProfileUploadSectionEvents,
@@ -28,6 +29,7 @@ export interface StartScreenActions {
   onGoHome?: () => void;
   onRefreshDigest?: () => void;
   onUnlockProfile?: (profileId: string, pin: string) => void;
+  onUnlockProfileKeychain?: (profileId: string) => void;
   onCreateProfile?: (name: string, pin: string) => void;
   onImportProfileFile?: (bundleB64: string, pin: string, localPin?: string) => void;
   onOpenOnboarding?: () => void;
@@ -418,6 +420,37 @@ function renderBigBarHtml(
   `;
 }
 
+// v0.23 device unlock: preferred profile (an enrolled one first) and a Touch ID / Windows Hello button bound to a
+// profile <select>, hidden whenever the selected profile has no device enrollment.
+function preferredUnlockProfileId(profiles: Array<{ id: string }>): string {
+  const active = state.knowledge.profile?.active_profile_id ?? "";
+  const enrolled = profiles.find((p) => deviceUnlockReady(p.id));
+  return enrolled?.id || (profiles.some((p) => p.id === active) ? active : profiles[0]?.id || "");
+}
+
+function deviceUnlockButtonHtml(btnId: string, pid: string, disabledAttr: string): string {
+  return `<button id="${btnId}" class="btn" type="button" ${deviceUnlockReady(pid) ? "" : "hidden"} ${disabledAttr}>${escapeHtml(deviceUnlockLabel())}</button>`;
+}
+
+function bindDeviceUnlockButton(
+  root: ParentNode,
+  selectId: string,
+  btnId: string,
+  onUnlock: ((profileId: string) => void) | undefined
+): void {
+  const sel = root.querySelector(`#${selectId}`) as HTMLSelectElement | null;
+  const btn = root.querySelector(`#${btnId}`) as HTMLButtonElement | null;
+  if (!btn) return;
+  sel?.addEventListener("change", () => {
+    btn.hidden = !deviceUnlockReady(sel.value);
+  });
+  btn.addEventListener("click", () => {
+    if (state.profileUnlocking) return;
+    const pid = sel?.value || "";
+    if (pid && onUnlock) onUnlock(pid);
+  });
+}
+
 export function renderStartScreen(
   container: HTMLElement,
   actions: StartScreenActions,
@@ -435,6 +468,7 @@ export function renderStartScreen(
 
   const profileInfo = state.knowledge.profile;
   const profilesList = profileInfo?.profiles ?? [];
+  const startUnlockDefaultPid = preferredUnlockProfileId(profilesList);
   const isUnlocked = Boolean(
     profileInfo?.unlocked && profileInfo?.active_profile
   );
@@ -485,7 +519,7 @@ export function renderStartScreen(
             ${profilesList
               .map(
                 (p) =>
-                  `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`
+                  `<option value="${escapeHtml(p.id)}" ${p.id === startUnlockDefaultPid ? "selected" : ""}>${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`
               )
               .join("")}
           </select>
@@ -502,6 +536,7 @@ export function renderStartScreen(
             ${unlockDisabledAttr}
           />
           <button id="start-unlock-profile-btn" class="btn primary" type="button" ${unlockDisabledAttr}>${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
+          ${deviceUnlockButtonHtml("start-unlock-device-btn", startUnlockDefaultPid, unlockDisabledAttr)}
         </div>
         <div class="sep"></div>
         <div class="section">
@@ -623,6 +658,7 @@ export function renderStartScreen(
   container
     .querySelector("#start-unlock-profile-btn")
     ?.addEventListener("click", triggerStartUnlock);
+  bindDeviceUnlockButton(container, "start-unlock-profile-select", "start-unlock-device-btn", actions.onUnlockProfileKeychain);
   startPinInput?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -1038,6 +1074,7 @@ export function renderPostUnlockGlassOverlay(): void {
 
 export function renderProfileUnlockOverlay(actions: {
   onUnlockProfile?: (profileId: string, pin: string) => void;
+  onUnlockProfileKeychain?: (profileId: string) => void;
   onCreateProfile?: (name: string, pin: string) => void;
   onImportProfileFile?: (bundleB64: string, pin: string, localPin?: string) => void;
   onDismissProfilePrompt?: () => void;
@@ -1065,6 +1102,7 @@ export function renderProfileUnlockOverlay(actions: {
   }
 
   const profilesList = profileInfo?.profiles ?? [];
+  const modalUnlockDefaultPid = preferredUnlockProfileId(profilesList);
   const unlockBusy = Boolean(state.profileUnlocking);
   const disabledAttr = unlockBusy ? "disabled" : "";
 
@@ -1095,7 +1133,7 @@ export function renderProfileUnlockOverlay(actions: {
                   ${profilesList
                     .map(
                       (p) =>
-                        `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`
+                        `<option value="${escapeHtml(p.id)}" ${p.id === modalUnlockDefaultPid ? "selected" : ""}>${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`
                     )
                     .join("")}
                 </select>
@@ -1112,6 +1150,7 @@ export function renderProfileUnlockOverlay(actions: {
                   ${disabledAttr}
                 />
                 <button id="profile-modal-unlock-btn" class="btn primary" type="button" ${disabledAttr}>${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
+                ${deviceUnlockButtonHtml("profile-modal-device-btn", modalUnlockDefaultPid, disabledAttr)}
               </div>
             </div>
             <div class="sep"></div>
@@ -1186,6 +1225,7 @@ export function renderProfileUnlockOverlay(actions: {
   overlay
     .querySelector("#profile-modal-unlock-btn")
     ?.addEventListener("click", doUnlock);
+  bindDeviceUnlockButton(overlay, "profile-modal-select", "profile-modal-device-btn", actions.onUnlockProfileKeychain);
   pinEl?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
