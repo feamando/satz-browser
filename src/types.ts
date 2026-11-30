@@ -188,6 +188,7 @@ export interface SettingsUiCard {
     | "news_settings_status_card"
     | "news_topic_suggestions_card"
     | "news_source_suggestions_card"
+    | "news_perspectives_preview_card"
     | "news_source_trust_card"
     | "news_add_feed_card";
   title: string;

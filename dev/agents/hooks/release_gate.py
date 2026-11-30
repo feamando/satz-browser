@@ -111,6 +111,7 @@ def main() -> int:
                 "sidecar.test_unsubscribe_actor",
                 "sidecar.test_mail_news_search",
                 "sidecar.test_contacts",
+                "sidecar.test_news_orchestration",
                 "sidecar.test_providers",
                 "sidecar.test_evals_and_redteam",
                 "sidecar.test_dev_brain",

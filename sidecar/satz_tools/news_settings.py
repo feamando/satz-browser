@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
+import threading
 from typing import Any
 
 from satz_brain import slugify
@@ -12,47 +14,214 @@ from satz_tools.settings_staging import create_confirm_gate
 
 
 _TOPIC_CATALOG: list[dict[str, Any]] = [
+    # v0.22 N1: no item carries a catch-all "general" tag, so prompts like "general topics around cyberpunk"
+    # no longer match unrelated politics / climate beats. Tags are matched on word boundaries only.
     {
-        "name": "European Union & Policy",
-        "keywords": ["eu", "brussels", "commission", "european parliament", "regulation"],
-        "tags": ["europe", "eu", "policy", "politics", "brussels", "world", "regulation", "general"],
+        "name": "Gaming & RPGs",
+        "keywords": ["rpg", "role-playing game", "video games", "gaming", "baldur's gate", "elden ring", "final fantasy", "game release"],
+        "tags": ["gaming", "games", "game", "rpg", "rpgs", "roleplaying", "videogames", "esports", "consoles"],
+    },
+    {
+        "name": "Strategy & 4X Games",
+        "keywords": ["4x", "strategy game", "grand strategy", "civilization", "stellaris", "total war", "paradox interactive"],
+        "tags": ["strategy", "4x", "civilization", "wargames", "rts", "grand-strategy"],
+    },
+    {
+        "name": "Startups & Scaleups",
+        "keywords": ["startup", "scaleup", "funding round", "series a", "series b", "venture capital", "unicorn", "seed round"],
+        "tags": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "vc", "founders", "unicorns", "tech", "business"],
     },
     {
         "name": "AI & Foundation Models",
-        "keywords": ["ai", "llm", "artificial intelligence", "openai", "anthropic", "gemma"],
-        "tags": ["tech", "technology", "ai", "software", "science", "innovation", "general"],
+        "keywords": ["artificial intelligence", "llm", "foundation model", "openai", "anthropic", "gemma", "machine learning"],
+        "tags": ["ai", "llm", "llms", "tech", "technology", "software", "machine", "learning", "innovation"],
     },
     {
         "name": "Semiconductors & Supply Chains",
         "keywords": ["semiconductor", "chip", "nvidia", "tsmc", "asml", "fab"],
-        "tags": ["tech", "technology", "chips", "hardware", "economy", "business"],
+        "tags": ["tech", "technology", "chips", "hardware", "semiconductors", "economy"],
+    },
+    {
+        "name": "Cyberpunk & Sci-Fi Culture",
+        "keywords": ["cyberpunk", "science fiction", "sci-fi", "dystopia", "william gibson", "blade runner", "transhumanism"],
+        "tags": ["cyberpunk", "scifi", "sci-fi", "dystopian", "speculative", "fiction", "culture"],
+    },
+    {
+        "name": "Japan Culture & History",
+        "keywords": ["japan", "japanese culture", "japanese history", "tokyo", "edo period", "anime", "kyoto"],
+        "tags": ["japan", "japanese", "nihon", "tokyo", "anime", "manga", "culture", "asia"],
+    },
+    {
+        "name": "World History",
+        "keywords": ["history", "historians", "archaeology", "ancient", "medieval", "historical discovery"],
+        "tags": ["history", "historical", "archaeology", "ancient", "medieval", "past"],
+    },
+    {
+        "name": "Cinema & Sci-Fi Film",
+        "keywords": ["film", "movie", "box office", "science fiction film", "sci-fi movie", "director", "trailer"],
+        "tags": ["movies", "movie", "film", "films", "cinema", "scifi", "sci-fi", "hollywood"],
+    },
+    {
+        "name": "Science & Space",
+        "keywords": ["research", "study", "space", "nasa", "esa", "physics", "astronomy", "biotech"],
+        "tags": ["science", "space", "research", "physics", "astronomy", "biotech", "medicine"],
     },
     {
         "name": "Climate & Energy Transition",
         "keywords": ["climate", "grid", "renewable", "solar", "wind", "emissions", "energy"],
-        "tags": ["climate", "energy", "environment", "europe", "science", "green", "general"],
+        "tags": ["climate", "energy", "environment", "green", "renewables", "emissions"],
     },
     {
         "name": "Global Economy & Markets",
         "keywords": ["inflation", "ecb", "fed", "tariffs", "trade", "markets", "gdp"],
-        "tags": ["economy", "finance", "markets", "business", "trade", "money", "general"],
+        "tags": ["economy", "finance", "markets", "business", "trade", "money"],
     },
     {
-        "name": "Germany Politics & Economy",
-        "keywords": ["germany", "berlin", "bundestag", "bundesbank", "dax", "wirtschaft"],
-        "tags": ["germany", "german", "deutschland", "europe", "politics", "economy"],
+        "name": "European Union & Policy",
+        "keywords": ["european union", "brussels", "european commission", "european parliament", "regulation"],
+        "tags": ["europe", "eu", "policy", "brussels", "regulation"],
     },
     {
         "name": "Security & Geopolitics",
         "keywords": ["nato", "ukraine", "defense", "sanctions", "security", "diplomacy"],
-        "tags": ["geopolitics", "security", "defense", "world", "ukraine", "war", "international"],
+        "tags": ["geopolitics", "security", "defense", "ukraine", "war", "international", "diplomacy"],
     },
     {
-        "name": "Science & Biotech",
-        "keywords": ["research", "study", "biotech", "medicine", "space", "physics"],
-        "tags": ["science", "health", "biotech", "medicine", "space", "research"],
+        "name": "Germany Politics & Economy",
+        "keywords": ["germany", "berlin", "bundestag", "bundesbank", "dax", "wirtschaft"],
+        "tags": ["germany", "german", "deutschland", "berlin", "politics"],
     },
 ]
+
+# v0.22 N1: conservative typo cleanup for topic names / keywords (lowercase words only, proper nouns untouched).
+_TOPIC_TYPO_FIXES: dict[str, str] = {
+    "hitstory": "history",
+    "hiustory": "history",
+    "histroy": "history",
+    "hisotry": "history",
+    "histoy": "history",
+    "japanse": "japanese",
+    "japaneese": "japanese",
+    "cyberpunck": "cyberpunk",
+    "cyber-punk": "cyberpunk",
+    "technolgy": "technology",
+    "tecnology": "technology",
+    "startps": "startups",
+    "scale-ups": "scaleups",
+    "scale-up": "scaleup",
+    "fundng": "funding",
+    "moviess": "movies",
+    "scifi": "sci-fi",
+    "strtegy": "strategy",
+    "stratgy": "strategy",
+}
+_TOPIC_FUZZY_VOCAB: tuple[str, ...] = (
+    "history", "culture", "gaming", "strategy", "technology", "science", "politics", "economy",
+    "movies", "cinema", "startups", "scaleups", "funding", "japanese", "cyberpunk", "climate", "energy",
+)
+_TOPIC_HINT_IGNORE: set[str] = {
+    "general", "topic", "topics", "around", "about", "news", "some", "good", "suggest", "please", "add", "follow",
+    "following", "track", "tracking", "interested", "interest", "interests", "into", "especially", "esp", "e.g", "eg",
+    "like", "updates", "update", "things", "stuff", "related", "also", "new", "want", "would", "love", "more",
+}
+_HEADLINE_STOPWORDS: set[str] = {
+    "with", "from", "that", "this", "over", "after", "says", "said", "into", "will", "have", "been", "were", "they",
+    "their", "about", "amid", "against", "could", "would", "more", "than", "what", "when", "where", "which", "while",
+    "news", "live", "latest", "update", "updates", "report", "reports", "year", "week", "today",
+}
+
+
+def clean_topic_text(text: str) -> str:
+    """Fixes common lowercase typos (`hitstory` -> `history`) without mangling proper nouns or acronyms."""
+    from satz_search import damerau_levenshtein
+
+    def _fix(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        low = tok.lower()
+        if low in _TOPIC_TYPO_FIXES:
+            fixed = _TOPIC_TYPO_FIXES[low]
+            return fixed.capitalize() if tok[:1].isupper() and tok[1:].islower() else fixed
+        if tok != low or len(low) < 6 or low in _TOPIC_FUZZY_VOCAB:
+            return tok
+        for base in _TOPIC_FUZZY_VOCAB:
+            if abs(len(base) - len(low)) <= 1 and damerau_levenshtein(low, base, max_dist=1) <= 1:
+                return base
+        return tok
+
+    return re.sub(r"[A-Za-z][A-Za-z'\-]*", _fix, str(text or "")).strip()
+
+
+def _word_hit(token: str, text: str) -> bool:
+    from satz_search import _word_boundary_match
+
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return False
+    return _word_boundary_match(text, text.lower(), tok)
+
+
+def _hint_terms(hint: str) -> list[str]:
+    from satz_search import analyze_search_query
+
+    cleaned = clean_topic_text(hint)
+    info = analyze_search_query(cleaned, domain="news", extra_ignore=_TOPIC_HINT_IGNORE)
+    terms = [str(t).lower() for t in (info.get("all_search_terms") or []) if str(t).strip()]
+    if re.search(r"\b4x\b", cleaned, re.I):
+        terms.append("4x")
+    if re.search(r"\bsci[\s-]?fi\b", cleaned, re.I):
+        terms.append("sci-fi")
+    out: list[str] = []
+    for t in terms:
+        if t in _TOPIC_HINT_IGNORE or len(t) < 2:
+            continue
+        if t not in out:
+            out.append(t)
+    return out
+
+
+def _catalog_hits(item: dict[str, Any], terms: list[str]) -> int:
+    blob = " ".join([item["name"], *item["keywords"], *item["tags"]])
+    return sum(1 for tok in terms if len(tok) >= 2 and (_word_hit(tok, blob) or _word_hit(tok.rstrip("s"), blob)))
+
+
+def match_catalog_topic(text: str) -> dict[str, Any] | None:
+    """Best catalog beat for a free-text topic phrase (word-boundary matching, head term weighted 2x), or None."""
+    terms = _hint_terms(text)
+    if not terms:
+        return None
+    best: tuple[tuple[int, int], int, dict[str, Any]] | None = None
+    for idx, item in enumerate(_TOPIC_CATALOG):
+        score = 0
+        for pos, tok in enumerate(terms):
+            if _catalog_hits(item, [tok]):
+                score += 2 if pos == 0 else 1
+        # Ties prefer the more specific (shorter) beat, so "History in general" maps to World History.
+        rank = (score, -len(re.findall(r"[A-Za-z0-9]+", item["name"])))
+        if score and (best is None or rank > best[0]):
+            best = (rank, idx, item)
+    return best[2] if best else None
+
+
+def _trim_headline(headline: str, max_len: int = 78) -> str:
+    hl = re.sub(r"\s+", " ", str(headline or "")).strip()
+    if len(hl) <= max_len:
+        return hl.rstrip(" ,;:-")
+    cut = hl[:max_len]
+    punct = max(cut.rfind(p) for p in (":", ";", ",", " - ", "|", "?", "!"))
+    if punct >= max_len * 0.5:
+        return cut[:punct].rstrip(" ,;:-|")
+    return cut.rsplit(" ", 1)[0].rstrip(" ,;:-|")
+
+
+def _headline_tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9À-ſ]{3,}", str(text or "").lower()) if w not in _HEADLINE_STOPWORDS}
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / float(len(a | b))
+
 
 _DOMAIN_ALIASES: dict[str, str] = {
     "tagesschau": "tagesschau.de",
@@ -174,19 +343,20 @@ def _resolve_domain_alias(runtime: Any, raw_domain: str) -> str:
 def _build_topic_suggestions(runtime: Any, hint: str = "", limit: int = 8) -> list[dict[str, Any]]:
     state_snap = _collect_news_settings_state(runtime)
     existing_names = {str(t.get("name") or "").strip().lower() for t in state_snap["topics"]}
-    hint_low = (hint or "").strip().lower()
-    hint_terms = [w for w in re.findall(r"[a-z0-9\u00c0-\u017f]{2,}", hint_low) if w not in {"the", "and", "for", "news", "some", "good", "topics", "about", "what", "suggest"}]
+    hint_terms = _hint_terms(hint)
+    hint_low = " ".join(hint_terms)
 
     candidates: list[tuple[int, dict[str, Any]]] = []
     seen_slugs: set[str] = set()
+    seen_headline_toks: list[set[str]] = []
 
-    def _add_cand(score: int, name: str, keywords: list[str], reason: str) -> None:
+    def _add_cand(score: int, name: str, keywords: list[str], reason: str) -> bool:
         clean_n = str(name or "").strip()[:80]
         if not clean_n or clean_n.lower() in existing_names:
-            return
+            return False
         sl = slugify(clean_n)
         if sl in seen_slugs:
-            return
+            return False
         seen_slugs.add(sl)
         candidates.append(
             (
@@ -198,6 +368,7 @@ def _build_topic_suggestions(runtime: Any, hint: str = "", limit: int = 8) -> li
                 },
             )
         )
+        return True
 
     # 1. User Brain interests (topics/stories/orgs, scrubbed for zero PII leakage)
     if getattr(runtime, "brain", None) is not None and not runtime.brain.locked:
@@ -211,58 +382,52 @@ def _build_topic_suggestions(runtime: Any, hint: str = "", limit: int = 8) -> li
                 clean_n = runtime.brain.scrub_pii_for_external_query(raw_n) or ""
                 if not clean_n or "@" in clean_n or "[" in clean_n:
                     continue
+                if hint_terms and not any(_word_hit(tok, clean_n) for tok in hint_terms):
+                    continue
                 _add_cand(95, clean_n, re.findall(r"[a-z0-9]{3,}", clean_n.lower()), f"From your Brain ({etype})")
         except Exception:
             pass
 
-    # 2. Curated topic taxonomy matching hint (or broad diverse starters if hint is vague/empty)
+    # 2. Curated topic taxonomy, matched on word boundaries (never "in" inside "Spain")
     for item in _TOPIC_CATALOG:
-        blob = " ".join([item["name"], *item["keywords"], *item["tags"]]).lower()
-        hits = sum(1 for tok in hint_terms if tok in blob)
+        hits = _catalog_hits(item, hint_terms) if hint_terms else 0
         if hint_terms and hits == 0:
             continue
         score = 80 + hits * 20
         reason = "Matches your interest" if hint_terms else "Popular news beat"
         _add_cand(score, item["name"], item["keywords"], reason)
 
-    # 3. Current top clustered stories (only if hint matches or if still under limit)
+    # 3. Current top clustered stories (word-boundary hint match, clean trimming, near-duplicate dedup)
     if getattr(runtime, "store", None) is not None:
         try:
+            sql = """
+                SELECT headline, independent_families, confidence10
+                FROM satz_news_clusters
+                WHERE is_hidden = 0 AND LENGTH(TRIM(headline)) > 0
+                ORDER BY story_rank DESC, updated_at DESC
+                LIMIT 16
+            """
             lock = getattr(runtime, "store_lock", None)
             if lock is not None:
                 with lock:
-                    rows = runtime.store.db.execute(
-                        """
-                        SELECT headline, independent_families, confidence10
-                        FROM satz_news_clusters
-                        WHERE is_hidden = 0 AND LENGTH(TRIM(headline)) > 0
-                        ORDER BY story_rank DESC, updated_at DESC
-                        LIMIT 12
-                        """
-                    ).fetchall()
+                    rows = runtime.store.db.execute(sql).fetchall()
             else:
-                rows = runtime.store.db.execute(
-                    """
-                    SELECT headline, independent_families, confidence10
-                    FROM satz_news_clusters
-                    WHERE is_hidden = 0 AND LENGTH(TRIM(headline)) > 0
-                    ORDER BY story_rank DESC, updated_at DESC
-                    LIMIT 12
-                    """
-                ).fetchall()
+                rows = runtime.store.db.execute(sql).fetchall()
             for r in rows:
-                hl = str(r["headline"] or "").strip()
-                if hint_terms and not any(tok in hl.lower() for tok in hint_terms):
+                raw_hl = str(r["headline"] or "").strip()
+                if hint_terms and not any(_word_hit(tok, raw_hl) for tok in hint_terms):
                     continue
-                kws = [w for w in re.findall(r"[a-zA-Z0-9\u00c0-\u017f]{4,}", hl.lower()) if w not in {"with", "from", "that", "this", "over", "after", "says", "into"}]
-                if len(hl) > 48:
-                    hl = hl[:48].rsplit(" ", 1)[0].strip()
-                _add_cand(
+                toks = _headline_tokens(raw_hl)
+                if any(_jaccard(toks, prev) >= 0.55 for prev in seen_headline_toks):
+                    continue
+                kws = [w for w in re.findall(r"[a-zA-Z0-9À-ſ]{4,}", raw_hl.lower()) if w not in _HEADLINE_STOPWORDS]
+                if _add_cand(
                     55 + int(r["independent_families"] or 1) * 5,
-                    hl,
-                    kws[:4],
+                    _trim_headline(raw_hl, 78),
+                    list(dict.fromkeys(kws))[:4],
                     f"Trending across {int(r['independent_families'] or 1)} source(s)",
-                )
+                ):
+                    seen_headline_toks.append(toks)
         except Exception:
             pass
 
@@ -374,6 +539,150 @@ def _build_source_suggestions(
     return [r[1] for r in results[:limit]]
 
 
+_RECLUSTER_GUARD = threading.Lock()
+
+
+def trigger_news_refresh(runtime: Any, *, recluster: bool = True, wake: bool = True, reason: str = "") -> dict[str, Any]:
+    """
+    v0.22 N1/N4: lightweight, non-blocking freshness kick after Settings changes.
+    Runs one `recluster_and_rank()` in a daemon thread (coalesced, never stacked) and wakes the news sync loop.
+    Set `SATZ_NEWS_RECLUSTER_INLINE=1` (tests) to run inline and deterministically.
+    """
+    news = getattr(runtime, "news", None)
+    if news is None:
+        return {"scheduled": False}
+    if wake and getattr(runtime, "news_wake_event", None) is not None:
+        try:
+            runtime.news_wake_event.set()
+        except Exception:
+            pass
+    if not recluster:
+        return {"scheduled": False, "woke": bool(wake)}
+
+    def _run() -> None:
+        if not _RECLUSTER_GUARD.acquire(blocking=False):
+            return
+        try:
+            news.recluster_and_rank()
+        except Exception as exc:
+            try:
+                runtime.record_error("news_settings_recluster", exc)
+            except Exception:
+                pass
+        finally:
+            _RECLUSTER_GUARD.release()
+
+    if os.environ.get("SATZ_NEWS_RECLUSTER_INLINE") == "1":
+        _run()
+        return {"scheduled": True, "inline": True, "reason": reason}
+    threading.Thread(target=_run, name="satz-news-recluster", daemon=True).start()
+    return {"scheduled": True, "inline": False, "reason": reason}
+
+
+def _list_followed_stories_brief(runtime: Any, limit: int = 8) -> list[dict[str, Any]]:
+    news = getattr(runtime, "news", None)
+    if news is None or not hasattr(news, "list_followed_stories"):
+        return []
+    try:
+        stories = (news.list_followed_stories(include_updates=False) or {}).get("stories") or []
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for st in stories[:limit]:
+        out.append(
+            {
+                "story_id": str(st.get("story_id") or ""),
+                "title": str(st.get("title") or ""),
+                "status": str(st.get("status") or "active"),
+                "update_count": int(st.get("update_count") or len(st.get("updates") or []) or 0),
+            }
+        )
+    return out
+
+
+def build_news_settings_status_card(
+    runtime: Any,
+    *,
+    title: str = "News settings summary",
+    added_topics: list[dict[str, Any]] | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Interactive `news_settings_status_card` summarizing topics, active feeds, trust overrides, and followed stories."""
+    snap = _collect_news_settings_state(runtime)
+    followed = _list_followed_stories_brief(runtime)
+    subtitle = (
+        f"{snap['active_topics_count']} tracked topic(s) · {snap['enabled_feeds_count']} active feed(s) · "
+        f"{snap['personal_overrides_count']} personal trust override(s) · {len(followed)} followed stor{'y' if len(followed) == 1 else 'ies'}"
+    )
+    if note:
+        subtitle = f"{note} · {subtitle}"
+    return {
+        "id": f"card_{secrets.token_hex(4)}",
+        "kind": "news_settings_status_card",
+        "title": title,
+        "subtitle": subtitle,
+        "data": {
+            "topics": snap["topics"][:15],
+            "added_topics": list(added_topics or [])[:12],
+            "enabled_feeds": snap["enabled_feeds"][:15],
+            "personal_overrides": snap["personal_overrides"][:15],
+            "followed_stories": followed,
+        },
+    }
+
+
+def _normalize_topic_specs(
+    name: str = "",
+    names: list[str] | None = None,
+    keywords: Any = "",
+    topics: list[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Merges legacy `name`/`names`/`keywords` with v0.22 batch `topics: [{name, keywords[]}]` into clean specs."""
+
+    def _kw_list(raw: Any) -> list[str]:
+        if isinstance(raw, str):
+            items = [x for x in re.split(r"[,;]", raw)]
+        elif isinstance(raw, (list, tuple)):
+            items = [str(x) for x in raw]
+        else:
+            items = []
+        out: list[str] = []
+        for k in items:
+            ck = clean_topic_text(str(k)).strip(" .")
+            if ck and len(ck) >= 2 and ck.lower() not in {o.lower() for o in out}:
+                out.append(ck[:60])
+        return out[:10]
+
+    specs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _push(raw_name: Any, raw_kws: Any = None) -> None:
+        nm = clean_topic_text(str(raw_name or "")).strip(" .,;:")
+        if not nm:
+            return
+        nm = nm[:80]
+        key = slugify(nm)
+        if not key or key in seen:
+            return
+        seen.add(key)
+        specs.append({"name": nm, "keywords": _kw_list(raw_kws)})
+
+    for t in topics or []:
+        if isinstance(t, dict):
+            _push(t.get("name"), t.get("keywords"))
+        elif isinstance(t, str):
+            _push(t)
+    multi_legacy = len([n for n in (names or []) if str(n).strip()]) + (1 if (name or "").strip() else 0) > 1
+    for n in names or []:
+        _push(n)
+    if (name or "").strip():
+        _push(name, None if multi_legacy else keywords)
+    # Legacy single-topic call: keep explicit keywords (multi-name legacy calls never share one keyword string).
+    if len(specs) == 1 and not specs[0]["keywords"] and keywords and not topics:
+        specs[0]["keywords"] = _kw_list(keywords)
+    return specs[:12]
+
+
 def build_news_settings_onboarding_payload(runtime: Any) -> dict[str, Any]:
     """Builds onboarding prompt + inline suggestion UI cards when topics or enabled sources are empty."""
     snap = _collect_news_settings_state(runtime)
@@ -464,20 +773,7 @@ def news_settings_get_summary(
     focus: str = "all",
 ) -> dict[str, Any]:
     snap = _collect_news_settings_state(runtime)
-    card = {
-        "id": f"card_{secrets.token_hex(4)}",
-        "kind": "news_settings_status_card",
-        "title": "News settings summary",
-        "subtitle": (
-            f"{snap['active_topics_count']} tracked topic(s) · {snap['enabled_feeds_count']} active feed(s) · "
-            f"{snap['personal_overrides_count']} personal trust override(s)"
-        ),
-        "data": {
-            "topics": snap["topics"][:15],
-            "enabled_feeds": snap["enabled_feeds"][:15],
-            "personal_overrides": snap["personal_overrides"][:15],
-        },
-    }
+    card = build_news_settings_status_card(runtime, title="News settings summary")
     payload = {
         "ok": True,
         "focus": focus,
@@ -586,15 +882,18 @@ def news_settings_list_sources(
     mode="read",
     mcp_safe=True,
     description=(
-        "Handle broad or ambiguous requests for news sources (e.g. 'good European sources', 'German news', "
-        "'science outlets', 'something trustworthy') by returning curated RSS suggestions & trusted registry domains with an interactive card."
+        "Suggest news sources for any interest: curated RSS starter feeds, trusted registry domains, AND live dynamic discovery "
+        "of verified RSS/Atom feeds for niche beats (e.g. RPG & 4X gaming, scaleups & funding, cyberpunk, Japanese history, sci-fi film). "
+        "Pass `topics` (one entry per beat) so each topic gets matching outlets. Returns an interactive 1-click enable card."
     ),
     parameters={
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "User request or interest description."},
+            "topics": {"type": "array", "items": {"type": "string"}, "description": "Beats/topics to discover sources for."},
             "region_or_topic": {"type": "string", "description": "Optional region, country, or beat (e.g. europe, germany, tech, science)."},
             "language": {"type": "string", "description": "Optional 2-letter language preference (en, de, fr)."},
+            "discover_live": {"type": "boolean", "description": "Run live web + RSS autodiscovery for niche topics (default true)."},
         },
         "required": [],
     },
@@ -605,30 +904,115 @@ def news_settings_suggest_sources(
     query: str = "",
     region_or_topic: str = "",
     language: str = "",
+    topics: list[str] | None = None,
+    discover_live: bool = True,
 ) -> dict[str, Any]:
-    suggs = _build_source_suggestions(
-        runtime,
-        query=query,
-        region_or_topic=region_or_topic,
-        language=language,
-        limit=10,
+    topic_list = [clean_topic_text(str(t)).strip() for t in (topics or []) if str(t or "").strip()][:8]
+    if not topic_list and region_or_topic.strip() and not re.search(r"\b(?:europe|european|eu|germany|german|france|french|uk|us)\b", region_or_topic, re.I):
+        topic_list = [clean_topic_text(region_or_topic)]
+    dynamic: list[dict[str, Any]] = []
+    if topic_list and getattr(runtime, "news", None) is not None and hasattr(runtime.news, "discover_sources_for_topics"):
+        try:
+            dynamic = runtime.news.discover_sources_for_topics(
+                topic_list, language=language, limit=12, discover_live=bool(discover_live)
+            )
+        except Exception as exc:
+            try:
+                runtime.record_error("news_settings_discover_sources", exc)
+            except Exception:
+                pass
+            dynamic = []
+    static = (
+        []
+        if (topic_list and len(dynamic) >= 3)
+        else _build_source_suggestions(runtime, query=query, region_or_topic=region_or_topic, language=language, limit=10)
     )
+    seen: set[str] = set()
+    suggs: list[dict[str, Any]] = []
+    for rec in [*dynamic, *static]:
+        dom = str(rec.get("domain") or "")
+        if not dom or dom in seen:
+            continue
+        seen.add(dom)
+        suggs.append({**rec, "matched_topics": list(rec.get("matched_topics") or [])})
+        if len(suggs) >= 12:
+            break
     card = {
         "id": f"card_{secrets.token_hex(4)}",
         "kind": "news_source_suggestions_card",
-        "title": "Suggested news sources",
-        "subtitle": "Enable any curated RSS feed with one click, or ask to add a custom RSS URL.",
-        "data": {"sources": suggs},
+        "title": "Suggested sources for your topics" if topic_list else "Suggested news sources",
+        "subtitle": (
+            "Verified RSS feeds matched to your topics. Enable any with one click; personal trust stays capped at 30%."
+            if topic_list
+            else "Enable any curated RSS feed with one click, or ask to add a custom RSS URL."
+        ),
+        "data": {"sources": suggs, "topics": topic_list},
     }
     return {
         "model_payload": {
             "ok": True,
-            "suggestions": suggs,
+            "topics": topic_list,
+            "suggestions": [
+                {k: v for k, v in s.items() if k in ("domain", "title", "feed_url", "language", "effective", "band", "matched_topics", "source_origin", "enabled")}
+                for s in suggs
+            ],
+            "dynamic_count": sum(1 for s in suggs if s.get("source_origin") in ("dynamic", "seed")),
             "categories_hint": ["European & Public", "Independent Investigative", "Science & Tech", "German / French", "US & UK"],
             "ui_card_emitted": "news_source_suggestions_card",
         },
         "ui_cards": [card],
     }
+
+
+def _enable_feed_batch(runtime: Any, feeds: list[Any]) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for raw in (feeds or [])[:12]:
+        if not isinstance(raw, dict):
+            continue
+        dom = _resolve_domain_alias(runtime, str(raw.get("domain") or ""))
+        url = str(raw.get("feed_url") or "").strip()
+        tags = [clean_topic_text(str(t)) for t in (raw.get("topic_tags") or []) if str(t).strip()]
+        if not url and not dom:
+            continue
+        try:
+            existing = None
+            if not url and dom:
+                snap = runtime.news.list_sources(query=dom).get("sources") or []
+                existing = next((f for s in snap if s.get("domain") == dom for f in (s.get("feeds") or [])), None)
+            if existing is not None:
+                res = runtime.news.add_or_toggle_feed({"action": "toggle", "feed_id": existing["feed_id"], "enabled": True})
+                res = {**res, "domain": dom, "feed_url": existing.get("feed_url")}
+            else:
+                res = runtime.news.add_or_toggle_feed(
+                    {
+                        "feed_url": url,
+                        "domain": dom,
+                        "title": str(raw.get("title") or ""),
+                        "language": str(raw.get("language") or ""),
+                        "topic_tags": tags,
+                        "source_origin": "dynamic" if url else "",
+                    }
+                )
+            if not res.get("feed_id") and not res.get("feed_url"):
+                errors.append(f"{dom or url}: no RSS/Atom feed found")
+                continue
+            trec = _safe_store_trust(runtime, str(res.get("domain") or dom))
+            results.append(
+                {
+                    "feed_id": res.get("feed_id"),
+                    "domain": res.get("domain") or dom,
+                    "feed_url": res.get("feed_url") or url,
+                    "topic_tags": res.get("topic_tags") or tags,
+                    "trust_effective": round(float(trec["effective"]), 2),
+                    "band": trec["band"],
+                }
+            )
+        except Exception as exc:
+            errors.append(f"{dom or url}: {exc}")
+    if results:
+        trigger_news_refresh(runtime, recluster=False, wake=True, reason="feeds_enabled")
+    return {"results": results, "errors": errors}
 
 
 @satz_tool(
@@ -654,6 +1038,20 @@ def news_settings_suggest_sources(
             "title": {"type": "string", "description": "Optional display label."},
             "language": {"type": "string", "description": "2-letter feed language code (default en)."},
             "feed_id": {"type": "string", "description": "Optional exact feed_id."},
+            "feeds": {
+                "type": "array",
+                "description": "Batch add/enable several (dynamically discovered) feeds at once.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "domain": {"type": "string"},
+                        "feed_url": {"type": "string"},
+                        "title": {"type": "string"},
+                        "language": {"type": "string"},
+                        "topic_tags": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+            },
         },
         "required": ["action"],
     },
@@ -667,8 +1065,26 @@ def news_settings_manage_source_feed(
     title: str = "",
     language: str = "en",
     feed_id: str = "",
+    feeds: list[Any] | None = None,
 ) -> dict[str, Any]:
     act = (action or "add").strip().lower()
+    if feeds and act in ("add", "enable"):
+        batch = _enable_feed_batch(runtime, list(feeds))
+        card = build_news_settings_status_card(
+            runtime,
+            title=f"Enabled {len(batch['results'])} news source(s)",
+            note="Fetching new articles in the background",
+        )
+        return {
+            "model_payload": {
+                "ok": bool(batch["results"]),
+                "action": "batch_enabled",
+                "enabled": batch["results"],
+                "errors": batch["errors"],
+                "ui_card_emitted": "news_settings_status_card",
+            },
+            "ui_cards": [card],
+        }
     dom = _resolve_domain_alias(runtime, domain)
     fid = (feed_id or "").strip()
     raw_url = (feed_url or "").strip()
@@ -771,6 +1187,28 @@ def news_settings_manage_source_feed(
             }
         except Exception as exc:
             return {"model_payload": {"ok": False, "error": str(exc)}}
+
+    # v0.22 N2: try SSRF-safe RSS/Atom autodiscovery on the domain / homepage before asking for a feed URL.
+    if dom and "." in dom:
+        try:
+            disc = runtime.news.add_or_toggle_feed({"domain": dom, "title": title, "language": language or ""})
+        except Exception:
+            disc = {}
+        if disc.get("feed_id"):
+            trec = _safe_store_trust(runtime, str(disc.get("domain") or dom))
+            return {
+                "model_payload": {
+                    "ok": True,
+                    "action": "added",
+                    "autodiscovered": True,
+                    "feed_id": disc.get("feed_id"),
+                    "domain": disc.get("domain") or dom,
+                    "feed_url": disc.get("feed_url"),
+                    "trust_system": round(float(trec["system"]), 2),
+                    "trust_effective": round(float(trec["effective"]), 2),
+                    "band": trec["band"],
+                }
+            }
 
     # No feed URL and not in starter catalog -> emit inline card so user can paste RSS URL or inspect suggestions
     trec = _safe_store_trust(runtime, dom) if dom else None
@@ -924,19 +1362,33 @@ def news_settings_suggest_topics(
     mcp_safe=False,
     description=(
         "List, add (follow), suppress, or request confirmation to delete tracked news topics. "
-        "Supports single `name` or multiple `names` at once."
+        "For multi-topic requests pass `topics: [{name, keywords[]}]` with rich per-topic keywords "
+        "(e.g. {name: 'Strategy & 4X Games', keywords: ['4x', 'grand strategy', 'stellaris']}). "
+        "Legacy single `name` / multiple `names` remain supported."
     ),
     parameters={
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ["add", "list", "suppress", "remove"]},
+            "topics": {
+                "type": "array",
+                "description": "Batch of topics to add, each with its own keywords.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Clean topic name (fix obvious typos)."},
+                        "keywords": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["name"],
+                },
+            },
             "name": {"type": "string", "description": "Topic name to add, suppress, or remove."},
             "names": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional list of multiple topic names to add at once.",
+                "description": "Optional list of multiple topic names to add at once (prefer `topics`).",
             },
-            "keywords": {"type": "string", "description": "Optional comma-separated keywords."},
+            "keywords": {"type": "string", "description": "Optional comma-separated keywords (single-topic adds)."},
             "topic_id": {"type": "string", "description": "Optional exact topic_id when removing."},
         },
         "required": ["action"],
@@ -948,22 +1400,23 @@ def news_settings_manage_topic(
     action: str = "add",
     name: str = "",
     names: list[str] | None = None,
-    keywords: str = "",
+    keywords: Any = "",
     topic_id: str = "",
+    topics: list[Any] | None = None,
 ) -> dict[str, Any]:
     act = (action or "add").strip().lower()
     if act == "list":
         res = runtime.news.list_topics()
-        topics = res.get("topics") or []
-        return {"model_payload": {"ok": True, "total": len(topics), "topics": topics}}
+        topics_rows = res.get("topics") or []
+        return {"model_payload": {"ok": True, "total": len(topics_rows), "topics": topics_rows}}
 
     if act == "remove":
-        topics = runtime.news.list_topics().get("topics") or []
+        topics_rows = runtime.news.list_topics().get("topics") or []
         tid = (topic_id or "").strip()
         target_row = next(
             (
                 t
-                for t in topics
+                for t in topics_rows
                 if (tid and t["topic_id"] == tid)
                 or (name and str(t["name"]).strip().lower() == name.strip().lower())
                 or (name and name.strip().lower() in str(t["name"]).strip().lower())
@@ -995,31 +1448,272 @@ def news_settings_manage_topic(
         clean_n = (name or "").strip()
         if not clean_n:
             return {"model_payload": {"ok": False, "error": "Topic name is required to suppress."}}
-        res = runtime.news.manage_topic({"action": "suppress", "name": clean_n})
+        res = runtime.news.manage_topic({"action": "suppress", "name": clean_n, "recluster": False})
+        trigger_news_refresh(runtime, reason="topic_suppressed")
         return {"model_payload": {"ok": True, "suppressed": res.get("suppressed")}}
 
-    target_names = [str(n).strip() for n in (names or []) if str(n).strip()]
-    if name and name.strip() and name.strip() not in target_names:
-        target_names.append(name.strip())
-    if not target_names:
+    specs = _normalize_topic_specs(name=name, names=names, keywords=keywords, topics=topics)
+    if not specs:
         return {"model_payload": {"ok": False, "error": "Provide at least one topic name to add."}}
 
     added: list[dict[str, Any]] = []
-    for t_name in target_names[:8]:
-        kw_arg = keywords if len(target_names) == 1 else ""
-        if not kw_arg:
-            for cat in _TOPIC_CATALOG:
-                if cat["name"].lower() == t_name.lower():
-                    kw_arg = ", ".join(cat["keywords"])
-                    break
-        res = runtime.news.manage_topic({"action": "add", "name": t_name, "keywords": kw_arg or None, "watch": True})
-        added.append({"topic_id": res.get("topic_id"), "name": res.get("name"), "watch_id": res.get("watch_id")})
+    errors: list[str] = []
+    for spec in specs:
+        kws = list(spec["keywords"])
+        if not kws:
+            cat = next((c for c in _TOPIC_CATALOG if c["name"].lower() == spec["name"].lower()), None) or match_catalog_topic(spec["name"])
+            if cat:
+                kws = list(cat["keywords"])
+        try:
+            res = runtime.news.manage_topic(
+                {"action": "add", "name": spec["name"], "keywords": kws or None, "watch": True, "recluster": False}
+            )
+        except Exception as exc:
+            errors.append(f"{spec['name']}: {exc}")
+            continue
+        added.append(
+            {
+                "topic_id": res.get("topic_id"),
+                "name": res.get("name") or spec["name"],
+                "keywords": kws,
+                "watch_id": res.get("watch_id"),
+            }
+        )
 
+    refresh = trigger_news_refresh(runtime, reason="topics_added") if added else {"scheduled": False}
+    card = build_news_settings_status_card(
+        runtime,
+        title=f"Following {len(added)} new topic(s)" if added else "News settings summary",
+        added_topics=added,
+    )
+    return {
+        "model_payload": {
+            "ok": bool(added),
+            "action": "added",
+            "added": added,
+            "errors": errors,
+            "total_topics": len(runtime.news.list_topics().get("topics") or []),
+            "recluster_scheduled": bool(refresh.get("scheduled")),
+            "ui_card_emitted": "news_settings_status_card",
+        },
+        "ui_cards": [card],
+    }
+
+
+def _find_followed_story(runtime: Any, *, story_id: str = "", title: str = "") -> dict[str, Any] | None:
+    try:
+        stories = (runtime.news.list_followed_stories(include_updates=False) or {}).get("stories") or []
+    except Exception:
+        return None
+    sid = (story_id or "").strip()
+    t_low = (title or "").strip().lower()
+    for st in stories:
+        if sid and str(st.get("story_id")) == sid:
+            return st
+    if t_low:
+        for st in stories:
+            if str(st.get("title") or "").strip().lower() == t_low:
+                return st
+        t_toks = _headline_tokens(t_low)
+        best = max(stories, key=lambda st: _jaccard(t_toks, _headline_tokens(str(st.get("title") or ""))), default=None)
+        if best is not None and _jaccard(t_toks, _headline_tokens(str(best.get("title") or ""))) >= 0.5:
+            return best
+    return None
+
+
+@satz_tool(
+    name="news_settings_manage_followed_story",
+    domain="news_settings",
+    mode="staged_write",
+    mcp_safe=False,
+    description=(
+        "Follow (pin) a specific ongoing news story so Satz tracks every new development, list followed stories, "
+        "refresh one immediately, or request confirmation to unfollow (unpin) it. "
+        "Use for requests like 'follow the EU AI Act story' or 'stop following the Mars mission story'."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["follow", "list", "unpin", "refresh"]},
+            "title": {"type": "string", "description": "Story title / description (e.g. 'EU AI Act')."},
+            "cluster_id": {"type": "string", "description": "Optional Satz News cluster id to seed the story."},
+            "keywords": {"type": "array", "items": {"type": "string"}, "description": "Optional matching keywords."},
+            "story_id": {"type": "string", "description": "Existing followed story id (unpin / refresh)."},
+        },
+        "required": ["action"],
+    },
+)
+def news_settings_manage_followed_story(
+    runtime: Any,
+    session: Any = None,
+    action: str = "list",
+    title: str = "",
+    cluster_id: str = "",
+    keywords: list[str] | None = None,
+    story_id: str = "",
+) -> dict[str, Any]:
+    act = (action or "list").strip().lower()
+    news = runtime.news
+    if act == "list":
+        stories = _list_followed_stories_brief(runtime, limit=20)
+        card = build_news_settings_status_card(runtime, title="Followed stories")
+        return {"model_payload": {"ok": True, "total": len(stories), "followed_stories": stories}, "ui_cards": [card]}
+
+    if act == "follow":
+        clean_title = clean_topic_text(title).strip(" .,")
+        if not clean_title and not (cluster_id or "").strip():
+            return {"model_payload": {"ok": False, "error": "Provide a story title or cluster_id to follow."}}
+        kws = [clean_topic_text(str(k)).strip() for k in (keywords or []) if str(k).strip()]
+        if not kws and clean_title:
+            kws = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'\-]{1,}", clean_title) if w.lower() not in _HEADLINE_STOPWORDS][:6]
+        try:
+            # pin_followed_story seeds matches and immediately runs sync_followed_stories(force_story_id=..., synthesize_new=True)
+            res = news.pin_followed_story(cluster_id=(cluster_id or "").strip(), title=clean_title, keywords=kws or None)
+        except Exception as exc:
+            return {"model_payload": {"ok": False, "error": str(exc)}}
+        story = res.get("story") or {}
+        card = build_news_settings_status_card(
+            runtime,
+            title=f"Following story: {story.get('title') or clean_title}",
+            note="Already followed" if res.get("already_pinned") else "Tracking new developments",
+        )
+        return {
+            "model_payload": {
+                "ok": bool(res.get("ok", True)),
+                "action": "followed",
+                "already_pinned": bool(res.get("already_pinned")),
+                "story_id": story.get("story_id"),
+                "title": story.get("title") or clean_title,
+                "update_count": int(story.get("update_count") or 0),
+                "ui_card_emitted": "news_settings_status_card",
+            },
+            "ui_cards": [card],
+        }
+
+    target = _find_followed_story(runtime, story_id=story_id, title=title)
+    if target is None:
+        return {"model_payload": {"ok": False, "error": f"Followed story '{story_id or title}' not found."}}
+    sid = str(target["story_id"])
+
+    if act == "refresh":
+        try:
+            sync = news.sync_followed_stories(force_story_id=sid, synthesize_new=True, allow_llm_in_bg=False) or {}
+        except Exception as exc:
+            return {"model_payload": {"ok": False, "error": str(exc)}}
+        fresh = _find_followed_story(runtime, story_id=sid) or target
+        return {
+            "model_payload": {
+                "ok": True,
+                "action": "refreshed",
+                "story_id": sid,
+                "title": fresh.get("title"),
+                "update_count": int(fresh.get("update_count") or 0),
+                "sync": {k: v for k, v in sync.items() if isinstance(v, (int, float, str, bool))},
+            },
+            "ui_cards": [build_news_settings_status_card(runtime, title=f"Refreshed: {fresh.get('title')}")],
+        }
+
+    # unpin: destructive (removes the story timeline) -> single-use confirm gate
+    tok = create_confirm_gate(
+        runtime,
+        action_type="delete_followed_story",
+        summary=f"Stop following story '{target.get('title')}' and remove its update timeline",
+        params={"story_id": sid, "title": str(target.get("title") or sid)},
+    )
+    card = {
+        "id": f"card_{secrets.token_hex(4)}",
+        "kind": "confirm_gate_card",
+        "title": f"Unfollow story: {target.get('title')}",
+        "subtitle": f"Stop tracking '{target.get('title')}' and remove its {int(target.get('update_count') or 0)} recorded update(s).",
+        "confirm_token": tok,
+        "data": {"action_type": "delete_followed_story", "story_id": sid, "danger": True, "requires_pin": False},
+    }
+    return {
+        "model_payload": {"ok": True, "confirm_required": True, "ui_card_emitted": "confirm_gate_card"},
+        "ui_cards": [card],
+    }
+
+
+@satz_tool(
+    name="news_settings_compare_perspectives",
+    domain="news_settings",
+    mode="read",
+    mcp_safe=True,
+    description=(
+        "Compare how independent source families cover a topic, cluster, or followed story (outlets, framing spread, "
+        "blind spots), and offer a one-click jump into the Perspectives lane. Trust weights keep the 30% personal cap."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "topic": {"type": "string", "description": "Topic or story to compare (e.g. 'EU AI Act')."},
+            "cluster_id": {"type": "string"},
+            "story_id": {"type": "string", "description": "Followed story id (resolved from topic when omitted)."},
+        },
+        "required": [],
+    },
+)
+def news_settings_compare_perspectives(
+    runtime: Any,
+    session: Any = None,
+    topic: str = "",
+    cluster_id: str = "",
+    story_id: str = "",
+) -> dict[str, Any]:
+    clean_topic = clean_topic_text(topic).strip(" .,")
+    sid = (story_id or "").strip()
+    if not sid and clean_topic:
+        match = _find_followed_story(runtime, title=clean_topic)
+        if match is not None:
+            sid = str(match["story_id"])
+    if not clean_topic and not (cluster_id or "").strip() and not sid:
+        return {"model_payload": {"ok": False, "error": "Provide a topic, cluster_id, or followed story to compare."}}
+    try:
+        res = runtime.news._collect_topic_perspective_articles(
+            clean_topic, cluster_id=(cluster_id or "").strip(), followed_story_id=sid, limit_families=8
+        )
+    except Exception as exc:
+        return {"model_payload": {"ok": False, "error": str(exc)}}
+    fam_articles = list(res.get("fam_articles") or [])
+    outlets = [
+        {
+            "domain": str(a.get("domain") or ""),
+            "family": str(a.get("family") or a.get("domain") or ""),
+            "title": str(a.get("title_tr") or a.get("title") or "")[:140],
+            "trust_effective": float(a.get("trust_effective") or 0.0),
+            "language": str(a.get("language") or ""),
+        }
+        for a in fam_articles[:8]
+    ]
+    label = str(res.get("topic_label") or clean_topic or "this story")
+    families = sorted({o["family"] for o in outlets if o["family"]})
+    card = {
+        "id": f"card_{secrets.token_hex(4)}",
+        "kind": "news_perspectives_preview_card",
+        "title": f"Perspectives: {label}",
+        "subtitle": (
+            f"{len(families)} independent source famil{'y' if len(families) == 1 else 'ies'} covering this story"
+            if outlets
+            else "No independent coverage found yet. Satz will keep matching new articles as feeds sync."
+        ),
+        "data": {
+            "topic": label,
+            "cluster_id": str(res.get("cluster_id") or cluster_id or ""),
+            "story_id": sid,
+            "outlets": outlets,
+            "blind_spots": list(res.get("blind_spots") or [])[:6],
+            "open_lane": "perspectives",
+        },
+    }
     return {
         "model_payload": {
             "ok": True,
-            "action": "added",
-            "added": added,
-            "total_topics": len(runtime.news.list_topics().get("topics") or []),
-        }
+            "topic": label,
+            "independent_families": len(families),
+            "outlets": outlets,
+            "blind_spots": list(res.get("blind_spots") or [])[:6],
+            "trust_rule": "effective = 0.7 * system + 0.3 * personal (hard 30% personal cap)",
+            "ui_card_emitted": "news_perspectives_preview_card",
+        },
+        "ui_cards": [card],
     }

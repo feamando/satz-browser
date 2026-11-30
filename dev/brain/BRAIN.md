@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-11-30T13:45:20Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-11-30T14:53:05Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -61,8 +61,8 @@ dev-versions-notes-v0-18|decision|Satz v0.18 Notes: Cloud Latency Optimization, 
 dev-versions-notes-v0-19|decision|Satz v0.19 Notes: Adaptive Effort Routing v2 & Provider Parity|active|Plan: `dev/plans/v0.19-effort-routing-v2/v1.md` · Checklist: `dev/plans/v0.19-effort-routing-v2/tasks.md`|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.19.md,content_hash:101858db602a
 dev-versions-notes-v0-20|decision|Satz v0.20 Notes: Hybrid Pre-Generation Search for Mail & News|active|Plan: [v1.md](../plans/v0.20-hybrid-mail-news-search/v1.md) · Checklist: [tasks.md](../plans/v0.20-hybrid-mail-news-search/tasks.md)|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.20.md,content_hash:dd0082dff5df
 dev-versions-notes-v0-21|decision|Satz v0.21 Notes: Intelligent Profile-Scoped Mail Contacts Engine|active|Plan: [v1.md](../plans/v0.21-mail-contacts/v1.md) · Checklist: [tasks.md](../plans/v0.21-mail-contacts/tasks.md)|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.21.md,content_hash:dd0562a36a30
+dev-versions-notes-v0-22|decision|Satz v0.22 Notes: News Settings Orchestration, Dynamic Sources & News Search/Indexing Audit|active|Plan: `dev/plans/v0.22-news-orchestration-dynamic-sources/v1.md` · Checklist: `dev/plans/v0.22-news-orchestration-dynamic-sources/tasks.md` |dev_kind:version,area:versions,path:dev/versions/NOTES_v0.22.md,content_hash:4a991079eb5e
 dev-versions-notes-v0-3|decision|Satz v0.3 Execution Notes|active|Owner: Nikita Gorshkov · Date: 2026-10-20 · Target: Windows 11 (4090 box) first, macOS second|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.3.md,content_hash:59584b5c0f2b
-dev-versions-notes-v0-4|decision|Satz v0.4 Execution Notes|active|Owner: Nikita Gorshkov · Date: 2026-10-27 · Target: Windows 11 (4090 box) first, macOS second · Spec: `docs/PLAN_v0.4.md`|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.4.md,content_hash:c71346ab49db
 
 ## Knowledge Graph Entities & Notes (Tier 2)
 id|type|name|status|path|summary
@@ -109,7 +109,7 @@ dev-plans-v0-2-foundation-tasks|project|Tasks: `v0.2-foundation`|Complete (Histo
 dev-plans-v0-20-dev-pipeline-hardening-skills-tasks|project|Tasks: `v0.20-dev-pipeline-hardening-skills`|Complete|../plans/v0.20-dev-pipeline-hardening-skills/tasks.md|[x] Audit recent CI, `error_log.jsonl`, `auto_eval_cases.yaml`, `rule_candidates.json`, an
 dev-plans-v0-20-hybrid-mail-news-search-tasks|project|Tasks: `v0.20-hybrid-mail-news-search`|Implemented (S1–S4 Automated Gates Verified)|../plans/v0.20-hybrid-mail-news-search/tasks.md|Status:** Implemented (S1–S4 Automated Gates Verified)
 dev-plans-v0-21-mail-contacts-tasks|project|Tasks: `v0.21-mail-contacts`|Implemented (C1–C5 Verified)|../plans/v0.21-mail-contacts/tasks.md|Status:** Implemented (C1–C5 Verified)
-dev-plans-v0-22-news-orchestration-dynamic-sources-tasks|project|Tasks: `v0.22-news-orchestration-dynamic-sources`|Ready for Execution (Hydrogen)|../plans/v0.22-news-orchestration-dynamic-sources/tasks.md|Status:** Ready for Execution (Hydrogen)
+dev-plans-v0-22-news-orchestration-dynamic-sources-tasks|project|Tasks: `v0.22-news-orchestration-dynamic-sources`|Complete (N1-N5; live Windows smoke test pending)|../plans/v0.22-news-orchestration-dynamic-sources/tasks.md|Status:** Complete (N1-N5; live Windows smoke test pending)
 dev-plans-v0-3-working-browser-tasks|project|Tasks: `v0.3-working-browser`|Complete (Historical Baseline)|../plans/v0.3-working-browser/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Historical Baseline)|../plans/v0.4-core-shell/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)

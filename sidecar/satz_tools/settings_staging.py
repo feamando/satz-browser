@@ -371,6 +371,18 @@ def execute_confirm_gate(
             "refresh_hints": ["news_sources", "news_stories"],
         }
 
+    if act == "delete_followed_story":
+        sid = str(params.get("story_id") or "")
+        stitle = str(params.get("title") or sid)
+        res = runtime.news.unpin_followed_story(sid)
+        if not res.get("ok"):
+            return {"ok": False, "error": str(res.get("error") or "Failed to unfollow story.")}
+        return {
+            "ok": True,
+            "message": f"Stopped following story '{stitle}'.",
+            "refresh_hints": ["news_followed", "news_stories"],
+        }
+
     if act == "delete_news_topic":
         tid = str(params.get("topic_id") or "")
         tname = str(params.get("name") or tid)

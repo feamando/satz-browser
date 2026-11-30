@@ -1397,8 +1397,9 @@ def build_local_tool_system_addendum(
             '- Emit <tool_call>{"name": "tool_name", "arguments": {"arg": "val"}}</tool_call>\n'
             "- TRUST RULE: Personal trust scores (0..10) blend at a strict 30% cap: effective = 0.7 * system + 0.3 * personal (system trust is never overwritten).\n"
             "- AMBIGUITY & DISCOVERY: For broad or ambiguous source/topic requests (e.g. 'good German news', 'suggest topics', 'tech'), ALWAYS call `news_settings_suggest_sources` and/or `news_settings_suggest_topics` first so lists and interactive cards are shown.\n"
+            "- MULTI-INTENT: Handle EVERY requested change in one turn: `news_settings_manage_topic(action='add', topics=[{name, keywords[]}])` for all beats, `news_settings_suggest_sources(topics=[...])` for matching feeds, `news_settings_set_source_trust` for trust, `news_settings_manage_followed_story` / `news_settings_compare_perspectives` for stories. Fix obvious typos in topic names.\n"
             "- ONBOARDING: When no topics or feeds exist, ask for topics of interest and offer suggestions.\n"
-            "- DESTRUCTIVE REMOVAL: Deleting a feed or topic via `action='remove'` creates a confirm_gate_card."
+            "- DESTRUCTIVE REMOVAL: Deleting a feed or topic via `action='remove'` (or unfollowing a story via `action='unpin'`) creates a confirm_gate_card."
         )
     if conversation_origin == "settings":
         sigs = "\n".join(_compact_tool_sig(t) for t in tools_spec)
@@ -1459,8 +1460,14 @@ def build_cloud_web_system_addendum(
                 "- You manage Satz News settings (tracked topics, RSS source feeds, and personal domain trust overrides) using the `news_settings_*` function tools.\n"
                 "- TRUST RULE (30% CAP): Personal domain trust (0..10) blends as `effective = 0.7 * system + 0.3 * personal`; system trust scores remain intact.\n"
                 "- AMBIGUOUS SOURCE/TOPIC REQUESTS: When the user asks broadly or vaguely for sources or topics, call `news_settings_suggest_sources` and/or `news_settings_suggest_topics` to present ranked options with trust scores and interactive inline cards, then ask clarifying follow-ups.\n"
+                "- MULTI-INTENT PLANNING (v0.22): Parse EVERY requested interest or change in the user's message, even long multi-sentence prompts with typos (e.g. 'hitstory' means history), then act on ALL relevant levers in the same turn:\n"
+                "  1. Topics: one `news_settings_manage_topic(action='add', topics=[{name, keywords[]}])` call covering every requested beat, with clean names and rich per-topic keywords (examples like 'RPG games', '4x strategy games', 'funding rounds' become that topic's keywords). Never merge unrelated beats or invent topics the user did not ask for.\n"
+                "  2. Dynamic sources: `news_settings_suggest_sources(topics=[...])` to discover verified beat-relevant RSS feeds for those topics, then `news_settings_manage_source_feed(action='add', feeds=[...])` only for feeds the user explicitly asked to enable.\n"
+                "  3. Source trust: `news_settings_set_source_trust` for each requested domain (respect the 30% cap).\n"
+                "  4. Stories: `news_settings_manage_followed_story(action='follow', title=...)` to track a specific ongoing story and `news_settings_compare_perspectives(topic=...)` to compare coverage across independent source families.\n"
+                "- Finish with one short confirmation of what changed; the status and suggestion cards show the details.\n"
                 "- ONBOARDING: When no tracked topics or enabled feeds exist, proactively ask the user for topics of interest and offer initial suggestions.\n"
-                "- DESTRUCTIVE REMOVAL: Calling `action='remove'` on a feed or topic emits a `confirm_gate_card`; explain clearly what clicking Confirm will remove."
+                "- DESTRUCTIVE REMOVAL: Calling `action='remove'` on a feed or topic (or `action='unpin'` on a followed story) emits a `confirm_gate_card`; explain clearly what clicking Confirm will remove."
             ]
         )
     if conversation_origin == "settings":

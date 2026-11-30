@@ -2594,6 +2594,27 @@ html, body, #app {
   color: var(--muted);
   margin-top: 2px;
 }
+/* v0.22 N5: topic-matched dynamic sources, added topics, followed stories, perspectives preview */
+.ns-section-label {
+  margin-top: var(--sp-3);
+  font: 600 var(--fs-micro)/1.2 var(--font-ui);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.ns-matched-topics {
+  align-items: center;
+  margin-top: var(--sp-1);
+}
+.ns-matched-label {
+  font: var(--fs-micro) var(--font-ui);
+  color: var(--faint);
+}
+.ns-topic-tag {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
 .ns-row-acts {
   display: flex;
   align-items: center;

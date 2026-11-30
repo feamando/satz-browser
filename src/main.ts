@@ -334,6 +334,9 @@ import {
   getInstalledAppVersion,
 } from "./updater";
 
+// v0.22 N1: explicit open-tab references that may attach browser tabs to Settings / News Settings turns.
+const SETTINGS_EXPLICIT_TAB_REF_RE = /\b(this\s+(?:tab|page|site|article)|open\s+tabs?)\b/i;
+
 let resizeObserver: ResizeObserver | null = null;
 let streamingTimerId: number | null = null;
 let sidecarPollTimerId: number | null = null;
@@ -7557,13 +7560,20 @@ function getChatActions() {
         r.ok ? "info" : "danger"
       );
     },
+    onOpenTopicPerspectives: async (topic: string, clusterId?: string, followedStoryId?: string) => {
+      // v0.22 N5: jump straight into `news-lane:perspectives` for this topic / followed story.
+      await openNewsHome("perspectives");
+      await handleSendPerspectivesTopic(topic, clusterId, followedStoryId);
+    },
     onNewsSettingsToggleFeed: async (
       _msgId: string,
       _cardId: string,
       domain: string,
       enabled: boolean,
       feedUrl?: string,
-      title?: string
+      title?: string,
+      language?: string,
+      topicTags?: string[]
     ) => {
       const normDom = domain.trim().toLowerCase().replace(/^www\./, "");
       if (!normDom || state.newsPendingFeedKeys[normDom]) return;
@@ -7581,6 +7591,9 @@ function getChatActions() {
               domain: normDom,
               feed_url: feedUrl,
               title: title || normDom,
+              language: language || undefined,
+              topic_tags: topicTags ?? [],
+              source_origin: topicTags && topicTags.length > 0 ? "dynamic" : undefined,
               enabled,
             });
         await refreshNewsState("settings");
@@ -9529,13 +9542,19 @@ async function handleSendChatMessage(
 
     const convSummary = workDetail?.conversation.summary ?? "";
     const isMailConv = convOrigin === "mail";
-    const initialSources = activeTabSources.map((s) => ({
-      id: s.sourceId,
-      url: s.url,
-      title: s.title,
-      domain: s.domain,
-      is_open_tab: true,
-    }));
+    // v0.22 N1: Settings / News Settings turns never attach unrelated open tabs unless the user explicitly refers to one.
+    const settingsRefsOpenTab =
+      isSettingsConv && SETTINGS_EXPLICIT_TAB_REF_RE.test(text);
+    const initialSources =
+      isSettingsConv && !settingsRefsOpenTab
+        ? []
+        : activeTabSources.map((s) => ({
+            id: s.sourceId,
+            url: s.url,
+            title: s.title,
+            domain: s.domain,
+            is_open_tab: true,
+          }));
     if (
       isMailConv &&
       initialSources.length === 0 &&
@@ -9548,7 +9567,7 @@ async function handleSendChatMessage(
       initialSources.push(...state.mailTriageSources);
     }
 
-    const openTabsMeta = (workDetail?.tabs ?? [])
+    const openTabsMeta = (isSettingsConv && !settingsRefsOpenTab ? [] : workDetail?.tabs ?? [])
       .filter((t) => t.is_open)
       .map((t) => ({
         tab_id: t.id,

@@ -1019,8 +1019,11 @@ export interface ChatActions {
     domain: string,
     enabled: boolean,
     feedUrl?: string,
-    title?: string
+    title?: string,
+    language?: string,
+    topicTags?: string[]
   ) => Promise<void>;
+  onOpenTopicPerspectives?: (topic: string, clusterId?: string, followedStoryId?: string) => Promise<void>;
   onNewsSettingsTrackTopic?: (
     msgId: string,
     cardId: string,
@@ -2121,6 +2124,10 @@ function renderSettingsUiCardsHtml(
       const rawOverrides = Array.isArray(d.personal_overrides)
         ? (d.personal_overrides as Array<Record<string, unknown>>)
         : [];
+      const addedTopics = Array.isArray(d.added_topics) ? (d.added_topics as Array<Record<string, unknown>>) : [];
+      const followedStories = Array.isArray(d.followed_stories)
+        ? (d.followed_stories as Array<Record<string, unknown>>)
+        : [];
       const liveTopics = state.newsTopics.length > 0 ? state.newsTopics : rawTopics;
       const liveFeedsCount =
         state.newsSources.length > 0
@@ -2139,11 +2146,49 @@ function renderSettingsUiCardsHtml(
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           <div class="ns-card-stats">
             <span class="badge">${escapeHtml(tCount("news.manual_topics_count", liveTopics.length))}</span>
-            <span class="badge soft">${liveFeedsCount} feeds</span>
-            <span class="badge">${overridesCount} trust overrides</span>
+            <span class="badge soft">${escapeHtml(tCount("chat.ns_feeds_count", liveFeedsCount))}</span>
+            <span class="badge">${escapeHtml(tCount("chat.ns_trust_overrides_count", overridesCount))}</span>
           </div>
           ${
-            rawTopics.length > 0
+            addedTopics.length > 0
+              ? `<div class="ns-section-label">${escapeHtml(t("chat.ns_added_topics"))}</div>
+                <div class="ns-list">${addedTopics
+                  .slice(0, 12)
+                  .map((tp) => {
+                    const kws = Array.isArray(tp.keywords)
+                      ? (tp.keywords as unknown[]).map((k) => String(k ?? "").trim()).filter(Boolean)
+                      : [];
+                    return `<div class="ns-row"><div class="ns-row-main"><div class="ns-row-title">${escapeHtml(
+                      String(tp.name ?? "")
+                    )}</div>${
+                      kws.length > 0 ? `<div class="ns-row-meta">${escapeHtml(kws.slice(0, 5).join(", "))}</div>` : ""
+                    }</div><div class="ns-row-acts"><span class="badge ok">${escapeHtml(t("chat.ns_tracked_badge"))}</span></div></div>`;
+                  })
+                  .join("")}</div>`
+              : ""
+          }
+          ${
+            followedStories.length > 0
+              ? `<div class="ns-section-label">${escapeHtml(t("chat.ns_followed_stories"))}</div>
+                <div class="ns-list">${followedStories
+                  .slice(0, 8)
+                  .map(
+                    (st) =>
+                      `<div class="ns-row"><div class="ns-row-main"><div class="ns-row-title">${escapeHtml(
+                        String(st.title ?? "")
+                      )}</div><div class="ns-row-meta">${escapeHtml(
+                        tCount("chat.ns_story_updates", Number(st.update_count ?? 0))
+                      )}</div></div><div class="ns-row-acts"><button type="button" class="btn sm" data-ns-open-persp="${escapeHtml(
+                        String(st.title ?? "")
+                      )}" data-ns-persp-story="${escapeHtml(String(st.story_id ?? ""))}">${escapeHtml(
+                        t("chat.ns_open_perspectives")
+                      )}</button></div></div>`
+                  )
+                  .join("")}</div>`
+              : ""
+          }
+          ${
+            rawTopics.length > 0 && addedTopics.length === 0
               ? `<div class="ns-chip-list">${rawTopics
                   .slice(0, 8)
                   .map((tp) => `<span class="badge">${escapeHtml(String(tp.name ?? ""))}</span>`)
@@ -2242,23 +2287,38 @@ function renderSettingsUiCardsHtml(
                   ? Boolean(live.feeds?.some((f) => f.enabled))
                   : Boolean(src.enabled);
                 const isPending = Boolean(state.newsPendingFeedKeys[domKey]);
+                const matchedTopics = Array.isArray(src.matched_topics)
+                  ? (src.matched_topics as unknown[]).map((x) => String(x ?? "").trim()).filter(Boolean)
+                  : [];
+                const isDynamic = src.source_origin === "dynamic";
                 return `
                   <div class="ns-row">
                     <div class="ns-row-main">
                       <div class="ns-row-title">
                         <span>${escapeHtml(title)}</span>
                         ${title !== dom ? `<span class="ns-row-dom">${escapeHtml(dom)}</span>` : ""}
+                        ${isDynamic ? `<span class="badge soft">${escapeHtml(t("chat.ns_dynamic_source_badge"))}</span>` : ""}
                       </div>
                       <div class="ns-row-meta">${escapeHtml(
                         [`${eff.toFixed(1)}/10 (${band})`, category, lang ? lang.toUpperCase() : ""]
                           .filter(Boolean)
                           .join(" · ")
                       )}</div>
+                      ${
+                        matchedTopics.length > 0
+                          ? `<div class="ns-chip-list ns-matched-topics"><span class="ns-matched-label">${escapeHtml(
+                              t("chat.ns_matched_topics")
+                            )}</span>${matchedTopics
+                              .slice(0, 4)
+                              .map((mt) => `<span class="badge ns-topic-tag">${escapeHtml(mt)}</span>`)
+                              .join("")}</div>`
+                          : ""
+                      }
                     </div>
                     <div class="ns-row-acts">
                       ${
                         hasRss
-                          ? `<button type="button" class="btn sm ${isEnabled ? "" : "primary"}" data-ns-toggle-feed="${escapeHtml(dom)}" data-ns-feed-enable="${isEnabled ? "0" : "1"}" data-ns-feed-url="${escapeHtml(feedUrl)}" data-ns-feed-title="${escapeHtml(title)}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(
+                          ? `<button type="button" class="btn sm ${isEnabled ? "" : "primary"}" data-ns-toggle-feed="${escapeHtml(dom)}" data-ns-feed-enable="${isEnabled ? "0" : "1"}" data-ns-feed-url="${escapeHtml(feedUrl)}" data-ns-feed-title="${escapeHtml(title)}" data-ns-feed-lang="${escapeHtml(lang)}" data-ns-feed-topics="${escapeHtml(matchedTopics.join("|"))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(
                               isPending ? t("chat.ns_saving") : isEnabled ? t("chat.ns_disable_feed") : t("chat.ns_add_enable_feed")
                             )}</button>`
                           : `<span class="badge soft">${escapeHtml(`${eff.toFixed(1)}/10`)}</span>`
@@ -2269,6 +2329,55 @@ function renderSettingsUiCardsHtml(
               })
               .join("")}
           </div>
+        </div>
+      `;
+    }
+
+    if (c.kind === "news_perspectives_preview_card") {
+      const d = (c.data ?? {}) as Record<string, unknown>;
+      const topic = String(d.topic ?? "").trim();
+      const outlets = Array.isArray(d.outlets) ? (d.outlets as Array<Record<string, unknown>>) : [];
+      const blindSpots = Array.isArray(d.blind_spots)
+        ? (d.blind_spots as unknown[]).map((b) => (typeof b === "string" ? b : String((b as Record<string, unknown>)?.label ?? (b as Record<string, unknown>)?.family ?? ""))).filter(Boolean)
+        : [];
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-kind="${escapeHtml(c.kind)}">
+          <div class="card-h">
+            <b>${escapeHtml(cardTitle)}</b>
+            ${
+              topic
+                ? `<button type="button" class="btn sm primary" data-ns-open-persp="${escapeHtml(topic)}" data-ns-persp-cluster="${escapeHtml(
+                    String(d.cluster_id ?? "")
+                  )}" data-ns-persp-story="${escapeHtml(String(d.story_id ?? ""))}">${escapeHtml(t("chat.ns_open_perspectives"))}</button>`
+                : ""
+            }
+          </div>
+          ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+          ${
+            outlets.length > 0
+              ? `<div class="ns-section-label">${escapeHtml(t("chat.ns_persp_outlets"))}</div>
+                <div class="ns-list">${outlets
+                  .slice(0, 8)
+                  .map(
+                    (o) =>
+                      `<div class="ns-row"><div class="ns-row-main"><div class="ns-row-title"><span>${escapeHtml(
+                        String(o.domain ?? "")
+                      )}</span></div><div class="ns-row-meta">${escapeHtml(String(o.title ?? ""))}</div></div><div class="ns-row-acts"><span class="badge soft">${escapeHtml(
+                        `${Number(o.trust_effective ?? 0).toFixed(1)}/10`
+                      )}</span></div></div>`
+                  )
+                  .join("")}</div>`
+              : ""
+          }
+          ${
+            blindSpots.length > 0
+              ? `<div class="ns-section-label">${escapeHtml(t("chat.ns_persp_blind_spots"))}</div>
+                <div class="ns-chip-list">${blindSpots
+                  .slice(0, 6)
+                  .map((b) => `<span class="badge soft">${escapeHtml(b)}</span>`)
+                  .join("")}</div>`
+              : ""
+          }
         </div>
       `;
     }
@@ -4324,10 +4433,36 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       const enable = el.getAttribute("data-ns-feed-enable") === "1";
       const feedUrl = el.getAttribute("data-ns-feed-url") ?? "";
       const title = el.getAttribute("data-ns-feed-title") ?? "";
+      const lang = el.getAttribute("data-ns-feed-lang") ?? "";
+      const topicTags = (el.getAttribute("data-ns-feed-topics") ?? "")
+        .split("|")
+        .map((x) => x.trim())
+        .filter(Boolean);
       const cid = el.getAttribute("data-ns-card") ?? "";
       const mid = el.getAttribute("data-ns-msg") ?? "";
       if (dom) {
-        void actions.onNewsSettingsToggleFeed?.(mid, cid, dom, enable, feedUrl || undefined, title || undefined);
+        void actions.onNewsSettingsToggleFeed?.(
+          mid,
+          cid,
+          dom,
+          enable,
+          feedUrl || undefined,
+          title || undefined,
+          lang || undefined,
+          topicTags.length > 0 ? topicTags : undefined
+        );
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-ns-open-persp]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const topic = el.getAttribute("data-ns-open-persp") ?? "";
+      const clusterId = el.getAttribute("data-ns-persp-cluster") ?? "";
+      const storyId = el.getAttribute("data-ns-persp-story") ?? "";
+      if (topic) {
+        void actions.onOpenTopicPerspectives?.(topic, clusterId || undefined, storyId || undefined);
       }
     });
   });

@@ -400,6 +400,184 @@ def maybe_fallback_settings_cards(
     return list(getattr(session, "ui_cards", []) or [])
 
 
+_TOPIC_ADD_VERB_RE = re.compile(r"\b(?:add|follow|track|monitor|watch|subscribe\s+to|start\s+following|interested\s+in)\b", re.I)
+_TOPIC_NOUN_RE = re.compile(r"\b(?:topics?|interests?|beats?|subjects?|i\s+follow|to\s+follow|to\s+track)\b", re.I)
+_SOURCE_NOUN_RE = re.compile(r"\b(?:sources?|feeds?|rss|outlets?|papers?|newspapers?)\b", re.I)
+_STORY_FOLLOW_RE = re.compile(
+    r"\b(?:follow|track|pin|keep\s+(?:me\s+)?(?:posted|updated)\s+on)\s+(?:the\s+)?(?P<title>[^,.;\n]{3,90}?)\s+(?:story|saga|case|coverage|developments?)\b",
+    re.I,
+)
+_COMPARE_RE = re.compile(
+    r"\bcompare\s+(?:the\s+)?(?:perspectives?|coverage|framing|viewpoints?)\s+(?:on|of|about|around)\s+(?P<topic>[^.;\n]{2,90})",
+    re.I,
+)
+_TOPIC_FILLER_RE = re.compile(
+    r"^\s*(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|i\s+(?:also\s+)?(?:want|would\s+like|'d\s+like)\s+(?:to\s+)?)*"
+    r"(?:also\s+)?(?:add|follow|track|monitor|watch|include|subscribe\s+to|start\s+following)?\s*",
+    re.I,
+)
+_TOPIC_TAIL_RE = re.compile(
+    r"\s*(?:(?:in)?to|in|on|as)\s+(?:the\s+)?(?:topics?|interests?|beats?)(?:\s+(?:i|to)\s+(?:follow|track))?\s*$|\s+(?:to\s+)?(?:my\s+)?topics?\s*$",
+    re.I,
+)
+_EXAMPLE_SPLIT_RE = re.compile(r"\b(?:especially|esp\.?|e\.\s?g\.?|eg\.?|such\s+as|like|including|incl\.?|for\s+example|in\s+particular)\b", re.I)
+_KEYWORD_NOISE = {"new", "general", "topics", "topic", "around", "updates", "update", "things", "stuff", "some", "the", "and", "in", "on", "especially", "esp", "such", "as", "like", "including", "incl", "particular"}
+
+
+def _clean_keyword_phrase(raw: str) -> str:
+    words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'\-]*", raw) if w.lower() not in _KEYWORD_NOISE]
+    return " ".join(words).strip()[:48]
+
+
+def parse_multi_topic_request(text: str) -> list[dict[str, Any]]:
+    """
+    v0.22 N1: deterministic multi-topic parser used when the cloud model is unavailable.
+    Splits clauses on `.` `;` newlines, strips filler ("please add ... into topics I follow"), fixes typos
+    (`hitstory` -> `history`), maps each clause to a curated beat (word-boundary), and keeps clause examples
+    ("especially RPG games and 4x strategy games", "e.g. scaleups and funding rounds") as per-topic keywords.
+    """
+    from satz_tools.news_settings import clean_topic_text, match_catalog_topic
+
+    cleaned = clean_topic_text(text)
+    # Normalize abbreviations first so their periods never split clauses ("e.g. scaleups", "esp. sci-fi").
+    cleaned = re.sub(r"\be\.\s?g\.?(?=\s|,|$)", " such as ", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bi\.\s?e\.?(?=\s|,|$)", " such as ", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b(?:esp|incl|approx|etc)\.(?=\s|,|\)|$)", lambda m: {"esp.": "especially", "incl.": "including"}.get(m.group(0).lower(), " "), cleaned, flags=re.I)
+    cleaned = re.sub(r"\(([^)]*)\)", r", especially \1", cleaned)
+    clauses = [c.strip() for c in re.split(r"[.;\n]+(?=\s|$)|[.;\n]+", cleaned) if c and c.strip()]
+    out: list[dict[str, Any]] = []
+    by_name: dict[str, dict[str, Any]] = {}
+    for clause in clauses:
+        cl = _TOPIC_FILLER_RE.sub("", clause, count=1)
+        cl = _TOPIC_TAIL_RE.sub("", cl).strip(" ,:-")
+        if len(cl) < 3 or _SOURCE_NOUN_RE.search(cl) or _STORY_FOLLOW_RE.search(clause) or _COMPARE_RE.search(clause):
+            continue
+        if re.search(r"\b(?:trust|score|weight)\b", cl, re.I):
+            continue
+        parts = _EXAMPLE_SPLIT_RE.split(cl, maxsplit=1)
+        head = parts[0].strip(" ,:-")
+        examples_raw = parts[1] if len(parts) > 1 else ""
+        examples = [
+            kw for kw in (_clean_keyword_phrase(x) for x in re.split(r",|\band\b|\bor\b|/", examples_raw)) if kw and len(kw) >= 2
+        ]
+        cat = match_catalog_topic(cl)
+        if cat:
+            name = cat["name"]
+            kw_pool = [*examples, *cat["keywords"]]
+        else:
+            head_kw = _clean_keyword_phrase(head)
+            if not head_kw:
+                continue
+            name = " ".join(w if w.isupper() else w[:1].upper() + w[1:] for w in head_kw.split()[:5])
+            kw_pool = [head_kw.lower(), *examples]
+        key = name.lower()
+        if key in by_name:
+            existing = by_name[key]["keywords"]
+            for kw in kw_pool:
+                if kw.lower() not in {e.lower() for e in existing}:
+                    existing.append(kw)
+            by_name[key]["keywords"] = existing[:10]
+            continue
+        dedup: list[str] = []
+        for kw in kw_pool:
+            if kw and kw.lower() not in {d.lower() for d in dedup}:
+                dedup.append(kw)
+        spec = {"name": name, "keywords": dedup[:10]}
+        by_name[key] = spec
+        out.append(spec)
+    return out[:12]
+
+
+_SUGGESTION_ASK_RE = re.compile(
+    r"\b(?:suggest|recommend|recommendations?|ideas?|what\s+(?:should|could|can|topics?)|which\s+topics?|any\s+(?:good\s+)?topics?|give\s+me\s+(?:some\s+)?topics?)\b",
+    re.I,
+)
+
+
+def _looks_like_topic_add(q: str) -> bool:
+    if not _TOPIC_ADD_VERB_RE.search(q):
+        return False
+    if _SUGGESTION_ASK_RE.search(q):
+        return False
+    if _TOPIC_NOUN_RE.search(q):
+        return True
+    clauses = [c for c in re.split(r"[.;\n]+", q) if len(c.strip()) >= 3]
+    return len(clauses) >= 3 and not _SOURCE_NOUN_RE.search(q)
+
+
+def maybe_fallback_news_settings_multi_intent(runtime: Any, session: Any, *, user_msg: str) -> bool:
+    """Handles explicit multi-intent News Settings prompts (topics + trust + story follow + perspectives). True if handled."""
+    q = (user_msg or "").strip()
+    low = q.lower()
+    handled = False
+
+    m_story = _STORY_FOLLOW_RE.search(q)
+    m_compare = _COMPARE_RE.search(q)
+    m_trust = re.search(
+        r"\b(?:trust|score|weight)\b[^.;\n]*?\b([a-z0-9.-]+\.[a-z]{2,}|tagesschau|spiegel|euronews|meduza|lemonde|reuters|bbc|guardian|dw|npr|arxiv)\b(?:\s*(?:to|at|=|:)?\s*(\d+(?:\.\d+)?))?",
+        q,
+        re.IGNORECASE,
+    )
+    topic_specs = parse_multi_topic_request(q) if _looks_like_topic_add(q) else []
+    intents = sum(1 for x in (m_story, m_compare, m_trust, topic_specs) if x)
+    if intents == 0 or (intents == 1 and m_trust and not topic_specs):
+        return False
+
+    if m_trust:
+        score_s = m_trust.group(2)
+        reset_flag = bool(re.search(r"\b(reset|clear|default|remove\s+override)\b", low))
+        REGISTRY.dispatch(
+            "news_settings_set_source_trust",
+            {
+                "domain": m_trust.group(1),
+                "personal_score": float(score_s) if score_s is not None and not reset_flag else None,
+                "reset": reset_flag,
+            },
+            runtime=runtime,
+            session=session,
+        )
+        handled = True
+
+    if topic_specs:
+        REGISTRY.dispatch(
+            "news_settings_manage_topic",
+            {"action": "add", "topics": topic_specs},
+            runtime=runtime,
+            session=session,
+        )
+        REGISTRY.dispatch(
+            "news_settings_suggest_sources",
+            {"topics": [t["name"] for t in topic_specs], "query": q, "discover_live": True},
+            runtime=runtime,
+            session=session,
+        )
+        handled = True
+
+    story_title = ""
+    if m_story:
+        story_title = m_story.group("title").strip(" ,")
+        REGISTRY.dispatch(
+            "news_settings_manage_followed_story",
+            {"action": "follow", "title": story_title},
+            runtime=runtime,
+            session=session,
+        )
+        handled = True
+
+    if m_compare:
+        cmp_topic = m_compare.group("topic").strip(" ,")
+        if re.fullmatch(r"(?:it|that|this|them|that\s+story|this\s+story)", cmp_topic, re.I) and story_title:
+            cmp_topic = story_title
+        REGISTRY.dispatch(
+            "news_settings_compare_perspectives",
+            {"topic": cmp_topic},
+            runtime=runtime,
+            session=session,
+        )
+        handled = True
+    return handled
+
+
 def maybe_fallback_news_settings_cards(
     runtime: Any,
     session: Any,
@@ -418,6 +596,10 @@ def maybe_fallback_news_settings_cards(
     if not q:
         return []
     low = q.lower()
+
+    # 0. v0.22 N1: explicit multi-intent requests (multi-topic adds + dynamic sources, trust, story follow, perspectives)
+    if maybe_fallback_news_settings_multi_intent(runtime, session, user_msg=q):
+        return list(getattr(session, "ui_cards", []) or [])
 
     # 1. Trust adjustment / inspection on a domain (e.g. "trust bbc.com 9", "set trust on rt.com to 2", "reset trust tagesschau")
     m_trust = re.search(

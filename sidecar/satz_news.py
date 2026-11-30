@@ -350,13 +350,171 @@ def _strip_html(raw: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
-def _is_safe_http_url(url: str) -> bool:
+# ── v0.22 N2: SSRF-safe dynamic source discovery ───────────────────────────
+DISCOVERY_PROBE_TIMEOUT = 4.0  # hard cap per feed probe (seconds)
+DISCOVERY_BATCH_BUDGET = 5.5  # hard wall-clock cap for a parallel discovery batch (seconds)
+DISCOVERY_HTML_MAX_BYTES = 300_000
+DISCOVERY_FEED_MAX_BYTES = 1_500_000
+DISCOVERY_MIN_SYSTEM_TRUST = 4.5
+_DISCOVERY_PROBE_PATHS = ("/feed", "/rss", "/rss.xml", "/atom.xml")
+_DISCOVERY_BLOCKED_DOMAINS = {
+    "facebook.com", "twitter.com", "x.com", "instagram.com", "tiktok.com", "youtube.com", "reddit.com",
+    "pinterest.com", "linkedin.com", "quora.com", "wikipedia.org", "threads.net", "t.me", "discord.com",
+    "amazon.com", "ebay.com", "play.google.com", "apps.apple.com",
+}
+_BLOCKED_HOSTNAMES = {"localhost", "metadata", "metadata.google.internal", "instance-data"}
+_FEED_LINK_TYPES = ("application/rss+xml", "application/atom+xml", "application/xml", "text/xml", "application/rdf+xml")
+
+# Beat seed directory: reputable outlets with live-verified RSS/Atom URLs (verified 2026-11-30), matched on word boundaries.
+_NEWS_BEAT_SEEDS: list[dict[str, Any]] = [
+    {"domain": "pcgamer.com", "title": "PC Gamer", "feed_url": "https://www.pcgamer.com/rss/", "language": "en", "beats": ["gaming", "games", "rpg", "rpgs", "strategy", "4x", "pc"]},
+    {"domain": "rockpapershotgun.com", "title": "Rock Paper Shotgun", "feed_url": "https://www.rockpapershotgun.com/feed", "language": "en", "beats": ["gaming", "games", "rpg", "rpgs", "strategy", "4x", "indie"]},
+    {"domain": "eurogamer.net", "title": "Eurogamer", "feed_url": "https://www.eurogamer.net/feed", "language": "en", "beats": ["gaming", "games", "rpg", "rpgs", "consoles"]},
+    {"domain": "polygon.com", "title": "Polygon", "feed_url": "https://www.polygon.com/rss/index.xml", "language": "en", "beats": ["gaming", "games", "rpg", "movies", "film", "anime"]},
+    {"domain": "gamesindustry.biz", "title": "GamesIndustry.biz", "feed_url": "https://www.gamesindustry.biz/feed", "language": "en", "beats": ["gaming", "games", "industry", "studios", "funding"]},
+    {"domain": "techcrunch.com", "title": "TechCrunch", "feed_url": "https://techcrunch.com/feed/", "language": "en", "beats": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "tech", "technology", "ai"]},
+    {"domain": "sifted.eu", "title": "Sifted", "feed_url": "https://sifted.eu/feed", "language": "en", "beats": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "europe", "tech"]},
+    {"domain": "siliconrepublic.com", "title": "Silicon Republic", "feed_url": "https://www.siliconrepublic.com/feed", "language": "en", "beats": ["startups", "scaleups", "funding", "tech", "technology", "science"]},
+    {"domain": "arstechnica.com", "title": "Ars Technica", "feed_url": "https://feeds.arstechnica.com/arstechnica/index", "language": "en", "beats": ["tech", "technology", "ai", "science", "space", "gaming", "scifi", "sci-fi", "cyberpunk"]},
+    {"domain": "theverge.com", "title": "The Verge", "feed_url": "https://www.theverge.com/rss/index.xml", "language": "en", "beats": ["tech", "technology", "ai", "gadgets", "movies", "film", "gaming"]},
+    {"domain": "technologyreview.com", "title": "MIT Technology Review", "feed_url": "https://www.technologyreview.com/feed/", "language": "en", "beats": ["ai", "tech", "technology", "science", "biotech", "climate"]},
+    {"domain": "wired.com", "title": "WIRED", "feed_url": "https://www.wired.com/feed/rss", "language": "en", "beats": ["tech", "technology", "ai", "cyberpunk", "culture", "science", "security"]},
+    {"domain": "reactormag.com", "title": "Reactor", "feed_url": "https://reactormag.com/feed/", "language": "en", "beats": ["scifi", "sci-fi", "science", "fiction", "cyberpunk", "fantasy", "books", "movies"]},
+    {"domain": "japantimes.co.jp", "title": "The Japan Times", "feed_url": "https://www.japantimes.co.jp/feed/", "language": "en", "beats": ["japan", "japanese", "tokyo", "asia", "culture"]},
+    {"domain": "nippon.com", "title": "Nippon.com", "feed_url": "https://www.nippon.com/en/feed/", "language": "en", "beats": ["japan", "japanese", "culture", "history", "society"]},
+    {"domain": "tofugu.com", "title": "Tofugu", "feed_url": "https://www.tofugu.com/feed", "language": "en", "beats": ["japan", "japanese", "culture", "language", "history"]},
+    {"domain": "unseenjapan.com", "title": "Unseen Japan", "feed_url": "https://www.unseenjapan.com/feed/", "language": "en", "beats": ["japan", "japanese", "culture", "society", "history"]},
+    {"domain": "nhk.or.jp", "title": "NHK News", "feed_url": "https://www3.nhk.or.jp/rss/news/cat0.xml", "language": "ja", "beats": ["japan", "japanese", "nhk"]},
+    {"domain": "smithsonianmag.com", "title": "Smithsonian Magazine", "feed_url": "https://www.smithsonianmag.com/rss/latest_articles/", "language": "en", "beats": ["history", "historical", "archaeology", "science", "culture", "ancient"]},
+    {"domain": "historyextra.com", "title": "HistoryExtra", "feed_url": "https://www.historyextra.com/feed", "language": "en", "beats": ["history", "historical", "medieval", "ancient", "archaeology"]},
+    {"domain": "aeon.co", "title": "Aeon", "feed_url": "https://aeon.co/feed.rss", "language": "en", "beats": ["history", "philosophy", "culture", "science", "ideas"]},
+    {"domain": "indiewire.com", "title": "IndieWire", "feed_url": "https://www.indiewire.com/feed/", "language": "en", "beats": ["movies", "movie", "film", "films", "cinema", "tv"]},
+    {"domain": "slashfilm.com", "title": "/Film", "feed_url": "https://www.slashfilm.com/feed/", "language": "en", "beats": ["movies", "movie", "film", "films", "cinema", "scifi", "sci-fi"]},
+    {"domain": "screenrant.com", "title": "Screen Rant", "feed_url": "https://screenrant.com/feed/", "language": "en", "beats": ["movies", "movie", "film", "cinema", "tv", "scifi", "sci-fi", "gaming"]},
+    {"domain": "space.com", "title": "Space.com", "feed_url": "https://www.space.com/feeds/all", "language": "en", "beats": ["space", "astronomy", "science", "nasa"]},
+    {"domain": "nasa.gov", "title": "NASA News Releases", "feed_url": "https://www.nasa.gov/news-release/feed/", "language": "en", "beats": ["space", "nasa", "science", "astronomy"]},
+    {"domain": "livescience.com", "title": "Live Science", "feed_url": "https://www.livescience.com/feeds.xml", "language": "en", "beats": ["science", "history", "archaeology", "space", "health"]},
+]
+
+
+def _ip_is_public(ip_text: str) -> bool:
+    import ipaddress
+
     try:
-        p = urllib.parse.urlsplit(url.strip())
+        ip = ipaddress.ip_address(str(ip_text).split("%", 1)[0])
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped  # type: ignore[assignment]
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or (ip.version == 4 and str(ip).startswith("100.64."))
+    )
+
+
+def _host_resolves_public(host: str) -> bool:
+    """Fail-closed DNS check: every resolved address must be globally routable (blocks DNS-rebinding to private IPs)."""
+    import socket
+
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return False
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+    except Exception:
+        return False
+    addrs = {str(i[4][0]) for i in infos if i and i[4]}
+    return bool(addrs) and all(_ip_is_public(a) for a in addrs)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validates every redirect hop against `_is_safe_http_url` + public DNS (no redirect into private networks)."""
+
+    max_redirections = 4
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        if not _is_safe_http_url(newurl) or not _host_resolves_public(urllib.parse.urlsplit(newurl).hostname or ""):
+            raise urllib.error.URLError(f"blocked unsafe redirect to {urllib.parse.urlsplit(newurl).hostname or '?'}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _extract_feed_links(html_text: str, base_url: str) -> list[str]:
+    """Extracts `<link rel="alternate" type="application/rss+xml|atom+xml|xml" href=...>` URLs (relative URLs resolved)."""
+    from html.parser import HTMLParser
+
+    found: list[str] = []
+
+    class _P(HTMLParser):
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag.lower() != "link" or len(found) >= 8:
+                return
+            a = {k.lower(): (v or "") for k, v in attrs}
+            rels = {r.strip().lower() for r in a.get("rel", "").split()}
+            typ = a.get("type", "").split(";", 1)[0].strip().lower()
+            href = a.get("href", "").strip()
+            if "alternate" in rels and typ in _FEED_LINK_TYPES and href:
+                full = urllib.parse.urljoin(base_url, html_lib.unescape(href))
+                if full not in found:
+                    found.append(full)
+
+    try:
+        _P().feed(html_text[:DISCOVERY_HTML_MAX_BYTES])
+    except Exception:
+        pass
+    return found
+
+
+def _detect_feed_language(xml_text: str) -> str:
+    head = str(xml_text or "")[:6000]
+    m = re.search(r"<language>\s*([A-Za-z]{2})(?:[-_][A-Za-z]{2,})?\s*</language>", head, re.I) or re.search(
+        r"<(?:feed|rss|channel)[^>]*\bxml:lang=[\"']([A-Za-z]{2})", head, re.I
+    )
+    return m.group(1).lower() if m else ""
+
+
+def _feed_title_from_xml(xml_text: str) -> str:
+    m = re.search(r"<title[^>]*>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</title>", str(xml_text or "")[:6000], re.I | re.S)
+    return _strip_html(m.group(1))[:90].strip() if m else ""
+
+
+def _looks_like_feed_url(url: str) -> bool:
+    path = urllib.parse.urlsplit(str(url or "")).path.lower()
+    q = urllib.parse.urlsplit(str(url or "")).query.lower()
+    return bool(re.search(r"(rss|atom|feed|\.xml)", path) or "feed" in q or "rss" in q)
+
+
+def _is_safe_http_url(url: str) -> bool:
+    """
+    Public http(s) URLs only. Blocks localhost / `.local` / `.internal` / cloud metadata hostnames and any literal
+    private, loopback, link-local (169.254.x incl. metadata), CGNAT, reserved, multicast, or unspecified IP.
+    (DNS-resolution checks for dynamic discovery live in `_host_resolves_public`.)
+    """
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
         if p.scheme not in ("http", "https") or not p.netloc:
             return False
-        host = (p.hostname or "").lower()
-        if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith(".local"):
+        if p.username or p.password:
+            return False
+        host = (p.hostname or "").lower().rstrip(".")
+        if not host:
+            return False
+        if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host in _BLOCKED_HOSTNAMES:
+            return False
+        if host.endswith((".local", ".localhost", ".internal", ".lan", ".home.arpa")):
+            return False
+        import ipaddress
+
+        try:
+            ipaddress.ip_address(host)
+            is_literal_ip = True
+        except ValueError:
+            is_literal_ip = bool(re.fullmatch(r"[0-9.]+|0x[0-9a-f.x]+", host))  # odd numeric forms (e.g. 2130706433)
+        if is_literal_ip and not _ip_is_public(host):
             return False
         return True
     except Exception:
@@ -655,6 +813,11 @@ class SatzNewsEngine:
             db_conn.execute("ALTER TABLE satz_news_feeds ADD COLUMN last_synced_at REAL DEFAULT 0.0")
         if "sync_status" not in feed_cols:
             db_conn.execute("ALTER TABLE satz_news_feeds ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending'")
+        # v0.22 N2: topic-tagged dynamic feeds
+        if "topic_tags_json" not in feed_cols:
+            db_conn.execute("ALTER TABLE satz_news_feeds ADD COLUMN topic_tags_json TEXT NOT NULL DEFAULT '[]'")
+        if "source_origin" not in feed_cols:
+            db_conn.execute("ALTER TABLE satz_news_feeds ADD COLUMN source_origin TEXT NOT NULL DEFAULT 'starter'")
 
         cl_cols = {
             r[1] for r in db_conn.execute("PRAGMA table_info('satz_news_clusters')").fetchall()
@@ -943,8 +1106,39 @@ class SatzNewsEngine:
 
         raw_url = str(data.get("feed_url") or data.get("url") or "").strip()
         custom_domain = str(data.get("domain") or "").strip().lower().removeprefix("www.")
+        custom_domain = re.sub(r"^https?://", "", custom_domain).split("/", 1)[0]
         title = str(data.get("title") or "").strip()
-        lang = str(data.get("language") or "en").strip().lower() or "en"
+        lang = str(data.get("language") or "").strip().lower()
+        raw_tags = data.get("topic_tags") or data.get("topic_tags_json") or []
+        if isinstance(raw_tags, str):
+            try:
+                raw_tags = json.loads(raw_tags) if raw_tags.strip().startswith("[") else [x for x in raw_tags.split(",")]
+            except Exception:
+                raw_tags = []
+        topic_tags = [str(t).strip()[:60] for t in (raw_tags or []) if str(t).strip()][:12]
+        origin = str(data.get("source_origin") or "").strip().lower()
+        autodiscover = bool(data.get("autodiscover", True))
+        discovered_rec: dict[str, Any] | None = None
+
+        # v0.22 N2: homepage URLs (no feed-like path) and bare domains run SSRF-safe RSS/Atom autodiscovery first.
+        if raw_url and autodiscover and not _looks_like_feed_url(raw_url):
+            if not _is_safe_http_url(raw_url):
+                raise ValueError("Feed URL must be a valid public http/https URL")
+            recs = self.discover_rss_feeds_for_url(raw_url)
+            if not recs:
+                raise ValueError(f"No RSS/Atom feed found at {urllib.parse.urlsplit(raw_url).hostname or raw_url}")
+            discovered_rec = recs[0]
+        elif not raw_url and custom_domain and autodiscover and action != "visit":
+            recs = self.discover_rss_feeds_for_url(custom_domain)
+            if recs:
+                discovered_rec = recs[0]
+        if discovered_rec is not None:
+            raw_url = str(discovered_rec["feed_url"])
+            title = title or str(discovered_rec.get("title") or "")
+            lang = lang or str(discovered_rec.get("language") or "")
+            custom_domain = custom_domain or str(discovered_rec.get("domain") or "")
+            origin = origin or "dynamic"
+        lang = lang or "en"
 
         if raw_url:
             if not _is_safe_http_url(raw_url):
@@ -953,13 +1147,38 @@ class SatzNewsEngine:
             fid = feed_id or f"feed-{slugify(dom)}-{hashlib.sha1(raw_url.encode('utf-8')).hexdigest()[:6]}"
             reg_rec = self.runtime.store.registry.lookup(dom)
             with self.runtime.store_lock:
+                prev = self.runtime.store.db.execute(
+                    "SELECT topic_tags_json, source_origin FROM satz_news_feeds WHERE feed_url = ? OR feed_id = ?",
+                    (raw_url, fid),
+                ).fetchone()
+                merged_tags: list[str] = []
+                if prev is not None:
+                    try:
+                        merged_tags = [str(x) for x in json.loads(str(prev["topic_tags_json"] or "[]"))]
+                    except Exception:
+                        merged_tags = []
+                for t in topic_tags:
+                    if t.lower() not in {m.lower() for m in merged_tags}:
+                        merged_tags.append(t)
+                store_origin = origin or (str(prev["source_origin"]) if prev is not None else "manual")
+                if store_origin not in ("starter", "dynamic", "manual"):
+                    store_origin = "manual"
                 self.runtime.store.db.execute(
                     """
                     INSERT OR REPLACE INTO satz_news_feeds
-                    (feed_id, domain, feed_url, title, category, language, enabled, sync_status)
-                    VALUES (?, ?, ?, ?, ?, ?, 1, 'pending')
+                    (feed_id, domain, feed_url, title, category, language, enabled, sync_status, topic_tags_json, source_origin)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)
                     """,
-                    (fid, dom, raw_url, title or dom, str(reg_rec.get("category") or "unscored"), lang),
+                    (
+                        fid,
+                        dom,
+                        raw_url,
+                        title or dom,
+                        str(reg_rec.get("category") or "unscored"),
+                        lang,
+                        json.dumps(merged_tags[:12], ensure_ascii=False),
+                        store_origin,
+                    ),
                 )
                 self.runtime.store.db.execute(
                     """
@@ -972,7 +1191,17 @@ class SatzNewsEngine:
                 self.runtime.store.db.commit()
             if getattr(self.runtime, "news_wake_event", None) is not None:
                 self.runtime.news_wake_event.set()
-            return {"ok": True, "feed_id": fid, "domain": dom, "feed_url": raw_url}
+            return {
+                "ok": True,
+                "feed_id": fid,
+                "domain": dom,
+                "feed_url": raw_url,
+                "title": title or dom,
+                "language": lang,
+                "topic_tags": merged_tags[:12],
+                "source_origin": store_origin,
+                "autodiscovered": discovered_rec is not None,
+            }
 
         if custom_domain:
             with self.runtime.store_lock:
@@ -985,9 +1214,333 @@ class SatzNewsEngine:
                     (custom_domain, time.time()),
                 )
                 self.runtime.store.db.commit()
-            return {"ok": True, "domain": custom_domain}
+            return {"ok": True, "domain": custom_domain, "feed_found": False}
 
         raise ValueError("Provide a feed_url or domain")
+
+    # ── v0.22 N2: Live RSS/Atom Autodiscovery & Dynamic Topic-to-Source Discovery ──
+    def _discovery_fetch(self, url: str, *, timeout: float, max_bytes: int, accept: str = "") -> dict[str, Any]:
+        """Single SSRF-safe GET used by source discovery: public http(s) only, public DNS, safe redirects, byte + time caps."""
+        if not _is_safe_http_url(url):
+            raise ValueError(f"Blocked non-public URL: {url}")
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if not _host_resolves_public(host):
+            raise ValueError(f"Blocked host without public DNS: {host}")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SatzBrowser/0.6",
+            "Accept": accept or "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,text/html;q=0.8,*/*;q=0.5",
+        }
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with opener.open(req, timeout=max(0.2, min(DISCOVERY_PROBE_TIMEOUT, float(timeout)))) as resp:
+            body = resp.read(max_bytes)
+            charset = resp.headers.get_content_charset() or "utf-8"
+            return {
+                "status": int(getattr(resp, "status", 200) or 200),
+                "final_url": str(resp.geturl() or url),
+                "content_type": str(resp.headers.get("Content-Type") or "").lower(),
+                "text": body.decode(charset, errors="replace"),
+            }
+
+    def _describe_discovered_feed(self, feed_url: str, xml_text: str, items: list[dict[str, Any]], *, title_hint: str = "", lang_hint: str = "") -> dict[str, Any]:
+        from src.planck3.web import domain_of
+
+        dom = domain_of(feed_url).removeprefix("www.")
+        trec = self._trust_for_domain(dom, use_personal=True)
+        return {
+            "domain": dom,
+            "title": (title_hint or _feed_title_from_xml(xml_text) or dom)[:90],
+            "feed_url": feed_url,
+            "language": (lang_hint or _detect_feed_language(xml_text) or "en")[:2],
+            "item_count": len(items),
+            "system": round(float(trec.get("system") or 5.0), 2),
+            "effective": round(float(trec.get("effective") or 5.0), 2),
+            "band": str(trec.get("band") or "unscored"),
+            "category": str(trec.get("category") or "unscored"),
+        }
+
+    def discover_rss_feeds_for_url(self, url_or_domain: str, timeout: float = DISCOVERY_PROBE_TIMEOUT) -> list[dict[str, Any]]:
+        """
+        SSRF-safe RSS/Atom autodiscovery for a URL or bare domain within a hard `timeout` (<= 4s) wall-clock budget:
+        1. the URL itself is a feed (`parse_feed_xml` >= 1 item), else
+        2. `<link rel="alternate" type="application/rss+xml|atom+xml|xml">` tags in its HTML (<= 300 KB), else
+        3. up to 3 standard paths (`/feed`, `/rss`, `/rss.xml`, `/atom.xml`).
+        Every candidate is validated with `parse_feed_xml` and scored against the Trust Registry.
+        """
+        raw = str(url_or_domain or "").strip()
+        if not raw:
+            return []
+        if not re.match(r"^https?://", raw, re.I):
+            raw = "https://" + raw.lstrip("/")
+        if not _is_safe_http_url(raw):
+            return []
+        budget = max(0.5, min(DISCOVERY_PROBE_TIMEOUT, float(timeout or DISCOVERY_PROBE_TIMEOUT)))
+        deadline = time.monotonic() + budget
+
+        def _left() -> float:
+            return deadline - time.monotonic()
+
+        def _validate(candidate: str, text: str | None = None) -> dict[str, Any] | None:
+            try:
+                if text is None:
+                    if _left() <= 0.15 or not _is_safe_http_url(candidate):
+                        return None
+                    res = self._discovery_fetch(candidate, timeout=_left(), max_bytes=DISCOVERY_FEED_MAX_BYTES)
+                    text = str(res.get("text") or "")
+                    candidate = str(res.get("final_url") or candidate)
+                from src.planck3.web import domain_of
+
+                items = parse_feed_xml(text, domain_of(candidate), candidate)
+                if len(items) >= 1:
+                    return self._describe_discovered_feed(candidate, text, items)
+            except Exception:
+                return None
+            return None
+
+        try:
+            first = self._discovery_fetch(raw, timeout=_left(), max_bytes=DISCOVERY_FEED_MAX_BYTES)
+        except Exception:
+            first = None
+
+        found: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        if first is not None:
+            base_url = str(first.get("final_url") or raw)
+            body = str(first.get("text") or "")
+            direct = _validate(base_url, body) if re.search(r"<(?:rss|feed|rdf:RDF)\b", body[:4000], re.I) else None
+            if direct:
+                return [direct]
+            for link in _extract_feed_links(body, base_url)[:4]:
+                if link in seen_urls or _left() <= 0.15:
+                    continue
+                seen_urls.add(link)
+                rec = _validate(link)
+                if rec:
+                    found.append(rec)
+            if found:
+                return found
+            root = f"{urllib.parse.urlsplit(base_url).scheme}://{urllib.parse.urlsplit(base_url).netloc}"
+        else:
+            root = f"{urllib.parse.urlsplit(raw).scheme}://{urllib.parse.urlsplit(raw).netloc}"
+
+        for path in _DISCOVERY_PROBE_PATHS[:3]:
+            if _left() <= 0.15:
+                break
+            cand = root + path
+            if cand in seen_urls:
+                continue
+            seen_urls.add(cand)
+            rec = _validate(cand)
+            if rec:
+                found.append(rec)
+                break
+        return found
+
+    def _topic_terms_for_discovery(self, topic: str) -> list[str]:
+        from satz_search import analyze_search_query
+
+        info = analyze_search_query(
+            str(topic or ""),
+            domain="news",
+            extra_ignore={"news", "general", "topics", "updates", "and", "culture", "society", "world", "global", "latest"},
+        )
+        terms = [str(t).lower() for t in (info.get("all_search_terms") or []) if len(str(t)) >= 2]
+        if re.search(r"\b4x\b", topic or "", re.I):
+            terms.append("4x")
+        if re.search(r"\bsci[\s-]?fi\b", topic or "", re.I):
+            terms.extend(["sci-fi", "scifi"])
+        out: list[str] = []
+        for t in terms:
+            for v in (t, t.rstrip("s")):
+                if v and v not in out:
+                    out.append(v)
+        return out
+
+    def discover_sources_for_topics(
+        self,
+        topics: list[str],
+        *,
+        language: str = "",
+        limit: int = 8,
+        discover_live: bool = True,
+    ) -> list[dict[str, Any]]:
+        """
+        Topic-to-source discovery for arbitrary user interests.
+        Layer 1: beat seed directory + already-configured feeds (word-boundary beat matching, no network).
+        Layer 2 (topics with < 3 matches): scrubbed web search (`"<topic> news rss blog"`), spam/social/low-trust
+        filtering (system < 4.5), then parallel `discover_rss_feeds_for_url` (4 workers) under a hard 5.5s budget.
+        """
+        from satz_search import _word_boundary_match
+
+        clean_topics = [str(t).strip() for t in (topics or []) if str(t or "").strip()][:8]
+        lang_f = (language or "").strip().lower()[:2]
+        lim = max(1, min(20, int(limit or 8)))
+        by_domain: dict[str, dict[str, Any]] = {}
+        per_topic_hits: dict[str, int] = {t: 0 for t in clean_topics}
+        per_topic_scores: dict[str, dict[str, float]] = {t: {} for t in clean_topics}
+
+        def _merge(rec: dict[str, Any], topic: str, origin: str, score: float = 1.0) -> None:
+            dom = str(rec.get("domain") or "").lower().removeprefix("www.")
+            if not dom or (lang_f and str(rec.get("language") or "en")[:2] != lang_f):
+                return
+            cur = by_domain.get(dom)
+            if cur is None:
+                cur = {**rec, "domain": dom, "matched_topics": [], "source_origin": origin}
+                by_domain[dom] = cur
+            if topic not in cur["matched_topics"]:
+                cur["matched_topics"].append(topic)
+                per_topic_hits[topic] = per_topic_hits.get(topic, 0) + 1
+            prev = per_topic_scores.setdefault(topic, {}).get(dom, 0.0)
+            per_topic_scores[topic][dom] = max(prev, float(score))
+
+        def _beat_score(blob: str, terms: list[str]) -> float:
+            # Head term (the topic's main subject) counts double so beat specialists outrank generalists.
+            score = 0.0
+            for pos, t in enumerate(terms):
+                if _word_boundary_match(blob, blob.lower(), t):
+                    score += 2.0 if pos <= 1 else 1.0
+            return score
+
+        with self.runtime.store_lock:
+            feed_rows = self.runtime.store.db.execute(
+                "SELECT domain, feed_url, title, language, enabled, COALESCE(topic_tags_json, '[]') AS topic_tags_json FROM satz_news_feeds"
+            ).fetchall()
+        enabled_by_url = {str(r["feed_url"]): bool(r["enabled"]) for r in feed_rows}
+
+        for topic in clean_topics:
+            terms = self._topic_terms_for_discovery(topic)
+            if not terms:
+                continue
+            for seed in _NEWS_BEAT_SEEDS:
+                beat_blob = " ".join(seed["beats"])
+                seed_score = _beat_score(beat_blob, terms)
+                if seed_score > 0:
+                    trec = self._trust_for_domain(seed["domain"], use_personal=True)
+                    _merge(
+                        {
+                            "domain": seed["domain"],
+                            "title": seed["title"],
+                            "feed_url": seed["feed_url"],
+                            "language": seed["language"],
+                            "item_count": None,
+                            "system": round(float(trec.get("system") or 5.0), 2),
+                            "effective": round(float(trec.get("effective") or 5.0), 2),
+                            "band": str(trec.get("band") or "unscored"),
+                            "category": str(trec.get("category") or "unscored"),
+                            "verified": "seed",
+                        },
+                        topic,
+                        "seed",
+                        seed_score,
+                    )
+            for fr in feed_rows:
+                try:
+                    tags = [str(x).lower() for x in json.loads(str(fr["topic_tags_json"] or "[]"))]
+                except Exception:
+                    tags = []
+                hay = " ".join([str(fr["title"] or ""), *tags])
+                cfg_score = _beat_score(hay, terms) if tags else 0.0
+                if cfg_score > 0:
+                    trec = self._trust_for_domain(str(fr["domain"]), use_personal=True)
+                    _merge(
+                        {
+                            "domain": str(fr["domain"]),
+                            "title": str(fr["title"] or fr["domain"]),
+                            "feed_url": str(fr["feed_url"]),
+                            "language": str(fr["language"] or "en"),
+                            "item_count": None,
+                            "system": round(float(trec.get("system") or 5.0), 2),
+                            "effective": round(float(trec.get("effective") or 5.0), 2),
+                            "band": str(trec.get("band") or "unscored"),
+                            "category": str(trec.get("category") or "unscored"),
+                            "verified": "configured",
+                        },
+                        topic,
+                        "configured",
+                        cfg_score + 0.5,
+                    )
+
+        starved = [t for t in clean_topics if per_topic_hits.get(t, 0) < 3]
+        web = getattr(self.runtime, "web", None)
+        if discover_live and starved and web is not None and hasattr(web, "search"):
+            deadline = time.monotonic() + DISCOVERY_BATCH_BUDGET
+            pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="satz-news-discover")
+            try:
+                search_futs = {}
+                for topic in starved[:4]:
+                    scrubbed = self.runtime.brain.scrub_pii_for_external_query(topic) or ""
+                    scrubbed = re.sub(r"\s+", " ", scrubbed).strip()[:64]
+                    if len(scrubbed) < 3:
+                        continue
+                    search_futs[pool.submit(web.search, f"{scrubbed} news rss blog")] = topic
+                candidates: list[tuple[str, str]] = []
+                seen_doms: set[str] = set(by_domain)
+                try:
+                    for fut in as_completed(search_futs, timeout=max(0.1, deadline - time.monotonic())):
+                        topic = search_futs[fut]
+                        try:
+                            results = fut.result() or []
+                        except Exception:
+                            continue
+                        for r in results[:8]:
+                            url = str(r.get("url") or "")
+                            dom = str(r.get("domain") or urllib.parse.urlsplit(url).hostname or "").lower().removeprefix("www.")
+                            if not dom or dom in seen_doms or not _is_safe_http_url(url):
+                                continue
+                            if any(dom == b or dom.endswith("." + b) for b in _DISCOVERY_BLOCKED_DOMAINS):
+                                continue
+                            if float(self._trust_for_domain(dom, use_personal=False).get("system") or 5.0) < DISCOVERY_MIN_SYSTEM_TRUST:
+                                continue
+                            seen_doms.add(dom)
+                            candidates.append((f"https://{urllib.parse.urlsplit(url).netloc}", topic))
+                except Exception:
+                    pass
+                probe_futs = {}
+                for home, topic in candidates[:10]:
+                    left = deadline - time.monotonic()
+                    if left <= 0.3:
+                        break
+                    probe_futs[pool.submit(self.discover_rss_feeds_for_url, home, min(DISCOVERY_PROBE_TIMEOUT, left))] = topic
+                try:
+                    for fut in as_completed(probe_futs, timeout=max(0.1, deadline - time.monotonic())):
+                        topic = probe_futs[fut]
+                        try:
+                            recs = fut.result() or []
+                        except Exception:
+                            continue
+                        for rec in recs[:1]:
+                            if float(rec.get("system") or 5.0) < DISCOVERY_MIN_SYSTEM_TRUST:
+                                continue
+                            _merge({**rec, "verified": "live"}, topic, "dynamic", 2.5)
+                except Exception:
+                    pass
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+        out = list(by_domain.values())
+        for rec in out:
+            rec["enabled"] = bool(enabled_by_url.get(str(rec.get("feed_url") or ""), False))
+            rec["has_starter_rss"] = bool(rec.get("feed_url"))
+        # Per-topic ranking (beat specificity, then trust), filled round-robin so every requested beat gets its
+        # most relevant outlets instead of multi-topic generalists crowding the list.
+        ranked_by_topic: dict[str, list[str]] = {}
+        for topic in clean_topics:
+            scores = per_topic_scores.get(topic) or {}
+            ranked_by_topic[topic] = sorted(
+                scores,
+                key=lambda d: (-scores[d], -float(by_domain[d].get("effective") or 0.0), d),
+            )
+        picked_doms: list[str] = []
+        rank = 0
+        while len(picked_doms) < lim and any(rank < len(v) for v in ranked_by_topic.values()):
+            for topic in clean_topics:
+                doms = ranked_by_topic.get(topic) or []
+                if rank < len(doms) and doms[rank] not in picked_doms:
+                    picked_doms.append(doms[rank])
+                    if len(picked_doms) >= lim:
+                        break
+            rank += 1
+        return [by_domain[d] for d in picked_doms]
 
     # ── M26/M28: Conditional Feed Ingestion & Article Capture ───────────────
     def _fetch_feed_http(self, url: str, etag: str | None = None, last_modified: str | None = None) -> dict[str, Any]:
@@ -1685,7 +2238,7 @@ class SatzNewsEngine:
                 self.runtime.store.db.commit()
 
         if include_topic_search:
-            safe_queries = self._build_scrubbed_topic_queries(limit=4)
+            safe_queries = self._build_scrubbed_topic_queries(limit=6)
             for tq in safe_queries:
                 try:
                     results = self.runtime.web.search(tq)
@@ -1708,6 +2261,13 @@ class SatzNewsEngine:
             if translate_recent
             else {"translated_articles": 0}
         )
+        # v0.22 N4: index BEFORE clustering + followed-story matching so freshly ingested (and translated) articles
+        # already have `satz_news_fts` rows and Planck13 `satz_news_embeddings` when recluster_and_rank /
+        # sync_followed_stories run.
+        try:
+            self.backfill_news_search_indexes(batch_limit=120)
+        except Exception as exc:
+            errors.append(f"index backfill: {exc}")
         clusters_count = self.recluster_and_rank()
         sources_indexed = self._index_top_clusters_to_sources()
         brain_sync = (
@@ -1717,10 +2277,6 @@ class SatzNewsEngine:
         )
         if due_feeds or fetched_feeds > 0 or not_modified > 0:
             self._set_meta_float("news_last_sync_at", now_ts)
-        try:
-            self.backfill_news_search_indexes(batch_limit=80)
-        except Exception:
-            pass
         return {
             "ok": True,
             "fetched_feeds": fetched_feeds,
@@ -1948,28 +2504,147 @@ class SatzNewsEngine:
 
         return signals[:24]
 
-    def _build_scrubbed_topic_queries(self, limit: int = 4) -> list[str]:
+    def _build_scrubbed_topic_queries(self, limit: int = 6) -> list[str]:
+        """
+        PII-scrubbed web discovery queries for followed stories + interest signals.
+        v0.22 N4: explicit tracked topics get fair coverage: topics with ZERO matched clusters go first, then the
+        rest rotate via the persisted `satz_meta["news_topic_query_cursor"]` so topic #7+ is never starved.
+        """
+        lim = max(1, int(limit or 6))
         queries: list[str] = []
+
+        def _push(q: str) -> None:
+            if q not in queries and len(queries) < lim:
+                queries.append(q)
+
         with self.runtime.store_lock:
             frows = self.runtime.store.db.execute(
                 "SELECT title FROM satz_news_followed_stories WHERE status = 'active' ORDER BY updated_at DESC LIMIT 2"
             ).fetchall()
+            tag_rows = self.runtime.store.db.execute(
+                "SELECT topic_tags_json FROM satz_news_clusters WHERE is_hidden = 0"
+            ).fetchall()
         for fr in frows:
             cleaned = self.runtime.brain.scrub_pii_for_external_query(str(fr["title"] or ""))
             if len(cleaned) >= 4:
-                q = f"{cleaned[:72]} update news"
-                if q not in queries:
-                    queries.append(q)
+                _push(f"{cleaned[:72]} update news")
+
+        covered: set[str] = set()
+        for tr in tag_rows:
+            try:
+                covered.update(str(t).strip().lower() for t in json.loads(str(tr["topic_tags_json"] or "[]")))
+            except Exception:
+                continue
+
         signals = self.build_local_interest_signals()
-        for s in signals:
-            cleaned = self.runtime.brain.scrub_pii_for_external_query(s["term"])
-            if len(cleaned) >= 4:
-                q = f"{cleaned} latest news"
-                if q not in queries:
-                    queries.append(q)
-            if len(queries) >= limit:
+        topic_terms = [s["term"] for s in signals if str(s.get("source") or "").startswith("topic:")]
+        other_terms = [s["term"] for s in signals if not str(s.get("source") or "").startswith("topic:")]
+        starved = [t for t in topic_terms if t.lower() not in covered]
+        rest = [t for t in topic_terms if t.lower() in covered]
+        cursor = int(self._get_meta_float("news_topic_query_cursor", 0.0)) if rest else 0
+        rotated = rest[cursor % len(rest) :] + rest[: cursor % len(rest)] if rest else []
+        consumed_rest = 0
+        for term in [*starved, *rotated, *other_terms]:
+            if len(queries) >= lim:
                 break
-        return queries[:limit]
+            cleaned = self.runtime.brain.scrub_pii_for_external_query(term)
+            if len(cleaned) >= 4:
+                before = len(queries)
+                _push(f"{cleaned} latest news")
+                if term in rest and len(queries) > before:
+                    consumed_rest += 1
+        if rest:
+            self._set_meta_float("news_topic_query_cursor", float((cursor + max(1, consumed_rest)) % len(rest)))
+        return queries[:lim]
+
+    # ── v0.22 N4: word-boundary + Planck13 semantic topic matching helpers ──
+    TOPIC_SEMANTIC_MIN_COSINE = 0.42
+    FOLLOWED_STORY_MIN_RELEVANCE = 0.30
+
+    def _semantic_encoder(self) -> tuple[Any, str]:
+        """Returns the shared Planck13 encoder + tag only when it is a real semantic encoder (never the hash fallback)."""
+        enc, tag = self._get_news_encoder_and_tag()
+        if enc is None or not tag or not tag.startswith("PlanckEncoder"):
+            return None, ""
+        return enc, tag
+
+    def _topic_signal_vectors(self, signals: list[dict[str, Any]]) -> dict[str, Any]:
+        """Planck13 unit vectors for explicit topic signals (`"<name>: <keywords>"`), cached per content hash + model tag."""
+        from satz_brain import _SHARED_ENCODER_LOCK
+        from satz_search import encode_texts_normalized
+
+        enc, tag = self._semantic_encoder()
+        if enc is None:
+            return {}
+        cache = getattr(self, "_topic_vec_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._topic_vec_cache = cache
+        out: dict[str, Any] = {}
+        todo: list[tuple[str, str, str]] = []
+        for sig in signals:
+            if not str(sig.get("source") or "").startswith("topic:"):
+                continue
+            text = f"{sig['term']}: {', '.join(str(k) for k in sig.get('keywords') or [] if str(k) != str(sig['term']).lower())}"
+            h = hashlib.sha1(f"{tag}|{text}".encode("utf-8")).hexdigest()
+            if h in cache:
+                out[sig["term"]] = cache[h]
+            else:
+                todo.append((sig["term"], text, h))
+        if todo:
+            try:
+                with _SHARED_ENCODER_LOCK:
+                    vecs = encode_texts_normalized(enc, [t[1] for t in todo])
+            except Exception:
+                vecs = None
+            if vecs is not None and len(vecs) == len(todo):
+                for (term, _txt, h), v in zip(todo, vecs):
+                    cache[h] = v
+                    out[term] = v
+        return out
+
+    def _article_vectors(self, article_ids: list[str]) -> dict[str, Any]:
+        from satz_search import decode_vec_i8
+
+        enc, tag = self._semantic_encoder()
+        ids = [str(a) for a in article_ids if str(a or "").strip()]
+        if enc is None or not ids:
+            return {}
+        out: dict[str, Any] = {}
+        with self.runtime.store_lock:
+            for i in range(0, len(ids), 400):
+                chunk = ids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows = self.runtime.store.db.execute(
+                    f"SELECT article_id, vec FROM satz_news_embeddings WHERE model_tag = ? AND article_id IN ({ph})",
+                    (tag, *chunk),
+                ).fetchall()
+                for r in rows:
+                    v = decode_vec_i8(bytes(r["vec"]))
+                    if v is not None:
+                        out[str(r["article_id"])] = v
+        return out
+
+    @staticmethod
+    def _cosine(a: Any, b: Any) -> float:
+        try:
+            return float(sum(float(x) * float(y) for x, y in zip(a, b))) if not hasattr(a, "dot") else float(a.dot(b))
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _signal_lexical_hit(keywords: list[str], hay_raw: str) -> bool:
+        """Word-boundary keyword matching ("ai" never matches "said", "eu" never matches "Europe", "in" never "Spain")."""
+        from satz_search import _word_boundary_match
+
+        low = hay_raw.lower()
+        for kw in keywords:
+            k = str(kw or "").strip().lower()
+            if len(k) < 2:
+                continue
+            if _word_boundary_match(hay_raw, low, k):
+                return True
+        return False
 
     # ── M28: Story Clustering, Confidence Scoring & "For You" Matching ──────
     def recluster_and_rank(self) -> int:
@@ -1989,7 +2664,7 @@ class SatzNewsEngine:
                 LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
                 WHERE a.published_at >= ?
                 ORDER BY a.published_at DESC
-                LIMIT 250
+                LIMIT 500
                 """,
                 (t_target, cutoff),
             ).fetchall()
@@ -2057,6 +2732,9 @@ class SatzNewsEngine:
                 )
 
         signals = self.build_local_interest_signals()
+        # v0.22 N4: semantic topic vectors + lead-article embeddings (Planck13 only; hash encoder never used for matching)
+        topic_vecs = self._topic_signal_vectors(signals)
+        art_vecs = self._article_vectors([a["article_id"] for a in articles]) if topic_vecs else {}
 
         with self.runtime.store_lock:
             for cl in clusters:
@@ -2081,13 +2759,18 @@ class SatzNewsEngine:
                 cluster_hay = " ".join(
                     f"{a['title']} {a.get('title_tr') or ''} {a['snippet'][:240]} {str(a.get('snippet_tr') or '')[:240]}"
                     for a in arts[:4]
-                ).lower()
+                )
+                lead_vecs = [art_vecs[a["article_id"]] for a in arts[:3] if a["article_id"] in art_vecs]
                 match_reasons: list[str] = []
                 brain_boost = 0.0
                 matched_tags: list[str] = []
                 for sig in signals:
                     kws = sig["keywords"]
-                    if any(kw in cluster_hay for kw in kws):
+                    hit = self._signal_lexical_hit(kws, cluster_hay)
+                    if not hit and lead_vecs and sig["term"] in topic_vecs:
+                        tv = topic_vecs[sig["term"]]
+                        hit = max(self._cosine(lv, tv) for lv in lead_vecs) >= self.TOPIC_SEMANTIC_MIN_COSINE
+                    if hit:
                         match_reasons.append(sig["source"])
                         matched_tags.append(sig["term"])
                         brain_boost += 0.25 * float(sig["weight"])
@@ -4883,6 +5566,12 @@ class SatzNewsEngine:
                     self.runtime.delete_watch(str(row["watch_id"]))
                 self.runtime.store.db.execute("DELETE FROM satz_news_topics WHERE topic_id = ?", (tid,))
                 self.runtime.store.db.commit()
+            # v0.22 N4: removed topics stop boosting Top / For You / Following immediately.
+            if data.get("recluster", True):
+                try:
+                    self.recluster_and_rank()
+                except Exception:
+                    pass
             return {"ok": True, "deleted": tid}
 
         if action == "suppress":
@@ -4900,7 +5589,8 @@ class SatzNewsEngine:
                     (tid, name, now_ts),
                 )
                 self.runtime.store.db.commit()
-            self.recluster_and_rank()
+            if data.get("recluster", True):
+                self.recluster_and_rank()
             return {"ok": True, "suppressed": name}
 
         name = str(data.get("name") or "").strip()
@@ -4950,7 +5640,9 @@ class SatzNewsEngine:
             except Exception:
                 pass
 
-        self.recluster_and_rank()
+        # v0.22 N1: batch callers pass `recluster=False` and coalesce a single non-blocking refresh afterwards.
+        if data.get("recluster", True):
+            self.recluster_and_rank()
         return {"ok": True, "topic_id": tid, "name": name, "watch_id": watch_id}
 
     def save_cluster_to_brain(self, cluster_id: str) -> dict[str, Any]:
@@ -5375,23 +6067,11 @@ class SatzNewsEngine:
             ).fetchall()
             if not story_rows:
                 return {"ok": True, "stories_checked": 0, "new_updates_added": 0}
-            art_rows = self.runtime.store.db.execute(
-                """
-                SELECT a.*, COALESCE(nt.title_tr, '') AS title_tr, COALESCE(nt.snippet_tr, '') AS snippet_tr
-                FROM satz_news_articles a
-                LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
-                WHERE a.published_at >= ?
-                ORDER BY a.published_at DESC
-                LIMIT 400
-                """,
-                (t_target, cutoff),
-            ).fetchall()
 
         noise_toks = {
             "reuters", "apnews", "latest", "update", "report", "says", "said",
             "amid", "after", "over", "europe", "european", "today", "news",
         }
-        articles = [dict(r) for r in art_rows]
         total_new_added = 0
         updated_story_ids: list[str] = []
 
@@ -5401,13 +6081,9 @@ class SatzNewsEngine:
                 continue
             seed_cid = str(sr["seed_cluster_id"] or "")
             try:
-                kws = [str(k).lower() for k in json.loads(sr["keywords_json"] or "[]")]
+                kws = [str(k) for k in json.loads(sr["keywords_json"] or "[]")]
             except Exception:
                 kws = []
-            title_anchor_toks = {t for t in _tokenize_title(str(sr["title"] or "")) if t not in noise_toks}
-            kw_toks = set(title_anchor_toks) | {t for t in kws[:8] if t not in noise_toks}
-            if not title_anchor_toks and kw_toks:
-                title_anchor_toks = set(kw_toks)
 
             with self.runtime.store_lock:
                 existing_rows = self.runtime.store.db.execute(
@@ -5417,31 +6093,59 @@ class SatzNewsEngine:
             seen_aids = {str(er["article_id"]) for er in existing_rows}
             seen_urls = {str(er["url"]) for er in existing_rows}
 
+            # v0.22 N4: high-recall hybrid retrieval (satz_news_fts BM25 + acronym word-boundary + Planck13
+            # satz_news_embeddings, RRF-gated) replaces the old LIMIT 400 Python token-overlap scan.
+            title_txt = str(sr["title"] or "").strip()
+            extra_kws = [k for k in kws[:6] if k.lower() not in noise_toks and k.lower() not in title_txt.lower()]
+            story_query = " ".join([title_txt, *extra_kws]).strip()
+            relevance_by_id: dict[str, float] = {}
+            if story_query:
+                try:
+                    hy = self.hybrid_search_articles(story_query, start_ts=cutoff, limit=20)
+                    for ha in hy.get("articles") or []:
+                        haid = str(ha.get("article_id") or "")
+                        rel = float(ha.get("relevance_score") or 0.0)
+                        if haid and rel >= self.FOLLOWED_STORY_MIN_RELEVANCE:
+                            relevance_by_id[haid] = max(rel, relevance_by_id.get(haid, 0.0))
+                except Exception:
+                    relevance_by_id = {}
+            with self.runtime.store_lock:
+                cand_ids = list(relevance_by_id)
+                seed_ids: set[str] = set()
+                if seed_cid:
+                    seed_ids = {
+                        str(r["article_id"])
+                        for r in self.runtime.store.db.execute(
+                            "SELECT article_id FROM satz_news_articles WHERE cluster_id = ? AND published_at >= ? LIMIT 60",
+                            (seed_cid, cutoff),
+                        ).fetchall()
+                    }
+                all_ids = [i for i in dict.fromkeys([*cand_ids, *seed_ids]) if i not in seen_aids]
+                art_rows = []
+                if all_ids:
+                    ph = ",".join("?" for _ in all_ids)
+                    art_rows = self.runtime.store.db.execute(
+                        f"""
+                        SELECT a.*, COALESCE(nt.title_tr, '') AS title_tr, COALESCE(nt.snippet_tr, '') AS snippet_tr
+                        FROM satz_news_articles a
+                        LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
+                        WHERE a.article_id IN ({ph}) AND a.published_at >= ?
+                        """,
+                        (t_target, *all_ids, cutoff),
+                    ).fetchall()
+
             matched_new: list[tuple[float, dict[str, Any]]] = []
-            for art in articles:
+            for row in art_rows:
+                art = dict(row)
                 aid = str(art.get("article_id") or "")
                 aurl = str(art.get("url") or "")
                 if not aid or aid in seen_aids or aurl in seen_urls:
                     continue
-                same_cluster = bool(seed_cid and str(art.get("cluster_id") or "") == seed_cid)
-                art_title_toks = {
-                    t
-                    for t in _tokenize_title(f"{art.get('title') or ''} {art.get('title_tr') or ''}")
-                    if t not in noise_toks
-                }
-                art_snip_toks = _tokenize_title(f"{art.get('snippet') or ''} {art.get('snippet_tr') or ''}")
-                title_inter = title_anchor_toks & art_title_toks
-                all_inter = kw_toks & (art_title_toks | art_snip_toks)
-                ratio_title = len(title_inter) / max(1, len(title_anchor_toks))
-                score = float(len(title_inter)) * 2.0 + float(len(all_inter)) * 0.75 + (10.0 if same_cluster else 0.0)
-                is_match = (
-                    same_cluster
-                    or len(title_inter) >= 3
-                    or (len(title_inter) >= 2 and (ratio_title >= 0.34 or len(all_inter) >= 3))
-                    or len(all_inter) >= 4
-                )
-                if not is_match:
+                same_cluster = bool(seed_cid and (aid in seed_ids or str(art.get("cluster_id") or "") == seed_cid))
+                rel = relevance_by_id.get(aid, 0.0)
+                if not same_cluster and rel < self.FOLLOWED_STORY_MIN_RELEVANCE:
                     continue
+                score = rel * 10.0 + (10.0 if same_cluster else 0.0)
                 seen_aids.add(aid)
                 seen_urls.add(aurl)
                 matched_new.append((score, art))

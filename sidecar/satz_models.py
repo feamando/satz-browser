@@ -398,6 +398,67 @@ _UNSUB_MANUAL_ADVICE_RE = re.compile(
     re.I,
 )
 
+# v0.22 N1: Settings / News Settings turns only attach open browser tabs when the user explicitly refers to one.
+_SETTINGS_EXPLICIT_TAB_REF_RE = re.compile(r"\b(this\s+(?:tab|page|site|article)|open\s+tabs?)\b", re.I)
+
+
+def settings_turn_references_open_tab(text: str) -> bool:
+    """True when a Settings / News Settings prompt explicitly refers to an open tab or the current page."""
+    return bool(_SETTINGS_EXPLICIT_TAB_REF_RE.search(str(text or "")))
+
+
+def news_settings_is_multi_intent(text: str) -> bool:
+    """v0.22 N3: multi-clause / long News Settings prompts (several topics, sources, trust, stories in one turn)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if len(re.findall(r"\S+", raw)) >= 20:
+        return True
+    clauses = [c for c in re.split(r"[.;\n]+|,\s*(?:and\s+)?|\s+and\s+(?=(?:also\s+)?(?:add|follow|track|set|compare|enable|trust)\b)", raw) if len(c.strip()) >= 3]
+    return len(clauses) >= 3
+
+
+_CLOUD_HTTP_REASONS: dict[int, str] = {
+    400: "bad request",
+    401: "authentication rejected",
+    403: "access denied",
+    404: "model not found",
+    408: "request timed out",
+    429: "rate limit",
+    500: "provider server error",
+    502: "bad gateway",
+    503: "overloaded",
+    504: "gateway timeout",
+}
+
+
+def describe_cloud_error(exc: BaseException) -> str:
+    """Concise, scrubbed, user-facing reason for a cloud model failure (e.g. `HTTP 503 overloaded`, `request timed out`)."""
+    import socket
+
+    code: int | None = None
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0) or None
+    msg = str(exc or "")
+    if code is None:
+        m_code = re.search(r"\b(?:HTTP(?:\s+Error)?\s*|API error \()(\d{3})\b", msg, re.I)
+        if m_code:
+            code = int(m_code.group(1))
+    if code is not None:
+        return f"HTTP {code} {_CLOUD_HTTP_REASONS.get(code, 'error')}".strip()
+    if isinstance(exc, (TimeoutError, socket.timeout)) or re.search(r"timed?\s*out|timeout", msg, re.I):
+        return "request timed out"
+    if isinstance(exc, urllib.error.URLError) or isinstance(exc, ConnectionError):
+        return "network unreachable"
+    try:
+        from satz_telemetry import _scrub_value
+
+        cleaned = str(_scrub_value("cloud_error", msg) or "").strip()
+    except Exception:
+        cleaned = ""
+    cleaned = re.sub(r"\s+", " ", cleaned)[:80].strip(" .:")
+    return cleaned or type(exc).__name__
+
 
 def detect_user_unsubscribe_intent(
     user_msg: str,
@@ -6097,6 +6158,12 @@ class SatzSidecarRuntime:
                     raw_current_images = m.get("images")
                 break
 
+        if is_any_settings_origin and not settings_turn_references_open_tab(user_msg):
+            # v0.22 N1: unrelated open browser tabs never pollute Settings / News Settings context or PAGE PREVIEWS.
+            sources = []
+            open_tabs = None
+
+        ns_multi_intent = bool(is_news_settings_origin and news_settings_is_multi_intent(user_msg))
         if is_any_settings_origin:
             if is_settings_origin:
                 from satz_tools.settings_staging import extract_and_stage_inline_secrets
@@ -6109,9 +6176,9 @@ class SatzSidecarRuntime:
                 "mail_enabled": False,
                 "escalated": False,
                 "reason": "",
-                "effort_level": "minimal",
-                "effort_reason": f"origin:{norm_origin}",
-                "effort_factors": [f"origin:{norm_origin}"],
+                "effort_level": "low" if ns_multi_intent else "minimal",
+                "effort_reason": f"origin:{norm_origin}" + (":multi_intent" if ns_multi_intent else ""),
+                "effort_factors": [f"origin:{norm_origin}", *(["multi_intent"] if ns_multi_intent else [])],
                 "effort_bump": 0,
             }
         else:
@@ -6861,7 +6928,7 @@ class SatzSidecarRuntime:
                 if fb_cards:
                     card0 = fb_cards[0]
                     note = (
-                        f"Cloud model temporarily unavailable ({type(cloud_exc).__name__}); prepared "
+                        f"Cloud model temporarily unavailable ({describe_cloud_error(cloud_exc)}); prepared "
                         f"**{card0.get('title') or 'Settings card'}** below. "
                         f"{card0.get('subtitle') or ''}"
                     ).strip()
@@ -8668,12 +8735,16 @@ class SatzSidecarRuntime:
             key, _ = self._resolve_provider_api_key(pid)
             if not key:
                 continue
-            with self.store_lock:
-                crow = self.store.db.execute(
-                    "SELECT value FROM satz_meta WHERE key IN (?, ?) ORDER BY key ASC LIMIT 1",
-                    (f"cloud_models_{pid}", f"cloud_models_cache_{pid}"),
-                ).fetchone()
-            if crow and crow["value"]:
+            # v0.22 N1: prefer the live `cloud_models_<pid>` listing over the older `cloud_models_cache_<pid>`
+            # snapshot (alphabetical `ORDER BY key` used to pick the stale cache first) before any hardcoded slug.
+            for meta_key in (f"cloud_models_{pid}", f"cloud_models_cache_{pid}"):
+                with self.store_lock:
+                    crow = self.store.db.execute(
+                        "SELECT value FROM satz_meta WHERE key = ?",
+                        (meta_key,),
+                    ).fetchone()
+                if not (crow and crow["value"]):
+                    continue
                 try:
                     cached = json.loads(crow["value"])
                     models = (
@@ -8686,7 +8757,7 @@ class SatzSidecarRuntime:
                         if first_id:
                             return first_id if ":" in first_id else f"{pid}:{first_id}"
                 except Exception:
-                    pass
+                    continue
             return fallback_defaults.get(pid, "")
         return ""
 
@@ -9261,6 +9332,10 @@ class SatzSidecarRuntime:
             res = (ov, f"user_override:{ov}")
             return (*res, ["user_override"]) if return_details else res
 
+        if norm_origin == "news_settings" and news_settings_is_multi_intent(raw):
+            # v0.22 N3: multi-intent News Settings setup needs accurate tool-argument extraction across 5+ intents.
+            res = ("low", "origin:news_settings:multi_intent")
+            return (*res, ["origin:news_settings", "multi_intent"]) if return_details else res
         if norm_origin in ("settings", "news_settings"):
             res = ("minimal", f"origin:{norm_origin}")
             return (*res, [f"origin:{norm_origin}"]) if return_details else res
