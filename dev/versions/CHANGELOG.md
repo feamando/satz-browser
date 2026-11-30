@@ -1,6 +1,12 @@
 # Changelog
 
-All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.22.md`.
+All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
+
+## [0.5.7] - 2026-11-30
+### Added
+- **Device Unlock with Touch ID & Windows Hello (`v0.23`):** New Rust `device_auth` module (`device_auth_status` / `device_auth_enroll` / `device_unlock` / `device_auth_remove`). It runs a real OS prompt (`LAContext` on macOS with Apple Watch / password fallback; window-parented Windows Hello `UserConsentVerifier` on Windows) before any secret is stored or released, keeps the secret in Rust-owned storage (login keychain / Credential Manager), and fails closed everywhere. Fingerprint unlock is offered by default on every unlock surface (start card, unlock modal, Settings, profile gates, Settings chat cards) once per lock, with the PIN as fallback. Opt-in per profile via Settings > Profiles; enrollment is removed automatically when the PIN changes or the profile is deleted.
+### Fixed
+- **Security:** "Touch ID / keychain unlock" never verified the user. It discarded the `canEvaluatePolicy` result and unlocked with a PIN copy, or an Argon2id-bypassing cached vault key, stored in the OS keyring. Both secrets are no longer written, legacy copies are purged on first launch and on every unlock, and `POST /profile/unlock_keychain` fails closed. `sidecar.test_device_unlock` added to `release_gate.py` and `.github/workflows/ci.yml`.
 
 ## [0.5.6] - 2026-11-30
 ### Added

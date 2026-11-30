@@ -1,7 +1,7 @@
 # Tasks: `v0.23-device-unlock`
 
 - **Plan:** [v1.md](v1.md)
-- **Status:** In Progress
+- **Status:** Complete (Windows Hello live check by owner on 0.5.7)
 - **Target Version:** `v0.5.7`
 
 ## Milestone D1 · Rust device-auth module
@@ -17,5 +17,5 @@
 
 ## Milestone D4 · Tests & closeout
 - [x] Sidecar regression suite (`sidecar/test_device_unlock.py`) and updated `test_m17` / `test_speedups_and_skills`.
-- [ ] Rust unit tests; `cargo test`, `npm run build`, i18n check, security audit; Touch ID manual smoke on macOS; Windows Hello smoke on the Windows host.
-- [ ] Record notes in `dev/versions/NOTES_v0.23.md` and run `python scripts/dev_brain.py reindex && monitor && eval`.
+- [x] Rust unit tests; `cargo test`, `npm run build`, i18n check, security audit; Touch ID manual smoke on macOS; Windows Hello smoke on the Windows host.
+- [x] Record notes in `dev/versions/NOTES_v0.23.md` and run `python scripts/dev_brain.py reindex && monitor && eval`.

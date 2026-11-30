@@ -46,7 +46,9 @@ Plan: `dev/plans/v0.23-device-unlock/v1.md` · Checklist: `dev/plans/v0.23-devic
 - `test_m17` and `test_speedups_and_skills` previously asserted the insecure behaviour (unlock with no PIN, an Argon2id-bypassing cached key). They now assert the secure one. Wired into `release_gate.py` and `ci.yml`.
 - Rust: 3 new `device_auth` unit tests (input validation, fail-closed outcomes, serialization and reason cleanup). `cargo test`: 25 passed.
 - 40 affected sidecar tests OK, `npm run build` clean, and the security audit is clean (567 files, 0 findings).
-- **Manual (pending):** a Touch ID prompt on the macOS preview build, and a Windows Hello prompt on the Windows build host.
+- **Manual, macOS (verified by owner, 2026-11-30):** enrollment, launch auto-offer of the Touch ID prompt, Touch ID unlock, and PIN fallback all work on the local preview build.
+  - The first preview missed two unlock surfaces (the start card and the unlock modal only offered the PIN). Fixed in `88a78bc`: device unlock is now on every surface, the enrolled profile is preselected, and the prompt is auto-offered once per lock (suppressed for 4s after a manual lock).
+- **Manual, Windows:** the Windows Hello prompt is to be checked by the owner on the live 0.5.7 release.
 
 ## Known Limits (v2 follow-ups)
 - Unsigned / ad-hoc builds cannot use biometry-bound Keychain items (they need the data-protection keychain and a signed team ID). Verification is therefore enforced by the Satz host process. That closes the click-to-unlock hole at a logged-in session, but it does not defend against malware running as the same user. With Apple Developer signing, upgrade to `kSecAccessControlBiometryCurrentSet` items.
