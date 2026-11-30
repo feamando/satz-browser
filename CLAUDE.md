@@ -1,7 +1,7 @@
 # CLAUDE.md - Satz-Browser Engineering & Release Hub
 
 Read [dev/agents/INSTRUCTIONS.md](dev/agents/INSTRUCTIONS.md), [dev/agents/core_dev_flows.md](dev/agents/core_dev_flows.md), and [dev/agents/release_management.md](dev/agents/release_management.md) for canonical agent workflows, release gates, and roles ([dev/agents/roles/roles.yaml](dev/agents/roles/roles.yaml)).
-Discover specialized task playbooks under [dev/agents/skills/](dev/agents/skills/) (`satz-release-manager`, `satz-dev-brain`, `satz-eval-auditor`, `satz-ui-design-i18n`, `satz-cross-platform-shell`, `satz-sidecar-models-boundary`, `satz-tools-safety-boundary`, `satz-feature-planner`, `satz-git-sync`).
+Discover specialized task playbooks under [dev/agents/skills/](dev/agents/skills/) (`satz-release-manager`, `satz-dev-brain`, `satz-eval-auditor`, `satz-ui-design-i18n`, `satz-cross-platform-shell`, `satz-sidecar-models-boundary`, `satz-tools-safety-boundary`, `satz-feature-planner`, `satz-git-sync`, `satz-llm-routing-eval`, `satz-privacy-telemetry`, `satz-profile-portable-state`).
 
 ## Core Dev & Release Commands
 - Search Dev Brain graph DB: `python scripts/dev_brain.py search "<query>" --neighbors`
