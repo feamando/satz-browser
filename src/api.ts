@@ -597,6 +597,30 @@ export async function apiExecuteTabAction(
   }
 }
 
+export interface FindInTabResult {
+  ok: boolean;
+  total?: number;
+  index?: number;
+  capped?: boolean;
+  skipped_frames?: number;
+  status?: string;
+  error?: string;
+}
+
+/** v0.24 F1: find-in-page in a site tab (op: search | next | prev | clear). Read-only on page content. */
+export async function apiFindInTab(
+  tabId: string,
+  op: "search" | "next" | "prev" | "clear",
+  query: string,
+  matchCase: boolean
+): Promise<FindInTabResult> {
+  try {
+    return await invoke<FindInTabResult>("find_in_tab", { tabId, op, query, matchCase });
+  } catch (e) {
+    return { ok: false, total: 0, index: 0, error: String(e) };
+  }
+}
+
 export async function apiControlTab(
   tabId: string,
   action: "back" | "forward" | "reload"

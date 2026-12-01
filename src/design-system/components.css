@@ -3388,3 +3388,13 @@ html, body, #app {
 
 
 
+
+/* v0.24 F1: find-in-page strip, docked above the site webview slot (pages are native views; nothing overlaps them). */
+.find-bar { flex: 0 0 auto; display: flex; justify-content: flex-end; padding: var(--sp-2) var(--sp-3); background: var(--panel); border-bottom: 1px solid var(--line); }
+.find-bar-inner { display: flex; align-items: center; gap: var(--sp-2); height: 30px; padding: 0 var(--sp-2) 0 var(--sp-3); border-radius: var(--r-md); background: var(--sunk); border: 1px solid var(--line); color: var(--muted); box-shadow: var(--shadow-pop); }
+.find-bar-inner:focus-within { border-color: var(--focus); }
+.find-input { width: 220px; min-width: 0; border: 0; outline: none; background: transparent; color: var(--ink); font: var(--fs-sm) var(--font-ui); }
+.find-count { min-width: 64px; text-align: right; font: var(--fs-xs) var(--font-mono); color: var(--faint); white-space: nowrap; }
+.find-count.miss { color: var(--danger); }
+.find-bar .icon-btn { width: 24px; height: 24px; }
+.find-case { font: 600 var(--fs-xs) var(--font-ui); }

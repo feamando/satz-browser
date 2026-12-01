@@ -14,6 +14,8 @@ export interface ShortcutHandlers {
   onToggleAgentRail: () => void;
   onToggleCompare: () => void;
   onBookmarkCurrentPage: () => void;
+  onFindInPage?: () => boolean;
+  onFindStep?: (direction: "next" | "prev") => void;
   onEscape: () => void;
 }
 
@@ -28,6 +30,13 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
 
     if (e.key === "Escape") {
       handlers.onEscape();
+      return;
+    }
+
+    // F3 / Shift+F3 step through find-in-page matches (Windows convention; harmless on macOS).
+    if (e.key === "F3" && !mod && !e.altKey && handlers.onFindStep) {
+      e.preventDefault();
+      handlers.onFindStep(e.shiftKey ? "prev" : "next");
       return;
     }
 
@@ -52,8 +61,19 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
       return;
     }
 
-    // Leave Mod+F untouched for native find-in-page
-    if (key === "f") {
+    // v0.24: Mod+F opens the Satz find bar on site tabs (embedded webviews have no find UI of their own).
+    // Elsewhere (chat, mail, settings) the key is left to the OS / shell DOM.
+    if (key === "f" && !e.shiftKey) {
+      if (handlers.onFindInPage?.()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
+
+    if (key === "g" && handlers.onFindStep) {
+      e.preventDefault();
+      handlers.onFindStep(e.shiftKey ? "prev" : "next");
       return;
     }
 

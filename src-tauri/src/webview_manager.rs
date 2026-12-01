@@ -1243,10 +1243,53 @@ fn build_child_tab_webview_builder(
         })
 }
 
+/// Shell shortcut for a WebView2 key-down (VirtualKey + modifier state), or None to leave the key to the page.
+/// Pure so the map is unit-tested on every OS; only the WebView2 event handler calls it at runtime.
+pub fn webview2_shortcut_for(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
+    const VK_F3: u32 = 0x72;
+    if alt {
+        return None;
+    }
+    if !ctrl {
+        return match (key, shift) {
+            (VK_F3, false) => Some("find_next"),     // F3
+            (VK_F3, true) => Some("find_previous"),  // Shift+F3
+            _ => None,
+        };
+    }
+    match (key, shift) {
+        (0x4C, true) => Some("fill_login"),           // Ctrl+Shift+L
+        (0x57, true) => Some("archive_conversation"), // Ctrl+Shift+W
+        (0x47, true) => Some("find_previous"),        // Ctrl+Shift+G
+        (0x4E, false) => Some("new_conversation"),    // Ctrl+N
+        (0x4B, false) => Some("filter_conversations"), // Ctrl+K
+        (0x42, false) => Some("toggle_brain"),        // Ctrl+B
+        (0x54, false) => Some("new_tab"),             // Ctrl+T
+        (0x57, false) => Some("close_tab"),           // Ctrl+W
+        (0x4C, false) => Some("focus_address"),       // Ctrl+L
+        (0x4A, false) => Some("toggle_agent_rail"),   // Ctrl+J
+        (0x4D, false) => Some("toggle_compare"),      // Ctrl+M
+        (0x44, false) => Some("bookmark_current"),    // Ctrl+D
+        (0x46, false) => Some("find_in_page"),        // Ctrl+F (WebView2 shows no find UI of its own)
+        (0x47, false) => Some("find_next"),           // Ctrl+G
+        (0x31, false) => Some("tab_chat"),            // Ctrl+1
+        (0x32, false) => Some("tab_2"),
+        (0x33, false) => Some("tab_3"),
+        (0x34, false) => Some("tab_4"),
+        (0x35, false) => Some("tab_5"),
+        (0x36, false) => Some("tab_6"),
+        (0x37, false) => Some("tab_7"),
+        (0x38, false) => Some("tab_8"),
+        (0x39, false) => Some("tab_9"),
+        _ => None, // Leave Ctrl+C/V/X/A/Z to WebView2
+    }
+}
+
 pub fn should_focus_main_for_shortcut(action: &str) -> bool {
     matches!(
         action,
-        "focus_address"
+        "find_in_page"
+            | "focus_address"
             | "filter_conversations"
             | "new_conversation"
             | "new_tab"
@@ -1396,32 +1439,10 @@ pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
                             let ctrl_down = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
                             let shift_down = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
                             let alt_down = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
-                            if ctrl_down && !alt_down {
-                                let mut key: u32 = 0;
-                                let _ = args.VirtualKey(&mut key);
-                                let cmd = match (key, shift_down) {
-                                    (0x4C, true) => Some("fill_login"),           // Ctrl+Shift+L
-                                    (0x57, true) => Some("archive_conversation"), // Ctrl+Shift+W
-                                    (0x4E, false) => Some("new_conversation"),     // Ctrl+N
-                                    (0x4B, false) => Some("filter_conversations"), // Ctrl+K
-                                    (0x42, false) => Some("toggle_brain"),         // Ctrl+B
-                                    (0x54, false) => Some("new_tab"),              // Ctrl+T
-                                    (0x57, false) => Some("close_tab"),            // Ctrl+W
-                                    (0x4C, false) => Some("focus_address"),        // Ctrl+L
-                                    (0x4A, false) => Some("toggle_agent_rail"),    // Ctrl+J
-                                    (0x4D, false) => Some("toggle_compare"),       // Ctrl+M
-                                    (0x44, false) => Some("bookmark_current"),     // Ctrl+D
-                                    (0x31, false) => Some("tab_chat"),             // Ctrl+1
-                                    (0x32, false) => Some("tab_2"),                // Ctrl+2
-                                    (0x33, false) => Some("tab_3"),                // Ctrl+3
-                                    (0x34, false) => Some("tab_4"),                // Ctrl+4
-                                    (0x35, false) => Some("tab_5"),                // Ctrl+5
-                                    (0x36, false) => Some("tab_6"),                // Ctrl+6
-                                    (0x37, false) => Some("tab_7"),                // Ctrl+7
-                                    (0x38, false) => Some("tab_8"),                // Ctrl+8
-                                    (0x39, false) => Some("tab_9"),                // Ctrl+9
-                                    _ => None, // Leave Ctrl+C/V/X/A/Z/F to WebView2
-                                };
+                            let mut key: u32 = 0;
+                            let _ = args.VirtualKey(&mut key);
+                            let cmd = webview2_shortcut_for(key, ctrl_down, shift_down, alt_down);
+                            {
                                 if let Some(action) = cmd {
                                     let _ = args.SetHandled(true);
                                     if should_focus_main_for_shortcut(action) {
@@ -3239,6 +3260,35 @@ pub fn run_tab_action_impl(
     Ok(parsed)
 }
 
+const FIND_IN_PAGE_JS: &str = include_str!("find_in_page.js");
+
+/// v0.24 F1: the fixed find-in-page engine with its three arguments substituted as JSON literals. The query is
+/// never spliced in as code: `serde_json::to_string` yields a quoted, escaped string literal.
+pub fn build_find_in_page_js(op: &str, query: &str, match_case: bool) -> String {
+    let op = match op {
+        "next" | "prev" | "clear" => op,
+        _ => "search",
+    };
+    let q: String = query.chars().take(256).collect();
+    FIND_IN_PAGE_JS
+        .replace("__SATZ_FIND_OP__", &serde_json::to_string(op).unwrap_or_else(|_| "\"search\"".into()))
+        .replace("__SATZ_FIND_QUERY__", &serde_json::to_string(&q).unwrap_or_else(|_| "\"\"".into()))
+        .replace("__SATZ_FIND_CASE__", if match_case { "true" } else { "false" })
+}
+
+/// Runs the find engine in a mounted site-tab webview. Never mounts or navigates a tab, and never re-captures the
+/// DOM (find is read-only and must stay fast while the user types).
+pub fn find_in_tab_impl(app: &AppHandle, tab_id: &str, op: &str, query: &str, match_case: bool) -> serde_json::Value {
+    let label = tab_webview_label(tab_id);
+    let Some(wv) = app.get_webview(&label) else {
+        return serde_json::json!({ "ok": false, "status": "unavailable", "total": 0, "index": 0 });
+    };
+    let script = build_find_in_page_js(op, query, match_case);
+    let raw = eval_webview_script_string(&wv, &script, Duration::from_millis(1500)).unwrap_or_default();
+    decode_webview_json_value(&raw)
+        .unwrap_or_else(|| serde_json::json!({ "ok": false, "status": "error", "total": 0, "index": 0 }))
+}
+
 pub fn build_translate_extract_js() -> String {
     String::from(
         r##"(() => {
@@ -4407,6 +4457,32 @@ mod tests {
         assert!(should_focus_main_for_shortcut("tab_chat"));
         assert!(!should_focus_main_for_shortcut("tab_2"));
         assert!(!should_focus_main_for_shortcut("close_tab"));
+        assert!(should_focus_main_for_shortcut("find_in_page"));
+        assert!(!should_focus_main_for_shortcut("find_next"));
+    }
+
+    #[test]
+    fn test_find_script_passes_query_as_json_literal() {
+        let js = build_find_in_page_js("search", "\"); alert(1); (\"", false);
+        assert!(js.contains(r#"("search", "\"); alert(1); (\"", false)"#), "query must be an escaped string literal");
+        assert!(!js.contains("__SATZ_FIND_"));
+        let js2 = build_find_in_page_js("evil()", "x", true);
+        assert!(js2.contains(r#"("search", "x", true)"#), "unknown ops collapse to search");
+        let long = "a".repeat(1000);
+        assert!(build_find_in_page_js("next", &long, false).len() < FIND_IN_PAGE_JS.len() + 400);
+    }
+
+    #[test]
+    fn test_webview2_find_shortcuts_map() {
+        assert_eq!(webview2_shortcut_for(0x46, true, false, false), Some("find_in_page"));
+        assert_eq!(webview2_shortcut_for(0x47, true, false, false), Some("find_next"));
+        assert_eq!(webview2_shortcut_for(0x47, true, true, false), Some("find_previous"));
+        assert_eq!(webview2_shortcut_for(0x72, false, false, false), Some("find_next"));
+        assert_eq!(webview2_shortcut_for(0x72, false, true, false), Some("find_previous"));
+        assert_eq!(webview2_shortcut_for(0x46, false, false, false), None); // plain "f" typed into a page
+        assert_eq!(webview2_shortcut_for(0x46, true, false, true), None); // AltGr combos stay with the page
+        assert_eq!(webview2_shortcut_for(0x43, true, false, false), None); // Ctrl+C stays native
+        assert_eq!(webview2_shortcut_for(0x4C, true, false, false), Some("focus_address"));
     }
 
     #[test]

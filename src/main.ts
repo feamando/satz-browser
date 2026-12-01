@@ -190,6 +190,7 @@ import {
 } from "./chat";
 import { pushDrivesNavHistory, renderDrivesView } from "./drives";
 import { bindKeyboardShortcuts } from "./keys";
+import { closeFindBar, findStep, isFindBarOpen, openFindBar, syncFindBarAfterRender } from "./find_bar";
 import {
   exportCatalogManifest,
   getUiLocale,
@@ -2835,7 +2836,13 @@ async function initApp(): Promise<void> {
     onToggleBrain: () => {
       void handleToggleBrainView();
     },
+    onFindInPage: () => openFindBar(),
+    onFindStep: (direction) => findStep(direction),
     onEscape: () => {
+      if (isFindBarOpen() && document.activeElement?.closest?.("#satz-find-bar")) {
+        closeFindBar();
+        return;
+      }
       if (state.chatImagePreview) {
         state.chatImagePreview = null;
         renderChatImagePreviewOverlay();
@@ -3291,6 +3298,12 @@ function handleMenuShortcut(cmd: string): void {
     handleToggleCompareMode();
   } else if (cmd === "bookmark_current") {
     void handleBookmarkCurrentPage();
+  } else if (cmd === "find_in_page") {
+    openFindBar();
+  } else if (cmd === "find_next") {
+    findStep("next");
+  } else if (cmd === "find_previous") {
+    findStep("prev");
   } else if (cmd === "fill_login") {
     if (state.activeTabId !== "chat") {
       void apiAutofillTabCredentials(state.activeTabId, false);
@@ -6136,6 +6149,12 @@ function getKnowledgeActions(): KnowledgeActions {
 }
 
 function renderViewportRegion(): void {
+  renderViewportRegionInner();
+  // v0.24 F1: keep the find bar docked above the re-rendered webview slot (or close it on tab switch).
+  syncFindBarAfterRender();
+}
+
+function renderViewportRegionInner(): void {
   const viewport = document.getElementById("region-viewport");
   if (!viewport) return;
 

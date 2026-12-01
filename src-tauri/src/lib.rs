@@ -355,6 +355,22 @@ async fn execute_tab_action(
 }
 
 #[tauri::command]
+async fn find_in_tab(
+    app: AppHandle,
+    tab_id: String,
+    op: String,
+    query: String,
+    match_case: bool,
+) -> Result<serde_json::Value, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        webview_manager::find_in_tab_impl(&app_clone, &tab_id, &op, &query, match_case)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn extract_tab_translation_dom(
     app: AppHandle,
     tab_id: String,
@@ -1444,6 +1460,10 @@ fn setup_app_menu_accelerators(app: &tauri::App) -> tauri::Result<()> {
         ("toggle_compare", "Compare Selected Tabs", "CmdOrCtrl+M"),
         ("bookmark_current", "Bookmark Current Page", "CmdOrCtrl+D"),
         ("fill_login", "Fill Login Credentials", "CmdOrCtrl+Shift+L"),
+        // v0.24: WKWebView has no find UI; the shell's find bar handles these even when focus is inside a page.
+        ("find_in_page", "Find in Page", "CmdOrCtrl+F"),
+        ("find_next", "Find Next", "CmdOrCtrl+G"),
+        ("find_previous", "Find Previous", "CmdOrCtrl+Shift+G"),
     ];
 
     let mut app_submenu_builder = SubmenuBuilder::new(app, "satz");
@@ -1825,6 +1845,7 @@ pub fn run() {
             execute_tab_unsubscribe_actor,
             execute_tab_action,
             extract_tab_translation_dom,
+            find_in_tab,
             apply_tab_translation_segments,
             control_tab,
             focus_webview,
