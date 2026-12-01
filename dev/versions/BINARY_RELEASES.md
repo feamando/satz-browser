@@ -2,6 +2,11 @@
 
 Auto-updated by `python scripts/dev_brain.py snapshot`.
 
+## `v0.5.8` (`781ed98`, captured `2026-12-01T12:24:36Z`)
+- Snapshot: [v0.5.8_781ed98.json](snapshots/v0.5.8_781ed98.json)
+- `src-tauri/target/release/satz-browser` — `16.9 MB` (`17721552` B, sha256 `a8324a1b16fcf83f...`, mtime `2026-12-01T12:07:20Z`)
+- `src-tauri/target/release/bundle/macos/satz.app.tar.gz` — `499.88 MB` (`524166079` B, sha256 `8fcd1fd3c52441d4...`, mtime `2026-11-27T12:20:12Z`)
+
 ## `v0.5.7` (`88a78bc`, captured `2026-11-30T17:05:30Z`)
 - Snapshot: [v0.5.7_88a78bc.json](snapshots/v0.5.7_88a78bc.json)
 - `src-tauri/target/release/satz-browser` — `16.81 MB` (`17626960` B, sha256 `ac4aa9cfe6678cb8...`, mtime `2026-11-30T17:01:30Z`)

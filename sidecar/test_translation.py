@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import email.message
 import json
+import email.utils
 import shutil
 import sys
 import tempfile
@@ -474,13 +475,15 @@ class TestContentTranslationService(unittest.TestCase):
                 "enabled": True,
             }
         )
-        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        # pubDate relative to now: the news window is 7 days, so a fixed date silently expires (it did on 2026-12-01).
+        pub_date = email.utils.formatdate(time.time() - 3600, usegmt=True)
+        rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Tech Zeitung</title>
   <item>
     <title>Neue Halbleiterfabrik in Dresden beschlossen</title>
     <link>https://example-news.de/dresden-chips</link>
     <description>Der Chiphersteller investiert fünf Milliarden Euro in ein neues Werk.</description>
-    <pubDate>Tue, 24 Nov 2026 10:00:00 +0000</pubDate>
+    <pubDate>{pub_date}</pubDate>
   </item>
 </channel></rss>"""
 

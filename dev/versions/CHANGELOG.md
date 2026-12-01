@@ -2,6 +2,10 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.5.8] - 2026-12-01
+### Changed
+- v0.24: Cmd/Ctrl+F find-in-page bar on site tabs (WKWebView + WebView2); dynamic, personal News topic suggestions from your own questions, Brain, trending and related stories with truthful reasons (static catalog is cold-start only); News Settings answers status questions from your stored settings; settings turns attach only the active tab; superseded story clusters cleaned up.
+
 ## [0.5.7] - 2026-11-30
 ### Added
 - **Device Unlock with Touch ID & Windows Hello (`v0.23`):** New Rust `device_auth` module (`device_auth_status` / `device_auth_enroll` / `device_unlock` / `device_auth_remove`). It runs a real OS prompt (`LAContext` on macOS with Apple Watch / password fallback; window-parented Windows Hello `UserConsentVerifier` on Windows) before any secret is stored or released, keeps the secret in Rust-owned storage (login keychain / Credential Manager), and fails closed everywhere. Fingerprint unlock is offered by default on every unlock surface (start card, unlock modal, Settings, profile gates, Settings chat cards) once per lock, with the PIN as fallback. Opt-in per profile via Settings > Profiles; enrollment is removed automatically when the PIN changes or the profile is deleted.

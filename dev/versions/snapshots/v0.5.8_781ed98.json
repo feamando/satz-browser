@@ -1,0 +1,92 @@
+{
+  "version": "0.5.8",
+  "captured_at": "2026-12-01T12:24:36Z",
+  "git": {
+    "branch": "main",
+    "short_sha": "781ed98"
+  },
+  "manifests": {
+    "package_json": "0.5.8",
+    "tauri_conf": "0.5.8",
+    "cargo_toml": "0.5.8"
+  },
+  "requirements_runtime_sha256_16": "150186ad68a5c04d",
+  "shipped_planck_files": [
+    {
+      "path": "sidecar/models/planck/planck13/manifest.json",
+      "bytes": 248
+    },
+    {
+      "path": "sidecar/models/planck/planck13/model.pt.part000",
+      "bytes": 71303168
+    },
+    {
+      "path": "sidecar/models/planck/planck13/model.pt.part001",
+      "bytes": 66543030
+    },
+    {
+      "path": "sidecar/models/planck/tokenizer.model",
+      "bytes": 709375
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/manifest.json",
+      "bytes": 248
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/model.pt.part000",
+      "bytes": 71303168
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/model.pt.part001",
+      "bytes": 67586090
+    }
+  ],
+  "release_binaries": [
+    {
+      "path": "src-tauri/target/release/satz-browser",
+      "bytes": 17721552,
+      "mtime": "2026-12-01T12:07:20Z",
+      "sha256": "a8324a1b16fcf83f235128652614ad7e253319e7a6aef0ee1952bef042f9393c"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/macos/satz.app.tar.gz",
+      "bytes": 524166079,
+      "mtime": "2026-11-27T12:20:12Z",
+      "sha256": "8fcd1fd3c52441d416cc7302ec5764d77986937c630110a2cba8d2fce6b39e49"
+    }
+  ],
+  "dev_brain_monitor": {
+    "ok": false,
+    "db_path": "dev/brain/brain_index.sqlite",
+    "encoder": "planck",
+    "last_reindex_ts": "2026-11-30T17:08:19Z",
+    "disk_files": 145,
+    "nodes": 142,
+    "fts_nodes": 142,
+    "embeddings": 142,
+    "edges": 276,
+    "orphan_nodes": 18,
+    "stale_count": 4,
+    "stale_files": [
+      "dev/plans/v0.24-find-in-page-dynamic-topics/tasks.md",
+      "dev/plans/v0.24-find-in-page-dynamic-topics/v1.md",
+      "dev/versions/CHANGELOG.md",
+      "dev/versions/NOTES_v0.24.md"
+    ],
+    "extra_files": [],
+    "broken_edge_count": 0,
+    "broken_links": [],
+    "registry_and_brain_md_ok": true,
+    "latest_eval": {
+      "run_id": "eval-1795771787",
+      "ran_at": "2026-11-27T09:29:47Z",
+      "encoder": "planck",
+      "hit_at_1": 0.8824,
+      "recall_at_3": 0.9412,
+      "recall_at_5": 1.0,
+      "mrr": 0.9235,
+      "term_accuracy": 1.0,
+      "passed": 1
+    }
+  }
+}

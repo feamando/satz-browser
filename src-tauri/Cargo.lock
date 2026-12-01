@@ -3003,7 +3003,7 @@ dependencies = [
 
 [[package]]
 name = "satz-browser"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "block2",
  "keyring",

@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-11-30T17:08:22Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-01T12:31:50Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -48,6 +48,7 @@ dev-plans-v0-20-hybrid-mail-news-search-v1|project|Pre-Generation Hybrid Search 
 dev-plans-v0-21-mail-contacts-v1|project|Satz Contacts Engine: Update, Maintain, Cleanup, Expand & Effortless Compose (`v0.21-mail-contacts` · v1)|Draft / Ready for Execution (Target Executor: Hydrogen)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.21-mail-contacts/v1.md,content_hash:064bfceacff1
 dev-plans-v0-22-news-orchestration-dynamic-sources-v1|project|Satz News Dynamic Orchestration, Source Discovery & Search/Indexing Audit (`v0.22-news-orchestration-dynamic-sources` · v1)|Approved for Execution (Target Executor: Hydrogen)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.22-news-orchestration-dynamic-sources/v1.md,content_hash:9ac16d1adb6c
 dev-plans-v0-23-device-unlock-v1|project|Device Unlock: Touch ID & Windows Hello for Satz Profiles (`v0.23-device-unlock` · v1)|Complete|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.23-device-unlock/v1.md,content_hash:903ef94207fd
+dev-plans-v0-24-find-in-page-dynamic-topics-v1|project|Find in Page & Dynamic News Topic Suggestions (`v0.24-find-in-page-dynamic-topics` · v1)|Shipped in v0.5.8|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.24-find-in-page-dynamic-topics/v1.md,content_hash:90154e9e86c1
 dev-plans-v0-3-working-browser-v1|project|Satz v0.3: Working Browser Plan (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-10-20 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) first, macOS second · Supersedes the Ph|dev_kind:plan,area:plans,path:dev/plans/v0.3-working-browser/v1.md,content_hash:529509432329
 dev-plans-v0-4-core-shell-v1|project|Satz v0.4: Secure, Faster, Mail (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-10-27 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) first, macOS second · Follows `docs/PLA|dev_kind:plan,area:plans,path:dev/plans/v0.4-core-shell/v1.md,content_hash:d91845e8cffd
 dev-plans-v0-5-parity-trust-agents-v1|project|Satz v0.5: Parity, Trust, Agents (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-11-03 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) and macOS (M3 Pro) as equal targets · F|dev_kind:plan,area:plans,path:dev/plans/v0.5-parity-trust-agents/v1.md,content_hash:bcefb54e004b
@@ -56,13 +57,12 @@ dev-plans-v0-6-satz-news-v1|project|Satz v0.6 Plan: Satz News (Pinned Conversati
 dev-plans-v0-7-design-system-v1|project|Satz v0.7 Plan: Design System Migration|active|Author: Nikita Gorshkov (with Claude) · 2026-11-18 · Status: Ready for execution · Executor: Gemini / Antigravity · Follows: `docs/PLAN_v0.6|dev_kind:plan,area:plans,path:dev/plans/v0.7-design-system/v1.md,content_hash:ee68660299fc
 dev-plans-v0-8-settings-chat-v1|project|Satz v0.8 Plan: Conversational Settings Workspace & Declarative Tool Registry|active|Author: Nikita Gorshkov (with Antigravity) · 2026-11-24 · Status: Ready for execution · Follows: `docs/PLAN_v0.7_design_system.md` · Spec: `|dev_kind:plan,area:plans,path:dev/plans/v0.8-settings-chat/v1.md,content_hash:9cda7f35788b
 dev-plans-v0-9-localization-v1|project|Satz v0.9 Plan: App-Wide UI Localization with User-Model Translation|active|Status: Ready for Execution (`L1`–`L5`)|dev_kind:plan,area:plans,path:dev/plans/v0.9-localization/v1.md,content_hash:a64d906c90c0
-dev-versions-binary-releases|decision|Built Binaries & Release Snapshot Ledger (`dev/versions/`)|active|Auto-updated by `python scripts/dev_brain.py snapshot`.|dev_kind:version,area:versions,path:dev/versions/BINARY_RELEASES.md,content_hash:321a764b0606
-dev-versions-changelog|decision|Changelog|active|All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` throug|dev_kind:version,area:versions,path:dev/versions/CHANGELOG.md,content_hash:ffbe68ef336a
+dev-versions-binary-releases|decision|Built Binaries & Release Snapshot Ledger (`dev/versions/`)|active|Auto-updated by `python scripts/dev_brain.py snapshot`.|dev_kind:version,area:versions,path:dev/versions/BINARY_RELEASES.md,content_hash:6c95171442c5
+dev-versions-changelog|decision|Changelog|active|All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` throug|dev_kind:version,area:versions,path:dev/versions/CHANGELOG.md,content_hash:61b9c0944082
 dev-versions-notes-v0-18|decision|Satz v0.18 Notes: Cloud Latency Optimization, Dynamic Effort Routing & Phase-Level Telemetry|active|Plan: `dev/plans/v0.18-cloud-latency-effort-routing/v1.md` · Checklist: `dev/plans/v0.18-cloud-latency-effort-routing/tasks.md`|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.18.md,content_hash:eabfdbf9c306
 dev-versions-notes-v0-19|decision|Satz v0.19 Notes: Adaptive Effort Routing v2 & Provider Parity|active|Plan: `dev/plans/v0.19-effort-routing-v2/v1.md` · Checklist: `dev/plans/v0.19-effort-routing-v2/tasks.md`|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.19.md,content_hash:101858db602a
 dev-versions-notes-v0-20|decision|Satz v0.20 Notes: Hybrid Pre-Generation Search for Mail & News|active|Plan: [v1.md](../plans/v0.20-hybrid-mail-news-search/v1.md) · Checklist: [tasks.md](../plans/v0.20-hybrid-mail-news-search/tasks.md)|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.20.md,content_hash:dd0082dff5df
 dev-versions-notes-v0-21|decision|Satz v0.21 Notes: Intelligent Profile-Scoped Mail Contacts Engine|active|Plan: [v1.md](../plans/v0.21-mail-contacts/v1.md) · Checklist: [tasks.md](../plans/v0.21-mail-contacts/tasks.md)|dev_kind:version,area:versions,path:dev/versions/NOTES_v0.21.md,content_hash:dd0562a36a30
-dev-versions-notes-v0-22|decision|Satz v0.22 Notes: News Settings Orchestration, Dynamic Sources & News Search/Indexing Audit|active|Plan: `dev/plans/v0.22-news-orchestration-dynamic-sources/v1.md` · Checklist: `dev/plans/v0.22-news-orchestration-dynamic-sources/tasks.md` |dev_kind:version,area:versions,path:dev/versions/NOTES_v0.22.md,content_hash:01fc33f42e13
 
 ## Knowledge Graph Entities & Notes (Tier 2)
 id|type|name|status|path|summary
@@ -111,6 +111,7 @@ dev-plans-v0-20-hybrid-mail-news-search-tasks|project|Tasks: `v0.20-hybrid-mail-
 dev-plans-v0-21-mail-contacts-tasks|project|Tasks: `v0.21-mail-contacts`|Implemented (C1–C5 Verified)|../plans/v0.21-mail-contacts/tasks.md|Status:** Implemented (C1–C5 Verified)
 dev-plans-v0-22-news-orchestration-dynamic-sources-tasks|project|Tasks: `v0.22-news-orchestration-dynamic-sources`|Complete (N1-N5; live Windows smoke test pending)|../plans/v0.22-news-orchestration-dynamic-sources/tasks.md|Status:** Complete (N1-N5; live Windows smoke test pending)
 dev-plans-v0-23-device-unlock-tasks|project|Tasks: `v0.23-device-unlock`|Complete (Windows Hello live check by owner on 0.5.7)|../plans/v0.23-device-unlock/tasks.md|Status:** Complete (Windows Hello live check by owner on 0.5.7)
+dev-plans-v0-24-find-in-page-dynamic-topics-tasks|project|Tasks: `v0.24-find-in-page-dynamic-topics`|Implemented (see dev/versions/NOTES_v0.24.md)|../plans/v0.24-find-in-page-dynamic-topics/tasks.md|Status:** Implemented (see dev/versions/NOTES_v0.24.md)
 dev-plans-v0-3-working-browser-tasks|project|Tasks: `v0.3-working-browser`|Complete (Historical Baseline)|../plans/v0.3-working-browser/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Historical Baseline)|../plans/v0.4-core-shell/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)
@@ -130,6 +131,7 @@ dev-versions-snapshots-v0-5-4-0f27ce1-json|decision|v0.5.4_0f27ce1|active|../ver
 dev-versions-snapshots-v0-5-5-2886a06-json|decision|v0.5.5_2886a06|active|../versions/snapshots/v0.5.5_2886a06.json|"captured_at": "2026-11-30T12:33:02Z",
 dev-versions-snapshots-v0-5-6-fb3ebbf-json|decision|v0.5.6_fb3ebbf|active|../versions/snapshots/v0.5.6_fb3ebbf.json|"captured_at": "2026-11-30T15:02:18Z",
 dev-versions-snapshots-v0-5-7-88a78bc-json|decision|v0.5.7_88a78bc|active|../versions/snapshots/v0.5.7_88a78bc.json|"captured_at": "2026-11-30T17:05:30Z",
+dev-versions-snapshots-v0-5-8-781ed98-json|decision|v0.5.8_781ed98|active|../versions/snapshots/v0.5.8_781ed98.json|"captured_at": "2026-12-01T12:24:36Z",
 docs-design-components-html|note|components|active|../../docs/design/components.html|<html lang="en" data-layout="floating">
 docs-design-design-system|note|Satz Design System|active|../../docs/design/DESIGN_SYSTEM.md|Version 1.2 · 2026-11-24 · Status: migrated (D1-D9 + v0.8 Settings Chat complete) · Owner:
 docs-design-satz-directions-html|note|satz-directions|active|../../docs/design/satz-directions.html|<title>Satz Interface Studies</title>
