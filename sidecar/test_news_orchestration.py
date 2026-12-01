@@ -135,28 +135,27 @@ class TestNewsOrchestration(unittest.TestCase):
         self.assertIn("Cyberpunk & Sci-Fi Culture", names)
         self.assertNotIn("Climate & Energy Transition", names)
         self.assertNotIn("European Union & Policy", names)
-        # Cluster headlines: "in" never matches "Spain"/"Philippine", near-duplicates collapse, clean trimming.
+        # v0.24: suggestions are subject phrases from the user's own signals, never raw cluster headlines; hint
+        # matching is word-boundary ("in" never matches "Spain"/"Philippine").
         now = time.time()
-        with self.rt.store_lock:
-            for idx, hl in enumerate(
-                (
-                    "Floods sweep Spain as Philippine typhoon season peaks",
-                    "Stellaris 4X expansion launches with new strategy campaign and grand alliance mechanics today",
-                    "Stellaris 4X expansion launches with new strategy campaign",
-                )
-            ):
-                self.rt.store.db.execute(
-                    """INSERT INTO satz_news_clusters (cluster_id, headline, summary_md, confidence10, band,
-                       independent_families, story_rank, first_seen_at, updated_at, is_hidden)
-                       VALUES (?, ?, '', 7.0, 'good', 2, ?, ?, ?, 0)""",
-                    (f"cl-{idx}", hl, 5.0 - idx, now, now),
-                )
-            self.rt.store.db.commit()
+        headlines = (
+            "Floods sweep Spain as Philippine typhoon season peaks",
+            "Stellaris 4X expansion launches with new strategy campaign and grand alliance mechanics today",
+            "Stellaris 4X expansion launches with new strategy campaign",
+        )
+        for idx, hl in enumerate(headlines):
+            self.rt.news.upsert_article(
+                {"url": f"https://n1.example/{idx}", "domain": "bbc.com", "title": hl, "snippet": hl, "published_at": now - 60 * idx}
+            )
+        self.rt.news.recluster_and_rank()
         names_in = [s["name"] for s in _build_topic_suggestions(self.rt, "in", limit=8)]
-        self.assertFalse(any("Spain" in n for n in names_in))
-        strat = [s["name"] for s in _build_topic_suggestions(self.rt, "strategy", limit=10) if "Stellaris" in s["name"]]
-        self.assertEqual(len(strat), 1, strat)
-        self.assertLessEqual(len(strat[0]), 78)
+        self.assertFalse(any("Spain" in n or "Philippine" in n for n in names_in), names_in)
+        strat = _build_topic_suggestions(self.rt, "strategy", limit=10)
+        self.assertTrue(strat)
+        for sg in strat:
+            self.assertNotIn(sg["name"], headlines)
+            self.assertLessEqual(len(sg["name"].split()), 5, sg)
+            self.assertTrue(sg["reason"])
 
     def test_n1_settings_turns_strip_tabs_and_errors_are_transparent(self) -> None:
         self.assertFalse(settings_turn_references_open_tab(SCREENSHOT_PROMPT))
@@ -461,17 +460,30 @@ class TestNewsOrchestration(unittest.TestCase):
         bg3 = next(v for k, v in tags.items() if "baldur" in k.lower())
         self.assertNotIn("AI Policy", said)
         self.assertIn("Gaming & RPGs", bg3)
-        # Semantic path: Planck13-only cosine >= 0.42 match without any lexical overlap (stub vectors).
+        # Semantic path (UNIT TEST OF THE PLUMBING: stub vectors stand in for Planck13; the real-encoder path is
+        # exercised by the live owner-data evaluation in NOTES_v0.24). One article is a statistical outlier for the
+        # topic (cos 0.95 vs ~0.10 for ten unrelated ones) and gets tagged; the unrelated ones do not.
         eng = self.rt.news
+        for i in range(10):
+            eng.upsert_article({"url": f"https://filler.example/{i}", "domain": "bbc.com", "title": f"Harbour authority report {i} zebra{i} quartz{i}", "snippet": "Routine notice.", "published_at": now - 100 - i})
+        eng.upsert_article({"url": "https://c.example/stellaris", "domain": "pcgamer.com", "title": "Stellaris expansion lands", "snippet": "Paradox ships Machine Age.", "published_at": now - 20})
+        with self.rt.store_lock:
+            stellaris_id = self.rt.store.db.execute("SELECT article_id FROM satz_news_articles WHERE url = ?", ("https://c.example/stellaris",)).fetchone()["article_id"]
         with mock.patch.object(eng, "_semantic_encoder", return_value=(object(), "PlanckEncoder:4")), mock.patch.object(
-            eng, "_topic_signal_vectors", return_value={"Gaming & RPGs": [1.0, 0.0, 0.0, 0.0]}
-        ), mock.patch.object(eng, "_article_vectors", side_effect=lambda ids: {i: [0.9, 0.43, 0.0, 0.0] for i in ids}):
-            self.rt.news.upsert_article({"url": "https://c.example/stellaris", "domain": "pcgamer.com", "title": "Stellaris expansion lands", "snippet": "Paradox ships Machine Age.", "published_at": now - 20})
+            eng, "_topic_signal_vectors", return_value={"Gaming & RPGs": [1.0, 0.0, 0.0, 0.0], "AI Policy": [0.0, 0.0, 1.0, 0.0]}
+        ), mock.patch.object(
+            eng,
+            "_article_vectors",
+            side_effect=lambda ids: {i: ([0.95, 0.31, 0.0, 0.0] if i == stellaris_id else [0.1, 0.99, 0.05, 0.0]) for i in ids},
+        ):
             eng.recluster_and_rank()
         with self.rt.store_lock:
             st = self.rt.store.db.execute("SELECT topic_tags_json FROM satz_news_clusters WHERE headline LIKE '%Stellaris%'").fetchone()
+            filler = self.rt.store.db.execute("SELECT topic_tags_json FROM satz_news_clusters WHERE headline LIKE 'Harbour authority%'").fetchall()
         self.assertIn("Gaming & RPGs", st["topic_tags_json"])
-        self.assertEqual(satz_news.SatzNewsEngine.TOPIC_SEMANTIC_MIN_COSINE, 0.42)
+        self.assertTrue(filler)
+        self.assertTrue(all("Gaming & RPGs" not in r["topic_tags_json"] for r in filler))
+        self.assertEqual(satz_news.SatzNewsEngine.TOPIC_SEMANTIC_MIN_COSINE, 0.50)
 
     def test_n4_followed_stories_use_hybrid_search(self) -> None:
         now = time.time()
@@ -509,6 +521,14 @@ class TestNewsOrchestration(unittest.TestCase):
                        topic_tags_json, story_rank, first_seen_at, updated_at, is_hidden) VALUES (?, ?, '', 6.0, 'good', 1, ?, 1.0, ?, ?, 0)""",
                     (f"rot-{i}", f"headline {i}", f'["{n}"]', now, now),
                 )
+            self.rt.store.db.commit()
+        # v0.24: only clusters that still hold articles count as coverage (superseded rows are ignored), so each
+        # covered beat gets a real article.
+        for i in range(6):
+            self.rt.news.upsert_article({"url": f"https://rot.example/{i}", "domain": "bbc.com", "title": f"headline {i}", "snippet": "", "published_at": now - i})
+        with self.rt.store_lock:
+            for i in range(6):
+                self.rt.store.db.execute("UPDATE satz_news_articles SET cluster_id = ? WHERE url = ?", (f"rot-{i}", f"https://rot.example/{i}"))
             self.rt.store.db.commit()
         q1 = self.rt.news._build_scrubbed_topic_queries()
         self.assertEqual(len(q1), 6)

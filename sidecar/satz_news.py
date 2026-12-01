@@ -316,6 +316,22 @@ def _is_section_index_url(url: str) -> bool:
         return False
 
 
+def _signal_keywords(name: str) -> list[str]:
+    """
+    v0.24: keyword for Brain / mail-vendor / search-history interest signals: the normalized full phrase only.
+    Splitting names into single tokens ("TPT Growth Standup Notes" -> "growth", "standup") tagged unrelated
+    headlines; callers additionally require the phrase to appear in the user's own feeds before it tags anything.
+    """
+    from satz_tools.topic_signals import _GENERIC_TERMS, norm_phrase
+
+    phrase = norm_phrase(name)
+    if not phrase or re.search(r"\d{5,}", phrase):
+        return []
+    if all(t in _GENERIC_TERMS or len(t) < 3 for t in phrase.split()):
+        return []
+    return [phrase]
+
+
 def _tokenize_title(title: str) -> set[str]:
     return {
         w
@@ -2463,6 +2479,7 @@ class SatzNewsEngine:
                 }
             )
 
+        brain_candidates: list[dict[str, Any]] = []
         if not self.runtime.brain.locked:
             for ent in self.runtime.brain.list_entities()[:40]:
                 etype = str(ent.get("type") or "").lower()
@@ -2470,37 +2487,68 @@ class SatzNewsEngine:
                     continue
                 nm = str(ent.get("name") or "").strip()
                 clean_nm = self.runtime.brain.scrub_pii_for_external_query(nm)
+                if etype == "order":
+                    # v0.24: an order entity contributes only its VENDOR ("UPS Order 1ZC39..." -> "UPS"), never the
+                    # order wording or tracking/order numbers (they matched half the headlines and leaked ids).
+                    clean_nm = re.split(r"\s+(?:order|bestellung|commande|pedido|ordine)\b", clean_nm, maxsplit=1, flags=re.I)[0].strip(" -:#")
+                if re.search(r"\d{5,}", clean_nm or "") or re.match(r"^\[", clean_nm or ""):
+                    continue  # ids, tracking numbers, bracketed inbox prefixes are never interest signals
                 if not clean_nm or len(clean_nm) < 3 or clean_nm.lower() in suppressed_names:
                     continue
                 if clean_nm.lower() in seen_terms:
                     continue
+                kw_signal = _signal_keywords(clean_nm)
+                if not kw_signal:
+                    continue
                 seen_terms.add(clean_nm.lower())
                 src_tag = "mail vendor" if etype == "order" else f"brain {etype}"
-                signals.append(
+                brain_candidates.append(
                     {
                         "term": clean_nm,
-                        "keywords": list(_tokenize_title(clean_nm)) or [clean_nm.lower()],
+                        "keywords": kw_signal,
                         "source": f"{src_tag}: {clean_nm}",
                         "weight": 1.3 if etype == "project" else 1.0,
                     }
                 )
+            if brain_candidates:
+                # Only names the user's feeds actually mention can tag stories (internal doc titles never do).
+                from satz_tools.topic_signals import TopicSignalCollector
+
+                b_counts = TopicSignalCollector(self.runtime).newsworthy_counts([c["term"] for c in brain_candidates])
+                signals.extend(c for c in brain_candidates if b_counts.get(c["term"], 0) >= 1)
 
         with self.runtime.store_lock:
-            for ent_nm, score_val in self.runtime.store.interests(n=8):
-                clean_nm = self.runtime.brain.scrub_pii_for_external_query(str(ent_nm or ""))
-                if not clean_nm or len(clean_nm) < 3 or clean_nm.lower() in suppressed_names:
-                    continue
-                if clean_nm.lower() in seen_terms:
-                    continue
-                seen_terms.add(clean_nm.lower())
-                signals.append(
-                    {
-                        "term": clean_nm,
-                        "keywords": list(_tokenize_title(clean_nm)) or [clean_nm.lower()],
-                        "source": f"search history: {clean_nm}",
-                        "weight": min(1.5, float(score_val or 0.5)),
-                    }
-                )
+            interest_rows = list(self.runtime.store.interests(n=8))
+        # v0.24: `queries` also records captured tab titles (email subjects, app names), so a search-history entity
+        # only becomes a tagging signal when it passes the same gates as topic suggestions: not a site/UI title, not
+        # a person, and named (as a whole phrase) by 2+ articles in the user's own feeds. Keywords are the full
+        # phrase only; splitting "good chop funnel" into tokens tagged every story containing "good".
+        from satz_tools.topic_signals import _SITE_UI_TITLE_RE, TopicSignalCollector, is_generic_phrase
+
+        gate = TopicSignalCollector(self.runtime)
+        candidates: list[tuple[str, float]] = []
+        for ent_nm, score_val in interest_rows:
+            clean_nm = self.runtime.brain.scrub_pii_for_external_query(str(ent_nm or "")).strip()
+            if not clean_nm or len(clean_nm) < 3 or clean_nm.lower() in suppressed_names:
+                continue
+            if clean_nm.lower() in seen_terms or re.search(r"\d{5,}|@|^\[", clean_nm):
+                continue
+            if _SITE_UI_TITLE_RE.search(clean_nm) or is_generic_phrase(clean_nm) or not gate.passes_people_gate(clean_nm):
+                continue
+            candidates.append((clean_nm, float(score_val or 0.5)))
+        counts = gate.newsworthy_counts([c for c, _ in candidates]) if candidates else {}
+        for clean_nm, score_val in candidates:
+            if counts.get(clean_nm, 0) < 2:
+                continue
+            seen_terms.add(clean_nm.lower())
+            signals.append(
+                {
+                    "term": clean_nm,
+                    "keywords": [clean_nm.lower()],
+                    "source": f"search history: {clean_nm}",
+                    "weight": min(1.5, score_val),
+                }
+            )
 
         return signals[:24]
 
@@ -2522,7 +2570,8 @@ class SatzNewsEngine:
                 "SELECT title FROM satz_news_followed_stories WHERE status = 'active' ORDER BY updated_at DESC LIMIT 2"
             ).fetchall()
             tag_rows = self.runtime.store.db.execute(
-                "SELECT topic_tags_json FROM satz_news_clusters WHERE is_hidden = 0"
+                "SELECT topic_tags_json FROM satz_news_clusters c WHERE is_hidden = 0 "
+                "AND EXISTS (SELECT 1 FROM satz_news_articles a WHERE a.cluster_id = c.cluster_id)"
             ).fetchall()
         for fr in frows:
             cleaned = self.runtime.brain.scrub_pii_for_external_query(str(fr["title"] or ""))
@@ -2558,8 +2607,9 @@ class SatzNewsEngine:
         return queries[:lim]
 
     # ── v0.22 N4: word-boundary + Planck13 semantic topic matching helpers ──
-    TOPIC_SEMANTIC_MIN_COSINE = 0.42  # absolute floor; the effective bar is per-topic (top-5% in window)
-    TOPIC_SEMANTIC_MIN_MARGIN = 0.03  # semantic-only match must beat the runner-up topic by this much
+    TOPIC_SEMANTIC_MIN_COSINE = 0.50  # absolute floor for semantic-only topic matches
+    TOPIC_SEMANTIC_MIN_Z = 3.0  # and statistically unusual vs this topic's own similarity distribution
+    TOPIC_SEMANTIC_MIN_MARGIN = 0.04  # and a clear win over the runner-up topic
     FOLLOWED_STORY_MIN_RELEVANCE = 0.30
 
     def _semantic_encoder(self) -> tuple[Any, str]:
@@ -2743,9 +2793,16 @@ class SatzNewsEngine:
         if topic_vecs and art_vecs:
             all_vecs = list(art_vecs.values())
             for term, tvec in topic_vecs.items():
-                cs = sorted(self._cosine(v, tvec) for v in all_vecs)
-                p95 = cs[min(len(cs) - 1, int(0.95 * len(cs)))] if cs else 1.0
-                topic_sem_bar[term] = max(self.TOPIC_SEMANTIC_MIN_COSINE, p95)
+                cs = [self._cosine(v, tvec) for v in all_vecs]
+                if len(cs) < 8:
+                    topic_sem_bar[term] = 1.0  # too few embedded articles to know what "unusually similar" means
+                    continue
+                mean = sum(cs) / len(cs)
+                std = math.sqrt(sum((c - mean) ** 2 for c in cs) / len(cs)) or 1e-6
+                # v0.24: statistically unusual similarity for THIS topic (z >= 3) and an absolute floor. The v0.22
+                # relative top-5% bar admitted each topic's top slice even when nothing was relevant (Spanish
+                # election stories tagged "AI & Foundation Models").
+                topic_sem_bar[term] = max(self.TOPIC_SEMANTIC_MIN_COSINE, mean + self.TOPIC_SEMANTIC_MIN_Z * std)
 
         with self.runtime.store_lock:
             for cl in clusters:
@@ -2855,6 +2912,20 @@ class SatzNewsEngine:
                 self.runtime.store.db,
                 [str(r["article_id"]) for r in art_rows if r["article_id"]],
                 target_lang=t_target,
+            )
+            # v0.24: drop superseded clusters. When regrouping picks a new lead article the cluster gets a new id and
+            # the old row was left behind with stale topic tags (59 orphans in a real profile). Rows still referenced
+            # (hidden by the user, or seeding a followed story) are kept. brain_slug is NOT a reference: auto Brain sync sets it
+            # on ~1/3 of clusters and the Brain page outlives the row.
+            self.runtime.store.db.execute(
+                """
+                DELETE FROM satz_news_clusters
+                WHERE NOT EXISTS (SELECT 1 FROM satz_news_articles a WHERE a.cluster_id = satz_news_clusters.cluster_id)
+                  AND is_hidden = 0
+                  AND cluster_id NOT IN (
+                      SELECT seed_cluster_id FROM satz_news_followed_stories WHERE COALESCE(seed_cluster_id, '') != ''
+                  )
+                """
             )
             self.runtime.store.db.commit()
         try:

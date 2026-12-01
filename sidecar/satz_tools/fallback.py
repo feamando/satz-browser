@@ -578,6 +578,41 @@ def maybe_fallback_news_settings_multi_intent(runtime: Any, session: Any, *, use
     return handled
 
 
+_NS_STATUS_OBJ = r"(?:topics?|sources?|feeds?|outlets?|stories|settings|subscriptions?|interests?)"
+
+
+def is_news_settings_status_question(text: str) -> bool:
+    """
+    True for questions about the user's current News settings ("what topics am I tracking?", "show my sources",
+    "list my followed stories", "what am I following"). Requests for NEW ideas ("what topics should I track?",
+    "suggest topics") are not status questions.
+    """
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    if re.search(r"\b(?:should|could|would|recommend|suggest|ideas?|new|more|else|other)\b", low):
+        return False
+    if re.search(r"\b(?:show|list|display|view|see)\s+(?:me\s+)?(?:all\s+)?(?:of\s+)?my\b", low):
+        return True
+    if re.search(rf"\bmy\s+(?:current\s+|tracked\s+|followed\s+|enabled\s+)?{_NS_STATUS_OBJ}\b", low) and re.search(
+        r"\b(?:what|which|show|list|are|is|how\s+many)\b", low
+    ):
+        return True
+    if re.search(
+        r"\b(?:what|which|how\s+many)\b.*\b(?:am\s+i|do\s+i|i'?m|i\s+am|i\s+have|have\s+i)\b.*\b(?:track|tracking|follow|following|subscribed|subscribe|using|enabled|monitor|monitoring)",
+        low,
+    ):
+        return True
+    if re.search(r"\b(?:currently|already)\s+(?:tracked|tracking|followed|following|enabled)\b", low):
+        return True
+    # terse noun-phrase asks: "my current topics?", "tracked topics", "my sources"
+    if re.fullmatch(rf"\s*(?:my\s+)?(?:current\s+|tracked\s+|followed\s+|enabled\s+)?{_NS_STATUS_OBJ}\s*[?.!]*\s*", low) and re.search(
+        r"\b(?:my|current|tracked|followed|enabled)\b", low
+    ):
+        return True
+    return False
+
+
 def maybe_fallback_news_settings_cards(
     runtime: Any,
     session: Any,
@@ -600,6 +635,25 @@ def maybe_fallback_news_settings_cards(
     # 0. v0.22 N1: explicit multi-intent requests (multi-topic adds + dynamic sources, trust, story follow, perspectives)
     if maybe_fallback_news_settings_multi_intent(runtime, session, user_msg=q):
         return list(getattr(session, "ui_cards", []) or [])
+
+    # 0b. v0.24 Bug A: status questions about the user's OWN settings ("what topics am I tracking", "show my topics",
+    # "which sources do I follow") are answered from the stored state, never routed to suggestions.
+    if is_news_settings_status_question(q):
+        REGISTRY.dispatch("news_settings_get_summary", {"focus": "all"}, runtime=runtime, session=session)
+        return list(getattr(session, "ui_cards", []) or [])
+
+    # 0c. v0.24: "add / follow the source from this page" -> source suggestions for the referenced page's domain.
+    if re.search(r"\bthis\s+(?:tab|page|site|article)\b", low) and re.search(
+        r"\b(?:source|sources|feed|feeds|outlet|rss|site)\b", low
+    ):
+        page_dom = ""
+        for src in getattr(session, "combined_sources", None) or getattr(session, "hydrated_sources", None) or []:
+            page_dom = str(src.get("domain") or "").strip()
+            if page_dom:
+                break
+        if page_dom:
+            REGISTRY.dispatch("news_settings_suggest_sources", {"query": page_dom}, runtime=runtime, session=session)
+            return list(getattr(session, "ui_cards", []) or [])
 
     # 1. Trust adjustment / inspection on a domain (e.g. "trust bbc.com 9", "set trust on rt.com to 2", "reset trust tagesschau")
     m_trust = re.search(

@@ -14,57 +14,13 @@ from satz_tools.settings_staging import create_confirm_gate
 
 
 _TOPIC_CATALOG: list[dict[str, Any]] = [
-    # v0.22 N1: no item carries a catch-all "general" tag, so prompts like "general topics around cyberpunk"
-    # no longer match unrelated politics / climate beats. Tags are matched on word boundaries only.
+    # v0.24: COLD-START / HINT-MATCH FALLBACK ONLY. Personal suggestions come from the user's own on-device
+    # signals (satz_tools/topic_signals.py). Neutral broad-first order, not tuned to any user. No catch-all
+    # "general" tag; tags match on word boundaries only. Also used to enrich keywords for user-named topics.
     {
-        "name": "Gaming & RPGs",
-        "keywords": ["rpg", "role-playing game", "video games", "gaming", "baldur's gate", "elden ring", "final fantasy", "game release"],
-        "tags": ["gaming", "games", "game", "rpg", "rpgs", "roleplaying", "videogames", "esports", "consoles"],
-    },
-    {
-        "name": "Strategy & 4X Games",
-        "keywords": ["4x", "strategy game", "grand strategy", "civilization", "stellaris", "total war", "paradox interactive"],
-        "tags": ["strategy", "4x", "civilization", "wargames", "rts", "grand-strategy"],
-    },
-    {
-        "name": "Startups & Scaleups",
-        "keywords": ["startup", "scaleup", "funding round", "series a", "series b", "venture capital", "unicorn", "seed round"],
-        "tags": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "vc", "founders", "unicorns", "tech", "business"],
-    },
-    {
-        "name": "AI & Foundation Models",
-        "keywords": ["artificial intelligence", "llm", "foundation model", "openai", "anthropic", "gemma", "machine learning"],
-        "tags": ["ai", "llm", "llms", "tech", "technology", "software", "machine", "learning", "innovation"],
-    },
-    {
-        "name": "Semiconductors & Supply Chains",
-        "keywords": ["semiconductor", "chip", "nvidia", "tsmc", "asml", "fab"],
-        "tags": ["tech", "technology", "chips", "hardware", "semiconductors", "economy"],
-    },
-    {
-        "name": "Cyberpunk & Sci-Fi Culture",
-        "keywords": ["cyberpunk", "science fiction", "sci-fi", "dystopia", "william gibson", "blade runner", "transhumanism"],
-        "tags": ["cyberpunk", "scifi", "sci-fi", "dystopian", "speculative", "fiction", "culture"],
-    },
-    {
-        "name": "Japan Culture & History",
-        "keywords": ["japan", "japanese culture", "japanese history", "tokyo", "edo period", "anime", "kyoto"],
-        "tags": ["japan", "japanese", "nihon", "tokyo", "anime", "manga", "culture", "asia"],
-    },
-    {
-        "name": "World History",
-        "keywords": ["history", "historians", "archaeology", "ancient", "medieval", "historical discovery"],
-        "tags": ["history", "historical", "archaeology", "ancient", "medieval", "past"],
-    },
-    {
-        "name": "Cinema & Sci-Fi Film",
-        "keywords": ["film", "movie", "box office", "science fiction film", "sci-fi movie", "director", "trailer"],
-        "tags": ["movies", "movie", "film", "films", "cinema", "scifi", "sci-fi", "hollywood"],
-    },
-    {
-        "name": "Science & Space",
-        "keywords": ["research", "study", "space", "nasa", "esa", "physics", "astronomy", "biotech"],
-        "tags": ["science", "space", "research", "physics", "astronomy", "biotech", "medicine"],
+        "name": "Global Economy & Markets",
+        "keywords": ["inflation", "ecb", "fed", "tariffs", "trade", "markets", "gdp"],
+        "tags": ["economy", "finance", "markets", "business", "trade", "money"],
     },
     {
         "name": "Climate & Energy Transition",
@@ -72,14 +28,14 @@ _TOPIC_CATALOG: list[dict[str, Any]] = [
         "tags": ["climate", "energy", "environment", "green", "renewables", "emissions"],
     },
     {
-        "name": "Global Economy & Markets",
-        "keywords": ["inflation", "ecb", "fed", "tariffs", "trade", "markets", "gdp"],
-        "tags": ["economy", "finance", "markets", "business", "trade", "money"],
+        "name": "Science & Space",
+        "keywords": ["research", "study", "space", "nasa", "esa", "physics", "astronomy", "biotech"],
+        "tags": ["science", "space", "research", "physics", "astronomy", "biotech", "medicine"],
     },
     {
-        "name": "European Union & Policy",
-        "keywords": ["european union", "brussels", "european commission", "european parliament", "regulation"],
-        "tags": ["europe", "eu", "policy", "brussels", "regulation"],
+        "name": "AI & Foundation Models",
+        "keywords": ["artificial intelligence", "llm", "foundation model", "openai", "anthropic", "gemma", "machine learning"],
+        "tags": ["ai", "llm", "llms", "tech", "technology", "software", "machine", "learning", "innovation"],
     },
     {
         "name": "Security & Geopolitics",
@@ -87,9 +43,54 @@ _TOPIC_CATALOG: list[dict[str, Any]] = [
         "tags": ["geopolitics", "security", "defense", "ukraine", "war", "international", "diplomacy"],
     },
     {
+        "name": "European Union & Policy",
+        "keywords": ["european union", "brussels", "european commission", "european parliament", "regulation"],
+        "tags": ["europe", "eu", "policy", "brussels", "regulation"],
+    },
+    {
+        "name": "Cinema & Sci-Fi Film",
+        "keywords": ["film", "movie", "box office", "science fiction film", "sci-fi movie", "director", "trailer"],
+        "tags": ["movies", "movie", "film", "films", "cinema", "scifi", "sci-fi", "hollywood"],
+    },
+    {
+        "name": "Startups & Scaleups",
+        "keywords": ["startup", "scaleup", "funding round", "series a", "series b", "venture capital", "unicorn", "seed round"],
+        "tags": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "vc", "founders", "unicorns", "tech", "business"],
+    },
+    {
+        "name": "World History",
+        "keywords": ["history", "historians", "archaeology", "ancient", "medieval", "historical discovery"],
+        "tags": ["history", "historical", "archaeology", "ancient", "medieval", "past"],
+    },
+    {
+        "name": "Semiconductors & Supply Chains",
+        "keywords": ["semiconductor", "chip", "nvidia", "tsmc", "asml", "fab"],
+        "tags": ["tech", "technology", "chips", "hardware", "semiconductors", "economy"],
+    },
+    {
+        "name": "Gaming & RPGs",
+        "keywords": ["rpg", "role-playing game", "video games", "gaming", "baldur's gate", "elden ring", "final fantasy", "game release"],
+        "tags": ["gaming", "games", "game", "rpg", "rpgs", "roleplaying", "videogames", "esports", "consoles"],
+    },
+    {
         "name": "Germany Politics & Economy",
         "keywords": ["germany", "berlin", "bundestag", "bundesbank", "dax", "wirtschaft"],
         "tags": ["germany", "german", "deutschland", "berlin", "politics"],
+    },
+    {
+        "name": "Japan Culture & History",
+        "keywords": ["japan", "japanese culture", "japanese history", "tokyo", "edo period", "anime", "kyoto"],
+        "tags": ["japan", "japanese", "nihon", "tokyo", "anime", "manga", "culture", "asia"],
+    },
+    {
+        "name": "Strategy & 4X Games",
+        "keywords": ["4x", "strategy game", "grand strategy", "civilization", "stellaris", "total war", "paradox interactive"],
+        "tags": ["strategy", "4x", "civilization", "wargames", "rts", "grand-strategy"],
+    },
+    {
+        "name": "Cyberpunk & Sci-Fi Culture",
+        "keywords": ["cyberpunk", "science fiction", "sci-fi", "dystopia", "william gibson", "blade runner", "transhumanism"],
+        "tags": ["cyberpunk", "scifi", "sci-fi", "dystopian", "speculative", "fiction", "culture"],
     },
 ]
 
@@ -123,6 +124,8 @@ _TOPIC_HINT_IGNORE: set[str] = {
     "general", "topic", "topics", "around", "about", "news", "some", "good", "suggest", "please", "add", "follow",
     "following", "track", "tracking", "interested", "interest", "interests", "into", "especially", "esp", "e.g", "eg",
     "like", "updates", "update", "things", "stuff", "related", "also", "new", "want", "would", "love", "more",
+    # v0.24: vague request words ("something interesting") carry no subject; treat them as no hint at all.
+    "something", "anything", "interesting", "cool", "fun", "nice", "great", "best", "top", "worth", "read", "reading",
 }
 _HEADLINE_STOPWORDS: set[str] = {
     "with", "from", "that", "this", "over", "after", "says", "said", "into", "will", "have", "been", "were", "they",
@@ -340,105 +343,90 @@ def _resolve_domain_alias(runtime: Any, raw_domain: str) -> str:
     return clean
 
 
+def build_news_settings_state_block(runtime: Any, max_topics: int = 15) -> str:
+    """
+    v0.24 Bug A: compact, factual snapshot of the user's News settings for the News Settings system prompt, so the
+    model never claims "you have no tracked topics" when the profile has some. Names only, no article content.
+    """
+    try:
+        snap = _collect_news_settings_state(runtime)
+    except Exception:
+        return ""
+    active = [str(t.get("name") or "").strip() for t in snap.get("topics") or [] if not t.get("suppressed")]
+    active = [n for n in active if n]
+    suppressed = [str(t.get("name") or "").strip() for t in snap.get("topics") or [] if t.get("suppressed")]
+    stories: list[str] = []
+    try:
+        fs = runtime.news.list_followed_stories(include_updates=False) if getattr(runtime, "news", None) else {}
+        stories = [str(st.get("title") or "").strip() for st in (fs.get("stories") or []) if str(st.get("title") or "").strip()]
+    except Exception:
+        stories = []
+    shown = active[:max_topics]
+    more = f" (+{len(active) - len(shown)} more)" if len(active) > len(shown) else ""
+    lines = [
+        "CURRENT NEWS SETTINGS (authoritative state; answer status questions from this, never claim it is empty when it is not):",
+        f"- Tracked topics ({len(active)}): " + (", ".join(shown) + more if shown else "none"),
+        f"- Suppressed topics: {len(suppressed)}",
+        f"- Enabled source feeds: {int(snap.get('enabled_feeds_count') or 0)}",
+        f"- Personal trust overrides: {int(snap.get('personal_overrides_count') or 0)}",
+        f"- Followed stories ({len(stories)}): " + (", ".join(stories[:8]) if stories else "none"),
+    ]
+    return "\n".join(lines)
+
+
 def _build_topic_suggestions(runtime: Any, hint: str = "", limit: int = 8) -> list[dict[str, Any]]:
+    """
+    v0.24: dynamic, personal suggestions from the user's own on-device signals (questions, Brain, trending and
+    tracked-adjacent stories in their feeds, pages read), each with a truthful reason. The static catalog only
+    fills in for (a) a hint that matches a curated beat, or (b) genuine cold start (fewer than 3 personal signals).
+    Tracked and suppressed topics are never suggested.
+    """
+    from satz_tools.topic_signals import TopicSignalCollector, covered_by
+
     state_snap = _collect_news_settings_state(runtime)
-    existing_names = {str(t.get("name") or "").strip().lower() for t in state_snap["topics"]}
+    existing = [
+        (str(t.get("name") or ""), [str(k) for k in (t.get("keywords") or [])])
+        for t in state_snap["topics"]
+    ]
     hint_terms = _hint_terms(hint)
-    hint_low = " ".join(hint_terms)
 
-    candidates: list[tuple[int, dict[str, Any]]] = []
-    seen_slugs: set[str] = set()
-    seen_headline_toks: list[set[str]] = []
+    suggestions: list[dict[str, Any]] = []
+    try:
+        suggestions = TopicSignalCollector(runtime).collect(tracked=existing, hint_terms=hint_terms or None, limit=limit)
+    except Exception as exc:
+        try:
+            runtime.record_error("news_topic_suggestions", exc)
+        except Exception:
+            pass
+        suggestions = []
+    for sg in suggestions:
+        # Enrich keywords when the personal topic maps cleanly onto a curated beat.
+        cat = match_catalog_topic(sg["name"])
+        if cat and covered_by(sg["name"], [(cat["name"], list(cat["keywords"]))]):
+            sg["keywords"] = list(dict.fromkeys([*sg["keywords"], *cat["keywords"][:4]]))[:6]
 
-    def _add_cand(score: int, name: str, keywords: list[str], reason: str) -> bool:
-        clean_n = str(name or "").strip()[:80]
-        if not clean_n or clean_n.lower() in existing_names:
-            return False
-        sl = slugify(clean_n)
-        if sl in seen_slugs:
-            return False
-        seen_slugs.add(sl)
-        candidates.append(
-            (
-                score,
-                {
-                    "name": clean_n,
-                    "keywords": [str(k).strip() for k in keywords if str(k).strip()][:6],
-                    "reason": reason,
-                },
-            )
+    seen = {s["name"].strip().lower() for s in suggestions}
+
+    def _add_catalog(item: dict[str, Any], reason: str) -> None:
+        nm = item["name"]
+        if nm.lower() in seen or covered_by(nm, existing):
+            return
+        seen.add(nm.lower())
+        suggestions.append(
+            {"name": nm, "keywords": list(item["keywords"])[:6], "reason": reason, "source": "catalog", "parent_topic": ""}
         )
-        return True
 
-    # 1. User Brain interests (topics/stories/orgs, scrubbed for zero PII leakage)
-    if getattr(runtime, "brain", None) is not None and not runtime.brain.locked:
-        try:
-            ents = runtime.brain.search_entities(hint_low if hint_terms else "", limit=10)
-            for ent in ents:
-                etype = str(ent.get("entity_type") or "").lower()
-                if etype not in {"topic", "story", "org", "product"}:
-                    continue
-                raw_n = str(ent.get("name") or "").strip()
-                clean_n = runtime.brain.scrub_pii_for_external_query(raw_n) or ""
-                if not clean_n or "@" in clean_n or "[" in clean_n:
-                    continue
-                if hint_terms and not any(_word_hit(tok, clean_n) for tok in hint_terms):
-                    continue
-                _add_cand(95, clean_n, re.findall(r"[a-z0-9]{3,}", clean_n.lower()), f"From your Brain ({etype})")
-        except Exception:
-            pass
-
-    # 2. Curated topic taxonomy, matched on word boundaries (never "in" inside "Spain")
-    for item in _TOPIC_CATALOG:
-        hits = _catalog_hits(item, hint_terms) if hint_terms else 0
-        if hint_terms and hits == 0:
-            continue
-        score = 80 + hits * 20
-        reason = "Matches your interest" if hint_terms else "Popular news beat"
-        _add_cand(score, item["name"], item["keywords"], reason)
-
-    # 3. Current top clustered stories (word-boundary hint match, clean trimming, near-duplicate dedup)
-    if getattr(runtime, "store", None) is not None:
-        try:
-            sql = """
-                SELECT headline, independent_families, confidence10
-                FROM satz_news_clusters
-                WHERE is_hidden = 0 AND LENGTH(TRIM(headline)) > 0
-                ORDER BY story_rank DESC, updated_at DESC
-                LIMIT 16
-            """
-            lock = getattr(runtime, "store_lock", None)
-            if lock is not None:
-                with lock:
-                    rows = runtime.store.db.execute(sql).fetchall()
-            else:
-                rows = runtime.store.db.execute(sql).fetchall()
-            for r in rows:
-                raw_hl = str(r["headline"] or "").strip()
-                if hint_terms and not any(_word_hit(tok, raw_hl) for tok in hint_terms):
-                    continue
-                toks = _headline_tokens(raw_hl)
-                if any(_jaccard(toks, prev) >= 0.55 for prev in seen_headline_toks):
-                    continue
-                kws = [w for w in re.findall(r"[a-zA-Z0-9À-ſ]{4,}", raw_hl.lower()) if w not in _HEADLINE_STOPWORDS]
-                if _add_cand(
-                    55 + int(r["independent_families"] or 1) * 5,
-                    _trim_headline(raw_hl, 78),
-                    list(dict.fromkeys(kws))[:4],
-                    f"Trending across {int(r['independent_families'] or 1)} source(s)",
-                ):
-                    seen_headline_toks.append(toks)
-        except Exception:
-            pass
-
-    # If narrow hint yielded nothing, fall back cleanly to diverse curated suggestions
-    if not candidates:
-        for item in _TOPIC_CATALOG[:6]:
-            _add_cand(50, item["name"], item["keywords"], "Broad starter topic")
-
-    candidates.sort(key=lambda x: -x[0])
-    return [c[1] for c in candidates[:limit]]
-
+    if hint_terms and len(suggestions) < limit:
+        for item in sorted(_TOPIC_CATALOG, key=lambda it: -_catalog_hits(it, hint_terms)):
+            if _catalog_hits(item, hint_terms) and len(suggestions) < limit:
+                _add_catalog(item, "Matches your request")
+    elif not hint_terms and len(suggestions) < 3:
+        # Genuine cold start: not enough personal signal yet. Say so honestly.
+        for item in _TOPIC_CATALOG:
+            if len(suggestions) >= min(limit, 6):
+                break
+            _add_catalog(item, "Starter suggestion (Satz learns from your reading)")
+    return suggestions[:limit]
 
 def _build_source_suggestions(
     runtime: Any,
@@ -1338,21 +1326,40 @@ def news_settings_suggest_topics(
     interest_hint: str = "",
 ) -> dict[str, Any]:
     suggs = _build_topic_suggestions(runtime, hint=interest_hint, limit=8)
+    # v0.24: an empty result must say WHY instead of looking like a failure: either the matching topics are already
+    # tracked, or nothing in the user's signals or the catalog matches (the model should offer to track the phrase).
+    hint_terms = _hint_terms(interest_hint)
+    already_tracked: list[str] = []
+    if hint_terms:
+        for t in _collect_news_settings_state(runtime)["topics"]:
+            blob = " ".join([str(t.get("name") or ""), *[str(k) for k in (t.get("keywords") or [])]])
+            if any(_word_hit(tok, blob) or _word_hit(tok.rstrip("s"), blob) for tok in hint_terms):
+                already_tracked.append(str(t.get("name") or ""))
+    payload: dict[str, Any] = {"ok": True, "suggestions": suggs, "ui_card_emitted": "news_topic_suggestions_card"}
+    subtitle = "Click + Track to start hourly monitoring for a topic, or tell me which ones to follow."
+    if already_tracked:
+        payload["already_tracked_matches"] = already_tracked
+    if not suggs:
+        if already_tracked:
+            payload["note"] = (
+                "No new suggestions: the matching topics are already tracked (" + ", ".join(already_tracked) + "). "
+                "Say so, and offer a narrower sub-topic or to track the user's own phrase."
+            )
+            subtitle = "You already track " + ", ".join(already_tracked[:4]) + "."
+        else:
+            payload["note"] = (
+                "Nothing in the user's questions, Brain, feeds, or the starter catalog matches this request. "
+                "Offer to track the user's phrase as a new topic (news_settings_manage_topic action=add)."
+            )
+            subtitle = "No matches yet. Ask me to track it as a new topic."
     card = {
         "id": f"card_{secrets.token_hex(4)}",
         "kind": "news_topic_suggestions_card",
         "title": "Suggested news topics",
-        "subtitle": "Click + Track to start hourly monitoring for a topic, or tell me which ones to follow.",
-        "data": {"suggestions": suggs},
+        "subtitle": subtitle,
+        "data": {"suggestions": suggs, "already_tracked": already_tracked},
     }
-    return {
-        "model_payload": {
-            "ok": True,
-            "suggestions": suggs,
-            "ui_card_emitted": "news_topic_suggestions_card",
-        },
-        "ui_cards": [card],
-    }
+    return {"model_payload": payload, "ui_cards": [card]}
 
 
 @satz_tool(

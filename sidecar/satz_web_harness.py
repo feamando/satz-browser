@@ -1377,6 +1377,18 @@ def _format_staged_files_prompt_block(staged_files: list[dict[str, Any]] | None)
     return "\n".join(lines)
 
 
+def _news_state_block_for(harness: Any) -> str:
+    """Current News settings snapshot for news_settings turns only (empty for every other origin)."""
+    if getattr(harness, "conversation_origin", "chat") != "news_settings":
+        return ""
+    try:
+        from satz_tools.news_settings import build_news_settings_state_block
+
+        return build_news_settings_state_block(harness.runtime)
+    except Exception:
+        return ""
+
+
 def build_local_tool_system_addendum(
     tools_spec: list[dict[str, Any]],
     *,
@@ -1384,6 +1396,7 @@ def build_local_tool_system_addendum(
     provider_hint: str = "",
     conversation_origin: str = "chat",
     staged_files: list[dict[str, Any]] | None = None,
+    news_state_block: str = "",
 ) -> str:
     """Concise ReAct `<tool_call>` system addendum injected into local Gemma multi-step loop."""
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -1399,7 +1412,9 @@ def build_local_tool_system_addendum(
             "- AMBIGUITY & DISCOVERY: For broad or ambiguous source/topic requests (e.g. 'good German news', 'suggest topics', 'tech'), ALWAYS call `news_settings_suggest_sources` and/or `news_settings_suggest_topics` first so lists and interactive cards are shown.\n"
             "- MULTI-INTENT: Handle EVERY requested change in one turn: `news_settings_manage_topic(action='add', topics=[{name, keywords[]}])` for all beats, `news_settings_suggest_sources(topics=[...])` for matching feeds, `news_settings_set_source_trust` for trust, `news_settings_manage_followed_story` / `news_settings_compare_perspectives` for stories. Fix obvious typos in topic names.\n"
             "- ONBOARDING: When no topics or feeds exist, ask for topics of interest and offer suggestions.\n"
+            "- STATUS QUESTIONS ('what topics am I tracking', 'show my sources'): call `news_settings_get_summary` and answer from the state below.\n"
             "- DESTRUCTIVE REMOVAL: Deleting a feed or topic via `action='remove'` (or unfollowing a story via `action='unpin'`) creates a confirm_gate_card."
+            + (f"\n\n{news_state_block}" if news_state_block else "")
         )
     if conversation_origin == "settings":
         sigs = "\n".join(_compact_tool_sig(t) for t in tools_spec)
@@ -1450,6 +1465,7 @@ def build_cloud_web_system_addendum(
     provider_hint: str = "",
     conversation_origin: str = "chat",
     staged_files: list[dict[str, Any]] | None = None,
+    news_state_block: str = "",
 ) -> str:
     """Returns a concise system-instruction addendum explaining active Satz read & gated Actor tools."""
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -1467,7 +1483,9 @@ def build_cloud_web_system_addendum(
                 "  4. Stories: `news_settings_manage_followed_story(action='follow', title=...)` to track a specific ongoing story and `news_settings_compare_perspectives(topic=...)` to compare coverage across independent source families.\n"
                 "- Finish with one short confirmation of what changed; the status and suggestion cards show the details.\n"
                 "- ONBOARDING: When no tracked topics or enabled feeds exist, proactively ask the user for topics of interest and offer initial suggestions.\n"
-                "- DESTRUCTIVE REMOVAL: Calling `action='remove'` on a feed or topic (or `action='unpin'` on a followed story) emits a `confirm_gate_card`; explain clearly what clicking Confirm will remove."
+                "- STATUS QUESTIONS ('what topics am I tracking', 'show my sources'): call `news_settings_get_summary` and answer from the current state block.\n"
+                "- DESTRUCTIVE REMOVAL: Calling `action='remove'` on a feed or topic (or `action='unpin'` on a followed story) emits a `confirm_gate_card`; explain clearly what clicking Confirm will remove.",
+                *([news_state_block] if news_state_block else []),
             ]
         )
     if conversation_origin == "settings":
@@ -5012,6 +5030,7 @@ class WebSearchSessionHarness:
                     provider_hint=prov_hint,
                     conversation_origin=getattr(self, "conversation_origin", "chat"),
                     staged_files=getattr(self, "staged_files", None),
+                    news_state_block=_news_state_block_for(self),
                 )
             )
         sys_text = "\n\n".join(sys_parts).strip()
@@ -5201,6 +5220,7 @@ def stream_local_gemma_chat(
             provider_hint=prov_hint,
             conversation_origin=getattr(harness, "conversation_origin", "chat"),
             staged_files=getattr(harness, "staged_files", None),
+            news_state_block=_news_state_block_for(harness),
         )
         local_chat_msgs[0]["content"] = f"{local_chat_msgs[0]['content']}\n\n{addendum}".strip()
 

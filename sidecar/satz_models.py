@@ -407,6 +407,30 @@ def settings_turn_references_open_tab(text: str) -> bool:
     return bool(_SETTINGS_EXPLICIT_TAB_REF_RE.search(str(text or "")))
 
 
+_SETTINGS_ALL_TABS_REF_RE = re.compile(r"\b(?:(?:all|my|these|those|the)\s+)?open\s+tabs\b|\ball\s+(?:my\s+)?tabs\b", re.I)
+
+
+def settings_turn_wants_all_open_tabs(text: str) -> bool:
+    """True only when a Settings prompt explicitly asks about open tabs in the plural ("my open tabs")."""
+    return bool(_SETTINGS_ALL_TABS_REF_RE.search(str(text or "")))
+
+
+def select_active_tab_sources(sources: list[dict[str, Any]] | None, open_tabs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """The single source matching the active tab (by url); falls back to the first open-tab source."""
+    srcs = [s for s in (sources or []) if isinstance(s, dict)]
+    if not srcs:
+        return []
+    active_urls = {
+        str(t.get("url") or "").strip()
+        for t in (open_tabs or [])
+        if isinstance(t, dict) and t.get("is_active") and str(t.get("url") or "").strip()
+    }
+    for src in srcs:
+        if str(src.get("url") or "").strip() in active_urls:
+            return [src]
+    return srcs[:1]
+
+
 def news_settings_is_multi_intent(text: str) -> bool:
     """v0.22 N3: multi-clause / long News Settings prompts (several topics, sources, trust, stories in one turn)."""
     raw = str(text or "").strip()
@@ -6162,6 +6186,10 @@ class SatzSidecarRuntime:
             # v0.22 N1: unrelated open browser tabs never pollute Settings / News Settings context or PAGE PREVIEWS.
             sources = []
             open_tabs = None
+        elif is_any_settings_origin and not settings_turn_wants_all_open_tabs(user_msg):
+            # v0.24 Bug B: "this page / this tab" means the ACTIVE tab only. Attaching every open tab made a News
+            # Settings turn report "Read 5 sources" for one page.
+            sources = select_active_tab_sources(sources, open_tabs)
 
         ns_multi_intent = bool(is_news_settings_origin and news_settings_is_multi_intent(user_msg))
         if is_any_settings_origin:
