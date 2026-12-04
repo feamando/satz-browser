@@ -33,7 +33,8 @@ pub fn default_browser_user_agent() -> &'static str {
     }
     #[cfg(not(windows))]
     {
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+        // Google Docs Kix canvas downscales to 0.5x DPR under Safari 18.x-26.x UAs; Version/27.2+ renders at full Retina scale.
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
     }
 }
 
@@ -4250,10 +4251,12 @@ mod tests {
             assert!(y_m >= tb_bottom + 28.0);
         }
 
-        // 4. Default browser user agent is non-empty and realistic
+        // 4. Default browser user agent is non-empty, realistic, and modern on macOS
         let ua = default_browser_user_agent();
         assert!(ua.starts_with("Mozilla/5.0 ("));
         assert!(ua.contains("AppleWebKit/"));
+        #[cfg(target_os = "macos")]
+        assert!(ua.contains("Version/27.2 Safari/605.1.15"));
 
         // 5. WebView JSON decoder & unsubscribe actor JS builder
         let decoded = decode_webview_json_value("\"{\\\"status\\\":\\\"clicked\\\",\\\"clicked_label\\\":\\\"Abmelden\\\"}\"").unwrap();

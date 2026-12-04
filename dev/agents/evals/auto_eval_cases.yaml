@@ -38,3 +38,10 @@ cases:
   description: 'generating and executing: RESOURCE_EXHAUSTED (code 429): Resource
     has been exhausted (e.g. check quota).'
   check_type: runtime_regression
+- id: auto-err-a297596a
+  captured_at: '2026-12-03T15:53:46Z'
+  source_event: stop_error
+  description: 'generating and executing: transport error (ResourceExhausted, HTTP
+    429): Individual quota reached. Please upgrade your subscription to increase your
+    limits. Resets in 4h40m24s.: RE'
+  check_type: runtime_regression

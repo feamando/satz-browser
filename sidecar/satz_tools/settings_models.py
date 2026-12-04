@@ -14,8 +14,8 @@ from satz_tools.settings_staging import create_confirm_gate, get_staged_file_ent
     mode="read",
     mcp_safe=True,
     description=(
-        "Inspect active model roles (chat, web_answer, reader, news_planner, news_analyzer) "
-        "and configured cloud API providers without exposing raw API keys."
+        "Inspect active model roles (chat, web_answer, reader, news_planner, news_capture, news_reader, "
+        "news_analyzer) and configured cloud API providers without exposing raw API keys."
     ),
     parameters={
         "type": "object",
@@ -33,7 +33,8 @@ def settings_get_model_roles(runtime: Any, session: Any = None) -> dict[str, Any
             "configured": bool(p.get("configured")),
             "key_source": p.get("key_source") or "none",
             "masked_key": p.get("masked_key") or "",
-            "models": [m.get("id") for m in (p.get("models") or [])[:10]],
+            "model_count": len(p.get("models") or []),
+            "models": [m.get("id") for m in (p.get("models") or [])[:60]],
         }
         for p in (cfg.get("cloud_providers") or [])
     ]
@@ -52,27 +53,48 @@ def settings_get_model_roles(runtime: Any, session: Any = None) -> dict[str, Any
     mode="staged_write",
     mcp_safe=False,
     description=(
-        "Update default Satz model role assignments (chat_model, reader_model, planner_model, or web_model) "
-        "across local and configured cloud models."
+        "Update default Satz model role assignments (chat_model, web_model, reader_model, "
+        "planner_model, news_capture_model, news_reader_model, news_analyzer_model, or "
+        "all_roles_model / apply_to_all) across local and cloud models."
     ),
     parameters={
         "type": "object",
         "properties": {
             "chat_model": {
                 "type": "string",
-                "description": "Model id for primary chat (e.g. gemma-4-e4b or gemini:gemini-3-flash-preview).",
-            },
-            "reader_model": {
-                "type": "string",
-                "description": "Model id for article reading (e.g. hertz (reader) or a cloud slug).",
-            },
-            "planner_model": {
-                "type": "string",
-                "description": "Model id for News planning (e.g. gemma-4-e4b or cloud slug).",
+                "description": "Canonical model id or display name for Chat & synthesis (e.g. gemma-4-e4b or mistral:mistral-medium-latest (cloud)).",
             },
             "web_model": {
                 "type": "string",
-                "description": "Model id for web answering (e.g. planck3 (web)).",
+                "description": "Model id for Web answer (e.g. planck3 (web) or a cloud model id).",
+            },
+            "reader_model": {
+                "type": "string",
+                "description": "Model id for Page reader (e.g. hertz (reader), gemma-4-e4b, or a cloud model id).",
+            },
+            "planner_model": {
+                "type": "string",
+                "description": "Model id for News planner (e.g. planck3 (web), gemma-4-e4b, or a cloud model id).",
+            },
+            "news_capture_model": {
+                "type": "string",
+                "description": "Model id for News translate / capture (e.g. planck3 (web) or a cloud model id).",
+            },
+            "news_reader_model": {
+                "type": "string",
+                "description": "Model id for News reader (trust-blind) (e.g. hertz (reader) or a cloud model id).",
+            },
+            "news_analyzer_model": {
+                "type": "string",
+                "description": "Model id for News analyzer (e.g. template, gemma-4-e4b, or a cloud model id).",
+            },
+            "all_roles_model": {
+                "type": "string",
+                "description": "When set, applies this model across all 7 configurable roles in Role routing matrix (Mail classifier & Brain encoder stay local).",
+            },
+            "apply_to_all": {
+                "type": "boolean",
+                "description": "Set true to apply chat_model / all_roles_model across all 7 configurable Role routing matrix slots.",
             },
         },
         "required": [],
@@ -85,17 +107,41 @@ def settings_set_model_roles(
     reader_model: str = "",
     planner_model: str = "",
     web_model: str = "",
+    news_capture_model: str = "",
+    news_reader_model: str = "",
+    news_analyzer_model: str = "",
+    all_roles_model: str = "",
+    apply_to_all: bool = False,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {}
+    bulk_target = (all_roles_model or "").strip() or (chat_model.strip() if apply_to_all else "")
+    if bulk_target:
+        for role_param in (
+            "role_chat",
+            "role_web_answer",
+            "role_reader",
+            "role_news_planner",
+            "role_news_capture",
+            "role_news_reader",
+            "role_news_analyzer",
+        ):
+            payload[role_param] = bulk_target
     if (chat_model or "").strip():
         payload["role_chat"] = chat_model.strip()
-        payload["role_news_analyzer"] = chat_model.strip()
+        if not bulk_target and not (news_analyzer_model or "").strip():
+            payload["role_news_analyzer"] = chat_model.strip()
+    if (web_model or "").strip():
+        payload["role_web_answer"] = web_model.strip()
     if (reader_model or "").strip():
         payload["role_reader"] = reader_model.strip()
     if (planner_model or "").strip():
         payload["role_news_planner"] = planner_model.strip()
-    if (web_model or "").strip():
-        payload["role_web_answer"] = web_model.strip()
+    if (news_capture_model or "").strip():
+        payload["role_news_capture"] = news_capture_model.strip()
+    if (news_reader_model or "").strip():
+        payload["role_news_reader"] = news_reader_model.strip()
+    if (news_analyzer_model or "").strip():
+        payload["role_news_analyzer"] = news_analyzer_model.strip()
 
     if not payload:
         return {"model_payload": {"ok": False, "error": "Specify at least one model role to update."}}
@@ -104,13 +150,34 @@ def settings_set_model_roles(
     if not res.get("ok"):
         return {"model_payload": {"ok": False, "error": str(res.get("error") or "Failed to update model roles.")}}
 
-    return {
-        "model_payload": {
-            "ok": True,
-            "roles": res.get("roles") or {},
-            "message": "Updated model role routing.",
-        }
+    roles_out = res.get("roles") or {}
+    warnings: list[str] = []
+    seen_warn_pids: set[str] = set()
+    parse_cloud = getattr(runtime, "_parse_cloud_model_id", None)
+    resolve_key = getattr(runtime, "_resolve_provider_api_key", None)
+    if callable(parse_cloud) and callable(resolve_key):
+        for role_val in roles_out.values():
+            parsed = parse_cloud(str(role_val or ""))
+            if not parsed:
+                continue
+            pid = parsed[0]
+            if pid in seen_warn_pids:
+                continue
+            seen_warn_pids.add(pid)
+            key_val, _ = resolve_key(pid)
+            if not key_val:
+                warnings.append(
+                    f"Provider '{pid}' has no saved API key yet; roles are saved, but execution requires an API key in Settings."
+                )
+
+    out_payload: dict[str, Any] = {
+        "ok": True,
+        "roles": roles_out,
+        "message": "Updated model role routing.",
     }
+    if warnings:
+        out_payload["warnings"] = warnings
+    return {"model_payload": out_payload}
 
 
 @satz_tool(

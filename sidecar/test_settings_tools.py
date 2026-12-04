@@ -1068,6 +1068,65 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
             self.assertEqual(card["kind"], expected_kind)
             self.assertTrue(check_fn(card["data"]), f"Unexpected card data for {msg_txt!r}: {card}")
 
+    def test_settings_model_roles_canonicalize_and_apply_all_roles(self) -> None:
+        discovered_mistral = [
+            {"id": f"mistral:mistral-extra-{i} (cloud)", "label": f"Mistral Extra {i}"}
+            for i in range(15)
+        ] + [
+            {"id": "mistral:mistral-medium-latest (cloud)", "label": "Mistral Medium Latest"}
+        ]
+        with self.rt.store_lock:
+            self.rt.store.db.execute(
+                "INSERT OR REPLACE INTO satz_meta (key, value) VALUES (?, ?)",
+                ("cloud_models_mistral", json.dumps(discovered_mistral)),
+            )
+            self.rt.store.db.commit()
+
+        h = self._make_harness(origin="settings")
+        roles_view = h._dispatch_tool_call("settings_get_model_roles", {})
+        self.assertTrue(roles_view["ok"])
+        mistral_prov = next(
+            p for p in roles_view["cloud_providers"] if p["id"] == "mistral"
+        )
+        self.assertEqual(mistral_prov["model_count"], 16)
+        self.assertIn("mistral:mistral-medium-latest (cloud)", mistral_prov["models"])
+
+        # Un-suffixed id and apply_to_all should resolve to canonical `(cloud)` id across all 7 UI role slots.
+        upd = h._dispatch_tool_call(
+            "settings_set_model_roles",
+            {
+                "chat_model": "mistral:mistral-medium-latest",
+                "apply_to_all": True,
+            },
+        )
+        self.assertTrue(upd["ok"])
+        self.assertTrue(upd.get("warnings"))
+        for role_key in (
+            "chat",
+            "web_answer",
+            "reader",
+            "news_planner",
+            "news_capture",
+            "news_reader",
+            "news_analyzer",
+        ):
+            self.assertEqual(upd["roles"][role_key], "mistral:mistral-medium-latest (cloud)")
+
+        # Display name + explicit per-role overrides also canonicalize cleanly.
+        upd2 = h._dispatch_tool_call(
+            "settings_set_model_roles",
+            {
+                "chat_model": "Mistral Medium Latest",
+                "news_capture_model": "planck",
+                "news_reader_model": "hertz",
+            },
+        )
+        self.assertTrue(upd2["ok"])
+        persisted = self.rt.get_model_management_config()["roles"]
+        self.assertEqual(persisted["chat"], "mistral:mistral-medium-latest (cloud)")
+        self.assertEqual(persisted["news_capture"], "planck3 (web)")
+        self.assertEqual(persisted["news_reader"], "hertz (reader)")
+
 
 if __name__ == "__main__":
     unittest.main()

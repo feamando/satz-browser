@@ -1058,13 +1058,25 @@ export function renderKnowledgeView(
   const gemmaOptionLabel = gemmaReady
     ? "gemma-4-e4b (local)"
     : "gemma-4-e4b (local · not installed)";
-  const renderCloudOptionsHtml = (selectedRoleVal: string) =>
-    discoveredCloudModels
-      .map(
-        (cm) =>
-          `<option value="${escapeHtml(cm.id)}" ${selectedRoleVal === cm.id ? "selected" : ""}>${escapeHtml(cm.id)}</option>`
-      )
+  const normCloudRole = (v: string) =>
+    v.trim().replace(/\s*\(cloud\)\s*$/i, "").toLowerCase();
+  const renderCloudOptionsHtml = (selectedRoleVal: string) => {
+    const selNorm = normCloudRole(selectedRoleVal);
+    let matched = false;
+    const opts = discoveredCloudModels
+      .map((cm) => {
+        const isSel =
+          Boolean(selectedRoleVal) &&
+          (selectedRoleVal === cm.id || (selNorm !== "" && selNorm === normCloudRole(cm.id)));
+        if (isSel) matched = true;
+        return `<option value="${escapeHtml(cm.id)}" ${isSel ? "selected" : ""}>${escapeHtml(cm.id)}</option>`;
+      })
       .join("");
+    if (!matched && selectedRoleVal && selectedRoleVal.includes(":")) {
+      return `${opts}<option value="${escapeHtml(selectedRoleVal)}" selected>${escapeHtml(selectedRoleVal)}</option>`;
+    }
+    return opts;
+  };
 
   const doctorSectionHtml = `
       <div class="card kb-acc-card acc ${acc.models ? "open" : ""}">

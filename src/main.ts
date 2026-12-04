@@ -9822,11 +9822,42 @@ async function handleSendChatMessage(
       state.messageUiCards[savedMsg.id] = streamRes.ui_cards;
       applySettingsCardSideEffects(streamRes.ui_cards);
     }
+    const roleMutated = Boolean(
+      streamRes.tools_used?.some(
+        (t) =>
+          t === "settings_set_model_roles" ||
+          t === "settings_stage_api_key_or_env"
+      )
+    );
     if (
       isCoreSettingsConv ||
       streamRes.tools_used?.some((t) => t.startsWith("settings_"))
     ) {
-      void loadSettingsPanelData().then(() => renderRailRegion());
+      if (roleMutated) {
+        await loadSettingsPanelData();
+        try {
+          state.sidecar = await sidecarFetchHealth();
+        } catch {
+          // keep cached health snapshot on transient fetch failure
+        }
+        syncConfiguredChatModel(
+          state.modelConfig ?? state.sidecar.model_config ?? null,
+          true
+        );
+        renderTabStripRegion();
+        renderRailRegion();
+        renderTopBarRegion();
+        if (state.showKnowledgeView || state.activeTabId === "settings-manual") {
+          renderViewportRegion();
+        }
+      } else {
+        void loadSettingsPanelData().then(() => {
+          renderRailRegion();
+          if (state.showKnowledgeView || state.activeTabId === "settings-manual") {
+            renderViewportRegion();
+          }
+        });
+      }
     }
     if (
       isNewsSettingsConv ||

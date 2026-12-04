@@ -2292,21 +2292,26 @@ class SatzSidecarRuntime:
                 )
                 self.store.db.commit()
 
+        resolved_role_updates: list[tuple[str, str]] = []
+        for role_key, param_name in (
+            ("model_role_chat", "role_chat"),
+            ("model_role_web_answer", "role_web_answer"),
+            ("model_role_reader", "role_reader"),
+            ("model_role_news_planner", "role_news_planner"),
+            ("model_role_news_capture", "role_news_capture"),
+            ("model_role_news_reader", "role_news_reader"),
+            ("model_role_news_analyzer", "role_news_analyzer"),
+        ):
+            if param_name in data and data[param_name]:
+                canon_val = self.resolve_canonical_model_id(str(data[param_name]).strip())
+                resolved_role_updates.append((role_key, canon_val))
+
         with self.store_lock:
-            for role_key, param_name in (
-                ("model_role_chat", "role_chat"),
-                ("model_role_web_answer", "role_web_answer"),
-                ("model_role_reader", "role_reader"),
-                ("model_role_news_planner", "role_news_planner"),
-                ("model_role_news_capture", "role_news_capture"),
-                ("model_role_news_reader", "role_news_reader"),
-                ("model_role_news_analyzer", "role_news_analyzer"),
-            ):
-                if param_name in data and data[param_name]:
-                    self.store.db.execute(
-                        "INSERT OR REPLACE INTO satz_meta (key, value) VALUES (?, ?)",
-                        (role_key, str(data[param_name]).strip()),
-                    )
+            for role_key, canon_val in resolved_role_updates:
+                self.store.db.execute(
+                    "INSERT OR REPLACE INTO satz_meta (key, value) VALUES (?, ?)",
+                    (role_key, canon_val),
+                )
             self.store.db.commit()
 
         test_result: dict[str, Any] = {}
@@ -2353,6 +2358,116 @@ class SatzSidecarRuntime:
         if low.startswith(("mistral-", "codestral", "pixtral", "ministral", "magistral")):
             return "mistral", clean
         return None
+
+    def resolve_canonical_model_id(self, model_id: str) -> str:
+        """
+        Resolves human names, built-in role aliases, local custom LLM labels, or un-suffixed
+        `provider:slug` strings into the exact canonical ID expected by Settings Role routing.
+        Preserves explicit `provider:slug` strings untouched when no cached discovery entry matches.
+        """
+        raw = (model_id or "").strip()
+        if not raw:
+            return ""
+        low = raw.lower()
+        builtin_aliases = {
+            "planck": "planck3 (web)",
+            "planck3": "planck3 (web)",
+            "planck3 (web)": "planck3 (web)",
+            "planck3 (local)": "planck3 (web)",
+            "planck3 (local · default)": "planck3 (web)",
+            "planck3 (local read-weigh-write)": "planck3 (web)",
+            "planck3 (local rule planner)": "planck3 (web)",
+            "hertz": "hertz (reader)",
+            "hertz (reader)": "hertz (reader)",
+            "hertz 1.2": "hertz (reader)",
+            "hertz 1.2 (local extractive)": "hertz (reader)",
+            "hertz 1.2 (local int8)": "hertz (reader)",
+            "planck (reader)": "planck (reader)",
+            "planck3 (reader)": "planck (reader)",
+            "gemma": "gemma-4-e4b",
+            "gemma-4-e4b": "gemma-4-e4b",
+            "gemma-4-e4b (local)": "gemma-4-e4b",
+            "template": "template",
+            "template extractive": "template",
+        }
+        if low in builtin_aliases:
+            return builtin_aliases[low]
+
+        if hasattr(self, "local_models") and self.local_models is not None:
+            try:
+                for lm in self.local_models.list_local_custom_llms():
+                    lm_id = str(lm.get("id") or "").strip()
+                    lm_label = str(lm.get("label") or "").strip()
+                    if lm_id and (low == lm_id.lower() or (lm_label and low == lm_label.lower())):
+                        return lm_id
+            except Exception:
+                pass
+
+        def _norm_tok(val: str) -> str:
+            no_suffix = re.sub(r"\s*\(cloud\)\s*$", "", val or "", flags=re.I).strip()
+            return re.sub(r"[^a-z0-9]+", "", no_suffix.lower())
+
+        parsed = self._parse_cloud_model_id(raw)
+        clean_raw = re.sub(r"\s*\(cloud\)\s*$", "", raw, flags=re.I).strip()
+        raw_slug = clean_raw.split(":", 1)[1].strip() if ":" in clean_raw else clean_raw
+        raw_tok = _norm_tok(clean_raw)
+        raw_slug_tok = _norm_tok(raw_slug)
+
+        candidate_pids = (
+            [parsed[0]]
+            if parsed is not None
+            else [p["id"] for p in self.CLOUD_PROVIDERS_SPEC]
+        )
+        for pid in candidate_pids:
+            for meta_key in (f"cloud_models_{pid}", f"cloud_models_cache_{pid}"):
+                row = None
+                try:
+                    with self.store_lock:
+                        row = self.store.db.execute(
+                            "SELECT value FROM satz_meta WHERE key = ?",
+                            (meta_key,),
+                        ).fetchone()
+                except Exception:
+                    row = None
+                if not (row and row["value"]):
+                    continue
+                try:
+                    cached = json.loads(row["value"])
+                    models = (
+                        cached
+                        if isinstance(cached, list)
+                        else (cached.get("models") if isinstance(cached, dict) else None)
+                    )
+                except Exception:
+                    models = None
+                if not isinstance(models, list):
+                    continue
+                for m in models:
+                    if not isinstance(m, dict):
+                        continue
+                    mid = str(m.get("id") or "").strip()
+                    if not mid:
+                        continue
+                    mlabel = str(m.get("label") or "").strip()
+                    mid_clean = re.sub(r"\s*\(cloud\)\s*$", "", mid, flags=re.I).strip()
+                    mslug = mid_clean.split(":", 1)[1].strip() if ":" in mid_clean else mid_clean
+                    if (
+                        low == mid.lower()
+                        or clean_raw.lower() == mid_clean.lower()
+                        or (raw_slug and raw_slug.lower() == mslug.lower())
+                        or (mlabel and low == mlabel.lower())
+                        or (raw_slug_tok and raw_slug_tok == _norm_tok(mslug))
+                        or (mlabel and raw_tok and raw_tok == _norm_tok(mlabel))
+                        or (mlabel and raw_slug_tok and raw_slug_tok == _norm_tok(mlabel))
+                    ):
+                        return mid
+
+        if parsed is not None:
+            pid, slug = parsed
+            if re.search(r"\(cloud\)\s*$", raw, flags=re.I):
+                return f"{pid}:{slug} (cloud)"
+            return f"{pid}:{slug}"
+        return raw
 
     @staticmethod
     def _parse_chat_images(

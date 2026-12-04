@@ -499,6 +499,8 @@ export interface AppState {
   mailLaneGroups: Array<Record<string, unknown>>;
   mailSelectedRowIdx: number;
   mailStatusMessage: string;
+  mailSyncing: boolean;
+  mailSyncingAccountId: string | null;
   mailSearchQuery: string;
   mailSearchRows: Array<Record<string, unknown>> | null;
   mailMessageDetails: Record<string, Record<string, unknown>>;
@@ -834,6 +836,8 @@ export const state: AppState = {
   mailLaneGroups: [],
   mailSelectedRowIdx: 0,
   mailStatusMessage: "",
+  mailSyncing: false,
+  mailSyncingAccountId: null,
   mailSearchQuery: "",
   mailSearchRows: null,
   mailMessageDetails: {},

@@ -77,7 +77,7 @@ def settings_get_summary(runtime: Any, session: Any = None, section: str = "all"
                 "key_source": p.get("key_source") or "none",
                 "masked_key": p.get("masked_key") or "",
                 "model_count": len(p.get("models") or []),
-                "models": [m.get("id") for m in (p.get("models") or [])[:8]],
+                "models": [m.get("id") for m in (p.get("models") or [])[:60]],
             }
             for p in (mcfg.get("cloud_providers") or [])
         ]

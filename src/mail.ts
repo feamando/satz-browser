@@ -601,7 +601,7 @@ export function renderMailAccountsSectionHtml(): string {
             type="button"
             class="btn-text ${state.mailEvalOpen ? "pri" : ""}"
           >${escapeHtml(t("mail.eval_mode_200"))}</button>
-          <button id="mail-sync-all-btn" type="button" class="btn-text">${escapeHtml(t("mail.sync_now"))}</button>
+          <button id="mail-sync-all-btn" type="button" class="btn-text" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>${escapeHtml(state.mailSyncing && !state.mailSyncingAccountId ? t("common.syncing") : t("mail.sync_now"))}</button>
         </span>
       </div>
       ${state.mailEvalOpen ? renderMailEvalPanelHtml() : ""}
@@ -652,7 +652,7 @@ export function renderMailAccountsSectionHtml(): string {
                     <td><span class="status">${statusDot}<span>${statusText}</span></span></td>
                     <td>
                       <button type="button" class="btn-text" data-mail-test-acct="${escapeHtml(a.id)}">${escapeHtml(t("mail.test_btn"))}</button>
-                      <button type="button" class="btn-text" data-mail-sync-acct="${escapeHtml(a.id)}">${escapeHtml(t("mail.sync_btn"))}</button>
+                      <button type="button" class="btn-text" data-mail-sync-acct="${escapeHtml(a.id)}" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>${escapeHtml(state.mailSyncing && state.mailSyncingAccountId === a.id ? t("common.syncing") : t("mail.sync_btn"))}</button>
                       <button type="button" class="btn-text" data-mail-remove-acct="${escapeHtml(a.id)}">${escapeHtml(t("mail.remove_btn"))}</button>
                     </td>
                   </tr>
@@ -870,17 +870,41 @@ export function bindMailAccountsEvents(
       await onChanged();
     });
 
+  const runPanelMailSync = async (accountId?: string): Promise<void> => {
+    if (state.mailSyncing) return;
+    state.mailSyncing = true;
+    state.mailSyncingAccountId = accountId ?? null;
+    state.mailStatusMessage = accountId
+      ? t("mail.status_syncing_acct", { id: accountId })
+      : t("mail.status_syncing_all");
+    await onChanged();
+    try {
+      const res = await sidecarSyncMail(accountId);
+      await refreshMailState();
+      if (accountId) {
+        state.mailStatusMessage = res.ok
+          ? tCount("mail.status_synced_n", res.synced_count ?? 0)
+          : t("mail.err_sync_failed", { error: res.error ?? t("mail.err_failed") });
+      } else {
+        state.mailStatusMessage = res.ok
+          ? t("mail.status_sync_complete")
+          : t("mail.err_sync", { error: res.error ?? t("mail.err_failed") });
+      }
+    } catch (err) {
+      state.mailStatusMessage = accountId
+        ? t("mail.err_sync_failed", { error: String(err) })
+        : t("mail.err_sync", { error: String(err) });
+    } finally {
+      state.mailSyncing = false;
+      state.mailSyncingAccountId = null;
+      await onChanged();
+    }
+  };
+
   container
     .querySelector("#mail-sync-all-btn")
-    ?.addEventListener("click", async () => {
-      state.mailStatusMessage = t("mail.status_syncing_all");
-      await onChanged();
-      const res = await sidecarSyncMail();
-      await refreshMailState();
-      state.mailStatusMessage = res.ok
-        ? t("mail.status_sync_complete")
-        : t("mail.err_sync", { error: res.error ?? t("mail.err_failed") });
-      await onChanged();
+    ?.addEventListener("click", () => {
+      void runPanelMailSync();
     });
 
   container.querySelectorAll("[data-mail-test-acct]").forEach((btn) => {
@@ -898,17 +922,10 @@ export function bindMailAccountsEvents(
   });
 
   container.querySelectorAll("[data-mail-sync-acct]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const id = (btn as HTMLElement).getAttribute("data-mail-sync-acct");
       if (!id) return;
-      state.mailStatusMessage = t("mail.status_syncing_acct", { id });
-      await onChanged();
-      const res = await sidecarSyncMail(id);
-      await refreshMailState();
-      state.mailStatusMessage = res.ok
-        ? tCount("mail.status_synced_n", res.synced_count ?? 0)
-        : t("mail.err_sync_failed", { error: res.error ?? t("mail.err_failed") });
-      await onChanged();
+      void runPanelMailSync(id);
     });
   });
 
@@ -1216,9 +1233,9 @@ function renderAcctBarHtml(
           ${icon("compose", "ico-sm")}
           <span>${escapeHtml(t("mail.compose_btn"))}</span>
         </button>
-        <button id="mail-lane-refresh-btn" type="button" class="btn" title="${escapeHtml(t("mail.sync_all_title"))}">
-          ${icon("reload", "ico-sm")}
-          <span>${escapeHtml(t("mail.sync_now"))}</span>
+        <button id="mail-lane-refresh-btn" type="button" class="btn${state.mailSyncing ? " is-syncing" : ""}" title="${escapeHtml(state.mailSyncing ? t("common.syncing") : t("mail.sync_all_title"))}" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>
+          ${state.mailSyncing ? '<span class="satz-spinner" aria-hidden="true"></span>' : icon("reload", "ico-sm")}
+          <span>${escapeHtml(state.mailSyncing ? t("common.syncing") : t("mail.sync_now"))}</span>
         </button>
       </div>
     </div>
@@ -2172,6 +2189,25 @@ function bindMailContactsEvents(
     });
 }
 
+async function runToolbarMailSync(
+  container: HTMLElement,
+  actions: MailViewActions
+): Promise<void> {
+  if (state.mailSyncing) return;
+  state.mailSyncing = true;
+  state.mailSyncingAccountId = null;
+  renderMailLaneView(container, actions);
+  try {
+    await sidecarSyncMail();
+    await refreshMailState();
+  } finally {
+    state.mailSyncing = false;
+    state.mailSyncingAccountId = null;
+    renderMailLaneView(container, actions);
+  }
+  await actions.onRefreshState();
+}
+
 export function renderMailLaneView(
   container: HTMLElement,
   actions: MailViewActions
@@ -2553,10 +2589,8 @@ export function renderMailLaneView(
       });
     container
       .querySelector("#mail-lane-refresh-btn")
-      ?.addEventListener("click", async () => {
-        await sidecarSyncMail();
-        await refreshMailState();
-        await actions.onRefreshState();
+      ?.addEventListener("click", () => {
+        void runToolbarMailSync(container, actions);
       });
     bindMailContactsEvents(container, actions);
     return;
@@ -2733,10 +2767,8 @@ export function renderMailLaneView(
 
   container
     .querySelector("#mail-lane-refresh-btn")
-    ?.addEventListener("click", async () => {
-      await sidecarSyncMail();
-      await refreshMailState();
-      await actions.onRefreshState();
+    ?.addEventListener("click", () => {
+      void runToolbarMailSync(container, actions);
     });
 
   if (isSplitView) {
