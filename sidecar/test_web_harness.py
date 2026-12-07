@@ -17,6 +17,7 @@ import json
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -1801,6 +1802,229 @@ class TestCloudWebSearchHarness(unittest.TestCase):
         self.assertIn("Gemini request timed out", str(ctx_to.exception))
         self.assertIn("gemini-4-hydrogen", str(ctx_to.exception))
 
+    def test_site_scoped_shopping_search_blocks_wikipedia_and_isolates_tabs(self) -> None:
+        self.rt.passwords.create_profile("Shop Isolation", "112233")
+        self.rt._refresh_active_profile_brain()
+
+        # Seed synced news source + unrelated Wikipedia passage + Brain story entity (Akira / EU policy)
+        with self.rt.store_lock:
+            self.rt.store.db.execute(
+                """
+                INSERT OR REPLACE INTO satz_sources
+                (source_id, conversation_id, url, domain, title, text, extra_json, findings_json, capture_mode, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, '[]', '[]', 'rss', ?)
+                """,
+                (
+                    "news:cluster-akira",
+                    "conv-news",
+                    "https://euronews.com/culture/akira-screening",
+                    "euronews.com",
+                    "Akira restoration heads to European cinemas",
+                    "Classic cyber anime Akira boots up in 4K across European theaters.",
+                    time.time(),
+                ),
+            )
+            self.rt.store.db.execute(
+                """
+                INSERT INTO passages (url, domain, title, text, text_norm, entity, question, ts)
+                VALUES (?, 'en.wikipedia.org', 'Akira (1988 film)', ?, ?, 'Akira', '[conv:wiki] Akira boots', ?)
+                """,
+                (
+                    "https://en.wikipedia.org/wiki/Akira_(1988_film)",
+                    "Puss in Boots and Akira 1988 film cultural influence and leather jacket.",
+                    "puss in boots and akira 1988 film cultural influence and leather jacket",
+                    time.time(),
+                ),
+            )
+            self.rt.store.db.commit()
+        self.rt.brain.upsert_entity(
+            entity_type="story",
+            name="Akira 4K European Screening",
+            summary="Synced anime news story about Akira screenings and boots merchandise.",
+            attributes={"cluster_id": "cluster-akira", "published_at": "2026-12-03T10:00:00Z"},
+            content="Background news cluster about Akira film.",
+        )
+
+        # 1. Mock web.search simulating ddgs failure -> Wikipedia fallback on bare query,
+        #    while scoped `site:asos.com` and `site:zalando.de` return genuine retail hits.
+        def fake_shop_search(q: str):
+            ql = q.lower()
+            if "site:asos.com" in ql:
+                self.rt.web.last_backend = "ddgs"
+                return [
+                    {
+                        "url": "https://www.asos.com/men/shoes-boots-trainers/boots/cat/?cid=5774",
+                        "title": "Men's Black Leather Boots | ASOS",
+                        "domain": "asos.com",
+                        "snippet": "Shop black leather Chelsea and lace-up boots at ASOS.",
+                    }
+                ]
+            if "site:zalando.de" in ql or "site:en.zalando.de" in ql:
+                self.rt.web.last_backend = "ddgs"
+                return [
+                    {
+                        "url": "https://en.zalando.de/mens-shoes-boots/?colour=black",
+                        "title": "Black Boots for Men online | ZALANDO",
+                        "domain": "en.zalando.de",
+                        "snippet": "Compare black men's boots across top brands with free delivery.",
+                    }
+                ]
+            self.rt.web.last_backend = "wikipedia"
+            return [
+                {
+                    "url": "https://en.wikipedia.org/wiki/Akira_(1988_film)",
+                    "title": "Akira (1988 film)",
+                    "domain": "en.wikipedia.org",
+                    "snippet": "Puss in Boots: The Last...",
+                },
+                {
+                    "url": "https://en.wikipedia.org/wiki/Ainu_people",
+                    "title": "Ainu people",
+                    "domain": "en.wikipedia.org",
+                    "snippet": "boots made from the skin of dogs or salmon.",
+                },
+            ]
+
+        h_shop = self._new_harness(user_msg="find black boots across asos and zalando")
+        h_shop.combined_sources = [
+            {
+                "id": "tab-asos",
+                "url": "https://www.asos.com/de/men/",
+                "title": "ASOS Men",
+                "domain": "asos.com",
+                "is_open_tab": True,
+            },
+            {
+                "id": "tab-zalando",
+                "url": "https://en.zalando.de/mens-shoes/",
+                "title": "Zalando Men's Shoes",
+                "domain": "en.zalando.de",
+                "is_open_tab": True,
+            },
+        ]
+        with mock.patch.object(self.rt.web, "search", side_effect=fake_shop_search), mock.patch.object(
+            self.rt.web, "fetch", return_value={"html": ""}
+        ):
+            ws_out = h_shop.execute_web_search("find black boots across asos and zalando", max_results=5)
+        result_doms = [r["domain"] for r in ws_out.get("results") or []]
+        self.assertTrue(any("asos.com" in d for d in result_doms), result_doms)
+        self.assertTrue(any("zalando" in d for d in result_doms), result_doms)
+        self.assertFalse(any("wikipedia.org" in d for d in result_doms), result_doms)
+
+        # 2. If all web searches fail on a commercial site-scoped query, Wikipedia fallback is dropped (0 results),
+        #    and stream_chat must never fall back to run_answer() -> Wikipedia.
+        with mock.patch.object(
+            self.rt.web,
+            "search",
+            side_effect=lambda q: (
+                setattr(self.rt.web, "last_backend", "wikipedia")
+                or [{"url": "https://en.wikipedia.org/wiki/Denim", "title": "Denim", "domain": "en.wikipedia.org", "snippet": "Clothing Aprons Boots"}]
+            ),
+        ), mock.patch.object(
+            self.rt, "run_answer", side_effect=AssertionError("run_answer must not run on site-scoped shopping query")
+        ):
+            h_fail = self._new_harness(user_msg="find black boots across asos and zalando")
+            ws_empty = h_fail.execute_web_search("find black boots across asos and zalando")
+            self.assertEqual(ws_empty["results"], [])
+
+        # 3. Separate open-tab conversation context excludes synced news, Wikipedia, and Brain 'story' entities.
+        self.rt.ingest_page(
+            conversation_id="conv-boots",
+            source_id="tab-zalando-open",
+            url="https://en.zalando.de/mens-shoes-boots/",
+            title="Boots in Products for Men | ZALANDO",
+            visible_text="Black leather Chelsea boots EUR 89.95 in stock size 42.",
+        )
+        ctx_txt, _sids, _hs = self.rt.assemble_chat_context(
+            "find black boots across asos and zalando",
+            [
+                {
+                    "id": "tab-zalando-open",
+                    "url": "https://en.zalando.de/mens-shoes-boots/",
+                    "title": "Boots in Products for Men | ZALANDO",
+                    "domain": "en.zalando.de",
+                    "is_open_tab": True,
+                }
+            ],
+        )
+        self.assertNotIn("euronews.com/culture/akira", ctx_txt.lower())
+        self.assertNotIn("en.wikipedia.org", ctx_txt.lower())
+        hot_ents = self.rt.brain.load_hot_entities("find black boots across asos and zalando", open_sources=[])
+        self.assertFalse(any(e.get("slug") == "akira-4k-european-screening" for e in hot_ents), hot_ents)
+
+    def test_comparer_filters_nav_chrome_and_emits_findings_recommendation(self) -> None:
+        self.rt.passwords.create_profile("Comparer UX", "112233")
+        self.rt._refresh_active_profile_brain()
+        cid = "conv-comp-ux"
+        self.rt.ingest_page(
+            conversation_id=cid,
+            source_id="src-zalando",
+            url="https://en.zalando.de/mens-shoes-boots/?q=black+boots&size=42",
+            title="Boots (male, Size 42) in Products for Men online at ZALANDO",
+            visible_text=(
+                "[Streetwear](https://en.zalando.de/streetwear)\n"
+                "[Bestseller Deal](https://en.zalando.de/jack-and-jones-jfwddinningt0n-boot-l)\n"
+                "Free standard delivery over €34,90 & free returns\n"
+                "Upper: Genuine leather suede lace-up ankle boot\n"
+                "EUR 87.00"
+            ),
+            findings=[
+                {
+                    "image_url": "https://img01.ztat.net/boot1.jpg",
+                    "title": "Jack & Jones Leather Ankle Boot Black",
+                    "price": "€87.00",
+                    "page_url": "https://en.zalando.de/jack-and-jones-boot",
+                },
+                {
+                    "image_url": "https://img01.ztat.net/boot2.jpg",
+                    "title": "Timberland Classic Chelsea Boot Black",
+                    "price": "€129.95",
+                    "page_url": "https://en.zalando.de/timberland-boot",
+                },
+            ],
+        )
+        self.rt.ingest_page(
+            conversation_id=cid,
+            source_id="src-asos-hp",
+            url="https://www.asos.com/de/",
+            title="Mode Online Shop | Kleidung, Schuhe und Accessoires | ASOS",
+            visible_text=(
+                "[DAMEN SHOPPEN](https://www.asos.com/de/damen/?ctaref=hp)\n"
+                "[HERREN SHOPPEN](https://www.asos.com/de/men/?ctaref=hp/generic/hero/1/c)\n"
+                "Free delivery on orders over 15 € promotional banner"
+            ),
+            findings=[],
+        )
+        comp = self.rt.run_comparer(
+            cid,
+            sources=[
+                {
+                    "id": "src-zalando",
+                    "url": "https://en.zalando.de/mens-shoes-boots/?q=black+boots&size=42",
+                    "title": "Boots (male, Size 42) | ZALANDO",
+                    "domain": "en.zalando.de",
+                },
+                {
+                    "id": "src-asos-hp",
+                    "url": "https://www.asos.com/de/",
+                    "title": "Mode Online Shop | ASOS",
+                    "domain": "asos.com",
+                },
+            ],
+            goal="compare black men's boots (size 42) between zalando and asos",
+        )
+        self.assertTrue(comp["ok"])
+        self.assertEqual(comp["uncited_cells"], 0)
+        res_md = str(comp["task"]["result_md"] or "")
+        self.assertNotIn("DAMEN SHOPPEN](https://", comp["table_md"])
+        self.assertNotIn("https://en.zalando.de/jack-and-jones", comp["table_md"])
+        self.assertIn("What was found", res_md)
+        self.assertIn("Recommendation & Why", res_md)
+        self.assertIn("Jack & Jones Leather Ankle Boot Black", res_md)
+        self.assertIn("en.zalando.de", comp["recommendation_md"])
+        self.assertIn("asos.com", comp["recommendation_md"])
+
 
 if __name__ == "__main__":
     unittest.main()
+

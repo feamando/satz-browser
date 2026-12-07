@@ -16,6 +16,7 @@ export interface ShortcutHandlers {
   onBookmarkCurrentPage: () => void;
   onFindInPage?: () => boolean;
   onFindStep?: (direction: "next" | "prev") => void;
+  onToggleVoicePrompt?: () => void;
   onEscape: () => void;
 }
 
@@ -42,6 +43,13 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
 
     if (!mod || e.altKey) return;
 
+    if (e.shiftKey && (e.code === "Space" || key === " ")) {
+      e.preventDefault();
+      e.stopPropagation();
+      handlers.onToggleVoicePrompt?.();
+      return;
+    }
+
     if (e.shiftKey && key === "l") {
       e.preventDefault();
       handlers.onFillLogin?.();
@@ -58,6 +66,13 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
       e.preventDefault();
       e.stopPropagation();
       handlers.onArchiveConversation?.();
+      return;
+    }
+
+    if (e.shiftKey && (key === "b" || e.code === "KeyB")) {
+      e.preventDefault();
+      e.stopPropagation();
+      handlers.onToggleBrain?.();
       return;
     }
 
@@ -123,12 +138,6 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
     if (key === "d") {
       e.preventDefault();
       handlers.onBookmarkCurrentPage();
-      return;
-    }
-
-    if (key === "b") {
-      e.preventDefault();
-      handlers.onToggleBrain?.();
       return;
     }
 

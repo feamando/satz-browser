@@ -659,13 +659,17 @@ class SatzSidecarRuntime:
         from satz_drives import SatzDrivesManager
         from satz_evals import EvalManager
         from satz_i18n import SatzI18nManager
+        from satz_notes import NotesManager
         from satz_providers import SatzProvidersManager
         from satz_skills import BehaviorMiner, DomainRecipeStore, SkillRunner
         from satz_telemetry import SatzTelemetryManager
         from satz_translate import SatzContentTranslator
+        from satz_whisper import WhisperRuntime
 
         self.telemetry = SatzTelemetryManager(self.legacy_store_path.parent, app_version=SATZ_SIDECAR_VERSION)
         self.drives = SatzDrivesManager(self)
+        self.notes = NotesManager(self)
+        self.whisper = WhisperRuntime(self)
         self.recipes = DomainRecipeStore(self)
         self.behavior = BehaviorMiner(self)
         self.skills = SkillRunner(self)
@@ -1149,6 +1153,12 @@ class SatzSidecarRuntime:
                     except Exception as de:
                         self.record_error("drives_sync_warmup", de)
 
+                if hasattr(self, "notes") and self.notes is not None:
+                    try:
+                        self.notes.reconcile_from_disk()
+                    except Exception as nte:
+                        self.record_error("notes_reconcile_warmup", nte)
+
                 # Release Gemma preload priority right after critical DB/sync setup finishes
                 self._unlock_busy_until = 0.0
 
@@ -1263,6 +1273,10 @@ class SatzSidecarRuntime:
             self.mail.rebind_profile(defer_sync_start=use_defer)
         if hasattr(self, "drives") and self.drives is not None:
             self.drives.rebind_profile(defer_sync_start=use_defer)
+        if hasattr(self, "whisper") and self.whisper is not None and not is_unlocked:
+            self.whisper.close()
+        if hasattr(self, "notes") and self.notes is not None:
+            self.notes.rebind_profile(defer_sync_start=use_defer)
 
         if use_defer and is_unlocked:
             self._warmup_gen += 1
@@ -1482,12 +1496,14 @@ class SatzSidecarRuntime:
             from satz_skills import ensure_skills_tables_on_conn
             from satz_providers import ensure_provider_tables_on_conn
             from satz_translate import ensure_translation_tables_on_conn
+            from satz_notes import init_notes_tables
             from satz_profile_bundle import ensure_planck_sync_triggers
 
             ensure_skills_tables_on_conn(db_conn)
             ensure_provider_tables_on_conn(db_conn)
             ensure_translation_tables_on_conn(db_conn)
             ensure_planck_sync_triggers(db_conn)
+            init_notes_tables(db_conn)
             if hasattr(self, "news") and self.news is not None:
                 self.news.seed_starter_feeds(db_conn)
             # Purge any historical source rows where unclosed <style> blocks polluted trafilatura fallback with raw CSS
@@ -1792,6 +1808,7 @@ class SatzSidecarRuntime:
         mail_status = self.mail.get_status() if hasattr(self, "mail") and self.mail else None
         news_status = self.news.get_status() if hasattr(self, "news") and self.news else None
         drives_status = self.drives.get_status() if hasattr(self, "drives") and self.drives else None
+        notes_status = self.notes.get_status_summary() if hasattr(self, "notes") and self.notes else None
         return {
             "online": True,
             "version": SATZ_SIDECAR_VERSION,
@@ -1809,6 +1826,7 @@ class SatzSidecarRuntime:
             "mail": mail_status,
             "news": news_status,
             "drives": drives_status,
+            "notes": notes_status,
             "profile": {
                 "unlocked": bool(self.passwords.unlocked),
                 "active_profile_id": self.passwords.active_profile_id if self.passwords.unlocked else None,
@@ -2180,6 +2198,7 @@ class SatzSidecarRuntime:
         role_news_reader = str(meta.get("model_role_news_reader") or "").strip() or role_reader
         default_news_analyzer = "template" if role_chat in _PLANCK_NON_GENERATIVE_MODELS else role_chat
         role_news_analyzer = str(meta.get("model_role_news_analyzer") or "").strip() or default_news_analyzer
+        role_whisper = str(meta.get("model_role_whisper") or "").strip() or "whisper:Systran/faster-whisper-small"
 
         providers_out: list[dict[str, Any]] = []
         for spec in self.CLOUD_PROVIDERS_SPEC:
@@ -2238,6 +2257,7 @@ class SatzSidecarRuntime:
                 "news_capture": role_news_capture,
                 "news_reader": role_news_reader,
                 "news_analyzer": role_news_analyzer,
+                "whisper": role_whisper,
                 "mail_classifier": "local heuristic + distilbert + gemma",
                 "brain_encoder": "planck13 (local)",
             },
@@ -2312,7 +2332,14 @@ class SatzSidecarRuntime:
                     "INSERT OR REPLACE INTO satz_meta (key, value) VALUES (?, ?)",
                     (role_key, canon_val),
                 )
+            if "role_whisper" in data and data["role_whisper"]:
+                self.store.db.execute(
+                    "INSERT OR REPLACE INTO satz_meta (key, value) VALUES (?, ?)",
+                    ("model_role_whisper", str(data["role_whisper"]).strip()),
+                )
             self.store.db.commit()
+        if "role_whisper" in data and hasattr(self, "whisper") and self.whisper is not None:
+            self.whisper.unload_model()
 
         test_result: dict[str, Any] = {}
         if spec and (refresh_only or data.get("verify_key") or api_key):
@@ -5090,6 +5117,11 @@ class SatzSidecarRuntime:
                 self.drives.close()
         except Exception:
             pass
+        try:
+            if getattr(self, "whisper", None) is not None:
+                self.whisper.close()
+        except Exception:
+            pass
         with self.store_lock:
             try:
                 self.store.close()
@@ -5955,18 +5987,38 @@ class SatzSidecarRuntime:
                 from datetime import datetime, timezone
 
                 q_low_ctx = question.lower()
-                wants_recent_news = any(
-                    w in q_low_ctx for w in ("news", "story", "stories", "headline", "today", "latest", "recent", "world", "briefing")
+                wants_recent_news = bool(
+                    re.search(
+                        r"\b(?:news|story|stories|headline|headlines|briefing|newspaper|world\s+news)\b",
+                        q_low_ctx,
+                    )
                 )
                 only_mail_sources = bool(valid_items) and all(
                     it["id"].startswith("mail:") or it["url"].startswith("satzmail://")
                     for it in valid_items
                 )
+                has_open_tab_sources = (
+                    any(bool(it.get("is_open_tab")) for it in valid_items)
+                    and not only_mail_sources
+                )
+                explicit_memory_or_bm_q = bool(
+                    re.search(
+                        r"\b(?:bookmark|bookmarked|bookmarks|saved|my\s+brain|knowledge\s*base|remember(?:ed)?|earlier\s+(?:tab|page)|previous\s+(?:tab|page))\b",
+                        q_low_ctx,
+                    )
+                )
+                open_tab_domains: set[str] = set()
+                for it in valid_items:
+                    if it.get("is_open_tab"):
+                        d_it = str(it.get("domain") or domain_of(str(it.get("url") or "")) or "").lower().removeprefix("www.")
+                        if d_it:
+                            open_tab_domains.add(d_it)
+
                 with self.store_lock:
                     stored_hits = self.store.local_passages(question, k=4)
                     bm_rows = (
                         []
-                        if (only_mail_sources and not wants_recent_news)
+                        if ((only_mail_sources and not wants_recent_news) or (has_open_tab_sources and not explicit_memory_or_bm_q and not wants_recent_news))
                         else self.store.db.execute(
                             "SELECT source_id, url, domain, title, text, updated_at FROM satz_sources WHERE source_id LIKE 'bookmark:%' OR source_id LIKE 'news:%' ORDER BY updated_at DESC LIMIT 24"
                         ).fetchall()
@@ -5982,6 +6034,15 @@ class SatzSidecarRuntime:
                     ):
                         continue
                     hdom = str(hp.get("domain") or domain_of(hurl) or "local")
+                    hdom_norm = hdom.lower().removeprefix("www.")
+                    if has_open_tab_sources and not explicit_memory_or_bm_q and not wants_recent_news:
+                        # Separate tab conversations only borrow historical passages from the same site(s),
+                        # never unrelated Wikipedia/News/other-conversation captures.
+                        if not open_tab_domains or not any(
+                            hdom_norm == od or hdom_norm.endswith(f".{od}") or od.endswith(f".{hdom_norm}")
+                            for od in open_tab_domains
+                        ):
+                            continue
                     htitle = str(hp.get("title") or hurl)
                     kb_lines.append(f"- ({hdom} · {htitle}): {htext}")
                 for bmr in bm_rows:
@@ -5993,6 +6054,8 @@ class SatzSidecarRuntime:
                     bdom = str(bmr["domain"] or domain_of(burl) or "bookmark")
                     btitle = str(bmr["title"] or burl)
                     is_news_src = bsid.startswith("news:")
+                    if is_news_src and not wants_recent_news:
+                        continue
                     matches_kw = any(k in norm_text(f"{btitle} {bdom} {btext[:600]}") for k in keys) or (bdom.lower() in q_low_ctx)
                     if matches_kw or (is_news_src and wants_recent_news):
                         if is_news_src:
@@ -6306,6 +6369,219 @@ class SatzSidecarRuntime:
             # Settings turn report "Read 5 sources" for one page.
             sources = select_active_tab_sources(sources, open_tabs)
 
+        intent_analysis: dict[str, Any] | None = None
+        is_non_artifact_origin = is_any_settings_origin or norm_origin in ("mail", "news", "news_perspectives")
+        _has_mail_src_fast = any(
+            any(tok in str(s.get("url") or "").lower() or tok in str(s.get("domain") or "").lower()
+                for tok in ("mail.google.com", "gmail", "outlook", "proton.me", "calendar.google.com", "satzmail://"))
+            for s in sources
+        )
+        _is_personal_or_mail_fast = bool(
+            _has_mail_src_fast
+            or re.search(
+                r"\b(unsubscribe|opt[\s-]?out|e-?mails?|mail|mails|inbox|thread|unread|"
+                r"my\s+(?:latest\s+)?(?:email|inbox|mail|account|calendar|messages|address|tab|page|order|package)|"
+                r"this\s+(?:email|page|tab|article|site|screen|message|thread)|"
+                r"store\s+the|save\s+the|in\s+the\s+knowledge\s*base|in\s+my\s+brain)\b",
+                user_msg,
+                re.IGNORECASE,
+            )
+        )
+        if not is_non_artifact_origin and user_msg and not user_msg.startswith("/") and not _is_personal_or_mail_fast:
+            from satz_tools.chat_intent import analyze_turn_intent, build_clarify_card_payload
+
+            saved_loc_pref = ""
+            if hasattr(self, "store") and self.store is not None:
+                try:
+                    with self.store_lock:
+                        intent_analysis = analyze_turn_intent(
+                            user_msg,
+                            db=self.store.db,
+                            conversation_id=conversation_id,
+                            saved_location=saved_loc_pref,
+                        )
+                except Exception:
+                    intent_analysis = None
+            if intent_analysis is not None:
+                if intent_analysis.get("readiness") == "ask":
+                    c_card = build_clarify_card_payload(
+                        intent_analysis,
+                        card_id=f"clarify-{int(time.time() * 1000)}",
+                    )
+                    q_prompts = [
+                        str(q.get("prompt") or "").strip()
+                        for q in (intent_analysis.get("questions") or [])[:2]
+                        if str(q.get("prompt") or "").strip()
+                    ]
+                    clarify_text = " ".join(q_prompts) or "Could you share a couple more details before I search?"
+                    try:
+                        from satz_tools.artifact_telemetry import record_artifact_telemetry
+
+                        record_artifact_telemetry(
+                            self,
+                            intent=str(intent_analysis.get("intent") or "other"),
+                            readiness="ask",
+                            clarify_outcome="asked",
+                            artifact_type="clarify_card",
+                            render_time_ms=int((time.perf_counter() - t0) * 1000),
+                        )
+                        self.record_harness_signal(
+                            query_type=str(intent_analysis.get("intent") or "general_chat"),
+                            prompt=user_msg,
+                            model_id=model_id,
+                            outcome_signal="clarify_asked",
+                            web_enabled=web_enabled,
+                            mail_enabled=mail_enabled,
+                        )
+                    except Exception:
+                        pass
+                    yield {
+                        "status": f"clarifying {intent_analysis.get('intent') or 'request'}...",
+                        "phase": "intent",
+                    }
+                    yield {"delta": clarify_text}
+                    yield {
+                        "done": True,
+                        "source_ids": [],
+                        "brain_sources": [],
+                        "ms": int((time.perf_counter() - t0) * 1000),
+                        "ui_cards": [c_card],
+                        "intent_analysis": intent_analysis,
+                        "effective_model": model_id,
+                        "effective_web": web_enabled,
+                        "effective_mail": mail_enabled,
+                    }
+                    return
+                _clar_out = str(intent_analysis.get("clarify_outcome") or "")
+                if _clar_out in ("answered", "just_show_me"):
+                    try:
+                        self.record_harness_signal(
+                            query_type=str(intent_analysis.get("intent") or "general_chat"),
+                            prompt=user_msg,
+                            model_id=model_id,
+                            outcome_signal=f"clarify_{_clar_out}",
+                            web_enabled=web_enabled,
+                            mail_enabled=mail_enabled,
+                        )
+                    except Exception:
+                        pass
+                if _clar_out in ("answered", "just_show_me") and intent_analysis.get("effective_prompt"):
+                    user_msg = str(intent_analysis["effective_prompt"])
+                if intent_analysis.get("intent") == "shopping" and intent_analysis.get("readiness") in ("ready", "ready_with_assumptions"):
+                    from satz_tools.shop_capture import execute_shopping_pipeline
+
+                    locale_now = "en"
+                    try:
+                        if hasattr(self, "get_i18n_status"):
+                            locale_now = str(self.get_i18n_status().get("active_locale") or "en")
+                    except Exception:
+                        locale_now = "en"
+
+                    pipe_gen = execute_shopping_pipeline(
+                        self,
+                        conversation_id=conversation_id or "shopping",
+                        intent_analysis=intent_analysis,
+                        db=self.store.db if hasattr(self, "store") and self.store is not None else None,
+                        open_tabs=open_tabs,
+                        locale=locale_now,
+                        focus_during_capture=True,
+                    )
+                    shop_res: dict[str, Any] = {}
+                    try:
+                        while True:
+                            ev = next(pipe_gen)
+                            yield ev
+                    except StopIteration as stop:
+                        if isinstance(stop.value, dict):
+                            shop_res = stop.value
+
+                    art = shop_res.get("artifact")
+                    prods_cnt = len(shop_res.get("products") or [])
+                    srcs_rows = list(shop_res.get("sources") or [])
+                    captured_cnt = sum(1 for s in srcs_rows if s.get("status") == "captured")
+                    ms_shop = int((time.perf_counter() - t0) * 1000)
+                    try:
+                        from satz_tools.artifact_telemetry import record_artifact_telemetry
+
+                        record_artifact_telemetry(
+                            self,
+                            intent="shopping",
+                            readiness=str(intent_analysis.get("readiness") or "ready"),
+                            clarify_outcome=_clar_out or "none",
+                            artifact_type=str((art or {}).get("type") or "product_grid"),
+                            sources=srcs_rows,
+                            product_count=prods_cnt,
+                            render_time_ms=ms_shop,
+                            cache_hit=bool(shop_res.get("cache_hit", False)),
+                        )
+                    except Exception:
+                        pass
+                    summary_txt = (
+                        f"Captured {prods_cnt} product(s) across {captured_cnt} source(s)."
+                        if prods_cnt > 0
+                        else "No products captured from these sources."
+                    )
+                    yield {"delta": summary_txt}
+                    yield {
+                        "done": True,
+                        "source_ids": [],
+                        "brain_sources": [],
+                        "ms": ms_shop,
+                        "chat_artifacts": [art] if isinstance(art, dict) else [],
+                        "intent_analysis": intent_analysis,
+                        "effective_model": model_id,
+                        "effective_web": True,
+                        "effective_mail": mail_enabled,
+                    }
+                    return
+                if intent_analysis.get("intent") == "locate" and intent_analysis.get("readiness") in ("ready", "ready_with_assumptions"):
+                    from satz_tools.locate_places import lookup_places_and_build_artifact
+
+                    yield {
+                        "status": f"searching places for '{str(intent_analysis.get('search_query') or '')[:40]}'...",
+                        "phase": "locate",
+                    }
+                    loc_res = lookup_places_and_build_artifact(
+                        self,
+                        intent_analysis=intent_analysis,
+                        artifact_id=f"art-places-{int(time.time() * 1000)}",
+                    )
+                    place_art = loc_res.get("artifact")
+                    cnt = len(loc_res.get("items") or [])
+                    ms_loc = int((time.perf_counter() - t0) * 1000)
+                    try:
+                        from satz_tools.artifact_telemetry import record_artifact_telemetry
+
+                        record_artifact_telemetry(
+                            self,
+                            intent="locate",
+                            readiness=str(intent_analysis.get("readiness") or "ready"),
+                            clarify_outcome=_clar_out or "none",
+                            artifact_type="place_list",
+                            product_count=cnt,
+                            render_time_ms=ms_loc,
+                        )
+                    except Exception:
+                        pass
+                    summary_loc = (
+                        f"Found {cnt} place(s) matching '{intent_analysis.get('search_query') or ''}'."
+                        if cnt > 0
+                        else "No matching places found."
+                    )
+                    yield {"delta": summary_loc}
+                    yield {
+                        "done": True,
+                        "source_ids": [],
+                        "brain_sources": [],
+                        "ms": ms_loc,
+                        "chat_artifacts": [place_art] if isinstance(place_art, dict) else [],
+                        "intent_analysis": intent_analysis,
+                        "effective_model": model_id,
+                        "effective_web": True,
+                        "effective_mail": mail_enabled,
+                    }
+                    return
+
         ns_multi_intent = bool(is_news_settings_origin and news_settings_is_multi_intent(user_msg))
         if is_any_settings_origin:
             if is_settings_origin:
@@ -6414,9 +6690,14 @@ class SatzSidecarRuntime:
         # or when `is_personal_or_tab_query` / explicit unsubscribe matches and mail accounts exist.
         mail_no_match_terms = ""
         mail_search_note = ""
+        mail_candidates: list[dict[str, Any]] = []
+        mail_meta: dict[str, Any] = {}
+        mail_turn_is_triage = False
+        mail_turn_no_match = False
+        is_mail_search_turn = False
+        is_explicit_mail_query = False
         if not is_any_settings_origin and getattr(self, "mail", None) is not None and self.passwords.unlocked:
             existing_sids = {str(s.get("id") or "") for s in combined_sources}
-            mail_candidates: list[dict[str, Any]] = []
             if unsub_intent["is_unsubscribe"]:
                 q_unsub = unsub_intent.get("target_query") or ""
                 mid_unsub = unsub_intent.get("message_id") or ""
@@ -6453,19 +6734,38 @@ class SatzSidecarRuntime:
                     re.IGNORECASE,
                 )
             )
-            mail_meta: dict[str, Any] = {}
+            from satz_tools.mail_summary import is_mail_summary_query
+
             is_mail_search_turn = bool((mail_enabled or is_explicit_mail_query or norm_origin == "mail") and user_msg)
+            refers_open_web_tab = bool(
+                re.search(
+                    r"\b(?:this\s+(?:page|tab|article|site|screen)|attached\s+(?:tab|source|page))\b",
+                    user_msg,
+                    re.IGNORECASE,
+                )
+            )
+            has_caller_mail_sources = any(str(s.get("id") or "").startswith("mail:") for s in sources)
+            early_mail_summary_intent = bool(
+                (norm_origin == "mail" or (mail_enabled and is_explicit_mail_query and not has_caller_mail_sources))
+                and is_mail_summary_query(user_msg, False)
+                and not refers_open_web_tab
+            )
             if is_mail_search_turn:
-                if hasattr(self.mail, "query_mail_for_chat_context"):
+                if early_mail_summary_intent:
+                    mail_turn_is_triage = True
+                elif hasattr(self.mail, "query_mail_for_chat_context"):
                     try:
-                        q_out = self.mail.query_mail_for_chat_context(user_msg, limit=6, return_meta=True)
+                        q_out = self.mail.query_mail_for_chat_context(user_msg, limit=20, return_meta=True)
                         if isinstance(q_out, tuple) and len(q_out) == 2:
                             mail_candidates, mail_meta = list(q_out[0] or []), dict(q_out[1] or {})
                         else:
                             mail_candidates = list(q_out or [])
                     except TypeError:
-                        mail_candidates = list(self.mail.query_mail_for_chat_context(user_msg, limit=6) or [])
-                if mail_candidates:
+                        mail_candidates = list(self.mail.query_mail_for_chat_context(user_msg, limit=20) or [])
+                if early_mail_summary_intent:
+                    pass
+                elif mail_candidates:
+                    mail_turn_is_triage = bool(mail_meta.get("is_triage_query"))
                     tids_matched = {
                         str(mc.get("thread_id") or mc.get("id") or "")
                         for mc in mail_candidates
@@ -6482,6 +6782,7 @@ class SatzSidecarRuntime:
                         is_triage_q = bool(qa_fallback.get("is_triage_query"))
                         mail_meta["query_analysis"] = qa_fallback
                     if is_triage_q:
+                        mail_turn_is_triage = True
                         triage = self.mail.get_triage_set()
                         triage_srcs = list((triage.get("sources") or [])[:5])
                         for ts in triage_srcs:
@@ -6490,6 +6791,7 @@ class SatzSidecarRuntime:
                                 combined_sources.append(ts)
                         mail_meta["triage_fallback"] = True
                     else:
+                        mail_turn_no_match = True
                         qa_terms = list(((mail_meta.get("query_analysis") or {}).get("all_search_terms")) or [])
                         mail_no_match_terms = ", ".join(qa_terms[:6]) or user_msg[:48]
                         mail_search_note = f"[MAIL SEARCH: Searched local mailbox for '{mail_no_match_terms}' - 0 matching messages found.]"
@@ -6566,7 +6868,67 @@ class SatzSidecarRuntime:
             if drive_sources:
                 is_personal_or_tab_query = True
 
+        # Inject local Notes & transcripts when in `conv-notes` or explicitly asking about notes/meetings/transcripts
+        is_notes_origin = str(origin or "").strip().lower() == "notes" or conversation_id == "conv-notes"
+        is_explicit_notes_query = bool(
+            re.search(
+                r"\b(notes?|meetings?|transcripts?|action\s+items?|recordings?|what\s+did\s+we\s+decide)\b",
+                user_msg,
+                re.IGNORECASE,
+            )
+        )
+        if not is_any_settings_origin and (is_notes_origin or is_explicit_notes_query) and getattr(self, "notes", None) is not None and self.passwords.unlocked:
+            existing_note_sids = {str(s.get("id") or "") for s in combined_sources}
+            try:
+                notes_res = self.notes.list_notes(query=user_msg, mode="all", limit=6, offset=0)
+                if not (notes_res.get("notes") or []) and is_notes_origin:
+                    notes_res = self.notes.list_notes(query="", mode="all", limit=6, offset=0)
+                for nrow in (notes_res.get("notes") or [])[:5]:
+                    nid = str(nrow.get("note_id") or "")
+                    nsid = f"note:{nid}"
+                    if not nid or nsid in existing_note_sids:
+                        continue
+                    ndet = self.notes.get_note_detail(nid) or nrow
+                    tr_lines = [
+                        f"[{s.get('ts_label') or '00:00'}] {s.get('speaker') or 'You'}: {s.get('text') or ''}"
+                        for s in (ndet.get("transcript") or [])[:60]
+                        if isinstance(s, dict) and s.get("text")
+                    ]
+                    act_lines = [
+                        f"[{'x' if a.get('done') else ' '}] {a.get('text') or ''}"
+                        for a in (ndet.get("action_items") or [])[:20]
+                        if isinstance(a, dict) and a.get("text")
+                    ]
+                    note_txt = "\n\n".join(
+                        p for p in [
+                            f"Mode: {ndet.get('mode') or 'manual'}",
+                            f"Summary: {ndet.get('summary')}" if ndet.get("summary") else "",
+                            ("Action Items:\n" + "\n".join(f"- {ln}" for ln in act_lines)) if act_lines else "",
+                            f"Notes:\n{ndet.get('notes_body')}" if ndet.get("notes_body") else "",
+                            ("Transcript:\n" + "\n".join(tr_lines)) if tr_lines else "",
+                        ] if p
+                    )
+                    if note_txt:
+                        existing_note_sids.add(nsid)
+                        combined_sources.append(
+                            {
+                                "id": nsid,
+                                "url": f"satznotes://{nid}",
+                                "title": str(ndet.get("title") or nrow.get("title") or nid),
+                                "domain": "notes",
+                                "text": note_txt[:8000],
+                                "is_open_tab": True,
+                            }
+                        )
+                if existing_note_sids and any(str(s.get("domain") or "") == "notes" for s in combined_sources):
+                    is_personal_or_tab_query = True
+            except Exception:
+                pass
+
         from satz_web_harness import (
+            _COMMERCIAL_OR_PRODUCT_QUERY_RE,
+            _ENCYCLOPEDIC_QUERY_RE,
+            _extract_target_site_domains,
             WebSearchSessionHarness,
             is_explicit_web_search_request,
             resolve_web_search_query,
@@ -6577,6 +6939,11 @@ class SatzSidecarRuntime:
         explicit_web_req = is_explicit_web_search_request(user_msg, prior)
         cloud_parsed = self._parse_cloud_model_id(model_id)
         resolved_search_q = resolve_web_search_query(user_msg, prior) if (explicit_web_req or web_enabled) else user_msg
+        target_site_domains = _extract_target_site_domains(resolved_search_q or user_msg, combined_sources)
+        is_comm_or_site_q = bool(
+            (target_site_domains or _COMMERCIAL_OR_PRODUCT_QUERY_RE.search(user_msg or ""))
+            and not _ENCYCLOPEDIC_QUERY_RE.search(user_msg or "")
+        )
 
         # Detect when the user is asking to find/search items on a site or for fresh web news
         is_site_discovery_query = bool(
@@ -6660,7 +7027,8 @@ class SatzSidecarRuntime:
                     source_stats_list=[],
                 )
                 search_res = local_web_harness.execute_web_search(search_q, max_results=4)
-                if not search_res.get("results"):
+                has_any_open_tab = any(bool(cs.get("is_open_tab")) for cs in combined_sources)
+                if not search_res.get("results") and not is_comm_or_site_q and not has_any_open_tab:
                     ans = self.run_answer(search_q, session_id="chat-web")
                     existing_urls = {s.get("url") for s in combined_sources}
                     for ws in ans.get("sources", [])[:3]:
@@ -6852,6 +7220,14 @@ class SatzSidecarRuntime:
                 pass
         if mail_search_note:
             context_str = f"{mail_search_note}\n\n{context_str}".strip() if context_str else mail_search_note
+        if intent_analysis is not None and intent_analysis.get("intent") == "comparison":
+            try:
+                from satz_tools.compare_artifacts import comparison_prompt_addendum
+
+                cmp_hint = comparison_prompt_addendum(intent_analysis)
+                brain_context = f"{brain_context}\n\n{cmp_hint}".strip() if brain_context else cmp_hint
+            except Exception:
+                pass
         t_context_ms = int((time.perf_counter() - t_ctx_start) * 1000)
         if not is_any_settings_origin and (not is_bare_url_fast or str(effort_override or "").strip() or str(min_effort or "").strip()):
             bump_val = int(route_decision.get("effort_bump") or 0)
@@ -6899,9 +7275,108 @@ class SatzSidecarRuntime:
         effective_local_model_id = model_id
         local_settings_skip = False
         planck_handled = False
+        mail_summary_handled = False
+        precomputed_mail_summary: dict[str, Any] | None = None
+
+        from satz_tools.mail_summary import (
+            build_mail_summary,
+            is_mail_summary_query,
+            parse_summary_window_days,
+        )
+
+        is_mail_origin_here = norm_origin == "mail"
+        is_news_origin_here = norm_origin in ("news", "news_perspectives")
+        caller_has_mail_sources = any(str(s.get("id") or "").startswith("mail:") for s in sources)
+        wants_mail_summary = bool(
+            not is_any_settings_origin
+            and not is_news_origin_here
+            and not mail_turn_no_match
+            and getattr(self, "mail", None) is not None
+            and self.passwords.unlocked
+            and (is_mail_origin_here or (mail_enabled and is_explicit_mail_query and not caller_has_mail_sources))
+            and (is_mail_origin_here and mail_turn_is_triage or is_mail_summary_query(user_msg, mail_turn_is_triage and (is_mail_origin_here or not caller_has_mail_sources)))
+            and not (
+                refers_open_web_tab
+                and any(
+                    str(s.get("url") or "").startswith(("http://", "https://"))
+                    for s in combined_sources
+                )
+            )
+        )
+        if wants_mail_summary:
+            yield {
+                "status": "summarizing recent emails...",
+                "phase": "mail_summary",
+            }
+            precomputed_mail_summary = build_mail_summary(
+                self.mail,
+                query=user_msg,
+                window_days=parse_summary_window_days(user_msg),
+                runtime=self,
+                model_id=model_id,
+            )
+            sum_shape = precomputed_mail_summary["result_shape"]
+            sum_msgs = list(sum_shape.get("messages") or [])
+            used_source_ids = [
+                f"mail:{m['message_id']}"
+                for m in sum_msgs
+                if m.get("message_id")
+            ]
+            hydrated_sources = [
+                {
+                    "id": f"mail:{m['message_id']}",
+                    "url": f"satzmail://message/{m['message_id']}",
+                    "title": f"{m.get('from_name') or m.get('from_addr')}: {m.get('subject')}",
+                    "domain": "mail",
+                    "text": str(m.get("body_text") or m.get("snippet") or ""),
+                    "snippet": str(m.get("snippet") or ""),
+                    "capture_mode": "mail",
+                }
+                for m in sum_msgs
+                if m.get("message_id")
+            ]
+            idx_by_mid = {
+                str(m["message_id"]): idx
+                for idx, m in enumerate(sum_msgs, 1)
+                if m.get("message_id")
+            }
+            if sum_shape.get("empty_reason") or not sum_shape.get("topics"):
+                w_days = int(sum_shape.get("window_days") or 7)
+                h_promos = int((sum_shape.get("counts") or {}).get("hidden_promotions") or 0)
+                full_raw = (
+                    f"Nothing needs action in the last {w_days} day{'s' if w_days != 1 else ''}."
+                    + (f" ({h_promos} promotion{'s' if h_promos != 1 else ''} hidden.)" if h_promos else "")
+                )
+            else:
+                sum_lines: list[str] = []
+                for t_item in sum_shape.get("topics") or []:
+                    cites = " ".join(
+                        f"[{idx_by_mid[mid]}]"
+                        for mid in (t_item.get("message_ids") or [])
+                        if mid in idx_by_mid
+                    )
+                    sent_txt = " ".join(
+                        str(s.get("text") or "").strip()
+                        for s in (t_item.get("sentences") or [])
+                        if s.get("text")
+                    )
+                    sum_lines.append(
+                        f"- **{t_item.get('title')}** ({t_item.get('cue')}): {sent_txt} {cites}".strip()
+                    )
+                full_raw = "\n".join(sum_lines)
+            in_brain_tag = True
+            first_delta_ts = first_delta_ts or time.perf_counter()
+            yield {"status": "streaming response tokens...", "phase": "streaming"}
+            if full_raw:
+                yield {"delta": full_raw}
+                emitted_len = len(full_raw)
+            mail_summary_handled = True
+
         is_planck_mode = effective_local_model_id in _PLANCK_NON_GENERATIVE_MODELS
         is_real_ensure = getattr(self.ensure_gemma, "__func__", None) is SatzSidecarRuntime.ensure_gemma
-        if cloud_parsed is None and is_planck_mode:
+        if mail_summary_handled:
+            pass
+        elif cloud_parsed is None and is_planck_mode:
             if is_any_settings_origin:
                 local_settings_skip = True
                 in_brain_tag = True
@@ -6966,7 +7441,15 @@ class SatzSidecarRuntime:
                             "add a Cloud API key, or click Use Planck instead."
                         )
 
-        if local_settings_skip or planck_handled:
+        hold_unverified_settings_stream = bool(
+            is_any_settings_origin
+            and re.search(
+                r"\b(?:change|set|switch|use|update|make|assign|turn|enable|disable|add|create|delete|remove|connect|import|translate)\b",
+                user_msg or "",
+                re.IGNORECASE,
+            )
+        )
+        if local_settings_skip or planck_handled or mail_summary_handled:
             pass
         elif cloud_parsed is not None:
             prov_id, prov_slug = cloud_parsed
@@ -7011,6 +7494,8 @@ class SatzSidecarRuntime:
                     if "__full_raw" in ev:
                         full_raw = str(ev["__full_raw"] or "")
                     elif "delta" in ev:
+                        if hold_unverified_settings_stream and not getattr(session_harness, "tool_trace", None):
+                            continue
                         if stopped_for_brain_tag:
                             continue
                         cloud_pending += str(ev["delta"] or "")
@@ -7164,26 +7649,36 @@ class SatzSidecarRuntime:
                     )
                     full_raw = visible_cloud if tag_pos == -1 else f"{visible_cloud}\n{full_raw[tag_pos:]}"
                     replaced_for_actor = True
-                if emitted_len == 0:
-                    if visible_cloud:
-                        if first_delta_ts <= 0.0:
-                            ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
-                            first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
-                        if not streaming_phase_sent:
-                            yield {"status": "streaming response tokens...", "phase": "streaming"}
-                        yield {"delta": visible_cloud}
-                        emitted_len = len(visible_cloud)
-                elif replaced_for_actor:
-                    yield {"delta": f"\n\n{visible_cloud}"}
-                    emitted_len += len(visible_cloud) + 2
-                else:
-                    emitted_so_far = "".join(emitted_text_parts)
-                    tail_rem = visible_cloud[len(emitted_so_far) :] if visible_cloud.startswith(emitted_so_far) else ""
-                    if tail_rem:
-                        if not streaming_phase_sent:
-                            yield {"status": "streaming response tokens...", "phase": "streaming"}
-                        yield {"delta": tail_rem}
-                        emitted_len += len(tail_rem)
+                defer_unverified_mutation = bool(
+                    is_any_settings_origin
+                    and not getattr(session_harness, "tool_trace", None)
+                    and re.search(
+                        r"\b(?:change|set|switch|use|update|make|assign|turn|enable|disable|add|create|delete|remove|connect|import|translate)\b",
+                        user_msg or "",
+                        re.IGNORECASE,
+                    )
+                )
+                if not defer_unverified_mutation:
+                    if emitted_len == 0:
+                        if visible_cloud:
+                            if first_delta_ts <= 0.0:
+                                ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
+                                first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
+                            if not streaming_phase_sent:
+                                yield {"status": "streaming response tokens...", "phase": "streaming"}
+                            yield {"delta": visible_cloud}
+                            emitted_len = len(visible_cloud)
+                    elif replaced_for_actor:
+                        yield {"delta": f"\n\n{visible_cloud}"}
+                        emitted_len += len(visible_cloud) + 2
+                    else:
+                        emitted_so_far = "".join(emitted_text_parts)
+                        tail_rem = visible_cloud[len(emitted_so_far) :] if visible_cloud.startswith(emitted_so_far) else ""
+                        if tail_rem:
+                            if not streaming_phase_sent:
+                                yield {"status": "streaming response tokens...", "phase": "streaming"}
+                            yield {"delta": tail_rem}
+                            emitted_len += len(tail_rem)
                 in_brain_tag = True
         else:
             target_llm_dir = self._gemma_dir(effective_local_model_id)
@@ -7286,8 +7781,19 @@ class SatzSidecarRuntime:
             ]
             yield {"delta": "".join(confirm_lines)}
 
-        # Deterministic fallback for Settings & News Settings turns if a small/local model emitted zero tool calls
-        if is_any_settings_origin and not getattr(session_harness, "ui_cards", None):
+        _SETTINGS_DONE_CLAIM_CHECK_RE = re.compile(
+            r"\b(?:done|now\s+set|are\s+(?:now\s+)?set|is\s+(?:now\s+)?set|has\s+been\s+(?:set|updated|changed)|"
+            r"have\s+(?:updated|changed|switched)|updated\s+your)\b",
+            re.IGNORECASE,
+        )
+        _SETTINGS_MUTATION_ASK_CHECK_RE = re.compile(
+            r"\b(?:change|set|switch|use|update|make|assign|turn|enable|disable|add|create|delete|remove|connect|import|translate)\b",
+            re.IGNORECASE,
+        )
+
+        # Deterministic fallback for Settings & News Settings turns if a model emitted zero tool calls or no cards
+        pre_fb_trace_cnt = len(getattr(session_harness, "tool_trace", None) or [])
+        if is_any_settings_origin and (not getattr(session_harness, "ui_cards", None) or pre_fb_trace_cnt == 0):
             try:
                 if is_news_settings_origin:
                     from satz_tools.fallback import maybe_fallback_news_settings_cards
@@ -7306,12 +7812,19 @@ class SatzSidecarRuntime:
                         user_msg=user_msg,
                         staged_files=staged_files,
                     )
+                post_fb_trace_cnt = len(getattr(session_harness, "tool_trace", None) or [])
+                fb_ran_tool = post_fb_trace_cnt > pre_fb_trace_cnt
                 fb_text = str(getattr(session_harness, "fallback_reply_text", "") or "").strip()
                 if fb_text:
-                    if not (cleaned_final or "").strip():
+                    if emitted_len == 0 or (fb_ran_tool and pre_fb_trace_cnt == 0):
+                        if emitted_len > 0:
+                            add_verified = f"\n\n**Verified update:**\n{fb_text}"
+                            yield {"delta": add_verified}
+                            emitted_len += len(add_verified)
+                        else:
+                            yield {"delta": fb_text}
+                            emitted_len += len(fb_text)
                         cleaned_final = fb_text
-                        yield {"delta": fb_text}
-                        emitted_len += len(fb_text)
                     else:
                         add_fb = f"\n\n{fb_text}"
                         cleaned_final = f"{cleaned_final.rstrip()}{add_fb}"
@@ -7328,7 +7841,7 @@ class SatzSidecarRuntime:
                         f"Prepared **{card0.get('title') or 'Settings card'}** below. "
                         f"{card0.get('subtitle') or default_sub}"
                     ).strip()
-                    if not (cleaned_final or "").strip():
+                    if not (cleaned_final or "").strip() or emitted_len == 0:
                         cleaned_final = note
                         yield {"delta": note}
                         emitted_len += len(note)
@@ -7337,8 +7850,41 @@ class SatzSidecarRuntime:
                         cleaned_final = f"{cleaned_final.rstrip()}{add_note}"
                         yield {"delta": add_note}
                         emitted_len += len(add_note)
+                elif emitted_len == 0 and (cleaned_final or "").strip():
+                    if _SETTINGS_MUTATION_ASK_CHECK_RE.search(user_msg or "") and pre_fb_trace_cnt == 0 and _SETTINGS_DONE_CLAIM_CHECK_RE.search(cleaned_final):
+                        warn_txt = (
+                            "No settings change was applied because no settings tool executed on this turn. "
+                            "Check the exact setting or model name and try again."
+                        )
+                        cleaned_final = warn_txt
+                        yield {"delta": warn_txt}
+                        emitted_len += len(warn_txt)
+                    else:
+                        yield {"delta": cleaned_final}
+                        emitted_len += len(cleaned_final)
             except Exception as fb_exc:
                 self.record_error("settings_fallback", fb_exc)
+                if emitted_len == 0 and (cleaned_final or "").strip():
+                    yield {"delta": cleaned_final}
+                    emitted_len += len(cleaned_final)
+
+        if (
+            not is_any_settings_origin
+            and not getattr(session_harness, "tool_trace", None)
+            and re.search(
+                r"\b(?:change|set|switch|update|use)\b.{0,55}\b(?:model|models|chat\s+model|reading\s+model|reader\s+model|news\s+planner|news\s+reader|news\s+analyzer)\b",
+                user_msg or "",
+                re.IGNORECASE,
+            )
+            and _SETTINGS_DONE_CLAIM_CHECK_RE.search(cleaned_final or "")
+        ):
+            guard_note = (
+                "\n\nNote: Browser settings and model roles were **not** changed from this tab conversation. "
+                "Open **Settings -> Models** or the **Settings** chat to apply model changes."
+            )
+            cleaned_final = f"{(cleaned_final or '').rstrip()}{guard_note}"
+            yield {"delta": guard_note}
+            emitted_len += len(guard_note)
 
         # Ensure gated Actor unsubscribe task is prepared when requested by user (covers local Gemma too)
         if allow_unsub_fallback and not prepared_tasks:
@@ -7397,34 +7943,42 @@ class SatzSidecarRuntime:
         # Section 3.3 (M10) & Section 6 (M20): Deterministic citation verification over [n] and [Bn]
         cite_res = check_citations(cleaned_final, hydrated_sources, brain_sources=brain_sources)
 
-        # Collect visual/image findings across all hydrated sources (live open tabs first, then web)
+        is_mail_origin = norm_origin == "mail"
+        is_news_origin = norm_origin in ("news", "news_perspectives")
+        suppress_web_previews = is_mail_origin or is_news_origin
+
+        # Collect visual/image findings across hydrated sources (never for mail or news chat)
         collected_findings: list[dict[str, Any]] = []
         seen_finding_imgs: set[str] = set()
-        for hs in hydrated_sources:
-            for fd in hs.get("findings") or []:
-                if not isinstance(fd, dict):
-                    continue
-                img_u = str(fd.get("image_url") or "").strip()
-                if not img_u or img_u in seen_finding_imgs:
-                    continue
-                seen_finding_imgs.add(img_u)
-                collected_findings.append(
-                    {
-                        "image_url": img_u,
-                        "title": str(fd.get("title") or hs.get("title") or "").strip()[:120],
-                        "price": str(fd.get("price") or "").strip()[:32],
-                        "page_url": str(fd.get("page_url") or hs.get("url") or img_u).strip(),
-                    }
-                )
+        if not suppress_web_previews:
+            for hs in hydrated_sources:
+                for fd in hs.get("findings") or []:
+                    if not isinstance(fd, dict):
+                        continue
+                    img_u = str(fd.get("image_url") or "").strip()
+                    if not img_u or img_u in seen_finding_imgs:
+                        continue
+                    seen_finding_imgs.add(img_u)
+                    collected_findings.append(
+                        {
+                            "image_url": img_u,
+                            "title": str(fd.get("title") or hs.get("title") or "").strip()[:120],
+                            "price": str(fd.get("price") or "").strip()[:32],
+                            "page_url": str(fd.get("page_url") or hs.get("url") or img_u).strip(),
+                        }
+                    )
+                    if len(collected_findings) >= 8:
+                        break
                 if len(collected_findings) >= 8:
                     break
-            if len(collected_findings) >= 8:
-                break
 
-        # Collect inline email cards (and their attachments) for any referenced mail:<id> sources
+        # Collect inline email cards (and their attachments) for referenced mail:<id> sources and search hits
         email_cards: list[dict[str, Any]] = []
-        if not is_any_settings_origin and getattr(self, "mail", None) is not None and self.passwords.unlocked:
+        if precomputed_mail_summary is not None:
+            email_cards = list((precomputed_mail_summary.get("result_shape") or {}).get("messages") or [])
+        elif not is_any_settings_origin and getattr(self, "mail", None) is not None and self.passwords.unlocked:
             seen_mail_ids: set[str] = set()
+            mail_id_candidates: list[tuple[str, str]] = []
             for hs in hydrated_sources:
                 sid = str(hs.get("id") or "")
                 u = str(hs.get("url") or "")
@@ -7433,6 +7987,13 @@ class SatzSidecarRuntime:
                     mid = sid.split("mail:", 1)[1].strip()
                 elif u.startswith("satzmail://message/"):
                     mid = u.split("satzmail://message/", 1)[1].split("/")[0].strip()
+                if mid:
+                    mail_id_candidates.append((mid, sid or f"mail:{mid}"))
+            for mc in mail_candidates:
+                m_mid = str(mc.get("id") or "").strip()
+                if m_mid:
+                    mail_id_candidates.append((m_mid, f"mail:{m_mid}"))
+            for mid, sid in mail_id_candidates:
                 if not mid or mid in seen_mail_ids:
                     continue
                 seen_mail_ids.add(mid)
@@ -7444,7 +8005,9 @@ class SatzSidecarRuntime:
                     email_cards.append(
                         {
                             "message_id": mid,
-                            "source_id": sid or f"mail:{mid}",
+                            "source_id": sid,
+                            "thread_id": str(m_obj.get("thread_id") or ""),
+                            "account_id": str(m_obj.get("account_id") or ""),
                             "subject": str(m_obj.get("subject") or "(no subject)"),
                             "from_name": str(m_obj.get("from_name") or ""),
                             "from_addr": str(m_obj.get("from_addr") or ""),
@@ -7453,80 +8016,278 @@ class SatzSidecarRuntime:
                             "snippet": str(m_obj.get("snippet") or "")[:200],
                             "body_text": str(parts_obj.get("new") or m_obj.get("body_text") or "")[:4000],
                             "quoted_text": str(parts_obj.get("quote") or "")[:2000],
+                            "has_html": bool(m_obj.get("has_html")),
+                            "allow_remote_images": bool(m_obj.get("allow_remote_images")),
                             "attachments": m_obj.get("attachments") or [],
                             "can_unsubscribe": bool(unsub_m.get("available")),
                             "unsubscribe_method": str(unsub_m.get("preferred_method") or ""),
                         }
                     )
-                if len(email_cards) >= 6:
+                if len(email_cards) >= 20:
                     break
 
-        hydrated_by_url = {
-            str(hs.get("url") or "").strip(): hs
-            for hs in hydrated_sources
-            if str(hs.get("url") or "").strip()
-        }
         all_preview_sources: list[dict[str, str]] = []
-        seen_prev_urls: set[str] = set()
-        for raw_prev in [*cited_web_sources, *hydrated_sources]:
-            p_url = str(raw_prev.get("url") or "").strip()
-            if not p_url.startswith(("http://", "https://")) or p_url in seen_prev_urls:
-                continue
-            seen_prev_urls.add(p_url)
-            hs_match = hydrated_by_url.get(p_url) or {}
-            p_dom = str(raw_prev.get("domain") or hs_match.get("domain") or "").strip()
-            p_snip = self._clean_digest_snippet(
-                str(raw_prev.get("snippet") or hs_match.get("snippet") or hs_match.get("summary") or ""),
-                240,
-            )
-            p_img = str(raw_prev.get("image_url") or "").strip()
-            if not p_img:
-                for fd in hs_match.get("findings") or []:
-                    if isinstance(fd, dict) and self._is_valid_preview_img_url(str(fd.get("image_url") or "")):
-                        p_img = str(fd["image_url"]).strip()
-                        break
-            all_preview_sources.append(
-                {
-                    "url": p_url,
-                    "title": str(raw_prev.get("title") or hs_match.get("title") or p_url),
-                    "domain": p_dom,
-                    "snippet": p_snip,
-                    "image_url": p_img,
-                }
-            )
-        if all_preview_sources:
-            try:
-                cached_previews = self.merge_previews_into_sources(
-                    all_preview_sources,
-                    collected_findings,
-                    seen_finding_imgs,
-                    max_items=8,
-                    max_findings=8,
-                    fetch_missing=False,
+        if not suppress_web_previews:
+            hydrated_by_url = {
+                str(hs.get("url") or "").strip(): hs
+                for hs in hydrated_sources
+                if str(hs.get("url") or "").strip()
+            }
+            seen_prev_urls: set[str] = set()
+            for raw_prev in [*cited_web_sources, *hydrated_sources]:
+                p_url = str(raw_prev.get("url") or "").strip()
+                if not p_url.startswith(("http://", "https://")) or p_url in seen_prev_urls:
+                    continue
+                seen_prev_urls.add(p_url)
+                hs_match = hydrated_by_url.get(p_url) or {}
+                p_dom = str(raw_prev.get("domain") or hs_match.get("domain") or "").strip()
+                p_snip = self._clean_digest_snippet(
+                    str(raw_prev.get("snippet") or hs_match.get("snippet") or hs_match.get("summary") or ""),
+                    240,
                 )
-                missing_previews = [
-                    dict(ps)
-                    for ps in all_preview_sources[:8]
-                    if not (
-                        (cached_previews.get(ps["url"], {}).get("image_url") or ps.get("image_url"))
-                        and (cached_previews.get(ps["url"], {}).get("snippet") or ps.get("snippet"))
+                p_img = str(raw_prev.get("image_url") or "").strip()
+                if not p_img:
+                    for fd in hs_match.get("findings") or []:
+                        if isinstance(fd, dict) and self._is_valid_preview_img_url(str(fd.get("image_url") or "")):
+                            p_img = str(fd["image_url"]).strip()
+                            break
+                all_preview_sources.append(
+                    {
+                        "url": p_url,
+                        "title": str(raw_prev.get("title") or hs_match.get("title") or p_url),
+                        "domain": p_dom,
+                        "snippet": p_snip,
+                        "image_url": p_img,
+                    }
+                )
+            if all_preview_sources:
+                try:
+                    cached_previews = self.merge_previews_into_sources(
+                        all_preview_sources,
+                        collected_findings,
+                        seen_finding_imgs,
+                        max_items=8,
+                        max_findings=8,
+                        fetch_missing=False,
                     )
-                ]
-                if (
-                    missing_previews
-                    and not getattr(self, "_closed", False)
-                    and bool(getattr(getattr(getattr(self, "web", None), "cache", None), "online", False))
-                    and getattr(self, "_preview_executor", None) is not None
-                ):
-                    def _bg_hydrate_previews(items_to_fetch: list[dict[str, str]]) -> None:
-                        if getattr(self, "_closed", False):
-                            return
-                        try:
-                            self.enrich_url_previews(items_to_fetch, fetch_missing=True, max_items=8)
-                        except Exception:
-                            pass
+                    missing_previews = [
+                        dict(ps)
+                        for ps in all_preview_sources[:8]
+                        if not (
+                            (cached_previews.get(ps["url"], {}).get("image_url") or ps.get("image_url"))
+                            and (cached_previews.get(ps["url"], {}).get("snippet") or ps.get("snippet"))
+                        )
+                    ]
+                    if (
+                        missing_previews
+                        and not getattr(self, "_closed", False)
+                        and bool(getattr(getattr(getattr(self, "web", None), "cache", None), "online", False))
+                        and getattr(self, "_preview_executor", None) is not None
+                    ):
+                        def _bg_hydrate_previews(items_to_fetch: list[dict[str, str]]) -> None:
+                            if getattr(self, "_closed", False):
+                                return
+                            try:
+                                self.enrich_url_previews(items_to_fetch, fetch_missing=True, max_items=8)
+                            except Exception:
+                                pass
 
-                    self._preview_executor.submit(_bg_hydrate_previews, missing_previews)
+                        self._preview_executor.submit(_bg_hydrate_previews, missing_previews)
+                except Exception:
+                    pass
+
+        result_shape: dict[str, Any] | None = None
+        is_mail_result_turn = bool(
+            precomputed_mail_summary is not None
+            or is_mail_origin
+            or (
+                not is_news_origin
+                and is_mail_search_turn
+                and (bool(email_cards) or mail_turn_no_match)
+                and not all_preview_sources
+            )
+        )
+        if precomputed_mail_summary is not None:
+            result_shape = dict(precomputed_mail_summary["result_shape"])
+        elif is_mail_result_turn:
+            is_summary_turn = bool(
+                (is_mail_origin or not caller_has_mail_sources)
+                and (
+                    (is_mail_origin and mail_turn_is_triage)
+                    or (
+                        not mail_turn_no_match
+                        and is_mail_summary_query(
+                            user_msg,
+                            mail_turn_is_triage and (is_mail_origin or not caller_has_mail_sources),
+                        )
+                    )
+                )
+            )
+            eff_window_days = parse_summary_window_days(user_msg)
+            if is_summary_turn and getattr(self, "mail", None) is not None and self.passwords.unlocked:
+                computed_sum = build_mail_summary(
+                    self.mail,
+                    query=user_msg,
+                    window_days=eff_window_days,
+                    runtime=self,
+                    model_id=model_id,
+                )
+                result_shape = dict(computed_sum["result_shape"])
+                email_cards = list(result_shape.get("messages") or [])
+            elif is_summary_turn:
+                result_shape = {
+                    "kind": "mail_summary",
+                    "window_days": eff_window_days,
+                    "date_range": "",
+                    "counts": {
+                        "total_in_window": len(email_cards),
+                        "candidates": len(email_cards),
+                        "threads": len(email_cards),
+                        "topics": 0,
+                        "hidden_promotions": 0,
+                        "dropped_notices": 0,
+                    },
+                    "topics": [],
+                    "messages": email_cards,
+                    "hidden_promotions": [],
+                    "why_these": "",
+                    "empty_reason": None if email_cards else "no_actionable_mail",
+                }
+            else:
+                result_shape = {
+                    "kind": "mail_messages",
+                    "items": email_cards,
+                    "query": user_msg,
+                    "no_match": bool(mail_turn_no_match),
+                    "window_days": eff_window_days,
+                    "total_available": len(email_cards),
+                }
+        elif is_news_origin:
+            news_sources_in = [*hydrated_sources, *cited_web_sources]
+            resolved_news: dict[str, Any] = {"stories": [], "total_available": 0}
+            if getattr(self, "news", None) is not None and hasattr(self.news, "resolve_chat_news_stories"):
+                resolved_news = self.news.resolve_chat_news_stories(
+                    hydrated_sources,
+                    cited_web_sources,
+                    query=user_msg,
+                    limit=12,
+                )
+            resolved_stories = list(resolved_news.get("stories") or [])
+            news_items: list[dict[str, Any]] = []
+            seen_news_urls: set[str] = set()
+            for st in resolved_stories[:6]:
+                lead_art = ((st.get("articles") or [{}])[0]) if isinstance(st.get("articles"), list) else {}
+                lead_fam = ((st.get("families") or [{}])[0]) if isinstance(st.get("families"), list) else {}
+                news_items.append(
+                    {
+                        "cluster_id": str(st.get("cluster_id") or ""),
+                        "article_id": str(lead_art.get("article_id") or ""),
+                        "source_id": str(st.get("cluster_id") or lead_fam.get("url") or ""),
+                    }
+                )
+            if not news_items:
+                for raw_n in news_sources_in:
+                    n_url = str(raw_n.get("url") or "").strip()
+                    if not n_url.startswith(("http://", "https://")) or n_url in seen_news_urls:
+                        continue
+                    seen_news_urls.add(n_url)
+                    news_items.append(
+                        {
+                            "source_id": str(raw_n.get("id") or n_url),
+                            "url": n_url,
+                            "title": str(raw_n.get("title") or n_url),
+                            "domain": str(raw_n.get("domain") or domain_of(n_url) or ""),
+                        }
+                    )
+            result_shape = {
+                "kind": "news_stories",
+                "items": news_items[:6],
+                "stories": resolved_stories[:6],
+                "query": user_msg,
+                "total_available": int(resolved_news.get("total_available") or len(news_items)),
+            }
+        elif all_preview_sources:
+            result_shape = {
+                "kind": "page_previews",
+                "items": all_preview_sources[:6],
+                "total_available": len(all_preview_sources),
+            }
+
+        existing_arts = list(getattr(session_harness, "chat_artifacts", None) or [])
+        if (
+            not is_non_artifact_origin
+            and not existing_arts
+            and intent_analysis is not None
+            and intent_analysis.get("intent") == "comparison"
+        ):
+            try:
+                from satz_tools.compare_artifacts import build_comparison_table_artifact
+
+                cmp_art = build_comparison_table_artifact(
+                    answer_text=cleaned_final,
+                    hydrated_sources=hydrated_sources,
+                    intent_analysis=intent_analysis,
+                    cite_res=cite_res,
+                    query=user_msg,
+                    artifact_id=f"art-cmp-{int(time.time() * 1000)}",
+                )
+                if cmp_art is not None:
+                    existing_arts.append(cmp_art)
+                    session_harness.chat_artifacts = existing_arts
+                    try:
+                        from satz_tools.artifact_telemetry import record_artifact_telemetry
+
+                        record_artifact_telemetry(
+                            self,
+                            intent="comparison",
+                            readiness=str(intent_analysis.get("readiness") or "ready"),
+                            clarify_outcome="answered" if used_prior_clarify else "none",
+                            artifact_type="comparison_table",
+                            sources=[{"status": "captured", "extractor_tier": "answer_cite"} for _ in (cmp_art.get("sources") or [])],
+                            product_count=len(cmp_art.get("columns") or []),
+                            render_time_ms=max(0, int((time.perf_counter() - t0) * 1000)),
+                            cache_hit=False,
+                        )
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        if (
+            not is_non_artifact_origin
+            and not existing_arts
+            and any(str(hs.get("url") or "").startswith(("http://", "https://")) for hs in hydrated_sources)
+        ):
+            try:
+                from satz_tools.answer_artifacts import build_answer_sources_artifact
+
+                ans_art = build_answer_sources_artifact(
+                    answer_text=cleaned_final,
+                    hydrated_sources=hydrated_sources,
+                    cite_res=cite_res,
+                    query=user_msg,
+                    artifact_id=f"art-ans-{int(time.time() * 1000)}",
+                )
+                if ans_art is not None:
+                    existing_arts.append(ans_art)
+                    session_harness.chat_artifacts = existing_arts
+                    try:
+                        from satz_tools.artifact_telemetry import record_artifact_telemetry
+
+                        ans_intent = str((intent_analysis or {}).get("intent") or "answer")
+                        ans_ready = str((intent_analysis or {}).get("readiness") or "ready")
+                        record_artifact_telemetry(
+                            self,
+                            intent=ans_intent,
+                            readiness=ans_ready,
+                            clarify_outcome="answered" if used_prior_clarify else "none",
+                            artifact_type="answer_sources",
+                            sources=[{"status": "captured", "extractor_tier": "answer_cite"} for _ in (ans_art.get("sources") or [])],
+                            product_count=0,
+                            render_time_ms=max(0, int((time.perf_counter() - t0) * 1000)),
+                            cache_hit=False,
+                        )
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -7595,11 +8356,13 @@ class SatzSidecarRuntime:
             "routing_info": routing_info_out,
             "tools_used": tools_used_list,
         }
-        if collected_findings:
+        if result_shape is not None:
+            done_payload["result_shape"] = result_shape
+        if collected_findings and not suppress_web_previews:
             done_payload["findings"] = collected_findings
         if email_cards:
             done_payload["email_cards"] = email_cards
-        if all_preview_sources:
+        if all_preview_sources and not suppress_web_previews:
             done_payload["cited_sources"] = all_preview_sources
         if stored_entities:
             done_payload["stored_entities"] = stored_entities
@@ -7609,6 +8372,9 @@ class SatzSidecarRuntime:
             done_payload["tasks"] = prepared_tasks
         if getattr(session_harness, "ui_cards", None):
             done_payload["ui_cards"] = session_harness.ui_cards
+        chat_artifacts_out = getattr(session_harness, "chat_artifacts", None)
+        if chat_artifacts_out:
+            done_payload["chat_artifacts"] = chat_artifacts_out
         if session_harness.tab_list_updated:
             done_payload["tab_list_updated"] = True
         if getattr(self, "telemetry", None) is not None:
@@ -8931,6 +9697,9 @@ class SatzSidecarRuntime:
             "manual_model_override",
             "manual_context_override",
             "manual_effort_override",
+            "clarify_asked",
+            "clarify_answered",
+            "clarify_just_show_me",
             "error",
             "success",
         }
@@ -9203,6 +9972,12 @@ class SatzSidecarRuntime:
                     b["manual_web_enables"] += 1
                 if m_on:
                     b["manual_mail_enables"] += 1
+            elif sig == "clarify_answered":
+                b["successes"] += 1
+            elif sig == "clarify_just_show_me":
+                b["manual_web_enables"] += 1
+            elif sig == "clarify_asked":
+                pass
             elif sig == "success":
                 b["successes"] += 1
                 if is_local:
@@ -11112,32 +11887,115 @@ class SatzSidecarRuntime:
         text: str,
         extra_lines: list[str],
         findings: list[dict[str, Any]],
-    ) -> dict[str, str]:
-        combined = "\n".join([*(extra_lines or []), text or ""])
+    ) -> dict[str, Any]:
+        def _plain_line(raw_ln: str) -> str:
+            txt_ln = re.sub(r"\[([^\][]+)\]\([^)]+\)", r"\1", str(raw_ln or ""))
+            txt_ln = re.sub(r"https?://\S+", "", txt_ln)
+            txt_ln = re.sub(r"\s+", " ", txt_ln).strip(" -*•;\t")
+            return txt_ln
 
-        # 1. Price
-        price_val = ""
-        for fd in findings or []:
-            if isinstance(fd, dict) and fd.get("price"):
-                price_val = str(fd["price"]).strip()
-                break
-        if not price_val:
-            pm = cls._PRICE_EXTRACT_RE.search(combined)
-            if pm:
-                price_val = pm.group(0).strip()
-        if not price_val:
-            price_val = "not listed"
+        _NAV_CHROME_RE = re.compile(
+            r"^(?:women|men|kids|damen|herren|kinder|damen\s+shoppen|herren\s+shoppen|"
+            r"shop\s+women|shop\s+men|home|sign\s+in|log\s+in|register|wishlist|cart|bag|"
+            r"skip\s+to\s+.*|cookie.*|accept\s+all|help\s*&?\s*faqs?|newsletter|"
+            r"bestseller\s+deal|streetwear|new\s+in|sale|outlet|brands?)$",
+            re.IGNORECASE,
+        )
+        _SHIPPING_CTX_RE = re.compile(
+            r"\b(?:free\s+(?:standard\s+)?(?:delivery|shipping)|delivery\s+over|shipping\s+over|"
+            r"orders?\s+over|minimum\s+order|mindestbestellwert|versandkostenfrei\s+ab)\b",
+            re.IGNORECASE,
+        )
 
-        # 2. Key specs
-        spec_parts: list[str] = []
         raw_lines = [
-            re.sub(r"\s+", " ", ln).strip(" -*•\t")
+            _plain_line(ln)
             for ln in (text or "").splitlines()
             if ln.strip()
         ]
+        raw_lines = [
+            ln for ln in raw_lines
+            if ln and len(ln) >= 3 and not _NAV_CHROME_RE.match(ln.strip())
+        ]
+
+        # 0. Structured product findings (skip pure nav labels)
+        clean_items: list[dict[str, str]] = []
+        seen_item_titles: set[str] = set()
+        for fd in findings or []:
+            if not isinstance(fd, dict):
+                continue
+            f_title = _plain_line(str(fd.get("title") or ""))[:72]
+            f_price = str(fd.get("price") or "").strip()[:28]
+            if not f_title or _NAV_CHROME_RE.match(f_title):
+                continue
+            key_t = f_title.lower()
+            if key_t in seen_item_titles:
+                continue
+            seen_item_titles.add(key_t)
+            clean_items.append({"title": f_title, "price": f_price})
+
+        # 1. Price (prefer item findings or non-shipping text matches; record numeric values for recommendation comparison)
+        def _parse_price_num(p_str: str) -> float | None:
+            m_num = re.search(r"(\d[\d.,]*)", p_str or "")
+            if not m_num:
+                return None
+            raw_n = m_num.group(1)
+            if "," in raw_n and "." in raw_n:
+                raw_n = raw_n.replace(",", "")
+            elif "," in raw_n:
+                parts = raw_n.split(",")
+                raw_n = ".".join(parts) if len(parts[-1]) == 2 else "".join(parts)
+            try:
+                val = float(raw_n)
+                return val if val > 0 else None
+            except ValueError:
+                return None
+
+        item_prices = [(it["price"], _parse_price_num(it["price"])) for it in clean_items if it.get("price")]
+        item_prices = [(p, v) for p, v in item_prices if p and v is not None]
+        price_val = ""
+        best_price_num: float | None = None
+        if len(item_prices) >= 2:
+            lo_p, lo_v = min(item_prices, key=lambda x: x[1])
+            hi_p, hi_v = max(item_prices, key=lambda x: x[1])
+            best_price_num = lo_v
+            price_val = lo_p if abs(hi_v - lo_v) < 0.01 else f"{lo_p} - {hi_p}"
+        elif len(item_prices) == 1:
+            price_val, best_price_num = item_prices[0]
+
+        if not price_val:
+            for fd in findings or []:
+                if isinstance(fd, dict) and fd.get("price"):
+                    price_val = str(fd["price"]).strip()
+                    best_price_num = _parse_price_num(price_val)
+                    break
+
+        if not price_val:
+            for cand_txt in [*raw_lines, *(extra_lines or [])]:
+                if _SHIPPING_CTX_RE.search(cand_txt):
+                    continue
+                pm = cls._PRICE_EXTRACT_RE.search(cand_txt)
+                if pm:
+                    cand_p = pm.group(0).strip()
+                    p_num = _parse_price_num(cand_p)
+                    if p_num is not None:
+                        price_val = cand_p
+                        best_price_num = p_num
+                        break
+        if not price_val:
+            combined = "\n".join([*(extra_lines or []), text or ""])
+            pm = cls._PRICE_EXTRACT_RE.search(combined)
+            if pm:
+                price_val = pm.group(0).strip()
+                best_price_num = _parse_price_num(price_val)
+        if not price_val:
+            price_val = "not listed"
+
+        # 2. Key specs (never treat raw URLs or store nav headings as specs)
+        spec_parts: list[str] = []
+        _KV_COLON_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\s/_-]{1,26}:\s+\S+")
         for ln in raw_lines:
             low = ln.lower()
-            if len(ln) < 4 or len(ln) > 140:
+            if len(ln) < 6 or len(ln) > 140:
                 continue
             if ln.lower() == (title or "").strip().lower():
                 continue
@@ -11160,8 +12018,11 @@ class SatzSidecarRuntime:
                     "waterproof",
                     "sole",
                     "leather",
+                    "suede",
+                    "lining",
                     "gore-tex",
                     "size",
+                    "sizes",
                     "dimensions",
                     "warranty",
                     "续航",
@@ -11174,19 +12035,18 @@ class SatzSidecarRuntime:
                     "mah",
                     "wh",
                     "inch",
-                    ":",
                 )
-            ):
+            ) or _KV_COLON_RE.match(ln):
                 cleaned_ln = re.sub(r"^(?:price|cost)\s*:\s*.*$", "", ln, flags=re.I).strip()
-                if cleaned_ln and cleaned_ln not in spec_parts:
+                if cleaned_ln and cleaned_ln not in spec_parts and not _NAV_CHROME_RE.match(cleaned_ln):
                     spec_parts.append(cleaned_ln)
             if len(spec_parts) >= 3:
                 break
 
         if not spec_parts:
             for ln in raw_lines:
-                if len(ln) >= 8 and ln.lower() != (title or "").strip().lower():
-                    spec_parts.append(ln[:100])
+                if len(ln) >= 14 and ln.lower() != (title or "").strip().lower() and not _NAV_CHROME_RE.match(ln):
+                    spec_parts.append(ln[:95])
                 if len(spec_parts) >= 2:
                     break
 
@@ -11214,14 +12074,28 @@ class SatzSidecarRuntime:
         if not avail_val:
             avail_val = "see page"
 
-        # 4. Source
+        # 4. Found items preview & landing specificity
+        found_items_parts = [
+            f"{it['title']} ({it['price']})" if it.get("price") else it["title"]
+            for it in clean_items[:3]
+        ]
+        found_items_val = "; ".join(found_items_parts)[:160] if found_items_parts else "no individual listings extracted"
+        url_path = urllib.parse.urlsplit(url or "").path.strip("/")
+        is_homepage = (not url_path or len(url_path) <= 4) and len(clean_items) == 0
+
+        # 5. Source
         src_label = domain or url or "local"
 
         return {
             "Price": price_val.replace("|", "/"),
+            "Found items": found_items_val.replace("|", "/"),
             "Key specs": specs_val.replace("|", "/"),
             "Availability": avail_val.replace("|", "/"),
             "Source": src_label.replace("|", "/"),
+            "_price_num": best_price_num,
+            "_item_count": len(clean_items),
+            "_is_homepage": is_homepage,
+            "_has_specs": bool(spec_parts),
         }
 
     def run_comparer(
@@ -11378,7 +12252,7 @@ class SatzSidecarRuntime:
                 }
             )
 
-        attr_names = ["Price", "Key specs", "Availability", "Source"]
+        attr_names = ["Price", "Found items", "Key specs", "Availability", "Source"]
         rows: list[dict[str, Any]] = []
         uncited_cells = 0
 
@@ -11403,16 +12277,112 @@ class SatzSidecarRuntime:
             md_lines.append("| **" + r["attribute"] + "** | " + " | ".join(r["cells"]) + " |")
 
         table_md = "\n".join(md_lines)
+
+        # Build concise cited "What was found" bullets + "Recommendation & Why"
+        found_bullets: list[str] = ["**What was found**"]
+        scored_cols: list[tuple[float, dict[str, Any]]] = []
+        for col in columns:
+            idx = col["index"]
+            attrs = col["attributes"]
+            is_hp = bool(attrs.get("_is_homepage"))
+            item_cnt = int(attrs.get("_item_count") or 0)
+            price_num = attrs.get("_price_num")
+            price_txt = str(attrs.get("Price") or "not listed")
+            found_txt = str(attrs.get("Found items") or "no individual listings extracted")
+            avail_txt = str(attrs.get("Availability") or "see page")
+            short_name = re.split(r"\s+[-|·]\s+", col["title"])[0].strip()[:48] or col["domain"]
+            page_kind = "store homepage / landing page (not a specific product listing)" if is_hp else (
+                f"category or product page ({item_cnt} extracted item(s))" if item_cnt > 0 else "product / listing page"
+            )
+            detail_bits = [f"**{col['domain']}** ({short_name}): {page_kind} [{idx}]"]
+            if price_txt != "not listed":
+                detail_bits.append(f"price {price_txt}")
+            if item_cnt > 0 and found_txt != "no individual listings extracted":
+                detail_bits.append(f"items: {found_txt}")
+            elif is_hp:
+                detail_bits.append("needs a direct product/category search URL on-site to compare specific products")
+            if avail_txt and avail_txt != "see page":
+                detail_bits.append(f"shipping/stock: {avail_txt}")
+            found_bullets.append(f"- {' | '.join(detail_bits)} [{idx}]")
+
+            score_c = 0.0
+            if not is_hp:
+                score_c += 3.0
+            if item_cnt > 0:
+                score_c += min(2.0, item_cnt * 0.5)
+            if price_num is not None and price_num > 0:
+                score_c += 1.5
+            if bool(attrs.get("_has_specs")):
+                score_c += 0.8
+            if avail_txt and avail_txt != "see page":
+                score_c += 0.5
+            scored_cols.append((score_c, col))
+
+        scored_cols.sort(key=lambda pair: pair[0], reverse=True)
+        priced_non_hp = [
+            (float(c["attributes"]["_price_num"]), c)
+            for _, c in scored_cols
+            if not c["attributes"].get("_is_homepage") and c["attributes"].get("_price_num") is not None
+        ]
+        best_col = scored_cols[0][1] if scored_cols else columns[0]
+        rec_lines: list[str] = ["**Recommendation & Why**"]
+        if len(columns) >= 2:
+            b_idx = best_col["index"]
+            b_dom = best_col["domain"]
+            b_price = best_col["attributes"].get("Price") or "not listed"
+            b_hp = bool(best_col["attributes"].get("_is_homepage"))
+            other_hps = [c for c in columns if c["index"] != b_idx and c["attributes"].get("_is_homepage")]
+            if not b_hp and other_hps:
+                hp_refs = ", ".join(f"{oc['domain']} [{oc['index']}]" for oc in other_hps)
+                rec_lines.append(
+                    f"- **Best current lead: {b_dom} [{b_idx}]** (listed price: {b_price}, "
+                    f"{best_col['attributes'].get('Availability') or 'see page'} [{b_idx}]). "
+                    f"Unlike {hp_refs}, which only captured a generic storefront homepage without individual matching items, "
+                    f"{b_dom} [{b_idx}] actually contains relevant listings/details for '{goal[:60]}'. "
+                    f"To complete a true 1:1 price comparison, open a direct search results or product page on {hp_refs} and re-run Comparer."
+                )
+            elif len(priced_non_hp) >= 2:
+                cheapest_val, cheap_col = min(priced_non_hp, key=lambda x: x[0])
+                c_idx = cheap_col["index"]
+                other_p = next(c for _, c in priced_non_hp if c["index"] != c_idx)
+                o_idx = other_p["index"]
+                rec_lines.append(
+                    f"- **Recommended option: {cheap_col['domain']} [{c_idx}]** offers the lower listed price "
+                    f"({cheap_col['attributes']['Price']} [{c_idx}] vs {other_p['attributes']['Price']} on {other_p['domain']} [{o_idx}]) "
+                    f"along with: {cheap_col['attributes']['Key specs']} [{c_idx}]."
+                )
+                if cheap_col["attributes"].get("Availability") != "see page":
+                    rec_lines.append(
+                        f"- **Delivery / terms:** {cheap_col['domain']} notes {cheap_col['attributes']['Availability']} [{c_idx}]."
+                    )
+            else:
+                rec_lines.append(
+                    f"- **Closest match: {b_dom} [{b_idx}]** provides the clearest available product specs/pricing "
+                    f"({b_price}; {best_col['attributes'].get('Key specs')}) [{b_idx}]. "
+                    f"Open individual product pages on the remaining source(s) if you want exact model-by-model pricing."
+                )
+        else:
+            rec_lines.append(
+                f"- **Single source summary:** {best_col['domain']} lists {best_col['attributes'].get('Price')} "
+                f"with {best_col['attributes'].get('Key specs')} [{best_col['index']}]."
+            )
+
+        findings_summary_md = "\n".join(found_bullets)
+        recommendation_md = "\n".join(rec_lines)
+        full_result_md = f"{findings_summary_md}\n\n{table_md}\n\n{recommendation_md}"
+
         self.append_task_step(
             task_id,
             f"built comparison table across {len(columns)} source(s) (0 uncited cells)",
         )
-        completed_task = self.complete_task(task_id, result_md=table_md)
+        completed_task = self.complete_task(task_id, result_md=full_result_md)
 
         return {
             "ok": True,
             "task": completed_task,
             "table_md": table_md,
+            "findings_summary_md": findings_summary_md,
+            "recommendation_md": recommendation_md,
             "columns": columns,
             "rows": rows,
             "uncited_cells": uncited_cells,
@@ -12014,6 +12984,29 @@ def make_sidecar_server(
                 return self._json(runtime.drives.get_status(google_session_id=g_sid, onedrive_session_id=od_sid))
             if route_path == "/drives/create_targets":
                 return self._json(runtime.drives.get_create_targets())
+            if route_path == "/audio/status":
+                return self._json(runtime.whisper.get_status())
+            if route_path == "/audio/session/stream":
+                sid = query_params.get("session_id", "")
+                ev_q = runtime.whisper.subscribe_session_events(sid)
+                self._stream_sse_queue(ev_q, keepalive_secs=1.0)
+                return
+            if route_path == "/notes":
+                runtime.passwords.touch_activity()
+                q = query_params.get("q", "")
+                mode = query_params.get("mode", "all")
+                lim = int(query_params.get("limit", "40") or 40)
+                off = int(query_params.get("offset", "0") or 0)
+                return self._json({"ok": True, **runtime.notes.list_notes(query=q, mode=mode, limit=lim, offset=off)})
+            if route_path == "/notes/detail":
+                runtime.passwords.touch_activity()
+                nid = query_params.get("id") or query_params.get("note_id") or query_params.get("slug") or ""
+                if not runtime.notes._is_unlocked():
+                    return self._json({"ok": False, "error": "Profile is locked."}, 403)
+                detail = runtime.notes.get_note_detail(nid)
+                if not detail:
+                    return self._json({"ok": False, "error": "Note not found."}, 404)
+                return self._json({"ok": True, "note": detail})
             if route_path == "/sources/previews":
                 cid = query_params.get("conversation_id", "")
                 return self._json(runtime.get_conversation_source_previews(cid))
@@ -12196,10 +13189,149 @@ def make_sidecar_server(
             if length > 128 * 1024 * 1024:
                 return self._json({"error": "request body too large"}, 413)
             raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            parsed_post = urllib.parse.urlsplit(self.path)
+            post_route = parsed_post.path
+            post_qs = dict(urllib.parse.parse_qsl(parsed_post.query))
+            ctype = str(self.headers.get("Content-Type") or "").lower()
+            if post_route == "/audio/session/chunk" and "application/json" not in ctype and "octet-stream" in ctype:
+                try:
+                    sid = post_qs.get("session_id") or str(self.headers.get("X-Satz-Audio-Session") or "")
+                    ch = post_qs.get("channel") or str(self.headers.get("X-Satz-Audio-Channel") or "mic")
+                    sr = int(post_qs.get("sample_rate") or self.headers.get("X-Satz-Sample-Rate") or 16000)
+                    return self._json(runtime.whisper.push_audio_chunk(session_id=sid, channel=ch, sample_rate=sr, pcm_bytes=raw_body))
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
             try:
                 data = json.loads(raw_body or b"{}")
             except json.JSONDecodeError:
                 return self._json({"error": "invalid json"}, 400)
+
+            if post_route == "/audio/session/start":
+                try:
+                    runtime.passwords.touch_activity()
+                    res = runtime.whisper.start_session(
+                        mode=str(data.get("mode") or "thought"),
+                        title=str(data.get("title") or ""),
+                        source_url=str(data.get("source_url") or ""),
+                        source_title=str(data.get("source_title") or ""),
+                        conversation_id=str(data.get("conversation_id") or ""),
+                        note_id=str(data.get("note_id") or ""),
+                        language=str(data.get("language") or "") or None,
+                    )
+                    return self._json(res)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/audio/session/chunk":
+                try:
+                    b64 = str(data.get("pcm_i16_b64") or "")
+                    pcm_raw = base64.b64decode(b64) if b64 else b""
+                    res = runtime.whisper.push_audio_chunk(
+                        session_id=str(data.get("session_id") or post_qs.get("session_id") or ""),
+                        channel=str(data.get("channel") or post_qs.get("channel") or "mic"),
+                        sample_rate=int(data.get("sample_rate") or post_qs.get("sample_rate") or 16000),
+                        pcm_bytes=pcm_raw,
+                    )
+                    return self._json(res)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/audio/session/pause":
+                try:
+                    return self._json(runtime.whisper.pause_session(str(data.get("session_id") or "")))
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/audio/session/resume":
+                try:
+                    return self._json(runtime.whisper.resume_session(str(data.get("session_id") or "")))
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/audio/session/stop":
+                try:
+                    return self._json(
+                        runtime.whisper.stop_session(
+                            str(data.get("session_id") or ""),
+                            summarize=bool(data.get("summarize", True)),
+                        )
+                    )
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes":
+                try:
+                    runtime.passwords.touch_activity()
+                    nid = str(data.get("note_id") or data.get("slug") or "").strip()
+                    if nid:
+                        updated = runtime.notes.update_note(
+                            nid,
+                            title=data.get("title") if "title" in data else None,
+                            mode=data.get("mode") if "mode" in data else None,
+                            summary=data.get("summary") if "summary" in data else None,
+                            action_items=data.get("action_items") if "action_items" in data else None,
+                            notes_body=data.get("notes_body") if "notes_body" in data else None,
+                            transcript=data.get("transcript") if "transcript" in data else None,
+                            source_url=data.get("source_url") if "source_url" in data else None,
+                            source_title=data.get("source_title") if "source_title" in data else None,
+                            conversation_id=data.get("conversation_id") if "conversation_id" in data else None,
+                            pinned=data.get("pinned") if "pinned" in data else None,
+                        )
+                        return self._json({"ok": True, "note": updated})
+                    created = runtime.notes.create_note(
+                        title=str(data.get("title") or ""),
+                        mode=str(data.get("mode") or "manual"),
+                        summary=str(data.get("summary") or ""),
+                        action_items=data.get("action_items") if isinstance(data.get("action_items"), list) else None,
+                        notes_body=str(data.get("notes_body") or ""),
+                        transcript=data.get("transcript") if isinstance(data.get("transcript"), list) else None,
+                        source_url=str(data.get("source_url") or ""),
+                        source_title=str(data.get("source_title") or ""),
+                        conversation_id=str(data.get("conversation_id") or ""),
+                        pinned=bool(data.get("pinned", False)),
+                    )
+                    return self._json({"ok": True, "note": created})
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/summarize":
+                try:
+                    runtime.passwords.touch_activity()
+                    nid = str(data.get("note_id") or data.get("slug") or "").strip()
+                    return self._json(runtime.whisper.summarize_note(nid, force=bool(data.get("force", True))))
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/delete":
+                try:
+                    runtime.passwords.touch_activity()
+                    nid = str(data.get("note_id") or data.get("slug") or "").strip()
+                    deleted = runtime.notes.delete_note(nid)
+                    return self._json({"ok": deleted, "deleted": deleted})
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
 
             if self.path == "/ingest":
                 res = runtime.ingest_page(
@@ -12258,6 +13390,7 @@ def make_sidecar_server(
                     token=str(data.get("token") or ""),
                     target_dir=str(data.get("target_dir") or ""),
                     use_as_chat=bool(data.get("use_as_chat", True)),
+                    role_slot=str(data.get("role_slot") or ""),
                 )
                 return self._json(res, 200 if res.get("ok") else 400)
 
@@ -12673,6 +13806,8 @@ def make_sidecar_server(
                         )
                         if getattr(runtime.passwords, "on_profile_change", None) is None:
                             runtime._refresh_active_profile_brain(defer_heavy=True)
+                        if getattr(runtime, "notes", None) is not None and not getattr(runtime.brain, "locked", True):
+                            runtime.notes.reconcile_from_disk()
                     return res
 
                 if not want_stream:
@@ -14011,6 +15146,31 @@ def make_sidecar_server(
                     return self._json({"ok": True, **prefs})
                 except ValueError as ve:
                     return self._json({"ok": False, "error": str(ve)}, 400)
+
+            if self.path == "/shop/m0_spike":
+                from satz_tools.shop_m0_spike import run_m0_spike
+
+                cats = data.get("categories") if isinstance(data.get("categories"), list) else None
+                res = run_m0_spike(
+                    runtime,
+                    conversation_id=str(data.get("conversation_id") or "m0-spike"),
+                    categories=[str(c) for c in cats] if cats else None,
+                    wait_ms=int(data.get("wait_ms") or 15000),
+                    probe_focused_on_empty=bool(data.get("probe_focused_on_empty", True)),
+                    max_sources=int(data.get("max_sources") or 6),
+                )
+                return self._json(res, 200 if res.get("ok") else 503)
+
+            if self.path == "/shop/dismiss_source":
+                from satz_tools.chat_intent import dismiss_source_domain
+
+                cid = str(data.get("conversation_id") or "").strip()
+                dom = str(data.get("domain") or "").strip()
+                if not cid or not dom:
+                    return self._json({"ok": False, "error": "conversation_id and domain required"}, 400)
+                with runtime.store_lock:
+                    dismissed = dismiss_source_domain(runtime.store.db, cid, dom)
+                return self._json({"ok": True, "dismissed_domains": dismissed})
 
             if self.path == "/chat":
                 runtime.passwords.touch_activity()

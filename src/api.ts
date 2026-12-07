@@ -3,6 +3,11 @@ import { extractDomain, state } from "./state";
 import { deviceAuthErrorMessage, deviceAuthRemove, devicePromptForPin } from "./device_unlock";
 import type {
   AgentTaskCard,
+  AudioCapabilities,
+  AudioCaptureStartResult,
+  AudioRecordingMode,
+  AudioStatusResponse,
+  AudioStreamEvent,
   BookmarkItem,
   BrainCitationItem,
   BrainProposalItem,
@@ -11,6 +16,7 @@ import type {
   ChatEmailCard,
   ChatImageAttachment,
   ChatMessage,
+  ChatResultShape,
   CitationCheckEntry,
   CitedSourcePreview,
   ContactSuggestion,
@@ -52,6 +58,11 @@ import type {
   NewsSourceEntry,
   NewsStoryCluster,
   NewsTopicItem,
+  NoteDetail,
+  NoteFilterMode,
+  NoteMode,
+  NotesListResponse,
+  NoteSummary,
   PageTranslationBlock,
   ProfileStatusSummary,
   ProviderRegistryState,
@@ -135,6 +146,7 @@ function mapConversationRow(raw: Record<string, unknown>): Conversation {
     rawOrigin === "mail" ||
     rawOrigin === "news" ||
     rawOrigin === "drives" ||
+    rawOrigin === "notes" ||
     rawOrigin === "direct" ||
     rawOrigin === "settings" ||
     rawOrigin === "news_settings" ||
@@ -278,6 +290,7 @@ function normalizeConversationDetail(
       brain_sources: parsedExtras?.brain_sources as ChatMessage["brain_sources"],
       proposals: parsedExtras?.proposals as ChatMessage["proposals"],
       email_cards: parsedExtras?.email_cards as ChatMessage["email_cards"],
+      result_shape: parsedExtras?.result_shape as ChatMessage["result_shape"],
       email_draft: parsedExtras?.email_draft as ChatMessage["email_draft"],
       answer_meta: parsedExtras?.answer_meta as ChatMessage["answer_meta"],
       tools_used: Array.isArray(parsedExtras?.tools_used)
@@ -291,6 +304,9 @@ function normalizeConversationDetail(
         : undefined,
       ui_cards: Array.isArray(parsedExtras?.ui_cards)
         ? (parsedExtras.ui_cards as ChatMessage["ui_cards"])
+        : undefined,
+      chat_artifacts: Array.isArray(parsedExtras?.chat_artifacts)
+        ? (parsedExtras.chat_artifacts as ChatMessage["chat_artifacts"])
         : undefined,
     };
   });
@@ -428,16 +444,11 @@ export async function apiEnsureNewsConversation(): Promise<Conversation> {
 }
 
 export async function apiEnsureDrivesConversation(): Promise<Conversation> {
-  const row = await invoke<Record<string, unknown>>("ensure_drives_conversation");
-  const conv = mapConversationRow(row);
-  try {
-    state.conversations = await apiListConversations();
-  } catch {
-    if (!state.conversations.some((c) => c.id === conv.id)) {
-      state.conversations = [conv, ...state.conversations];
-    }
-  }
-  return conv;
+  return ensureSystemConversation("ensure_drives_conversation");
+}
+
+export async function apiEnsureNotesConversation(): Promise<Conversation> {
+  return ensureSystemConversation("ensure_notes_conversation");
 }
 
 async function ensureSystemConversation(command: string): Promise<Conversation> {
@@ -760,6 +771,10 @@ export async function apiSetBookmarkFavicon(
 
 export async function apiRemoveBookmark(bookmarkId: string): Promise<void> {
   await invoke("remove_bookmark", { bookmarkId });
+}
+
+export async function apiReorderBookmarks(bookmarkIds: string[]): Promise<void> {
+  await invoke("reorder_bookmarks", { bookmarkIds });
 }
 
 export async function sidecarResolveFavicons(
@@ -1752,7 +1767,8 @@ export async function sidecarStreamChat(
   origin?: ConversationOrigin,
   stagedFiles?: StagedSettingsFile[],
   drives?: boolean,
-  effortOpts?: { effortOverride?: string; minEffort?: string }
+  effortOpts?: { effortOverride?: string; minEffort?: string },
+  onArtifacts?: (artifacts: import("./chat_artifacts/types").ChatArtifact[]) => void
 ): Promise<{
   source_ids: string[];
   cited_sources?: CitedSourcePreview[];
@@ -1765,8 +1781,10 @@ export async function sidecarStreamChat(
   source_stats?: SourceStatEntry[];
   findings?: FindingItem[];
   email_cards?: ChatEmailCard[];
+  result_shape?: ChatResultShape;
   tasks?: AgentTaskCard[];
   ui_cards?: SettingsUiCard[];
+  chat_artifacts?: import("./chat_artifacts/types").ChatArtifact[];
   effective_model?: LocalModelId;
   effective_web?: boolean;
   effective_mail?: boolean;
@@ -1811,8 +1829,10 @@ export async function sidecarStreamChat(
   let sourceStats: SourceStatEntry[] | undefined;
   let findings: FindingItem[] | undefined;
   let emailCards: ChatEmailCard[] | undefined;
+  let resultShape: ChatResultShape | undefined;
   let tasks: AgentTaskCard[] | undefined;
   let uiCards: SettingsUiCard[] | undefined;
+  let chatArtifacts: import("./chat_artifacts/types").ChatArtifact[] | undefined;
   let effectiveModel: LocalModelId | undefined;
   let effectiveWeb: boolean | undefined;
   let effectiveMail: boolean | undefined;
@@ -1838,8 +1858,10 @@ export async function sidecarStreamChat(
     source_stats?: SourceStatEntry[];
     findings?: FindingItem[];
     email_cards?: ChatEmailCard[];
+    result_shape?: ChatResultShape;
     tasks?: AgentTaskCard[];
     ui_cards?: SettingsUiCard[];
+    chat_artifacts?: import("./chat_artifacts/types").ChatArtifact[];
     effective_model?: LocalModelId;
     effective_web?: boolean;
     effective_mail?: boolean;
@@ -1865,6 +1887,10 @@ export async function sidecarStreamChat(
       if (payload.source_stats && Array.isArray(payload.source_stats)) {
         sourceStats = payload.source_stats;
         if (onSourceStats) onSourceStats(payload.source_stats);
+      }
+      if (payload.chat_artifacts && Array.isArray(payload.chat_artifacts) && !payload.done) {
+        chatArtifacts = payload.chat_artifacts;
+        if (onArtifacts) onArtifacts(payload.chat_artifacts);
       }
       if (payload.status && onStatus) {
         onStatus(payload.status, payload.phase);
@@ -1896,11 +1922,17 @@ export async function sidecarStreamChat(
         if (payload.email_cards && Array.isArray(payload.email_cards)) {
           emailCards = payload.email_cards;
         }
+        if (payload.result_shape && typeof payload.result_shape === "object") {
+          resultShape = payload.result_shape;
+        }
         if (payload.tasks && Array.isArray(payload.tasks)) {
           tasks = payload.tasks;
         }
         if (payload.ui_cards && Array.isArray(payload.ui_cards)) {
           uiCards = payload.ui_cards;
+        }
+        if (payload.chat_artifacts && Array.isArray(payload.chat_artifacts)) {
+          chatArtifacts = payload.chat_artifacts;
         }
         if (payload.effective_model) {
           effectiveModel = payload.effective_model;
@@ -1939,8 +1971,10 @@ export async function sidecarStreamChat(
     source_stats: sourceStats,
     findings,
     email_cards: emailCards,
+    result_shape: resultShape,
     tasks,
     ui_cards: uiCards,
+    chat_artifacts: chatArtifacts,
     effective_model: effectiveModel,
     effective_web: effectiveWeb,
     effective_mail: effectiveMail,
@@ -2909,6 +2943,7 @@ export async function sidecarStartHfDownload(payload: {
   token?: string;
   target_dir?: string;
   use_as_chat?: boolean;
+  role_slot?: string;
 }): Promise<{ ok: boolean; download?: HfDownloadJob; already_running?: boolean; error?: string }> {
   try {
     const res = await sidecarFetch("/models/hf/download", {
@@ -3169,6 +3204,7 @@ export async function sidecarNewsChatAnswer(
   source_stats?: SourceStatEntry[];
   findings: FindingItem[];
   answer_meta?: AnswerMeta;
+  result_shape?: ChatResultShape;
   error?: string;
 }> {
   try {
@@ -3229,6 +3265,7 @@ export interface NewsSseResult {
   source_stats?: SourceStatEntry[];
   findings: FindingItem[];
   answer_meta?: AnswerMeta;
+  result_shape?: ChatResultShape;
   blind_spots?: string[];
   system_counterfactual?: string;
   error?: string;
@@ -3251,6 +3288,7 @@ async function consumeNewsStreamResponse(
   let sourceStats: SourceStatEntry[] | undefined;
   let findings: FindingItem[] = [];
   let answerMeta: AnswerMeta | undefined;
+  let resultShape: ChatResultShape | undefined;
   let blindSpots: string[] | undefined;
   let systemCounterfactual: string | undefined;
   let streamError: string | undefined;
@@ -3272,6 +3310,7 @@ async function consumeNewsStreamResponse(
     source_stats?: SourceStatEntry[];
     findings?: FindingItem[];
     answer_meta?: AnswerMeta;
+    result_shape?: ChatResultShape;
     blind_spots?: string[];
     system_counterfactual?: string;
   };
@@ -3311,6 +3350,9 @@ async function consumeNewsStreamResponse(
         if (Array.isArray(payload.findings)) findings = payload.findings;
         if (Array.isArray(payload.source_stats)) sourceStats = payload.source_stats;
         if (payload.answer_meta) answerMeta = payload.answer_meta;
+        if (payload.result_shape && typeof payload.result_shape === "object") {
+          resultShape = payload.result_shape;
+        }
         if (Array.isArray(payload.blind_spots)) blindSpots = payload.blind_spots;
         if (typeof payload.system_counterfactual === "string") {
           systemCounterfactual = payload.system_counterfactual;
@@ -3330,6 +3372,7 @@ async function consumeNewsStreamResponse(
       source_stats: sourceStats,
       findings,
       answer_meta: answerMeta,
+      result_shape: resultShape,
       blind_spots: blindSpots,
       system_counterfactual: systemCounterfactual,
       error: stallErr,
@@ -3348,6 +3391,7 @@ async function consumeNewsStreamResponse(
     source_stats: sourceStats,
     findings,
     answer_meta: answerMeta,
+    result_shape: resultShape,
     blind_spots: blindSpots,
     system_counterfactual: systemCounterfactual,
     error: streamError,
@@ -5502,3 +5546,323 @@ export async function sidecarImportGoogleContacts(): Promise<{
     return { ok: false, error: String(e) };
   }
 }
+
+// ── Native Audio Capture & Whisper Voice Notes APIs ──────────────────────
+
+export async function apiAudioCheckCapabilities(): Promise<AudioCapabilities> {
+  try {
+    return await invoke<AudioCapabilities>("audio_check_capabilities");
+  } catch {
+    return {
+      mic_available: false,
+      mic_device_name: "Unavailable",
+      system_audio_supported: false,
+      system_audio_mode: "unavailable",
+      system_audio_note: "Native audio capture requires desktop shell.",
+    };
+  }
+}
+
+export async function apiAudioStartCapture(
+  sessionId: string,
+  mode: AudioRecordingMode
+): Promise<AudioCaptureStartResult> {
+  return await invoke<AudioCaptureStartResult>("audio_start_capture", {
+    sessionId,
+    mode,
+  });
+}
+
+export async function apiAudioPauseCapture(): Promise<void> {
+  await invoke<void>("audio_pause_capture");
+}
+
+export async function apiAudioResumeCapture(): Promise<void> {
+  await invoke<void>("audio_resume_capture");
+}
+
+export async function apiAudioStopCapture(): Promise<void> {
+  try {
+    await invoke<void>("audio_stop_capture");
+  } catch {
+    // Best-effort native stop
+  }
+}
+
+export async function sidecarAudioStatus(): Promise<AudioStatusResponse | null> {
+  try {
+    const res = await sidecarFetch("/audio/status");
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarAudioStartSession(payload: {
+  mode: AudioRecordingMode;
+  title?: string;
+  source_url?: string;
+  source_title?: string;
+  conversation_id?: string;
+  note_id?: string;
+  language?: string;
+}): Promise<{
+  ok: boolean;
+  session?: AudioStatusResponse["active_session"];
+  note?: NoteDetail | null;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/audio/session/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarAudioPauseSession(
+  sessionId: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch("/audio/session/pause", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarAudioResumeSession(
+  sessionId: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch("/audio/session/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarAudioStopSession(
+  sessionId: string,
+  summarize = true
+): Promise<{
+  ok: boolean;
+  session?: AudioStatusResponse["active_session"];
+  transcript?: NoteDetail["transcript"];
+  transcript_text?: string;
+  note?: NoteDetail | null;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/audio/session/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, summarize }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarStreamAudioSession(
+  sessionId: string,
+  onEvent: (ev: AudioStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await sidecarFetch(
+    `/audio/session/stream?session_id=${encodeURIComponent(sessionId)}`,
+    { method: "GET", signal }
+  );
+  if (!res.ok || !res.body) {
+    throw new Error(`/audio/session/stream returned HTTP ${res.status}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (value) {
+      buffer += decoder.decode(value, { stream: !done });
+    } else if (done) {
+      buffer += decoder.decode();
+    }
+    const frames = buffer.split("\n\n");
+    buffer = frames.pop() ?? "";
+    for (const frame of frames) {
+      for (const line of frame.split("\n")) {
+        if (!line.startsWith("data: ")) continue;
+        try {
+          const ev = JSON.parse(line.slice(6)) as AudioStreamEvent;
+          onEvent(ev);
+        } catch {
+          // Ignore malformed SSE lines
+        }
+      }
+    }
+    if (done) break;
+  }
+}
+
+export async function sidecarListNotes(params?: {
+  query?: string;
+  mode?: NoteFilterMode;
+  limit?: number;
+  offset?: number;
+}): Promise<NotesListResponse> {
+  try {
+    const qs = new URLSearchParams({
+      q: params?.query ?? "",
+      mode: params?.mode ?? "all",
+      limit: String(params?.limit ?? 60),
+      offset: String(params?.offset ?? 0),
+    });
+    const res = await sidecarFetch(`/notes?${qs.toString()}`);
+    if (!res.ok) {
+      return {
+        notes: [],
+        total: 0,
+        counts: { all: 0, meeting: 0, thought: 0, manual: 0, pinned: 0 },
+        locked: res.status === 403,
+      };
+    }
+    return await res.json();
+  } catch {
+    return {
+      notes: [],
+      total: 0,
+      counts: { all: 0, meeting: 0, thought: 0, manual: 0, pinned: 0 },
+      locked: false,
+    };
+  }
+}
+
+export async function sidecarGetNoteDetail(
+  idOrSlug: string
+): Promise<{ ok: boolean; note?: NoteDetail; error?: string }> {
+  try {
+    const qs = new URLSearchParams({ id: idOrSlug });
+    const res = await sidecarFetch(`/notes/detail?${qs.toString()}`);
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarSaveNote(payload: {
+  note_id?: string;
+  slug?: string;
+  title?: string;
+  mode?: NoteMode;
+  summary?: string;
+  action_items?: NoteSummary["action_items"];
+  notes_body?: string;
+  transcript?: NoteDetail["transcript"];
+  source_url?: string;
+  source_title?: string;
+  conversation_id?: string;
+  pinned?: boolean;
+}): Promise<{ ok: boolean; note?: NoteDetail; error?: string }> {
+  try {
+    const res = await sidecarFetch("/notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarSummarizeNote(
+  noteIdOrSlug: string,
+  force = true
+): Promise<{ ok: boolean; note?: NoteDetail; engine?: string; error?: string }> {
+  try {
+    const res = await sidecarFetch("/notes/summarize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note_id: noteIdOrSlug, force }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarDeleteNote(
+  noteIdOrSlug: string
+): Promise<{ ok: boolean; deleted?: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch("/notes/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note_id: noteIdOrSlug }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, deleted: false, error: String(e) };
+  }
+}
+
+export async function sidecarRunM0Spike(payload: {
+  conversation_id: string;
+  categories?: string[];
+  wait_ms?: number;
+  probe_focused_on_empty?: boolean;
+  max_sources?: number;
+}): Promise<{
+  ok: boolean;
+  blocked?: boolean;
+  platform?: string;
+  platform_gate_passed?: boolean;
+  recommended_background_rule?: string;
+  markdown?: string;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch(
+      "/shop/m0_spike",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      300000
+    );
+    return await res.json();
+  } catch (e) {
+    return { ok: false, blocked: true, error: String(e) };
+  }
+}
+
+export async function sidecarDismissShopSource(
+  conversationId: string,
+  domain: string
+): Promise<{ ok: boolean; dismissed_domains?: string[]; error?: string }> {
+  try {
+    const res = await sidecarFetch("/shop/dismiss_source", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ conversation_id: conversationId, domain }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+

@@ -86,6 +86,9 @@ def main() -> int:
 
     _run(["npm", "run", "build"], "Frontend tsc + Vite build")
     _run(["node", "scripts/i18n_extract.mjs", "--check"], "i18n catalog & AST check")
+    _run(["node", "scripts/shop_capture_check.mjs"], "Shop capture JS fixture check")
+    _run(["node", "scripts/chat_artifacts_check.mjs"], "Chat artifacts JS fixture check")
+    _run(["node", "scripts/chat_results_check.mjs"], "Chat results JS fixture check")
 
     if not args.quick:
         _check_runtime_imports()
@@ -109,12 +112,24 @@ def main() -> int:
                 "sidecar.test_speedups_and_skills",
                 "sidecar.test_harness_learning",
                 "sidecar.test_unsubscribe_actor",
+                "sidecar.test_whisper_notes",
+                "sidecar.test_mail_summary",
                 "sidecar.test_mail_news_search",
                 "sidecar.test_contacts",
                 "sidecar.test_news_orchestration",
                 "sidecar.test_topic_suggestions",
                 "sidecar.test_device_unlock",
                 "sidecar.test_providers",
+                "sidecar.test_shop_m0_spike",
+                "sidecar.test_chat_intent",
+                "sidecar.test_artifacts",
+                "sidecar.test_answer_artifacts",
+                "sidecar.test_compare_artifacts",
+                "sidecar.test_shop_capture",
+                "sidecar.test_shop_merge",
+                "sidecar.test_shop_agnostic",
+                "sidecar.test_locate_places",
+                "sidecar.test_shop_m8_safety_telemetry",
                 "sidecar.test_evals_and_redteam",
                 "sidecar.test_dev_brain",
             ],

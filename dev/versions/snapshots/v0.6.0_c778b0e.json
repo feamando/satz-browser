@@ -1,0 +1,211 @@
+{
+  "version": "0.6.0",
+  "captured_at": "2026-12-07T10:45:25Z",
+  "git": {
+    "branch": "main",
+    "short_sha": "c778b0e"
+  },
+  "manifests": {
+    "package_json": "0.6.0",
+    "tauri_conf": "0.6.0",
+    "cargo_toml": "0.6.0"
+  },
+  "requirements_runtime_sha256_16": "dffc2094d1fa675c",
+  "shipped_planck_files": [
+    {
+      "path": "sidecar/models/planck/planck13/manifest.json",
+      "bytes": 248
+    },
+    {
+      "path": "sidecar/models/planck/planck13/model.pt.part000",
+      "bytes": 71303168
+    },
+    {
+      "path": "sidecar/models/planck/planck13/model.pt.part001",
+      "bytes": 66543030
+    },
+    {
+      "path": "sidecar/models/planck/tokenizer.model",
+      "bytes": 709375
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/manifest.json",
+      "bytes": 248
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/model.pt.part000",
+      "bytes": 71303168
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/model.pt.part001",
+      "bytes": 67586090
+    }
+  ],
+  "release_binaries": [
+    {
+      "path": "src-tauri/target/release/satz-browser.exe",
+      "bytes": 17142272,
+      "mtime": "2026-12-07T10:34:57Z",
+      "sha256": "56a898383468d0686d1de2b4056692c284668a21315efc88e5d26b06ca5c519c"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.5.0_x64_en-US.msi",
+      "bytes": 543969712,
+      "mtime": "2026-11-26T16:13:03Z",
+      "sha256": "ad2c054a2bddff10ed0065c06b7198bc18224077a20978bd58bdc7299209ca31"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.5.0_x64_en-US.msi.sig",
+      "bytes": 412,
+      "mtime": "2026-11-26T16:26:16Z",
+      "sha256": "58af669e34fce5b8ab86a129a489673be060e6c52222400308ca46960317faf0",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL1RBcFBPcGgwNzY3QmswTGVIdnlndzRpSStBaThzbHlDTG9FUVBqSVZUN2tFNHo5ZEpFbHZ4Nk5EaHRXU2kvM2xaRHp3U1o5REdRZURDWkpiV0dxamdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NzEwMzc1CWZpbGU6c2F0el8wLjUuMF94NjRfZW4tVVMubXNpCkFKcklMLzBTTjNjcmlVcXh4U3pVNy82ampoSXFuOHM2aFN4TUFnTy9NeXJpbmNOT2c2ZFFCZjdxbEVua1lBZWRyTGNoVDNEbDFSbHlrTFVxaDM5R0N3PT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.5.3_x64_en-US.msi",
+      "bytes": 544203756,
+      "mtime": "2026-11-29T14:41:17Z",
+      "sha256": "e725dd44a3de55d9ac7c7b02b52d3859f6b5ce77b7fcd8f48202f7c2d0f6ad24"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.5.3_x64_en-US.msi.sig",
+      "bytes": 412,
+      "mtime": "2026-11-29T14:53:56Z",
+      "sha256": "d2797800a607ab16eb0e5abb04955b225f75780773877bf7972c783842bc4737",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL2NiVHVKb3ViTGhFeDZycGJPTFRFZk5sSU8xTTZNL0RpdlNRWmVWQy9lall4b1ZHT2VDUlh4bTFWRkJXNmdkaUNpa1VXNnY1TEVLeCtHVEJZSTc2bGdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTY0MDM2CWZpbGU6c2F0el8wLjUuM194NjRfZW4tVVMubXNpCmEweWRsbi94L0ozR0xaTG9qZG8ySG1WaStmaEdoU2FrN1dVZXNPWFFqcWtnQk0ydDlmaCtVZHVtc2NpeGlwNVJZV1ExWk8zR1lydlJxMmRNQ3pTN0NnPT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.5.4_x64_en-US.msi",
+      "bytes": 544224236,
+      "mtime": "2026-11-29T22:18:59Z",
+      "sha256": "21ec34d129352b1b49b40821e0e5bcf39f82e4b603e1c09c1a9e2c3035090371"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.5.4_x64_en-US.msi.sig",
+      "bytes": 412,
+      "mtime": "2026-11-29T22:31:49Z",
+      "sha256": "5c5f5db5efa1f7550c544b7a7c58b945aa8b07212f0b3daa87f0fbf8129eb5f2",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL2FSTVB1Tk1PclJJV0xvNGVjQ0dGckprNmxrY1JpVTVaRU9pV0tITkJFSmVrVGdYbTFISjF5bWs0d3pYS3VoMzkzQTBWN3ZJZTJFa0hVeXVGOTJvNlFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTkxNTA5CWZpbGU6c2F0el8wLjUuNF94NjRfZW4tVVMubXNpClpQemdwTDBXbE9RZ2RvWDk1ME0xK1lFQ1NyZEUwRG1LVjk1SWFuQnkyaDkvYklYZEwwblFMYjdid0FUaGxYZ2lTRUxXZzVWaEJaejhveVNXZDJwMURBPT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.5.5_x64_en-US.msi",
+      "bytes": 544335248,
+      "mtime": "2026-11-30T13:09:20Z",
+      "sha256": "3e160ed2f400fa330dde1d25ec1c1e69b93e410f65ad77c4f6462ce0742f685c"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.5.5_x64_en-US.msi.sig",
+      "bytes": 412,
+      "mtime": "2026-11-30T13:23:21Z",
+      "sha256": "981f9ba2b9c26717b9d424fdb4822ddebd13949b088b64786d9e3d3be9c1fe33",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL2JQM1pkbU9EVSsrWkR6RXd4Mm1yeDZVMWxFenhVakNCN2dVUk5RWXgwaTBwTzhTajZMT2JPNXVqeDdXeUdKT1hGb1JlS25vT3pGaHhGVzQwSm5BL0FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDQ1MDAwCWZpbGU6c2F0el8wLjUuNV94NjRfZW4tVVMubXNpClV5QkZvdWRoMnJ5RmxvaHNaSm4wV1BpV05sYitDa1RPNXA5dzJ0U1YrRXFGNTlFK1pHMkU2WStHOEtxNXFkM08wMmtFWGhtaGt1UDdoN2Y0U3YwRERBPT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.6.0_x64_en-US.msi",
+      "bytes": 617290257,
+      "mtime": "2026-12-07T10:29:40Z",
+      "sha256": "bc0065a37d93fec456ab576717d5f2c092bc2932070d4c790d154e4b506460bd"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/msi/satz_0.6.0_x64_en-US.msi.sig",
+      "bytes": 412,
+      "mtime": "2026-12-07T10:44:39Z",
+      "sha256": "a59ac2f7bb6c65b683c838dd652c7d9371b14250bfb38f61bd64fc49ef245b75",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL1VydklMY1lmR1I1U2FLeHV1ZkJsc2dteDRLUDBrendkRXhsZEZkd1BwQjJISkp6aVo1RW5LeS83MUJDcUNoUjBsVElqUVNGQlgzdVJrdHZJR0tWSXc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjQwMjc4CWZpbGU6c2F0el8wLjYuMF94NjRfZW4tVVMubXNpCjBiK09oR2JaN29DOGRhb0hWU2Ixd2pXQ3N3b2RDc25hL2xDcWRYRFdobmRTZnZodnQ0emkrNjFiRE5rL0dMYkdGSFYvdFcyT2hIZDRZcDVjeFNQMENRPT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.5.0_x64-setup.exe",
+      "bytes": 421595808,
+      "mtime": "2026-11-26T16:26:15Z",
+      "sha256": "4806ff4ff2a1c88f10447dd9f81b6a962ad934441a4092581d1f0d5130b2fd3e"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.5.0_x64-setup.exe.sig",
+      "bytes": 412,
+      "mtime": "2026-11-26T16:26:16Z",
+      "sha256": "53b5470bbec617282fb58573097b3cbdb101e0ffefc2bab23c5d727335430c86",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL1VSUjNjVGhaM05GbDhxekhGTk5OZmE2TWVmc0UvNVZOS2x3TkxUeGNyNU1DMm0yUlFhNlh2ai9jRFFtQXB4SUJwOVhjam1QSGNHUDBUYlhsUWhwK0FrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NzEwMzc2CWZpbGU6c2F0el8wLjUuMF94NjQtc2V0dXAuZXhlCnRxbDBMT2VaaHRDSGVIYTVZVzFpWGxWSkJpNGRxZUprTERZZVEvUTZBKzRsMklqVDNGRFJiSWVXZjJNbHorUlJ0d2c3WkZrT1VsY2crdmNmZGgwcUFnPT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.5.3_x64-setup.exe",
+      "bytes": 421802980,
+      "mtime": "2026-11-29T14:53:56Z",
+      "sha256": "fde4be154a57e581a00d1fc776546deac660c9238330bcba77550b25bd4dd7e1"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.5.3_x64-setup.exe.sig",
+      "bytes": 412,
+      "mtime": "2026-11-29T14:53:57Z",
+      "sha256": "8c4aee8b47338917a865b4068900aad64fad5fc7113652896918066bcd19a190",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL1RVMUkzT0JiRnI0TEVaeFFoMWgzMkFaM3lvM25NYi9qWUJCZ2dvV3BoYk14R1FOQi82ZGtabWtVUTlUTzJsTWI0STRaaURKU2pWMndwSzdQOFVPMkFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTY0MDM2CWZpbGU6c2F0el8wLjUuM194NjQtc2V0dXAuZXhlCjRLRFZOandkVkFYZ25PeUlHczNRT1pBdEtYSGNnTDk4bG96NE9yNmQrVHRzMkltRm4vZXVWMm5MNkROb1hPWmMyVDVaVERMbTdoZEkzaEFQclR1VEJBPT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.5.4_x64-setup.exe",
+      "bytes": 421779004,
+      "mtime": "2026-11-29T22:31:48Z",
+      "sha256": "4ce36bb18609f1a533033054851654afdbdc2cf0a0b756fc453c8905419694c1"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.5.4_x64-setup.exe.sig",
+      "bytes": 412,
+      "mtime": "2026-11-29T22:31:50Z",
+      "sha256": "e44b899e5a41628d21b800b89487d0a92bd48af15d7b2d7eb5abd8c6d30cfefb",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL1p1TFRhNlowTnU0L0V1c0FXWEU2Tm5lUm5iWWU0Si9BcWJYODN3cU8xc2pZTXNwUncxZHVXajBkS3VkWVl6aG5zMzlXRSt1cXp2WXNka21xRkNxM3dJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTkxNTA5CWZpbGU6c2F0el8wLjUuNF94NjQtc2V0dXAuZXhlCmd1QWZ0bUFpcFNQbUN5TWw3NVgxK083WTJyQ1hPWWR6dWEwSk1TVmdHSUdZMmVkc3l3REYrUWFYTDVaUEZxMXNTVmoxTUtaelNVSisxR0VMbXZHN0RBPT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.5.5_x64-setup.exe",
+      "bytes": 421865914,
+      "mtime": "2026-11-30T13:23:20Z",
+      "sha256": "a6fa7129cd06d70de7952f36e0bc83665a1a8c2285cb0a250b0e08022c1e8dea"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.5.5_x64-setup.exe.sig",
+      "bytes": 412,
+      "mtime": "2026-11-30T13:23:21Z",
+      "sha256": "156eddd8dade0bc7e6c4ee9f5723f14155d2cb027ec1eef580f8277356abacfe",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL1MzN2tkK2JOekJwVGIzWWtMc0F2RlBOdyswODVvTitrTmc0VzhtUU9RSnI1QWVGUjNNRTlGc1BxdzJ1aEdueXdwemZqZThxRldXRWF3d3MwdjdnNHdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDQ1MDAxCWZpbGU6c2F0el8wLjUuNV94NjQtc2V0dXAuZXhlCmxjK0tNaEtFaFBiK1JPT1VibXNzWlNteHJ4NCtHQmR1MHZSM0V4NCtqUjYxK3ZxMTdrbUhESmg5cUR3Y1J2S1VqbERHa3g2V3prbnlPTUt3TUZZdEJRPT0K"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.6.0_x64-setup.exe",
+      "bytes": 470048020,
+      "mtime": "2026-12-07T10:44:38Z",
+      "sha256": "fa814584846b3d2e1256e589fbbfab9b7bfd35799cd5d04b50c552cf17b1b6c1"
+    },
+    {
+      "path": "src-tauri/target/release/bundle/nsis/satz_0.6.0_x64-setup.exe.sig",
+      "bytes": 412,
+      "mtime": "2026-12-07T10:44:39Z",
+      "sha256": "99d9e8d5bc24f3200eeac7dd9aad62bf6d8f60940e21c69b176d32e1b9399d97",
+      "sig_preview": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTa2JZa01PeURUL2RmK2dNVm5NUnAvbXlVekpuZ2NkencvNEczV200S2N1MmxxekxSc3kwbzdyeGREb21PYkxTRVNzY0hKbk9iRURId2pXN1FMNmowQ25JY2RFR0EvU2dnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjQwMjc5CWZpbGU6c2F0el8wLjYuMF94NjQtc2V0dXAuZXhlCllZWmhlNlVlOHhFVGlvOWJUeTZsdFprUUxEK2FPUDAzTWJ4TGdmZ2oyV2RFYUhXSTFoSnBhU01GQ3dVaHJiMVFsQytPc3Zsb2p4ZkNRN3ZYR240d0JRPT0K"
+    }
+  ],
+  "dev_brain_monitor": {
+    "ok": true,
+    "db_path": "dev/brain/brain_index.sqlite",
+    "encoder": "planck",
+    "last_reindex_ts": "2026-12-07T10:45:14Z",
+    "disk_files": 164,
+    "nodes": 164,
+    "fts_nodes": 164,
+    "embeddings": 164,
+    "edges": 365,
+    "orphan_nodes": 17,
+    "stale_count": 0,
+    "stale_files": [],
+    "extra_files": [],
+    "broken_edge_count": 0,
+    "broken_links": [],
+    "registry_and_brain_md_ok": true,
+    "latest_eval": {
+      "run_id": "eval-1795771787",
+      "ran_at": "2026-11-27T09:29:47Z",
+      "encoder": "planck",
+      "hit_at_1": 0.8824,
+      "recall_at_3": 0.9412,
+      "recall_at_5": 1.0,
+      "mrr": 0.9235,
+      "term_accuracy": 1.0,
+      "passed": 1
+    }
+  }
+}

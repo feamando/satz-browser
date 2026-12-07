@@ -1043,10 +1043,17 @@ fn build_macos_tab_wk_config(
     mtm: objc2_foundation::MainThreadMarker,
 ) -> SendableWkConfig {
     use objc2_foundation::{NSObjectProtocol, NSString};
-    use objc2_web_kit::WKWebViewConfiguration;
+    use objc2_web_kit::{WKAudiovisualMediaTypes, WKWebViewConfiguration};
 
     let config = unsafe { WKWebViewConfiguration::new(mtm) };
+    // Allow incoming WebRTC call streams to play audio/video immediately and let pages open auth/call popups.
+    unsafe {
+        config.setMediaTypesRequiringUserActionForPlayback(WKAudiovisualMediaTypes::None);
+    }
     let prefs = unsafe { config.preferences() };
+    unsafe {
+        prefs.setJavaScriptCanOpenWindowsAutomatically(true);
+    }
     if prefs.respondsToSelector(objc2::sel!(setElementFullscreenEnabled:)) {
         unsafe {
             prefs.setElementFullscreenEnabled(true);
@@ -1262,9 +1269,9 @@ pub fn webview2_shortcut_for(key: u32, ctrl: bool, shift: bool, alt: bool) -> Op
         (0x4C, true) => Some("fill_login"),           // Ctrl+Shift+L
         (0x57, true) => Some("archive_conversation"), // Ctrl+Shift+W
         (0x47, true) => Some("find_previous"),        // Ctrl+Shift+G
+        (0x42, true) => Some("toggle_brain"),         // Ctrl+Shift+B (leave Ctrl+B for editors)
         (0x4E, false) => Some("new_conversation"),    // Ctrl+N
         (0x4B, false) => Some("filter_conversations"), // Ctrl+K
-        (0x42, false) => Some("toggle_brain"),        // Ctrl+B
         (0x54, false) => Some("new_tab"),             // Ctrl+T
         (0x57, false) => Some("close_tab"),           // Ctrl+W
         (0x4C, false) => Some("focus_address"),       // Ctrl+L
@@ -1282,7 +1289,7 @@ pub fn webview2_shortcut_for(key: u32, ctrl: bool, shift: bool, alt: bool) -> Op
         (0x37, false) => Some("tab_7"),
         (0x38, false) => Some("tab_8"),
         (0x39, false) => Some("tab_9"),
-        _ => None, // Leave Ctrl+C/V/X/A/Z to WebView2
+        _ => None, // Leave Ctrl+B/C/V/U/P/X/A/Z to WebView2 and page editors
     }
 }
 
@@ -3214,6 +3221,21 @@ pub fn run_tab_action_impl(
         }));
     };
 
+    if action.action_kind.eq_ignore_ascii_case("capture_products") {
+        let script = build_shop_capture_js(&action.expected_origin);
+        let raw_res = eval_webview_script_string(&wv, &script, Duration::from_millis(5000))
+            .unwrap_or_default();
+        if let Some(parsed) = decode_webview_json_value(&raw_res) {
+            return Ok(parsed);
+        }
+        return Ok(serde_json::json!({
+            "ok": false,
+            "status": "error",
+            "action_kind": "capture_products",
+            "error": "WebView returned empty capture result."
+        }));
+    }
+
     let script = build_tab_action_js(action);
     let raw_res = eval_webview_script_string(&wv, &script, Duration::from_millis(3500))
         .unwrap_or_default();
@@ -3259,6 +3281,15 @@ pub fn run_tab_action_impl(
     }
 
     Ok(parsed)
+}
+
+const SHOP_CAPTURE_JS: &str = include_str!("shop_capture.js");
+
+/// v0.27 M0: fixed, versioned, read-only shop capture engine parameterized solely by an escaped
+/// `expected_origin` JSON literal. Pages cannot inspect, modify, or replace it.
+pub fn build_shop_capture_js(expected_origin: &str) -> String {
+    let orig_json = serde_json::to_string(expected_origin.trim()).unwrap_or_else(|_| "\"\"".to_string());
+    SHOP_CAPTURE_JS.replace("__SATZ_SHOP_ORIGIN__", &orig_json)
 }
 
 const FIND_IN_PAGE_JS: &str = include_str!("find_in_page.js");
@@ -4025,7 +4056,238 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
         return;
     }
 
+    if method == "POST" && route_path == "/tab/shop_capture" {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(body_slice) else {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "invalid json"}));
+            return;
+        };
+        let cid = req_json.get("conversation_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let raw_url = req_json.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let explicit_tid = req_json.get("tab_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let wait_ms = req_json.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(15_000);
+        let focus_during_capture = req_json
+            .get("focus_during_capture")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if cid.is_empty() || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://")) {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "conversation_id and http(s) url required"}));
+            return;
+        }
+
+        let db = app.state::<DbState>();
+        let wv_state = app.state::<WebviewManagerState>();
+        let res = navigate_and_run_shop_capture_impl(
+            &app,
+            &db,
+            &wv_state,
+            &cid,
+            &raw_url,
+            if explicit_tid.is_empty() { None } else { Some(explicit_tid.as_str()) },
+            wait_ms,
+            focus_during_capture,
+        );
+        match res {
+            Ok(val) => {
+                write_bridge_json_response(&mut stream, 200, "OK", &val);
+            }
+            Err(err) => {
+                write_bridge_json_response(&mut stream, 500, "Capture Error", &serde_json::json!({"ok": false, "status": "error", "error": err}));
+            }
+        }
+        return;
+    }
+
     write_bridge_json_response(&mut stream, 404, "Not Found", &serde_json::json!({"ok": false, "error": "not found"}));
+}
+
+/// v0.27 M0: Opens or reuses a conversation site tab, mounts WebView2/WKWebView in either hidden
+/// background mode or temporary focused mode, waits up to 15 s for initial settle, executes the
+/// fixed read-only `capture_products` script via `run_tab_action_impl`, and enforces G1 on `needs_user`.
+pub fn navigate_and_run_shop_capture_impl(
+    app: &AppHandle,
+    db: &DbState,
+    wv_state: &WebviewManagerState,
+    conversation_id: &str,
+    raw_url: &str,
+    explicit_tab_id: Option<&str>,
+    wait_ms: u64,
+    focus_during_capture: bool,
+) -> Result<serde_json::Value, String> {
+    let parsed_url = normalize_url(raw_url)?;
+    let normalized_str = parsed_url.to_string();
+    let max_wait = wait_ms.clamp(600, 15_000);
+
+    let mut target_tab_id = String::new();
+    if let Some(tid) = explicit_tab_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(t)) = db.get_tab(tid) {
+            if t.is_open && t.conversation_id == conversation_id {
+                target_tab_id = t.id;
+            }
+        }
+    }
+    if target_tab_id.is_empty() {
+        let (tab, _src) = db
+            .open_tab_with_kind(conversation_id, &normalized_str, None, Some("site"))
+            .map_err(|e| e.to_string())?;
+        target_tab_id = tab.id;
+    }
+    let _ = app.emit("tab-list-updated", conversation_id);
+
+    {
+        wv_state
+            .tab_urls
+            .lock()
+            .unwrap()
+            .insert(target_tab_id.clone(), normalized_str.clone());
+    }
+    let _ = db.record_tab_navigation_or_title(&target_tab_id, Some(&normalized_str), None);
+
+    let started = Instant::now();
+    let label = tab_webview_label(&target_tab_id);
+    if let Some(existing_wv) = app.get_webview(&label) {
+        let same_url = existing_wv
+            .url()
+            .ok()
+            .map(|u| {
+                u.as_str().trim_end_matches('/') == parsed_url.as_str().trim_end_matches('/')
+            })
+            .unwrap_or(false);
+        if !same_url {
+            let _ = existing_wv.navigate(parsed_url);
+        }
+        if focus_during_capture {
+            let _ = existing_wv.show();
+            let _ = existing_wv.set_focus();
+        } else {
+            let _ = existing_wv.hide();
+        }
+    } else if let Some(window) = app.get_window("main") {
+        let builder = build_child_tab_webview_builder(
+            app,
+            &target_tab_id,
+            &label,
+            parsed_url,
+            false,
+        );
+        let inset = window_titlebar_inset(&window);
+        let (bx, by, bw, bh) = if let Ok(inner) = window.inner_size() {
+            let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
+            let lw = (inner.width as f64 / scale).max(640.0);
+            let lh = (inner.height as f64 / scale).max(480.0);
+            (220.0, 70.0 + inset, (lw - 240.0).max(480.0), (lh - 90.0 - inset).max(360.0))
+        } else {
+            (220.0, 70.0 + inset, 940.0, 760.0)
+        };
+        if let Ok(child_wv) = window.add_child(
+            builder,
+            LogicalPosition::new(bx, by),
+            LogicalSize::new(bw, bh),
+        ) {
+            #[cfg(windows)]
+            attach_child_webview_accelerators(app.clone(), &child_wv, target_tab_id.clone());
+            if focus_during_capture {
+                let _ = child_wv.show();
+                let _ = child_wv.set_focus();
+            } else {
+                let _ = child_wv.hide();
+            }
+        }
+    }
+
+    let init_sleep = 750.min(max_wait);
+    if init_sleep > 0 {
+        std::thread::sleep(Duration::from_millis(init_sleep));
+    }
+
+    let mut ready_seen = false;
+    while (started.elapsed().as_millis() as u64) < max_wait {
+        if let Some(wv) = app.get_webview(&label) {
+            let probe_js = r#"(() => { try { return JSON.stringify({ rs: String(document.readyState || ''), href: String(location.href || '') }); } catch (_) { return ''; } })()"#;
+            if let Some(raw) = eval_webview_script_string(&wv, probe_js, Duration::from_millis(1200)) {
+                if let Some(val) = decode_webview_json_value(&raw) {
+                    let rs = val.get("rs").and_then(|v| v.as_str()).unwrap_or("");
+                    let href = val.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                    if rs == "complete" && !href.is_empty() && href != "about:blank" {
+                        ready_seen = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let rem = max_wait.saturating_sub(started.elapsed().as_millis() as u64);
+        if rem == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(350.min(rem)));
+    }
+
+    if ready_seen {
+        let settle = max_wait.saturating_sub(started.elapsed().as_millis() as u64).min(700);
+        if settle > 0 {
+            std::thread::sleep(Duration::from_millis(settle));
+        }
+    }
+
+    let mut cap = run_tab_action_impl(
+        app,
+        db,
+        wv_state,
+        &target_tab_id,
+        &TabActionPayload {
+            expected_origin: String::new(),
+            eid: String::new(),
+            action_kind: "capture_products".to_string(),
+            value: String::new(),
+            element_label: String::new(),
+            selector_hint: None,
+        },
+    )?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let raw_status = cap
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("error")
+        .to_string();
+    let final_status = if !ready_seen && raw_status == "error" && elapsed_ms.saturating_add(250) >= max_wait {
+        "timeout".to_string()
+    } else {
+        raw_status
+    };
+
+    if focus_during_capture && final_status != "needs_user" {
+        if let Some(wv) = app.get_webview(&label) {
+            let is_vis = wv_state.visible_tabs.lock().unwrap().contains(&target_tab_id);
+            if !is_vis {
+                let _ = wv.hide();
+            }
+        }
+        if let Some(main_wv) = app.get_webview("main") {
+            let _ = main_wv.set_focus();
+        }
+    }
+    let _ = app.emit("tab-list-updated", conversation_id);
+
+    if let Some(obj) = cap.as_object_mut() {
+        obj.insert("tab_id".to_string(), serde_json::json!(target_tab_id));
+        obj.insert("status".to_string(), serde_json::json!(final_status));
+        obj.insert("time_to_capture_ms".to_string(), serde_json::json!(elapsed_ms));
+        obj.insert("focus_during_capture".to_string(), serde_json::json!(focus_during_capture));
+        obj.insert(
+            "background_rendered".to_string(),
+            serde_json::json!(
+                !focus_during_capture
+                    && elapsed_ms <= 15_000
+                    && final_status != "timeout"
+                    && final_status != "error"
+                    && final_status != "unavailable"
+            ),
+        );
+    }
+
+    Ok(cap)
 }
 
 pub fn start_webview_bridge(app: AppHandle, bridge_token: String) -> Option<String> {
@@ -4484,7 +4746,12 @@ mod tests {
         assert_eq!(webview2_shortcut_for(0x72, false, true, false), Some("find_previous"));
         assert_eq!(webview2_shortcut_for(0x46, false, false, false), None); // plain "f" typed into a page
         assert_eq!(webview2_shortcut_for(0x46, true, false, true), None); // AltGr combos stay with the page
+        assert_eq!(webview2_shortcut_for(0x42, true, false, false), None); // Ctrl+B stays with editor/page
+        assert_eq!(webview2_shortcut_for(0x42, true, true, false), Some("toggle_brain")); // Ctrl+Shift+B opens Brain
         assert_eq!(webview2_shortcut_for(0x43, true, false, false), None); // Ctrl+C stays native
+        assert_eq!(webview2_shortcut_for(0x56, true, false, false), None); // Ctrl+V stays native
+        assert_eq!(webview2_shortcut_for(0x55, true, false, false), None); // Ctrl+U stays with editor/page
+        assert_eq!(webview2_shortcut_for(0x50, true, false, false), None); // Ctrl+P stays native/with page
         assert_eq!(webview2_shortcut_for(0x4C, true, false, false), Some("focus_address"));
     }
 
@@ -4529,5 +4796,16 @@ mod tests {
         let s5 = st.update_audible_tab("tab-2", None, false).unwrap();
         assert_eq!(s5.audible_tab_ids, vec!["tab-3"]);
         assert_eq!(s5.audible_conversation_ids, vec!["conv-b"]);
+    }
+
+    #[test]
+    fn test_shop_capture_script_is_read_only_and_escapes_origin() {
+        let js = build_shop_capture_js("https://example.org\"); alert(1); //");
+        assert!(!js.contains("__SATZ_SHOP_ORIGIN__"));
+        assert!(js.contains(r#"("https://example.org\"); alert(1); //");"#));
+        assert!(js.contains("v0.27-m5.1"));
+        assert!(js.contains("window.top !== window.self"));
+        assert!(!js.contains(".click("), "shop capture script must be strictly read-only");
+        assert!(!js.contains(".submit("), "shop capture script must never submit forms");
     }
 }

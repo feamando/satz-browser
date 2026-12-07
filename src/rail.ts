@@ -29,6 +29,7 @@ export interface RailActions {
   onOpenBookmarkInNewTab?: (url: string, title: string) => void;
   onBookmarkCurrent: () => void;
   onRemoveBookmark: (id: string) => void;
+  onReorderBookmarks?: (bookmarkIds: string[]) => void;
   onOpenKnowledgeView: () => void;
   onOpenBrainView?: () => void;
   onOpenCommandBar?: () => void;
@@ -80,10 +81,18 @@ export function renderRail(actions: RailActions): void {
 
   const pinned = visibleConvs.filter((c) => c.pinned && c.status === "active");
   const systemPinned = pinned.filter(
-    (c) => c.origin === "mail" || c.origin === "news" || c.origin === "drives"
+    (c) =>
+      c.origin === "mail" ||
+      c.origin === "news" ||
+      c.origin === "drives" ||
+      c.origin === "notes"
   );
   const userPinned = pinned.filter(
-    (c) => c.origin !== "mail" && c.origin !== "news" && c.origin !== "drives"
+    (c) =>
+      c.origin !== "mail" &&
+      c.origin !== "news" &&
+      c.origin !== "drives" &&
+      c.origin !== "notes"
   );
   const recent = visibleConvs.filter((c) => !c.pinned && c.status === "active");
   const archived = visibleConvs.filter((c) => c.status === "archived");
@@ -205,6 +214,7 @@ export function renderRail(actions: RailActions): void {
                     return `
                       <div
                         class="row"
+                        data-bookmark-id="${escapeHtml(b.id)}"
                         data-bookmark-url="${escapeHtml(b.url)}"
                         title="${escapeHtml(t("rail.bookmark_url_title", { url: b.url }))}"
                       >
@@ -391,8 +401,9 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
   const isMail = c.origin === "mail";
   const isNews = c.origin === "news";
   const isDrives = c.origin === "drives";
+  const isNotes = c.origin === "notes";
   const isSettings = c.origin === "settings";
-  const isPinnedSystem = isMail || isNews || isDrives || isSettings;
+  const isPinnedSystem = isMail || isNews || isDrives || isNotes || isSettings;
   const srcCount = c.source_count ?? 0;
   const relTime = formatRelativeTime(c.last_active_at || c.created_at);
   const menuOpen = !isPinnedSystem && state.openMenuConvId === c.id;
@@ -409,6 +420,13 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
     state.newsStories.length || state.sidecar.news?.clusters || 0;
   const drivesCount =
     state.drivesStatus?.total_files ?? state.sidecar.drives?.total_files ?? 0;
+  const notesCount = state.notesTotalCount || (state.sidecar.notes?.total_notes ?? 0);
+  const isNotesRecording =
+    Boolean(
+      state.audioRecording &&
+        (state.audioRecording.mode === "meeting" || state.audioRecording.mode === "thought") &&
+        (state.audioRecording.state === "recording" || state.audioRecording.state === "paused")
+    ) || Boolean(state.sidecar.notes?.recording);
   const settingsUnlocked = Boolean(
     state.knowledge.profile?.unlocked && state.knowledge.profile?.active_profile
   );
@@ -421,9 +439,11 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
       ? t("common.news")
       : isDrives
         ? t("common.drives")
-        : isSettings
-          ? t("common.settings")
-          : c.title;
+        : isNotes
+          ? t("common.notes")
+          : isSettings
+            ? t("common.settings")
+            : c.title;
 
   const countLabel = isMail
     ? String(totalUnread)
@@ -431,13 +451,15 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
       ? String(newsCount)
       : isDrives
         ? String(drivesCount)
-        : isSettings
-          ? settingsUnlocked
-            ? state.knowledge.profile?.active_profile?.name || t("rail.unlocked")
-            : t("rail.locked")
-          : srcCount > 0
-            ? t("rail.src_count", { count: srcCount })
-            : relTime;
+        : isNotes
+          ? String(notesCount)
+          : isSettings
+            ? settingsUnlocked
+              ? state.knowledge.profile?.active_profile?.name || t("rail.unlocked")
+              : t("rail.locked")
+            : srcCount > 0
+              ? t("rail.src_count", { count: srcCount })
+              : relTime;
 
   const hasWatchBadge =
     state.watchBadgeConvIds.includes(c.id) ||
@@ -460,9 +482,11 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
       ? icon("news", "ico-sm")
       : isDrives
         ? icon("drive", "ico-sm")
-        : isSettings
-          ? icon("settings", "ico-sm")
-          : "";
+        : isNotes
+          ? icon("doc", "ico-sm")
+          : isSettings
+            ? icon("settings", "ico-sm")
+            : "";
 
   const mailAccountSubrowsHtml =
     isMail && state.mailAccounts.length > 0
@@ -499,6 +523,7 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
         title="${escapeHtml(displayTitle)}"
       >
         ${leadIcon}
+        ${isNotes && isNotesRecording ? `<i class="dot rec" title="${escapeHtml(t("rail.notes_recording"))}"></i>` : ""}
         ${convRunning ? `<i class="dot live" title="${escapeHtml(t("rail.generating"))}"></i>` : ""}
         ${hasWatchBadge ? `<i class="dot warn" title="${escapeHtml(t("rail.watched_changed"))}"></i>` : ""}
         ${isSettings && !settingsUnlocked ? `<i class="dot warn" title="${escapeHtml(t("rail.locked"))}"></i>` : ""}
@@ -786,24 +811,31 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     });
   });
 
+  let suppressBookmarkClickUntil = 0;
+
   container.querySelectorAll("[data-bookmark-url]").forEach((row) => {
-    row.addEventListener("click", (e) => {
+    const el = row as HTMLElement;
+    el.addEventListener("click", (e) => {
+      if (Date.now() < suppressBookmarkClickUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const target = e.target as HTMLElement;
       if (target.closest("[data-remove-bookmark]")) return;
-      const url = (row as HTMLElement).getAttribute("data-bookmark-url");
+      const url = el.getAttribute("data-bookmark-url");
       if (url) actions.onOpenBookmark(url);
     });
-    row.addEventListener("mousedown", (e) => {
+    el.addEventListener("mousedown", (e) => {
       if ((e as MouseEvent).button === 1) e.preventDefault();
     });
-    row.addEventListener("auxclick", (e) => {
+    el.addEventListener("auxclick", (e) => {
       const me = e as MouseEvent;
       if (me.button !== 1) return;
       const target = e.target as HTMLElement;
       if (target.closest("[data-remove-bookmark]")) return;
       me.preventDefault();
       me.stopPropagation();
-      const el = row as HTMLElement;
       const url = el.getAttribute("data-bookmark-url");
       const title =
         el.querySelector(".row-title")?.textContent?.trim() ?? "";
@@ -814,6 +846,102 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
           actions.onOpenBookmark(url);
         }
       }
+    });
+
+    el.addEventListener("pointerdown", (e) => {
+      const pe = e as PointerEvent;
+      if (pe.button !== 0 || !pe.isPrimary) return;
+      if ((pe.target as HTMLElement)?.closest("[data-remove-bookmark]")) return;
+      const dragId = el.getAttribute("data-bookmark-id");
+      if (!dragId || state.bookmarks.length < 2) return;
+
+      const startX = pe.clientX;
+      const startY = pe.clientY;
+      let dragging = false;
+      let targetId: string | null = null;
+      let placeAfter = false;
+
+      const clearDropClasses = () => {
+        container.querySelectorAll("[data-bookmark-id]").forEach((n) => {
+          n.classList.remove(
+            "bookmark-dragging",
+            "bookmark-drop-before",
+            "bookmark-drop-after"
+          );
+        });
+      };
+
+      const onMove = (mv: PointerEvent) => {
+        if (!dragging) {
+          const dist = Math.hypot(mv.clientX - startX, mv.clientY - startY);
+          if (dist < 5) return;
+          dragging = true;
+          el.classList.add("bookmark-dragging");
+        }
+        mv.preventDefault();
+        const rows = Array.from(
+          container.querySelectorAll("[data-bookmark-id]")
+        ) as HTMLElement[];
+        let bestRow: HTMLElement | null = null;
+        let bestAfter = false;
+        for (const cand of rows) {
+          const rect = cand.getBoundingClientRect();
+          if (mv.clientY <= rect.top + rect.height / 2) {
+            bestRow = cand;
+            bestAfter = false;
+            break;
+          }
+          bestRow = cand;
+          bestAfter = true;
+        }
+        rows.forEach((n) =>
+          n.classList.remove("bookmark-drop-before", "bookmark-drop-after")
+        );
+        if (bestRow) {
+          const bid = bestRow.getAttribute("data-bookmark-id");
+          targetId = bid;
+          placeAfter = bestAfter;
+          if (bid && bid !== dragId) {
+            bestRow.classList.add(
+              bestAfter ? "bookmark-drop-after" : "bookmark-drop-before"
+            );
+          }
+        }
+      };
+
+      const finish = (commit: boolean) => {
+        window.removeEventListener("pointermove", onMove, true);
+        window.removeEventListener("pointerup", onUp, true);
+        window.removeEventListener("pointercancel", onCancel, true);
+        clearDropClasses();
+        if (!dragging) return;
+        suppressBookmarkClickUntil = Date.now() + 260;
+        if (!commit || !targetId || targetId === dragId) return;
+
+        const fromIdx = state.bookmarks.findIndex((b) => b.id === dragId);
+        const toRawIdx = state.bookmarks.findIndex((b) => b.id === targetId);
+        if (fromIdx < 0 || toRawIdx < 0) return;
+
+        const nextList = [...state.bookmarks];
+        const [moved] = nextList.splice(fromIdx, 1);
+        const adjTargetIdx = nextList.findIndex((b) => b.id === targetId);
+        if (adjTargetIdx < 0) return;
+        const insertIdx = placeAfter ? adjTargetIdx + 1 : adjTargetIdx;
+        nextList.splice(insertIdx, 0, moved);
+        const changed = nextList.some((b, i) => b.id !== state.bookmarks[i]?.id);
+        if (!changed) return;
+
+        state.bookmarks = nextList.map((b, i) => ({ ...b, position: i }));
+        const orderedIds = state.bookmarks.map((b) => b.id);
+        actions.onReorderBookmarks?.(orderedIds);
+      };
+
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+
+      window.addEventListener("pointermove", onMove, true);
+      window.addEventListener("pointerup", onUp, true);
+      window.addEventListener("pointercancel", onCancel, true);
     });
   });
 

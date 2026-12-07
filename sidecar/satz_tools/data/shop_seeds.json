@@ -1,0 +1,101 @@
+{
+  "_comment": "Derived strictly from commerce.* entries in sidecar/satz_providers.py for M5 Stage 2 seed hints. Never gate or rank by merchant rule.",
+  "seeds": [
+    {
+      "slug": "geizhals",
+      "category": "commerce.tech",
+      "domain": "geizhals.de",
+      "locales": ["de", "at", "default"],
+      "url_template": "https://geizhals.de/?fs={query}",
+      "keywords": ["tech", "laptop", "pc", "gpu", "ssd", "monitor", "electronics", "phone", "camera", "keyboard", "headphones", "hardware", "charger", "lantern"]
+    },
+    {
+      "slug": "cyberport",
+      "category": "commerce.tech",
+      "domain": "cyberport.de",
+      "locales": ["de", "at"],
+      "url_template": "https://www.cyberport.de/tools/search?query={query}",
+      "keywords": ["tech", "laptop", "pc", "gpu", "ssd", "monitor", "electronics", "phone", "camera", "keyboard", "hardware"]
+    },
+    {
+      "slug": "notebooksbilliger",
+      "category": "commerce.tech",
+      "domain": "notebooksbilliger.de",
+      "locales": ["de", "at"],
+      "url_template": "https://www.notebooksbilliger.de/suche?search={query}",
+      "keywords": ["tech", "laptop", "pc", "monitor", "keyboard", "electronics", "hardware"]
+    },
+    {
+      "slug": "amazon_de",
+      "category": "commerce.tech",
+      "domain": "amazon.de",
+      "locales": ["de", "at"],
+      "url_template": "https://www.amazon.de/s?k={query}",
+      "keywords": ["tech", "clothing", "cookware", "home", "outdoor", "boots", "hats", "lantern"]
+    },
+    {
+      "slug": "amazon_com",
+      "category": "commerce.tech",
+      "domain": "amazon.com",
+      "locales": ["en", "us", "default"],
+      "url_template": "https://www.amazon.com/s?k={query}",
+      "keywords": ["tech", "clothing", "cookware", "home", "outdoor", "boots", "hats", "lantern"]
+    },
+    {
+      "slug": "zalando",
+      "category": "commerce.clothing",
+      "domain": "zalando.de",
+      "locales": ["de", "default"],
+      "url_template": "https://www.zalando.de/katalog/?q={query}",
+      "keywords": ["clothing", "jacket", "coat", "shoes", "boots", "sneakers", "shirt", "jeans", "hat", "hats", "cap", "beanie", "apparel", "fashion"]
+    },
+    {
+      "slug": "uniqlo",
+      "category": "commerce.clothing",
+      "domain": "uniqlo.com",
+      "locales": ["de", "en", "default"],
+      "url_template": "https://www.uniqlo.com/de/de/search?q={query}",
+      "keywords": ["clothing", "jacket", "coat", "shirt", "jeans", "hat", "hats", "cap", "beanie", "apparel"]
+    },
+    {
+      "slug": "asos",
+      "category": "commerce.clothing",
+      "domain": "asos.com",
+      "locales": ["en", "uk", "default"],
+      "url_template": "https://www.asos.com/search/?q={query}",
+      "keywords": ["clothing", "jacket", "coat", "shoes", "boots", "sneakers", "shirt", "jeans", "hat", "hats", "cap", "beanie", "apparel", "fashion"]
+    },
+    {
+      "slug": "rewe",
+      "category": "commerce.food",
+      "domain": "rewe.de",
+      "locales": ["de"],
+      "url_template": "https://shop.rewe.de/productList?search={query}",
+      "keywords": ["food", "grocery", "groceries", "coffee", "tea", "beverage", "drink"]
+    },
+    {
+      "slug": "hellofresh",
+      "category": "commerce.food",
+      "domain": "hellofresh.de",
+      "locales": ["de", "en"],
+      "url_template": "https://www.hellofresh.de/menus",
+      "keywords": ["meal", "recipe", "meal kit", "cookware"]
+    },
+    {
+      "slug": "wolt",
+      "category": "commerce.food",
+      "domain": "wolt.com",
+      "locales": ["de", "en", "default"],
+      "url_template": "https://wolt.com/en/search?q={query}",
+      "keywords": ["food", "delivery", "grocery", "coffee", "meal"]
+    },
+    {
+      "slug": "instacart",
+      "category": "commerce.food",
+      "domain": "instacart.com",
+      "locales": ["en", "us"],
+      "url_template": "https://www.instacart.com/store/s?k={query}",
+      "keywords": ["food", "grocery", "groceries", "delivery", "coffee"]
+    }
+  ]
+}

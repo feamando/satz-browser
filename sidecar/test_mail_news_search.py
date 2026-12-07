@@ -145,8 +145,8 @@ class TestMailNewsHybridSearch(unittest.TestCase):
                     """
                     INSERT INTO messages (
                         id, account_id, folder, uid, thread_id, from_name, from_addr,
-                        subject, snippet, body_text, date, is_calendar, hidden
-                    ) VALUES (?, 'a1', 'INBOX', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        subject, snippet, body_text, date, list_unsubscribe, is_calendar, hidden
+                    ) VALUES (?, 'a1', 'INBOX', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                     """,
                     (
                         mid,
@@ -158,6 +158,7 @@ class TestMailNewsHybridSearch(unittest.TestCase):
                         str(d.get("snippet") or ""),
                         str(d.get("body_text") or ""),
                         ts_val,
+                        str(d.get("list_unsubscribe") or ""),
                         int(d.get("is_calendar") or 0),
                     ),
                 )
@@ -169,6 +170,16 @@ class TestMailNewsHybridSearch(unittest.TestCase):
                     "INSERT INTO labels (message_id, label, confidence, source) VALUES (?, ?, 0.99, 'rule')",
                     (mid, str(d.get("label") or "email")),
                 )
+                if d.get("needs_reply") or d.get("due_date") or d.get("ask"):
+                    conn.execute(
+                        "INSERT INTO actions (message_id, needs_reply, due_date, ask) VALUES (?, ?, ?, ?)",
+                        (
+                            mid,
+                            int(bool(d.get("needs_reply"))),
+                            d.get("due_date"),
+                            str(d.get("ask") or ""),
+                        ),
+                    )
                 if d.get("translated_subject") or d.get("translated_snippet") or d.get("translated_body"):
                     conn.execute(
                         """
@@ -505,6 +516,21 @@ class TestMailNewsHybridSearch(unittest.TestCase):
                     )
                     self.assertNotIn("tulip", ans_low)
                     self.assertTrue(any("relevant email(s)" in str(e.get("status") or "").lower() for e in evs_planck))
+                    if case.get("expect_result_shape"):
+                        rs_p = done_p.get("result_shape") or {}
+                        self.assertEqual(rs_p.get("kind"), case["expect_result_shape"])
+                        if case.get("expect_no_page_previews"):
+                            self.assertEqual(done_p.get("findings") or [], [])
+                            self.assertEqual(done_p.get("cited_sources") or [], [])
+                        if case.get("expect_ids_in_store"):
+                            with self.rt.mail.db_lock:
+                                conn = self.rt.mail._ensure_connection()
+                                db_ids = {
+                                    str(r["id"])
+                                    for r in conn.execute("SELECT id FROM messages").fetchall()
+                                }
+                            for item in rs_p.get("items") or []:
+                                self.assertIn(item.get("message_id") or item.get("id"), db_ids)
 
                     # 2. hertz (reader) parity
                     evs_hertz = list(
@@ -586,6 +612,302 @@ class TestMailNewsHybridSearch(unittest.TestCase):
             elif surf == "news_briefing":
                 with self.subTest(case=cid):
                     self.assertEqual(_is_briefing_news_query(case["query"]), bool(case["expect_is_briefing"]))
+
+            elif surf == "mail_summary":
+                with self.subTest(case=cid):
+                    self._seed_mail_docs(case["docs"])
+                    evs = list(
+                        self.rt.stream_chat(
+                            messages=[{"role": "user", "content": case["query"]}],
+                            sources=[],
+                            web_enabled=False,
+                            mail_enabled=True,
+                            model_id="planck (reader)",
+                            conversation_id=f"conv-{cid}",
+                            origin="mail",
+                        )
+                    )
+                    done_ev = [e for e in evs if e.get("done")][-1]
+                    rs = done_ev.get("result_shape") or {}
+                    self.assertEqual(rs.get("kind"), case.get("expect_result_shape") or "mail_summary")
+                    self.assertEqual(done_ev.get("findings") or [], [])
+                    self.assertEqual(done_ev.get("cited_sources") or [], [])
+                    hidden_ids = {h.get("message_id") for h in rs.get("hidden_promotions") or []}
+                    for hp in case.get("expected_hidden_promo_ids") or []:
+                        self.assertIn(hp, hidden_ids, f"{cid}: expected promo {hp} in hidden_promotions")
+                    msg_ids = {m.get("message_id") or m.get("id") for m in rs.get("messages") or []}
+                    for cand_id in case.get("expected_candidate_ids") or []:
+                        self.assertIn(cand_id, msg_ids, f"{cid}: missing candidate {cand_id}")
+                    for bad_id in (case.get("expected_hidden_promo_ids") or []) + (case.get("expected_dropped_noise_ids") or []):
+                        self.assertNotIn(bad_id, msg_ids, f"{cid}: excluded {bad_id} must not be summarized")
+                    for topic in rs.get("topics") or []:
+                        topic_mids = set(topic.get("message_ids") or [])
+                        self.assertTrue(topic_mids)
+                        self.assertTrue(topic_mids.issubset(msg_ids))
+                        for sent in topic.get("sentences") or []:
+                            self.assertTrue(set(sent.get("message_ids") or []).issubset(msg_ids))
+                            self.assertTrue(sent.get("message_ids"))
+
+            elif surf == "news_chat_cards":
+                with self.subTest(case=cid):
+                    extra_n = int(case.get("extra_matching_articles") or 0)
+                    extra_rows = [
+                        {
+                            "article_id": f"eval-nc-extra-{i}",
+                            "url": f"https://extra{i}.example.org/solid-state-ceramics-{i}",
+                            "domain": f"extra{i}.example.org",
+                            "title": f"Solid state battery ceramic electrolyte manufacturing study #{i}",
+                            "snippet": f"Ceramic separator line throughput report #{i}.",
+                            "body_text": f"Battery plant deploys solid state battery ceramic sintering furnace #{i}.",
+                            "trust_effective": 7.8,
+                            "age_hours": 5 + i,
+                        }
+                        for i in range(extra_n)
+                    ]
+                    all_arts = list(case["articles"]) + extra_rows
+                    self._seed_news_articles(all_arts)
+                    self.rt.news.recluster_and_rank()
+                    unclustered_aids = [str(a["article_id"]) for a in case["articles"] if a.get("unclustered")]
+                    if unclustered_aids:
+                        with self.rt.store_lock:
+                            for uaid in unclustered_aids:
+                                self.rt.store.db.execute(
+                                    "UPDATE satz_news_articles SET cluster_id = '' WHERE article_id = ?",
+                                    (uaid,),
+                                )
+                            self.rt.store.db.commit()
+                    evs = list(
+                        self.rt.stream_chat(
+                            messages=[{"role": "user", "content": case["query"]}],
+                            sources=[],
+                            web_enabled=False,
+                            mail_enabled=False,
+                            model_id="planck (reader)",
+                            conversation_id=f"conv-{cid}",
+                            origin="news",
+                        )
+                    )
+                    done_ev = [e for e in evs if e.get("done")][-1]
+                    self.assertEqual(done_ev.get("findings") or [], [])
+                    rs = done_ev.get("result_shape") or {}
+                    self.assertEqual(rs.get("kind"), case.get("expect_result_shape") or "news_stories")
+                    stories = rs.get("stories") or []
+                    self.assertLessEqual(len(stories), int(case.get("expect_max_cards") or 6))
+                    self.assertGreaterEqual(int(rs.get("total_available") or 0), len(stories))
+                    if case.get("expect_no_og_images"):
+                        for st in stories:
+                            self.assertFalse(st.get("lead_image"))
+                            self.assertFalse(st.get("image_url"))
+                    res_direct = self.rt.news.resolve_chat_news_stories(
+                        query=case["query"],
+                        sources=[{"id": f"news:{uaid}", "article_id": uaid} for uaid in unclustered_aids]
+                        + [{"id": f"news:{case['articles'][0]['article_id']}", "article_id": case["articles"][0]["article_id"]}],
+                        limit=6,
+                    )
+                    cards_direct = res_direct.get("stories") or []
+                    direct_aids = {
+                        str(a.get("article_id") or "")
+                        for st in cards_direct
+                        for a in (st.get("articles") or [])
+                    }
+                    for exp_aid in case.get("expected_article_ids") or []:
+                        self.assertIn(exp_aid, direct_aids, f"{cid}: missing {exp_aid} in resolved story cards")
+
+    def test_v026_m7_shapes_triage_gate_and_store_ids_across_3_mailboxes(self) -> None:
+        mailboxes = [
+            (
+                "marine",
+                [
+                    {
+                        "id": "mar-thr-1",
+                        "thread_id": "thr-mar-hull",
+                        "from_name": "Elena Naval",
+                        "from_addr": "elena@hullworks.invalid",
+                        "subject": "Trawler propeller cavitation sea trial Thursday",
+                        "snippet": "Need signoff on pitch curve before drydock flood.",
+                        "body_text": "Please approve the brass propeller pitch sheet for Thursday sea trials.",
+                        "label": "email",
+                        "needs_reply": 1,
+                        "age_hours": 4,
+                    },
+                    {
+                        "id": "mar-promo",
+                        "thread_id": "thr-mar-promo",
+                        "from_name": "DeckSale",
+                        "from_addr": "sale@decksale.invalid",
+                        "subject": "Save 25% on marine flare packs",
+                        "snippet": "Promo discount inside",
+                        "body_text": "Discount marine flares.",
+                        "label": "promotion",
+                        "age_hours": 2,
+                    },
+                ],
+                "did Elena send the propeller pitch sheet",
+                "where is my EU customs declaration form?",
+            ),
+            (
+                "ceramics",
+                [
+                    {
+                        "id": "cer-kiln-1",
+                        "thread_id": "thr-cer-kiln",
+                        "from_name": "Milo Potter",
+                        "from_addr": "milo@claykiln.invalid",
+                        "subject": "Cone 10 reduction kiln thermocouple replacement",
+                        "snippet": "Shipping Type-S thermocouple tomorrow.",
+                        "body_text": "The stoneware reduction kiln reaches 1305C once the Type-S probe arrives.",
+                        "label": "email",
+                        "needs_reply": 1,
+                        "age_hours": 5,
+                    },
+                ],
+                "thermocouple stoneware kiln",
+                "did NASA confirm the Mars lander telemetry?",
+            ),
+            (
+                "alpine",
+                [
+                    {
+                        "id": "alp-hut-1",
+                        "thread_id": "thr-alp-hut",
+                        "from_name": "Greta Guide",
+                        "from_addr": "greta@bergfuhrer.invalid",
+                        "subject": "Zermatt glacier hut rope deposit invoice",
+                        "snippet": "Confirm 4 bunks before Friday hut lock.",
+                        "body_text": "Alpine hut warden requires deposit confirmation for 4 glacier bunks.",
+                        "label": "email",
+                        "needs_reply": 1,
+                        "age_hours": 6,
+                    },
+                ],
+                "glacier hut deposit",
+                "when does my passport visa interview start?",
+            ),
+        ]
+
+        with mock.patch.object(self.rt._preview_executor, "submit") as mock_bg_hydrate, \
+             mock.patch.object(self.rt.web, "search", return_value=[]):
+            for name, docs, hit_q, miss_q in mailboxes:
+                with self.subTest(mailbox=name):
+                    self._seed_mail_docs(docs)
+                    with self.rt.mail.db_lock:
+                        valid_store_ids = {
+                            str(r["id"])
+                            for r in self.rt.mail._ensure_connection().execute("SELECT id FROM messages").fetchall()
+                        }
+
+                    # 1. Specific search -> mail_messages, valid store IDs, never page_previews
+                    hit_evs = list(
+                        self.rt.stream_chat(
+                            messages=[{"role": "user", "content": hit_q}],
+                            sources=[],
+                            web_enabled=False,
+                            mail_enabled=True,
+                            model_id="planck (reader)",
+                            conversation_id=f"conv-m-{name}-hit",
+                            origin="mail",
+                        )
+                    )
+                    done_hit = [e for e in hit_evs if e.get("done")][-1]
+                    rs_hit = done_hit.get("result_shape") or {}
+                    self.assertEqual(rs_hit.get("kind"), "mail_messages")
+                    self.assertTrue(rs_hit.get("items"))
+                    for it in rs_hit["items"]:
+                        self.assertIn(it.get("message_id") or it.get("id"), valid_store_ids)
+                    self.assertEqual(done_hit.get("findings") or [], [])
+                    self.assertEqual(done_hit.get("cited_sources") or [], [])
+
+                    # 2. Zero-hit non-triage -> must NOT call get_triage_set; no_match=True
+                    with mock.patch.object(self.rt.mail, "get_triage_set") as mock_triage:
+                        miss_evs = list(
+                            self.rt.stream_chat(
+                                messages=[{"role": "user", "content": miss_q}],
+                                sources=[],
+                                web_enabled=False,
+                                mail_enabled=True,
+                                model_id="planck (reader)",
+                                conversation_id=f"conv-m-{name}-miss",
+                                origin="mail",
+                            )
+                        )
+                    mock_triage.assert_not_called()
+                    done_miss = [e for e in miss_evs if e.get("done")][-1]
+                    rs_miss = done_miss.get("result_shape") or {}
+                    self.assertEqual(rs_miss.get("kind"), "mail_messages")
+                    self.assertTrue(rs_miss.get("no_match"))
+                    self.assertEqual(rs_miss.get("items") or [], [])
+
+                    # 3. Triage summary -> mail_summary
+                    sum_evs = list(
+                        self.rt.stream_chat(
+                            messages=[{"role": "user", "content": "what emails need my attention this week"}],
+                            sources=[],
+                            web_enabled=False,
+                            mail_enabled=True,
+                            model_id="planck (reader)",
+                            conversation_id=f"conv-m-{name}-sum",
+                            origin="mail",
+                        )
+                    )
+                    done_sum = [e for e in sum_evs if e.get("done")][-1]
+                    self.assertEqual((done_sum.get("result_shape") or {}).get("kind"), "mail_summary")
+
+            # 4. News & News Perspectives -> news_stories, never page_previews
+            self._seed_news_articles(
+                [
+                    {
+                        "article_id": "m7-news-1",
+                        "url": "https://dw.com/en/coastal-dike-upgrade/a-5501",
+                        "domain": "dw.com",
+                        "title": "North Sea coastal dike upgrade enters second phase",
+                        "snippet": "Engineers reinforce surge gates.",
+                        "body_text": "Coastal engineering teams upgrade North Sea flood barriers.",
+                        "trust_effective": 8.1,
+                        "age_hours": 3,
+                    }
+                ]
+            )
+            self.rt.news.recluster_and_rank()
+            for origin_n in ("news", "news_perspectives"):
+                n_evs = list(
+                    self.rt.stream_chat(
+                        messages=[{"role": "user", "content": "coastal dike upgrade"}],
+                        sources=[],
+                        web_enabled=False,
+                        mail_enabled=False,
+                        model_id="planck (reader)",
+                        conversation_id=f"conv-{origin_n}",
+                        origin=origin_n,
+                    )
+                )
+                done_n = [e for e in n_evs if e.get("done")][-1]
+                self.assertEqual((done_n.get("result_shape") or {}).get("kind"), "news_stories")
+                self.assertEqual(done_n.get("findings") or [], [])
+            mock_bg_hydrate.assert_not_called()
+
+            # 5. Browsing origin='chat' -> page_previews
+            chat_evs = list(
+                self.rt.stream_chat(
+                    messages=[{"role": "user", "content": "summarize the open guide tab"}],
+                    sources=[
+                        {
+                            "id": "src-chat-1",
+                            "url": "https://example.org/guide",
+                            "title": "Field Guide",
+                            "domain": "example.org",
+                            "is_open_tab": True,
+                            "text": "Field guide reference notes for alpine trails.",
+                        }
+                    ],
+                    web_enabled=False,
+                    mail_enabled=False,
+                    model_id="planck (reader)",
+                    conversation_id="conv-chat-browsing",
+                    origin="chat",
+                )
+            )
+            done_chat = [e for e in chat_evs if e.get("done")][-1]
+            self.assertEqual((done_chat.get("result_shape") or {}).get("kind"), "page_previews")
 
     def test_s4_telemetry_records_pregen_retrieval_and_scrubs_all_pii(self) -> None:
         self._seed_mail_docs(

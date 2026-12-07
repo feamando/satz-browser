@@ -3,7 +3,7 @@ import { icon } from "./design-system/icons";
 import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount } from "./i18n";
 import { isModKey } from "./keys";
-import { escapeHtml, extractDomain, MOD_LABEL, state } from "./state";
+import { escapeHtml, extractDomain, formatClockSecs, getTabOpeningElapsedMs, isMeetingUrl, MOD_LABEL, state } from "./state";
 import type { TabBoundsSpec } from "./types";
 
 export interface TopBarActions {
@@ -20,6 +20,11 @@ export interface TopBarActions {
   onNewTab: () => void;
   onOpenCommandBar: () => void;
   onClearDrivesSearch?: () => void;
+  onToggleRecMenu?: () => void;
+  onStartRecording?: (mode: "meeting" | "thought", sourceUrl?: string, sourceTitle?: string) => void;
+  onPauseResumeRecording?: () => void;
+  onStopRecording?: () => void;
+  onOpenRecordingNote?: (noteId: string) => void;
 }
 
 export interface TabStripActions {
@@ -49,6 +54,7 @@ export function renderTopBar(actions: TopBarActions): void {
   const isMailConv = detail.conversation.origin === "mail";
   const isNewsConv = detail.conversation.origin === "news";
   const isDrivesConv = detail.conversation.origin === "drives";
+  const isNotesConv = detail.conversation.origin === "notes";
   const isSettingsConv = detail.conversation.origin === "settings";
   const isNewsSettingsConv = detail.conversation.origin === "news_settings";
   const isAnySettingsConv = isSettingsConv || isNewsSettingsConv;
@@ -67,6 +73,7 @@ export function renderTopBar(actions: TopBarActions): void {
     isMailConv ||
     isNewsConv ||
     isDrivesConv ||
+    isNotesConv ||
     isAnySettingsConv ||
     openTabs.length > 0;
   const supportsAgent =
@@ -227,7 +234,9 @@ export function renderTopBar(actions: TopBarActions): void {
         ? drivesQuery
           ? t("top.search_drives_active", { query: drivesQuery })
           : t("top.search_explore_drives")
-        : detail.conversation.title || t("top.search_or_url");
+        : isNotesConv
+          ? t("top.search_explore_notes")
+          : detail.conversation.title || t("top.search_or_url");
     centerHtml = `
       <div class="addr">
         <button id="top-cmd-addr-btn" class="addr-trigger" type="button" title="${escapeHtml(t("rail.cmd_title", { mod: MOD_LABEL }))}">
@@ -243,6 +252,61 @@ export function renderTopBar(actions: TopBarActions): void {
       </div>
     `;
   }
+
+  const activeRec = state.audioRecording;
+  const isRecLive = Boolean(
+    activeRec && (activeRec.state === "recording" || activeRec.state === "paused" || activeRec.state === "stopping")
+  );
+  const isMeetingPage = Boolean(siteTab && isMeetingUrl(siteTab.url));
+  const recRmsPct = activeRec && activeRec.state === "recording"
+    ? Math.min(100, Math.max(8, Math.round(Math.max(state.audioMicRms, state.audioSystemRms) * 650)))
+    : 0;
+  const recControlsHtml = isRecLive && activeRec
+    ? `
+      <div class="rec-live-pill ${activeRec.state === "paused" ? "paused" : ""}">
+        <span class="dot rec" aria-hidden="true"></span>
+        <span class="rec-live-badge">${escapeHtml(activeRec.state === "paused" ? t("voice.paused") : t("voice.rec_label"))}</span>
+        <span id="top-rec-timer" class="rec-live-timer">${escapeHtml(formatClockSecs(activeRec.elapsed_secs))}</span>
+        <span class="rec-rms-track" aria-hidden="true"><span id="top-rec-rms-fill" class="rec-rms-fill" style="width:${recRmsPct}%"></span></span>
+        <button id="top-rec-pause-btn" class="rec-ctrl-btn" type="button" title="${escapeHtml(activeRec.state === "paused" ? t("voice.resume") : t("voice.pause"))}">${escapeHtml(activeRec.state === "paused" ? t("voice.resume") : t("voice.pause"))}</button>
+        <button id="top-rec-stop-btn" class="rec-ctrl-btn stop" type="button" title="${escapeHtml(t("voice.stop"))}">${escapeHtml(t("voice.stop"))}</button>
+        ${
+          activeRec.note_id
+            ? `<button id="top-rec-open-note-btn" class="rec-ctrl-btn" type="button" data-rec-open-note="${escapeHtml(activeRec.note_id)}" title="${escapeHtml(t("voice.open_note"))}">${escapeHtml(t("voice.open_note"))}</button>`
+            : ""
+        }
+      </div>
+    `
+    : `
+      <div class="rec-anchor">
+        <button
+          id="top-rec-menu-btn"
+          class="btn rec-trigger ${isMeetingPage ? "rec-suggested" : ""} ${state.recPopoverOpen ? "on" : ""}"
+          type="button"
+          aria-expanded="${state.recPopoverOpen ? "true" : "false"}"
+          title="${escapeHtml(isMeetingPage ? t("voice.record_meeting_hint") : t("voice.rec_btn_title"))}"
+        >
+          ${icon("rec", "ico-sm")}
+          <span>${escapeHtml(t("voice.rec_short"))}</span>
+        </button>
+        ${
+          state.recPopoverOpen
+            ? `
+              <div class="menu rec-popover" role="menu">
+                <button class="menu-item" type="button" data-rec-start-mode="meeting">
+                  ${icon("users", "ico-sm")}
+                  <span>${escapeHtml(t("voice.record_meeting"))}</span>
+                </button>
+                <button class="menu-item" type="button" data-rec-start-mode="thought">
+                  ${icon("mic", "ico-sm")}
+                  <span>${escapeHtml(t("voice.record_thought"))}</span>
+                </button>
+              </div>
+            `
+            : ""
+        }
+      </div>
+    `;
 
   const actionsHtml = `
     <div class="top-actions">
@@ -297,6 +361,7 @@ export function renderTopBar(actions: TopBarActions): void {
           ? `<button class="icon-btn" type="button" data-watch-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.watch_title"))}">${icon("watch")}</button>`
           : ""
       }
+      ${recControlsHtml}
       ${
         isCompare
           ? `
@@ -335,6 +400,41 @@ export function renderTopBar(actions: TopBarActions): void {
   `;
 
   container.innerHTML = `${navHtml}${centerHtml}${actionsHtml}`;
+
+  container.querySelector("#top-rec-menu-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    actions.onToggleRecMenu?.();
+  });
+
+  container.querySelectorAll("[data-rec-start-mode]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const mode = (btn as HTMLElement).getAttribute("data-rec-start-mode") as
+        | "meeting"
+        | "thought"
+        | null;
+      if (mode) {
+        actions.onStartRecording?.(mode, siteTab?.url, siteTab?.title);
+      }
+    });
+  });
+
+  container.querySelector("#top-rec-pause-btn")?.addEventListener("click", () => {
+    actions.onPauseResumeRecording?.();
+  });
+
+  container.querySelector("#top-rec-stop-btn")?.addEventListener("click", () => {
+    actions.onStopRecording?.();
+  });
+
+  container.querySelector("#top-rec-open-note-btn")?.addEventListener("click", () => {
+    const nid = (
+      container.querySelector("#top-rec-open-note-btn") as HTMLElement | null
+    )?.getAttribute("data-rec-open-note");
+    if (nid) {
+      actions.onOpenRecordingNote?.(nid);
+    }
+  });
 
   container.querySelectorAll("[data-nav-btn]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -447,11 +547,12 @@ export function renderTabStrip(actions: TabStripActions): void {
   const isMailConv = detail.conversation.origin === "mail";
   const isNewsConv = detail.conversation.origin === "news";
   const isDrivesConv = detail.conversation.origin === "drives";
+  const isNotesConv = detail.conversation.origin === "notes";
   const isSettingsConv = detail.conversation.origin === "settings";
   const isNewsSettingsConv = detail.conversation.origin === "news_settings";
   const isAnySettingsConv = isSettingsConv || isNewsSettingsConv;
 
-  if (!isMailConv && !isNewsConv && !isDrivesConv && !isAnySettingsConv && openTabs.length === 0) {
+  if (!isMailConv && !isNewsConv && !isDrivesConv && !isNotesConv && !isAnySettingsConv && openTabs.length === 0) {
     container.classList.add("hidden");
     container.innerHTML = "";
     return;
@@ -521,6 +622,20 @@ export function renderTabStrip(actions: TabStripActions): void {
     `
     : "";
 
+  const isNotesListActive =
+    !state.compareMode && state.activeTabId === "notes-lane:list";
+  const notesTotalCount =
+    state.notesTotalCount || (state.sidecar.notes?.total_notes ?? 0);
+  const notesLaneTabsHtml = isNotesConv
+    ? `
+      <button type="button" class="tab tab-pinned ${isNotesListActive ? "active on" : ""}" aria-selected="${isNotesListActive ? "true" : "false"}" data-notes-lane-tab="list" title="${escapeHtml(t("top.notes_list_title"))}">
+        ${icon("doc", "ico-sm")}
+        <span>${escapeHtml(t("common.notes"))}</span>
+        ${notesTotalCount > 0 ? `<span class="count">${notesTotalCount}</span>` : ""}
+      </button>
+    `
+    : "";
+
   const isManualSettingsActive =
     !state.compareMode && state.activeTabId === "settings-manual";
   const isManualNewsSettingsActive =
@@ -553,6 +668,7 @@ export function renderTabStrip(actions: TabStripActions): void {
     ${mailLaneTabsHtml}
     ${newsLaneTabsHtml}
     ${drivesLaneTabsHtml}
+    ${notesLaneTabsHtml}
     ${settingsLaneTabsHtml}
     ${openTabs.length > 0 ? `<span class="tabs-sep" aria-hidden="true"></span>` : ""}
     ${openTabs
@@ -560,6 +676,7 @@ export function renderTabStrip(actions: TabStripActions): void {
         const isActive = !state.compareMode && state.activeTabId === tab.id;
         const isSelectedForCompare = state.compareTabIds.includes(tab.id);
         const isTabAudible = state.audibleTabIds.includes(tab.id);
+        const openElapsedMs = getTabOpeningElapsedMs(tab.id);
         const domain =
           tab.kind === "mail"
             ? t("common.mail")
@@ -575,7 +692,8 @@ export function renderTabStrip(actions: TabStripActions): void {
         const label = tab.title || domain;
         return `
           <div
-            class="tab ${isActive ? "active on" : ""} ${isSelectedForCompare ? "selected-compare" : ""}"
+            class="tab ${isActive ? "active on" : ""} ${isSelectedForCompare ? "selected-compare" : ""} ${openElapsedMs !== null ? "tab-opening" : ""}"
+            ${openElapsedMs !== null ? `style="--tab-open-delay: -${openElapsedMs}ms"` : ""}
             aria-selected="${isActive ? "true" : "false"}"
             data-site-tab-id="${escapeHtml(tab.id)}"
             title="${escapeHtml(t("top.tab_source_title", { index: idx + 1, label: tab.title || tab.url }))}"
@@ -636,6 +754,15 @@ export function renderTabStrip(actions: TabStripActions): void {
       const lane = (el as HTMLElement).getAttribute("data-drives-lane-tab");
       if (lane) {
         actions.onSelectTab(`drives-lane:${lane}`);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-notes-lane-tab]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const lane = (el as HTMLElement).getAttribute("data-notes-lane-tab");
+      if (lane) {
+        actions.onSelectTab(`notes-lane:${lane}`);
       }
     });
   });
@@ -729,6 +856,8 @@ export async function syncWebviewsNow(): Promise<void> {
     state.postUnlockLoading ||
     state.mailComposeModalOpen ||
     state.feedbackModalOpen ||
+    state.whisperPromptModalOpen ||
+    state.recPopoverOpen ||
     state.chatImagePreview !== null ||
     (!state.compareMode &&
       (state.activeTabId === "chat" ||
@@ -736,7 +865,8 @@ export async function syncWebviewsNow(): Promise<void> {
         state.activeTabId === "news-settings-manual" ||
         state.activeTabId.startsWith("lane:") ||
         state.activeTabId.startsWith("news-lane:") ||
-        state.activeTabId.startsWith("drives-lane:")))
+        state.activeTabId.startsWith("drives-lane:") ||
+        state.activeTabId.startsWith("notes-lane:")))
   ) {
     await apiSyncTabWebviews([]);
     return;

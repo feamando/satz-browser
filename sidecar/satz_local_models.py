@@ -71,11 +71,70 @@ HF_CURATED_CATALOG: list[dict[str, Any]] = [
     },
 ]
 
+HF_WHISPER_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "whisper:Systran/faster-whisper-tiny.en",
+        "repo_id": "Systran/faster-whisper-tiny.en",
+        "label": "Whisper Tiny (English)",
+        "approx_size": "~75 MB",
+        "approx_bytes": 75_000_000,
+        "gated": False,
+        "recommended": False,
+        "multilingual": False,
+        "backend": "faster-whisper",
+        "notes": "Fastest CPU dictation model for quick voice prompts on any laptop.",
+    },
+    {
+        "id": "whisper:Systran/faster-whisper-small",
+        "repo_id": "Systran/faster-whisper-small",
+        "label": "Whisper Small",
+        "approx_size": "~485 MB",
+        "approx_bytes": 485_000_000,
+        "gated": False,
+        "recommended": True,
+        "multilingual": True,
+        "backend": "faster-whisper",
+        "notes": "Recommended default for fast multilingual CPU transcription.",
+    },
+    {
+        "id": "whisper:Systran/faster-whisper-medium",
+        "repo_id": "Systran/faster-whisper-medium",
+        "label": "Whisper Medium",
+        "approx_size": "~1.5 GB",
+        "approx_bytes": 1_500_000_000,
+        "gated": False,
+        "recommended": False,
+        "multilingual": True,
+        "backend": "faster-whisper",
+        "notes": "Higher accuracy multilingual transcription for meetings with technical terms.",
+    },
+    {
+        "id": "whisper:Systran/faster-whisper-large-v3-turbo",
+        "repo_id": "Systran/faster-whisper-large-v3-turbo",
+        "label": "Whisper Large v3 Turbo",
+        "approx_size": "~1.6 GB",
+        "approx_bytes": 1_600_000_000,
+        "gated": False,
+        "recommended": False,
+        "multilingual": True,
+        "backend": "faster-whisper",
+        "notes": "Highest local accuracy (best on Apple Silicon or CUDA GPU).",
+    },
+]
+_HF_WHISPER_REPO_IDS = {str(item["repo_id"]).lower() for item in HF_WHISPER_CATALOG}
+
 _HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SKIP_EXTS = (".msgpack", ".h5", ".ot", ".onnx", ".tflite", ".pb")
 _SKIP_PREFIXES = ("original/", "flax_model", "tf_model", "rust_model", ".git/")
 _WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".npz")
 _HF_ALLOWED_HOST = "huggingface.co"
+
+
+def _is_whisper_repo_id(repo_id: str) -> bool:
+    rid = (repo_id or "").strip().lower()
+    if not rid:
+        return False
+    return rid in _HF_WHISPER_REPO_IDS or "faster-whisper" in rid or "/whisper-" in rid
 
 
 def _mask_secret(tok: str) -> str:
@@ -128,6 +187,21 @@ def _is_hf_llm_dir_valid(path: Path) -> tuple[bool, str]:
     if not has_weights:
         return False, f"No model weight files (.safetensors / .bin / .pt) found in {path}"
     return True, ""
+
+
+def _is_whisper_dir_valid(path: Path) -> tuple[bool, str]:
+    if path.is_file():
+        path = path.parent
+    if not path.is_dir():
+        return False, f"Directory does not exist: {path}"
+    ct2_bin = (path / "model.bin").is_file()
+    has_vocab = any((path / fn).is_file() for fn in ("vocabulary.txt", "vocabulary.json", "tokenizer.json", "config.json"))
+    if ct2_bin and has_vocab:
+        return True, ""
+    ok_hf, _ = _is_hf_llm_dir_valid(path)
+    if ok_hf:
+        return True, ""
+    return False, f"No valid Whisper CTranslate2 (model.bin) or Transformers weights found in {path}"
 
 
 def _resolve_checkpoint_target(raw_path: str | Path) -> Path | None:
@@ -258,6 +332,7 @@ class LocalModelManager:
         self.lock = threading.RLock()
         self.app_data_dir = runtime.legacy_store_path.parent
         self.models_dir = self.app_data_dir / "models"
+        self.whisper_dir = self.models_dir / "whisper"
         self.config_path = self.app_data_dir / "local_models.json"
         self._session_hf_token: str = ""
         self._downloads: dict[str, dict[str, Any]] = {}
@@ -268,8 +343,10 @@ class LocalModelManager:
         return {
             "version": 1,
             "custom_llms": [],
+            "whisper_models": [],
             "overrides": {
                 "chat_llm_path": "",
+                "whisper_path": "",
                 "hertz_reader_path": "",
                 "planck_reader_path": "",
                 "planck13_encoder_path": "",
@@ -286,6 +363,10 @@ class LocalModelManager:
                     if isinstance(parsed.get("custom_llms"), list):
                         base["custom_llms"] = [
                             dict(x) for x in parsed["custom_llms"] if isinstance(x, dict) and x.get("path")
+                        ]
+                    if isinstance(parsed.get("whisper_models"), list):
+                        base["whisper_models"] = [
+                            dict(x) for x in parsed["whisper_models"] if isinstance(x, dict) and x.get("path")
                         ]
                     if isinstance(parsed.get("overrides"), dict):
                         for k in base["overrides"]:
@@ -522,6 +603,173 @@ class LocalModelManager:
 
         return None, None, "missing"
 
+    def list_whisper_models(self) -> list[dict[str, Any]]:
+        """Lists catalog + locally installed/linked Whisper models with readiness & download progress."""
+        with self.lock:
+            saved_list = [dict(x) for x in (self._data.get("whisper_models") or []) if isinstance(x, dict)]
+            ov_path = str((self._data.get("overrides") or {}).get("whisper_path") or "").strip()
+            downloads = [dict(v) for v in self._downloads.values()]
+
+        dl_by_repo: dict[str, dict[str, Any]] = {}
+        for dl in sorted(downloads, key=lambda x: float(x.get("started_at") or 0.0)):
+            rid = str(dl.get("repo_id") or "").strip()
+            if rid:
+                dl_by_repo[rid] = dl
+
+        saved_by_repo: dict[str, dict[str, Any]] = {}
+        saved_by_id: dict[str, dict[str, Any]] = {}
+        for entry in saved_list:
+            mid = str(entry.get("id") or "")
+            rid = str(entry.get("repo_id") or "")
+            if mid:
+                saved_by_id[mid] = entry
+            if rid:
+                saved_by_repo[rid] = entry
+
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in HF_WHISPER_CATALOG:
+            rid = str(item["repo_id"])
+            mid = str(item["id"])
+            seen_ids.add(mid)
+            slug = rid.replace("/", "--")
+            saved = saved_by_id.get(mid) or saved_by_repo.get(rid)
+            cand_dir = Path(str(saved.get("path"))) if (saved and saved.get("path")) else (self.whisper_dir / slug)
+            ready = _is_whisper_dir_valid(cand_dir)[0]
+            dl = dl_by_repo.get(rid)
+            out.append(
+                {
+                    **item,
+                    "path": str(cand_dir) if (saved or cand_dir.exists()) else "",
+                    "ready": ready,
+                    "size_bytes": _dir_size_bytes(cand_dir) if ready else int(item.get("approx_bytes") or 0),
+                    "source": str(saved.get("source") or "huggingface") if saved else "huggingface",
+                    "download": dl if (dl and dl.get("state") in ("queued", "downloading", "error")) else None,
+                }
+            )
+
+        for entry in saved_list:
+            mid = str(entry.get("id") or "").strip()
+            if not mid or mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+            cand_dir = Path(str(entry.get("path") or ""))
+            ready = _is_whisper_dir_valid(cand_dir)[0]
+            rid = str(entry.get("repo_id") or "")
+            dl = dl_by_repo.get(rid) if rid else None
+            out.append(
+                {
+                    "id": mid,
+                    "repo_id": rid,
+                    "label": str(entry.get("label") or cand_dir.name or mid),
+                    "approx_size": "",
+                    "approx_bytes": int(entry.get("size_bytes") or 0),
+                    "gated": False,
+                    "recommended": False,
+                    "multilingual": True,
+                    "backend": "ctranslate2" if (cand_dir / "model.bin").is_file() else "transformers",
+                    "notes": f"Local folder ({cand_dir.name})",
+                    "path": str(cand_dir),
+                    "ready": ready,
+                    "size_bytes": _dir_size_bytes(cand_dir) if ready else 0,
+                    "source": str(entry.get("source") or "local_path"),
+                    "download": dl if (dl and dl.get("state") in ("queued", "downloading", "error")) else None,
+                }
+            )
+
+        if self.whisper_dir.is_dir():
+            for child in sorted(self.whisper_dir.iterdir()):
+                if not child.is_dir() or child.name.endswith(".part"):
+                    continue
+                if any(str(x.get("path") or "") == str(child) for x in out):
+                    continue
+                if _is_whisper_dir_valid(child)[0]:
+                    mid = f"whisper:local:{child.name}"
+                    if mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+                    out.append(
+                        {
+                            "id": mid,
+                            "repo_id": "",
+                            "label": child.name,
+                            "approx_size": "",
+                            "approx_bytes": _dir_size_bytes(child),
+                            "gated": False,
+                            "recommended": False,
+                            "multilingual": True,
+                            "backend": "ctranslate2" if (child / "model.bin").is_file() else "transformers",
+                            "notes": f"Local folder ({child.name})",
+                            "path": str(child),
+                            "ready": True,
+                            "size_bytes": _dir_size_bytes(child),
+                            "source": "local_path",
+                            "download": None,
+                        }
+                    )
+
+        if ov_path and not any(str(x.get("path") or "") == ov_path for x in out):
+            p = Path(ov_path)
+            if _is_whisper_dir_valid(p)[0]:
+                out.append(
+                    {
+                        "id": f"whisper:local:{p.name}",
+                        "repo_id": "",
+                        "label": p.name,
+                        "approx_size": "",
+                        "approx_bytes": _dir_size_bytes(p),
+                        "gated": False,
+                        "recommended": False,
+                        "multilingual": True,
+                        "backend": "ctranslate2" if (p / "model.bin").is_file() else "transformers",
+                        "notes": f"Override path ({p})",
+                        "path": str(p),
+                        "ready": True,
+                        "size_bytes": _dir_size_bytes(p),
+                        "source": "local_path",
+                        "download": None,
+                    }
+                )
+        return out
+
+    def resolve_whisper_model(self, requested_id: str | None = None) -> tuple[str, Path | None]:
+        """Resolves requested or configured Whisper model ID to an installed directory, or best installed fallback."""
+        req = (requested_id or "").strip()
+        if not req:
+            try:
+                if hasattr(self.runtime, "store") and self.runtime.store is not None:
+                    with self.runtime.store_lock:
+                        row = self.runtime.store.db.execute(
+                            "SELECT value FROM satz_meta WHERE key = 'model_role_whisper'"
+                        ).fetchone()
+                        if row and row["value"]:
+                            req = str(row["value"]).strip()
+            except Exception:
+                req = ""
+        if not req:
+            req = "whisper:Systran/faster-whisper-small"
+        if req in ("whisper:none", "none", "disabled", "off"):
+            return "whisper:none", None
+
+        models = self.list_whisper_models()
+        norm_req = req if req.startswith("whisper:") or req.startswith("cloud:") else f"whisper:{req}"
+        if norm_req.startswith("cloud:"):
+            return norm_req, None
+
+        for m in models:
+            if m["id"] == norm_req or m["repo_id"] == req or m["id"].endswith(f"/{req}") or m["label"].lower() == req.lower():
+                if m.get("ready") and m.get("path"):
+                    return str(m["id"]), Path(str(m["path"]))
+                return str(m["id"]), None
+
+        # Check explicit local directory override
+        with self.lock:
+            ov = str((self._data.get("overrides") or {}).get("whisper_path") or "").strip()
+        if ov and _is_whisper_dir_valid(Path(ov))[0]:
+            return norm_req, Path(ov)
+
+        return norm_req, None
+
     def point_local_model(
         self,
         *,
@@ -535,6 +783,54 @@ class LocalModelManager:
         if not clean_raw:
             return {"ok": False, "error": "Provide a local model path."}
         p = Path(clean_raw).expanduser().resolve()
+
+        if slot in ("whisper", "speech", "stt"):
+            if p.is_file():
+                p = p.parent
+            ok, err = _is_whisper_dir_valid(p)
+            if not ok:
+                return {"ok": False, "error": err}
+            with self.lock:
+                slug = re.sub(r"[^A-Za-z0-9._-]+", "-", p.name).strip("-") or "custom-whisper"
+                model_id = f"whisper:local:{slug}"
+                existing = [
+                    e
+                    for e in (self._data.get("whisper_models") or [])
+                    if e.get("path") == str(p) or e.get("id") == model_id
+                ]
+                if existing and existing[0].get("path") != str(p):
+                    model_id = f"{model_id}-{abs(hash(str(p))) % 10000}"
+                self._data["whisper_models"] = [
+                    e
+                    for e in (self._data.get("whisper_models") or [])
+                    if e.get("id") != model_id and e.get("path") != str(p)
+                ]
+                self._data["whisper_models"].append(
+                    {
+                        "id": model_id,
+                        "label": (label or "").strip() or p.name,
+                        "repo_id": "",
+                        "path": str(p),
+                        "source": "local_path",
+                        "size_bytes": _dir_size_bytes(p),
+                        "added_at": time.time(),
+                    }
+                )
+                self._data["overrides"]["whisper_path"] = str(p)
+                self._save_config()
+
+            if set_active:
+                self.runtime.update_model_management_config({"role_whisper": model_id})
+            if hasattr(self.runtime, "whisper") and self.runtime.whisper is not None:
+                self.runtime.whisper.unload_model()
+
+            return {
+                "ok": True,
+                "slot": "whisper",
+                "model_id": model_id,
+                "path": str(p),
+                "message": f"Linked local Whisper model '{model_id}' at {p}",
+            }
 
         if slot in ("chat_llm", "gemma_override", "local_llm"):
             if p.is_file():
@@ -644,6 +940,9 @@ class LocalModelManager:
                 ov_map = {
                     "chat_llm": "chat_llm_path",
                     "gemma_override": "chat_llm_path",
+                    "whisper": "whisper_path",
+                    "speech": "whisper_path",
+                    "stt": "whisper_path",
                     "reader_hertz": "hertz_reader_path",
                     "reader_planck": "planck_reader_path",
                     "brain_encoder": "planck13_encoder_path",
@@ -660,6 +959,9 @@ class LocalModelManager:
                         self.runtime.gemma_tok = None
                         self.runtime.gemma_processor = None
                         self.runtime._loaded_local_llm_dir = None
+                    elif slot in ("whisper", "speech", "stt"):
+                        if hasattr(self.runtime, "whisper") and self.runtime.whisper is not None:
+                            self.runtime.whisper.unload_model()
                     elif slot == "reader_hertz":
                         self.runtime.readers.pop("hertz (reader)", None)
                         self.runtime.answerer = None
@@ -672,16 +974,39 @@ class LocalModelManager:
 
             if not mid:
                 return {"ok": False, "error": "Provide model_id or role_slot."}
-            kept: list[dict[str, Any]] = []
-            for entry in self._data.get("custom_llms") or []:
-                if entry.get("id") == mid or entry.get("repo_id") == mid:
-                    removed_path = str(entry.get("path") or "")
-                    continue
-                kept.append(entry)
-            if not removed_path:
-                return {"ok": False, "error": f"Local model not found: {mid}"}
-            self._data["custom_llms"] = kept
-            self._save_config()
+            is_whisper_remove = mid.startswith("whisper:") or any(
+                (e.get("id") == mid or e.get("repo_id") == mid)
+                for e in (self._data.get("whisper_models") or [])
+            )
+            if is_whisper_remove:
+                kept_w: list[dict[str, Any]] = []
+                for entry in self._data.get("whisper_models") or []:
+                    if entry.get("id") == mid or entry.get("repo_id") == mid or f"whisper:{entry.get('repo_id')}" == mid:
+                        removed_path = str(entry.get("path") or "")
+                        continue
+                    kept_w.append(entry)
+                if not removed_path:
+                    slug = mid.replace("whisper:", "", 1).replace("/", "--")
+                    cand_dir = self.whisper_dir / slug
+                    if cand_dir.is_dir():
+                        removed_path = str(cand_dir)
+                if not removed_path:
+                    return {"ok": False, "error": f"Whisper model not found: {mid}"}
+                self._data["whisper_models"] = kept_w
+                if str((self._data.get("overrides") or {}).get("whisper_path") or "") == removed_path:
+                    self._data["overrides"]["whisper_path"] = ""
+                self._save_config()
+            else:
+                kept: list[dict[str, Any]] = []
+                for entry in self._data.get("custom_llms") or []:
+                    if entry.get("id") == mid or entry.get("repo_id") == mid:
+                        removed_path = str(entry.get("path") or "")
+                        continue
+                    kept.append(entry)
+                if not removed_path:
+                    return {"ok": False, "error": f"Local model not found: {mid}"}
+                self._data["custom_llms"] = kept
+                self._save_config()
 
         if delete_files and removed_path:
             try:
@@ -692,14 +1017,18 @@ class LocalModelManager:
             except Exception:
                 pass
 
-        # Unload if this model is currently resident in memory, and reset roles pointing at it back to default
-        loaded_dir = getattr(self.runtime, "_loaded_local_llm_dir", None)
-        if loaded_dir and removed_path and str(loaded_dir) == removed_path:
-            with self.runtime.model_lock:
-                self.runtime.gemma_model = None
-                self.runtime.gemma_tok = None
-                self.runtime.gemma_processor = None
-                self.runtime._loaded_local_llm_dir = None
+        if is_whisper_remove:
+            if hasattr(self.runtime, "whisper") and self.runtime.whisper is not None:
+                self.runtime.whisper.unload_model()
+        else:
+            # Unload if this model is currently resident in memory, and reset roles pointing at it back to default
+            loaded_dir = getattr(self.runtime, "_loaded_local_llm_dir", None)
+            if loaded_dir and removed_path and str(loaded_dir) == removed_path:
+                with self.runtime.model_lock:
+                    self.runtime.gemma_model = None
+                    self.runtime.gemma_tok = None
+                    self.runtime.gemma_processor = None
+                    self.runtime._loaded_local_llm_dir = None
         with self.runtime.store_lock:
             self.runtime.store.db.execute(
                 "DELETE FROM satz_meta WHERE key LIKE 'model_role_%' AND value = ?",
@@ -801,10 +1130,13 @@ class LocalModelManager:
         token: str = "",
         target_dir: str = "",
         use_as_chat: bool = True,
+        role_slot: str = "",
     ) -> dict[str, Any]:
         rid = (repo_id or "").strip()
         if not _HF_REPO_RE.match(rid):
             return {"ok": False, "error": "Enter a valid Hugging Face repo id like 'owner/model-name'."}
+
+        is_whisper = (role_slot or "").strip().lower() in ("whisper", "speech", "stt") or _is_whisper_repo_id(rid)
 
         with self.lock:
             for dl in self._downloads.values():
@@ -817,15 +1149,18 @@ class LocalModelManager:
         files: list[dict[str, Any]] = inspected.get("files") or []
         if not files:
             return {"ok": False, "error": f"No downloadable model files found in {rid}."}
-        if not any(f["path"] == "config.json" for f in files):
-            return {"ok": False, "error": f"{rid} does not look like a Transformers model (missing config.json)."}
+        has_config = any(f["path"] == "config.json" for f in files)
+        has_ct2 = any(f["path"] == "model.bin" for f in files)
+        if not has_config and not (is_whisper and has_ct2):
+            return {"ok": False, "error": f"{rid} does not look like a Transformers or Whisper model (missing config.json)."}
 
         eff_tok = self.resolve_hf_token(token)
         if token.strip():
             self.save_hf_token(token.strip())
 
         slug = rid.replace("/", "--")
-        dest_dir = Path(target_dir).expanduser().resolve() if target_dir.strip() else (self.models_dir / slug)
+        base_parent = self.whisper_dir if is_whisper else self.models_dir
+        dest_dir = Path(target_dir).expanduser().resolve() if target_dir.strip() else (base_parent / slug)
         dl_id = f"hfdl-{int(time.time() * 1000)}-{abs(hash(rid)) % 10000}"
         total_bytes = int(inspected.get("total_bytes") or 0)
         cancel_ev = threading.Event()
@@ -833,6 +1168,7 @@ class LocalModelManager:
             "download_id": dl_id,
             "repo_id": rid,
             "target_dir": str(dest_dir),
+            "role_slot": "whisper" if is_whisper else "chat_llm",
             "state": "queued",
             "files_total": len(files),
             "files_done": 0,
@@ -853,7 +1189,7 @@ class LocalModelManager:
 
         t = threading.Thread(
             target=self._run_hf_download_worker,
-            args=(dl_id, rid, files, dest_dir, eff_tok, bool(use_as_chat), cancel_ev),
+            args=(dl_id, rid, files, dest_dir, eff_tok, bool(use_as_chat), is_whisper, cancel_ev),
             daemon=True,
             name=f"hf-dl-{slug[:24]}",
         )
@@ -868,6 +1204,7 @@ class LocalModelManager:
         dest_dir: Path,
         hf_token: str,
         use_as_chat: bool,
+        is_whisper: bool,
         cancel_ev: threading.Event,
     ) -> None:
         class _NoRedirectAuthHandler(urllib.request.HTTPRedirectHandler):
@@ -975,22 +1312,18 @@ class LocalModelManager:
                     tb = max(completed_bytes_before, int(self._downloads[dl_id]["total_bytes"] or 0), 1)
                     self._downloads[dl_id]["pct"] = min(100.0, round(100.0 * completed_bytes_before / tb, 1))
 
-            ok, err = _is_hf_llm_dir_valid(dest_dir)
-            if not ok:
-                raise RuntimeError(err)
-
-            is_gemma4 = "gemma-4-e4b" in repo_id.lower()
-            model_id = "gemma-4-e4b" if is_gemma4 else f"local:{repo_id}"
-            with self.lock:
-                if is_gemma4:
-                    self._data["overrides"]["chat_llm_path"] = str(dest_dir)
-                self._data["custom_llms"] = [
-                    e
-                    for e in self._data.get("custom_llms", [])
-                    if e.get("id") != model_id and e.get("path") != str(dest_dir)
-                ]
-                if not is_gemma4:
-                    self._data["custom_llms"].append(
+            if is_whisper:
+                ok, err = _is_whisper_dir_valid(dest_dir)
+                if not ok:
+                    raise RuntimeError(err)
+                model_id = f"whisper:{repo_id}"
+                with self.lock:
+                    self._data["whisper_models"] = [
+                        e
+                        for e in (self._data.get("whisper_models") or [])
+                        if e.get("id") != model_id and e.get("path") != str(dest_dir)
+                    ]
+                    self._data["whisper_models"].append(
                         {
                             "id": model_id,
                             "label": repo_id.split("/", 1)[-1],
@@ -1001,24 +1334,56 @@ class LocalModelManager:
                             "added_at": time.time(),
                         }
                     )
-                self._save_config()
+                    self._save_config()
+                if use_as_chat:
+                    self.runtime.update_model_management_config({"role_whisper": model_id})
+                if hasattr(self.runtime, "whisper") and self.runtime.whisper is not None:
+                    self.runtime.whisper.unload_model()
+            else:
+                ok, err = _is_hf_llm_dir_valid(dest_dir)
+                if not ok:
+                    raise RuntimeError(err)
 
-            if is_gemma4:
-                with self.runtime.model_lock:
-                    self.runtime.gemma_model = None
-                    self.runtime.gemma_tok = None
-                    self.runtime.gemma_processor = None
-                    self.runtime._loaded_local_llm_dir = None
+                is_gemma4 = "gemma-4-e4b" in repo_id.lower()
+                model_id = "gemma-4-e4b" if is_gemma4 else f"local:{repo_id}"
+                with self.lock:
+                    if is_gemma4:
+                        self._data["overrides"]["chat_llm_path"] = str(dest_dir)
+                    self._data["custom_llms"] = [
+                        e
+                        for e in self._data.get("custom_llms", [])
+                        if e.get("id") != model_id and e.get("path") != str(dest_dir)
+                    ]
+                    if not is_gemma4:
+                        self._data["custom_llms"].append(
+                            {
+                                "id": model_id,
+                                "label": repo_id.split("/", 1)[-1],
+                                "repo_id": repo_id,
+                                "path": str(dest_dir),
+                                "source": "huggingface",
+                                "size_bytes": _dir_size_bytes(dest_dir),
+                                "added_at": time.time(),
+                            }
+                        )
+                    self._save_config()
 
-            if use_as_chat:
-                self.runtime.update_model_management_config(
-                    {
-                        "role_chat": model_id,
-                        "role_news_planner": model_id,
-                        "role_news_capture": model_id,
-                        "role_news_analyzer": model_id,
-                    }
-                )
+                if is_gemma4:
+                    with self.runtime.model_lock:
+                        self.runtime.gemma_model = None
+                        self.runtime.gemma_tok = None
+                        self.runtime.gemma_processor = None
+                        self.runtime._loaded_local_llm_dir = None
+
+                if use_as_chat:
+                    self.runtime.update_model_management_config(
+                        {
+                            "role_chat": model_id,
+                            "role_news_planner": model_id,
+                            "role_news_capture": model_id,
+                            "role_news_analyzer": model_id,
+                        }
+                    )
 
             with self.lock:
                 self._downloads[dl_id]["state"] = "completed"
@@ -1059,8 +1424,13 @@ class LocalModelManager:
         planck_ckpt, planck_source = self.resolve_planck_reader_ckpt()
         enc_ckpt, _enc_tok, enc_source = self.resolve_planck13_encoder()
         hertz_ckpt = self.resolve_hertz_reader_ckpt()
+        whisper_id, whisper_path = self.resolve_whisper_model()
         return {
             "models_dir": str(self.models_dir),
+            "whisper_dir": str(self.whisper_dir),
+            "whisper_model_id": whisper_id,
+            "whisper_ready": whisper_path is not None and whisper_path.exists(),
+            "whisper_catalog": self.list_whisper_models(),
             "gemma_path": str(gemma_dir),
             "gemma_ready": gemma_ready,
             "local_llm_ready": self.first_ready_local_llm_id() is not None,

@@ -127,6 +127,9 @@ _SYNONYMS_NEWS: dict[str, tuple[str, ...]] = {
     "ev": ("electric vehicle", "electric vehicles", "battery"),
     "fed": ("federal reserve", "interest rate", "central bank"),
     "ecb": ("european central bank", "interest rate"),
+    "gaming": ("video games", "video game", "esports", "playstation", "xbox", "nintendo", "steam"),
+    "sci-fi": ("scifi", "sci fi", "science fiction", "cyberpunk", "dystopian"),
+    "scifi": ("sci-fi", "sci fi", "science fiction", "cyberpunk", "dystopian"),
 }
 
 _CALENDAR_CUE_RE = re.compile(

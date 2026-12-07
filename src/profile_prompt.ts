@@ -190,7 +190,7 @@ export function bindProfileUploadSectionEvents(
 }
 
 export function renderInlineProfileGateHtml(opts: {
-  iconName: "mail" | "news" | "drive" | "settings";
+  iconName: "mail" | "news" | "drive" | "settings" | "doc";
   subtitle: string;
 }): string {
   const prof = state.knowledge.profile;

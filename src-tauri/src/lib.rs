@@ -1,7 +1,9 @@
+pub mod audio_capture;
 pub mod db;
 pub mod device_auth;
 pub mod webview_manager;
 
+use audio_capture::{AudioCapabilities, AudioCaptureStartResult, AudioCaptureState};
 use db::{
     BookmarkItem, BrowserTab, ChatMessage, Conversation, ConversationDetail, DbState,
 };
@@ -99,7 +101,11 @@ fn stop_sidecar_child(sidecar: &SidecarState) {
 }
 
 #[tauri::command]
-fn prepare_for_update(sidecar: State<'_, SidecarState>) -> Result<(), String> {
+fn prepare_for_update(
+    audio: State<'_, AudioCaptureState>,
+    sidecar: State<'_, SidecarState>,
+) -> Result<(), String> {
+    let _ = audio.stop_capture();
     stop_sidecar_child(&sidecar);
     Ok(())
 }
@@ -116,6 +122,43 @@ fn get_sidecar_config(sidecar: State<'_, SidecarState>) -> SidecarConfigResponse
         base_url: sidecar.base_url.clone(),
         token: sidecar.token.clone(),
     }
+}
+
+#[tauri::command]
+fn audio_check_capabilities(audio: State<'_, AudioCaptureState>) -> AudioCapabilities {
+    audio.check_capabilities()
+}
+
+#[tauri::command]
+fn audio_start_capture(
+    app: AppHandle,
+    audio: State<'_, AudioCaptureState>,
+    sidecar: State<'_, SidecarState>,
+    session_id: String,
+    mode: String,
+) -> Result<AudioCaptureStartResult, String> {
+    audio.start_capture(
+        app,
+        sidecar.base_url.clone(),
+        sidecar.token.clone(),
+        session_id,
+        mode,
+    )
+}
+
+#[tauri::command]
+fn audio_pause_capture(audio: State<'_, AudioCaptureState>) -> Result<(), String> {
+    audio.pause_capture()
+}
+
+#[tauri::command]
+fn audio_resume_capture(audio: State<'_, AudioCaptureState>) -> Result<(), String> {
+    audio.resume_capture()
+}
+
+#[tauri::command]
+fn audio_stop_capture(audio: State<'_, AudioCaptureState>) -> Result<(), String> {
+    audio.stop_capture()
 }
 
 #[tauri::command]
@@ -218,6 +261,11 @@ fn ensure_news_conversation(db: State<'_, DbState>) -> Result<Conversation, Stri
 #[tauri::command]
 fn ensure_drives_conversation(db: State<'_, DbState>) -> Result<Conversation, String> {
     db.ensure_drives_conversation().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ensure_notes_conversation(db: State<'_, DbState>) -> Result<Conversation, String> {
+    db.ensure_notes_conversation().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -527,6 +575,11 @@ fn set_bookmark_favicon(
 #[tauri::command]
 fn remove_bookmark(db: State<'_, DbState>, bookmark_id: String) -> Result<(), String> {
     db.remove_bookmark(&bookmark_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reorder_bookmarks(db: State<'_, DbState>, bookmark_ids: Vec<String>) -> Result<(), String> {
+    db.reorder_bookmarks(&bookmark_ids).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1181,7 +1234,23 @@ fn generate_sidecar_token() -> String {
     out
 }
 
-pub fn resolve_repo_root(settings: Option<&SatzSettings>, resource_dir: Option<&Path>) -> PathBuf {
+fn find_sidecar_ancestor(path: &Path, require_checkout: bool) -> Option<PathBuf> {
+    for anc in path.ancestors() {
+        if anc.join("sidecar").join("satz_models.py").exists()
+            && (!require_checkout || anc.join("src-tauri").join("Cargo.toml").exists())
+        {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+pub fn resolve_repo_root_with_paths(
+    settings: Option<&SatzSettings>,
+    exe_path: Option<&Path>,
+    cwd_path: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> PathBuf {
     if let Some(cfg) = settings {
         if let Some(ref custom_root) = cfg.repo_root {
             let p = PathBuf::from(custom_root);
@@ -1190,18 +1259,25 @@ pub fn resolve_repo_root(settings: Option<&SatzSettings>, resource_dir: Option<&
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            if anc.join("sidecar").join("satz_models.py").exists() {
-                return anc.to_path_buf();
-            }
+    // Prefer an active dev git checkout over leftover bundled `sidecar/` inside `target/release/`.
+    if let Some(exe) = exe_path {
+        if let Some(found) = find_sidecar_ancestor(exe, true) {
+            return found;
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors() {
-            if anc.join("sidecar").join("satz_models.py").exists() {
-                return anc.to_path_buf();
-            }
+    if let Some(cwd) = cwd_path {
+        if let Some(found) = find_sidecar_ancestor(cwd, true) {
+            return found;
+        }
+    }
+    if let Some(exe) = exe_path {
+        if let Some(found) = find_sidecar_ancestor(exe, false) {
+            return found;
+        }
+    }
+    if let Some(cwd) = cwd_path {
+        if let Some(found) = find_sidecar_ancestor(cwd, false) {
+            return found;
         }
     }
     if let Some(res_dir) = resource_dir {
@@ -1213,10 +1289,20 @@ pub fn resolve_repo_root(settings: Option<&SatzSettings>, resource_dir: Option<&
             return nested_staged;
         }
     }
-    std::env::current_exe()
-        .ok()
+    exe_path
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn resolve_repo_root(settings: Option<&SatzSettings>, resource_dir: Option<&Path>) -> PathBuf {
+    let exe_opt = std::env::current_exe().ok();
+    let cwd_opt = std::env::current_dir().ok();
+    resolve_repo_root_with_paths(
+        settings,
+        exe_opt.as_deref(),
+        cwd_opt.as_deref(),
+        resource_dir,
+    )
 }
 
 pub fn normalize_rel_path_for_os(raw: &str) -> String {
@@ -1443,7 +1529,7 @@ fn setup_app_menu_accelerators(app: &tauri::App) -> tauri::Result<()> {
     let shortcuts: &[(&str, &str, &str)] = &[
         ("new_conversation", "New Conversation", "CmdOrCtrl+N"),
         ("filter_conversations", "Filter Conversations", "CmdOrCtrl+K"),
-        ("toggle_brain", "Open Brain", "CmdOrCtrl+B"),
+        ("toggle_brain", "Open Brain", "CmdOrCtrl+Shift+B"),
         ("new_tab", "New Tab", "CmdOrCtrl+T"),
         ("close_tab", "Close Tab", "CmdOrCtrl+W"),
         ("tab_chat", "Chat Tab", "CmdOrCtrl+1"),
@@ -1763,6 +1849,7 @@ pub fn run() {
                 bridge_token: bridge_token.clone(),
                 resource_dir: resource_dir.clone(),
             });
+            app.manage(AudioCaptureState::default());
 
             // Auto-restart watchdog: if the Python sidecar ever exits unexpectedly, respawn it
             let app_handle_watchdog = app.handle().clone();
@@ -1829,6 +1916,7 @@ pub fn run() {
             ensure_mail_conversation,
             ensure_news_conversation,
             ensure_drives_conversation,
+            ensure_notes_conversation,
             ensure_settings_conversation,
             ensure_news_settings_conversation,
             ensure_news_perspectives_conversation,
@@ -1864,12 +1952,18 @@ pub fn run() {
             add_bookmark,
             set_bookmark_favicon,
             remove_bookmark,
+            reorder_bookmarks,
             get_db_path,
             get_audio_state,
             save_exported_file,
             open_external_mailto,
             get_sidecar_config,
             prepare_for_update,
+            audio_check_capabilities,
+            audio_start_capture,
+            audio_pause_capture,
+            audio_resume_capture,
+            audio_stop_capture,
         ])
         .build(tauri::generate_context!())
         .expect("error while building satz application");
@@ -1884,6 +1978,9 @@ pub fn run() {
                 resync_fullscreen_webview_bounds(app_handle);
             }
             RunEvent::Exit => {
+                if let Some(audio) = app_handle.try_state::<AudioCaptureState>() {
+                    let _ = audio.stop_capture();
+                }
                 if let Some(sidecar) = app_handle.try_state::<SidecarState>() {
                     stop_sidecar_child(&sidecar);
                 }
@@ -1971,6 +2068,31 @@ mod tests {
             None,
         );
         assert_eq!(custom_root, res_dir);
+
+        // Dev checkout inside repo beats stale `target/release/sidecar/` beside exe
+        let checkout = tmp.join("checkout");
+        let stale_release = checkout.join("src-tauri").join("target").join("release");
+        std::fs::create_dir_all(checkout.join("sidecar")).unwrap();
+        std::fs::create_dir_all(stale_release.join("sidecar")).unwrap();
+        std::fs::write(checkout.join("sidecar").join("satz_models.py"), "# live").unwrap();
+        std::fs::write(checkout.join("src-tauri").join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(stale_release.join("sidecar").join("satz_models.py"), "# stale").unwrap();
+        let resolved_checkout = resolve_repo_root_with_paths(
+            None,
+            Some(&stale_release.join("satz-browser.exe")),
+            None,
+            None,
+        );
+        assert_eq!(resolved_checkout, checkout);
+
+        // Standalone installed app (no src-tauri/Cargo.toml) still resolves bundled sidecar dir
+        let resolved_standalone = resolve_repo_root_with_paths(
+            None,
+            Some(&res_dir.join("satz-browser.exe")),
+            None,
+            Some(&res_dir),
+        );
+        assert_eq!(resolved_standalone, res_dir);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

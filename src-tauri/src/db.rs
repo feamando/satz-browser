@@ -190,6 +190,7 @@ impl DbState {
         let _ = state.ensure_mail_conversation();
         let _ = state.ensure_news_conversation();
         let _ = state.ensure_drives_conversation();
+        let _ = state.ensure_notes_conversation();
         Ok(state)
     }
 
@@ -570,9 +571,10 @@ impl DbState {
                     c.summary
              FROM conversations c
              ORDER BY CASE c.origin
-                        WHEN 'mail' THEN 6
-                        WHEN 'news' THEN 5
-                        WHEN 'drives' THEN 4
+                        WHEN 'mail' THEN 7
+                        WHEN 'news' THEN 6
+                        WHEN 'drives' THEN 5
+                        WHEN 'notes' THEN 4
                         WHEN 'settings' THEN 3
                         WHEN 'news_settings' THEN 2
                         WHEN 'news_perspectives' THEN 1
@@ -643,6 +645,10 @@ impl DbState {
 
     pub fn ensure_drives_conversation(&self) -> SqlResult<Conversation> {
         self.ensure_pinned_origin_conversation("drives", "conv-drives", "Drives")
+    }
+
+    pub fn ensure_notes_conversation(&self) -> SqlResult<Conversation> {
+        self.ensure_pinned_origin_conversation("notes", "conv-notes", "Notes")
     }
 
     pub fn ensure_settings_conversation(&self) -> SqlResult<Conversation> {
@@ -847,7 +853,7 @@ impl DbState {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "UPDATE conversations SET pinned = CASE WHEN origin IN ('mail', 'news', 'drives', 'settings', 'news_settings', 'news_perspectives') THEN 1 WHEN pinned = 1 THEN 0 ELSE 1 END WHERE id = ?1",
+                "UPDATE conversations SET pinned = CASE WHEN origin IN ('mail', 'news', 'drives', 'notes', 'settings', 'news_settings', 'news_perspectives') THEN 1 WHEN pinned = 1 THEN 0 ELSE 1 END WHERE id = ?1",
                 params![conversation_id],
             )?;
         }
@@ -863,7 +869,7 @@ impl DbState {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "UPDATE conversations SET status = CASE WHEN origin IN ('mail', 'news', 'drives', 'settings', 'news_settings', 'news_perspectives') THEN 'active' ELSE ?2 END WHERE id = ?1",
+                "UPDATE conversations SET status = CASE WHEN origin IN ('mail', 'news', 'drives', 'notes', 'settings', 'news_settings', 'news_perspectives') THEN 'active' ELSE ?2 END WHERE id = ?1",
                 params![conversation_id, status],
             )?;
         }
@@ -884,6 +890,7 @@ impl DbState {
             Some("mail")
                 | Some("news")
                 | Some("drives")
+                | Some("notes")
                 | Some("settings")
                 | Some("news_settings")
                 | Some("news_perspectives")
@@ -893,7 +900,7 @@ impl DbState {
             ));
         }
         conn.execute(
-            "DELETE FROM conversations WHERE id = ?1 AND origin NOT IN ('mail', 'news', 'drives', 'settings', 'news_settings', 'news_perspectives')",
+            "DELETE FROM conversations WHERE id = ?1 AND origin NOT IN ('mail', 'news', 'drives', 'notes', 'settings', 'news_settings', 'news_perspectives')",
             params![conversation_id],
         )?;
         Ok(())
@@ -1560,6 +1567,19 @@ impl DbState {
         conn.execute("DELETE FROM bookmarks WHERE id = ?1", params![bookmark_id])?;
         Ok(())
     }
+
+    pub fn reorder_bookmarks(&self, bookmark_ids: &[String]) -> SqlResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (idx, bid) in bookmark_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE bookmarks SET position = ?2 WHERE id = ?1",
+                params![bid, idx as i32],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1745,6 +1765,13 @@ mod tests {
             added_with_icon.favicon_url.as_deref(),
             Some("https://www.wanikani.com/favicon.ico")
         );
+        state
+            .reorder_bookmarks(&[added_with_icon.id.clone(), added.id.clone()])
+            .unwrap();
+        let reordered = state.list_bookmarks().unwrap();
+        assert_eq!(reordered.len(), 2);
+        assert_eq!(reordered[0].id, added_with_icon.id);
+        assert_eq!(reordered[1].id, added.id);
         state.remove_bookmark(&added_with_icon.id).unwrap();
         state.remove_bookmark(&added.id).unwrap();
         assert_eq!(state.list_bookmarks().unwrap().len(), 0);
@@ -2152,5 +2179,49 @@ mod tests {
         assert!(state.delete_conversation(&np.id).is_err());
         assert_eq!(state.archive_conversation(&ns.id, true).unwrap().status, "active");
         assert_eq!(state.archive_conversation(&np.id, true).unwrap().status, "active");
+    }
+
+    #[test]
+    fn test_pinned_notes_conversation_ordering_and_protections() {
+        let conn = Connection::open_in_memory().unwrap();
+        DbState::init_connection(&conn).unwrap();
+        let state = DbState {
+            conn: Mutex::new(conn),
+            db_path: PathBuf::from(":memory:"),
+        };
+
+        let _chat = state.create_conversation("General chat", "chat").unwrap();
+        let notes_conv = state.ensure_notes_conversation().unwrap();
+        assert_eq!(notes_conv.id, "conv-notes");
+        assert_eq!(notes_conv.origin, "notes");
+        assert!(notes_conv.pinned);
+        assert_eq!(notes_conv.status, "active");
+
+        let _settings_conv = state.ensure_settings_conversation().unwrap();
+        let _drives_conv = state.ensure_drives_conversation().unwrap();
+        let _news_conv = state.ensure_news_conversation().unwrap();
+        let _mail_conv = state.ensure_mail_conversation().unwrap();
+
+        let after_unpin = state.pin_conversation(&notes_conv.id).unwrap();
+        assert!(after_unpin.pinned, "Notes conversation must stay pinned");
+
+        let after_archive = state.archive_conversation(&notes_conv.id, true).unwrap();
+        assert_eq!(
+            after_archive.status, "active",
+            "Notes conversation cannot be archived"
+        );
+
+        assert!(
+            state.delete_conversation(&notes_conv.id).is_err(),
+            "Notes conversation cannot be deleted"
+        );
+
+        let list = state.list_conversations().unwrap();
+        assert!(list.len() >= 6);
+        assert_eq!(list[0].origin, "mail");
+        assert_eq!(list[1].origin, "news");
+        assert_eq!(list[2].origin, "drives");
+        assert_eq!(list[3].origin, "notes");
+        assert_eq!(list[4].origin, "settings");
     }
 }

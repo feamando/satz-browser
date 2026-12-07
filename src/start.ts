@@ -28,6 +28,7 @@ export interface StartScreenActions {
   onCloseCommandBar?: () => void;
   onGoHome?: () => void;
   onRefreshDigest?: () => void;
+  onToggleVoicePrompt?: (target: "command_start" | "command_overlay") => void;
   onUnlockProfile?: (profileId: string, pin: string) => void;
   onUnlockProfileKeychain?: (profileId: string) => void;
   onCreateProfile?: (name: string, pin: string) => void;
@@ -385,6 +386,21 @@ function renderBigBarHtml(
             `
             : ""
         }
+        <button
+          id="${mode}-mic-btn"
+          class="chip mic-btn ${
+            state.audioRecording &&
+            (state.audioRecording.mode === "command_prompt" ||
+              state.audioVoiceTarget?.target ===
+                (mode === "overlay" ? "command_overlay" : "command_start"))
+              ? "active rec"
+              : ""
+          }"
+          type="button"
+          title="${escapeHtml(t("voice.cmd_mic_title", { mod: MOD_LABEL }))}"
+        >
+          ${icon("mic", "ico-sm")}
+        </button>
         <button
           id="${mode}-submit-btn"
           class="send"
@@ -899,6 +915,12 @@ function bindBigBarEvents(
       if (isOverlay) {
         renderCommandBarOverlay(actions, false);
       }
+    });
+
+  root
+    .querySelector(`#${prefixId}-mic-btn`)
+    ?.addEventListener("click", () => {
+      actions.onToggleVoicePrompt?.(isOverlay ? "command_overlay" : "command_start");
     });
 
   input.addEventListener("input", () => {

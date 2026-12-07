@@ -1,6 +1,6 @@
 [package]
 name = "satz-browser"
-version = "0.5.8"
+version = "0.6.0"
 description = "Satz: AI-Native Browser (v0.5 Parity, Trust, Agents)"
 authors = ["Nikita Gorshkov"]
 edition = "2021"
@@ -26,10 +26,12 @@ rusqlite = { version = "=0.29.0", features = ["bundled"] }
 url = "=2.5.4"
 # v0.23 device unlock: Rust-owned secure storage (macOS login keychain / Windows Credential Manager)
 keyring = { version = "=3.6.3", features = ["apple-native", "windows-native"] }
+cpal = "=0.15.3"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.38.2"
-windows = { version = "=0.61.3", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT"] }
+windows = { version = "=0.61.3", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT"] }
+windows-core = "=0.61.2"
 windows-future = "=0.2.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -14,6 +14,7 @@ from satz_tools import (  # noqa: F401
     settings_profiles,
     settings_providers,
     settings_status,
+    shop_locate_tools,
 )
 
 __all__ = ["REGISTRY", "ToolRegistry", "ToolSpec", "satz_tool"]

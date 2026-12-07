@@ -48,6 +48,9 @@ jobs:
           npm ci
           npm run build
           node scripts/i18n_extract.mjs --check
+          node scripts/shop_capture_check.mjs
+          node scripts/chat_artifacts_check.mjs
+          node scripts/chat_results_check.mjs
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -93,4 +96,4 @@ jobs:
           "$PY_BIN" scripts/release_version.py status
           "$PY_BIN" scripts/security_audit.py scan --mode all
           "$PY_BIN" dev/agents/hooks/pre_commit_dev_sync.py --check-only
-          "$PY_BIN" -m unittest sidecar.test_local_models sidecar.test_i18n sidecar.test_m16 sidecar.test_m18 sidecar.test_satz_models sidecar.test_settings_tools sidecar.test_web_harness sidecar.test_satz_news sidecar.test_telemetry sidecar.test_translation sidecar.test_profile_transfer sidecar.test_speedups_and_skills sidecar.test_harness_learning sidecar.test_unsubscribe_actor sidecar.test_mail_news_search sidecar.test_contacts sidecar.test_news_orchestration sidecar.test_topic_suggestions sidecar.test_device_unlock sidecar.test_providers sidecar.test_evals_and_redteam sidecar.test_dev_brain -v
+          "$PY_BIN" -m unittest sidecar.test_local_models sidecar.test_i18n sidecar.test_m16 sidecar.test_m18 sidecar.test_satz_models sidecar.test_settings_tools sidecar.test_web_harness sidecar.test_satz_news sidecar.test_telemetry sidecar.test_translation sidecar.test_profile_transfer sidecar.test_speedups_and_skills sidecar.test_harness_learning sidecar.test_unsubscribe_actor sidecar.test_whisper_notes sidecar.test_mail_summary sidecar.test_mail_news_search sidecar.test_contacts sidecar.test_news_orchestration sidecar.test_topic_suggestions sidecar.test_device_unlock sidecar.test_providers sidecar.test_shop_m0_spike sidecar.test_chat_intent sidecar.test_artifacts sidecar.test_answer_artifacts sidecar.test_compare_artifacts sidecar.test_shop_capture sidecar.test_shop_merge sidecar.test_shop_agnostic sidecar.test_locate_places sidecar.test_shop_m8_safety_telemetry sidecar.test_evals_and_redteam sidecar.test_dev_brain -v

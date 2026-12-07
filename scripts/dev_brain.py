@@ -714,6 +714,13 @@ class DevBrain:
                 if q_terms:
                     sc += 3.0 * (hit_terms / len(q_terms))
 
+                if (
+                    kind != "eval"
+                    and "eval_cases" not in q_low
+                    and rec["path"].endswith(("_eval_cases.json", "_eval_cases.yaml"))
+                ):
+                    sc *= 0.65
+
                 if sc > 0.35:
                     scored.append((sc, nid))
 

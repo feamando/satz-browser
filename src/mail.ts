@@ -159,7 +159,8 @@ export interface MailViewActions {
   onAddMailAccount?: () => void;
   onBindEmailReader?: (
     messageId: string,
-    detailObj: Record<string, unknown> | undefined
+    detailObj: Record<string, unknown> | undefined,
+    scopeEl?: HTMLElement
   ) => void;
   onStartGoogleOAuth?: (payload?: {
     client_id?: string;
@@ -187,14 +188,23 @@ export interface MailViewActions {
 const pendingPreviewIds = new Set<string>();
 
 /** Normalize a web link extracted from email HTML/text; rejects unsafe schemes. */
-export function normalizeEmailLinkUrl(rawHref: string): string | null {
+export function normalizeEmailLinkUrl(rawHref: string, baseUri?: string): string | null {
   const s = (rawHref || "").trim();
   if (!s || s.startsWith("#")) return null;
+  if (/^(javascript|data|vbscript|file|blob|about):/i.test(s)) return null;
   if (/^\/\/[a-z0-9.-]+/i.test(s)) {
     return `https:${s}`;
   }
   if (/^https?:\/\//i.test(s)) {
     return s;
+  }
+  if (baseUri && /^https?:\/\//i.test(baseUri)) {
+    try {
+      const resolved = new URL(s, baseUri).toString();
+      if (/^https?:\/\//i.test(resolved)) return resolved;
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -241,7 +251,17 @@ function linkifyPlainTextToHtml(text: string): string {
   return out;
 }
 
-/** Intercept link clicks inside sandboxed (no-script, same-origin srcdoc) email frames so links open as new conversations inside Satz Browser. */
+const boundEmailDocs = new WeakSet<Document>();
+
+function readEmailAnchorRawHref(anchor: Element): string {
+  return (
+    anchor.getAttribute("href") ??
+    anchor.getAttribute("xlink:href") ??
+    ""
+  ).trim();
+}
+
+/** Intercept link clicks inside sandboxed (no-script, same-origin srcdoc) email frames so links always open as new tabs inside the mail client instead of navigating within the email frame. */
 export function bindMailIframeInteractions(
   container: HTMLElement,
   opts: {
@@ -264,44 +284,66 @@ export function bindMailIframeInteractions(
         return;
       }
       if (!doc || !doc.documentElement) return;
-      if (doc.documentElement.dataset.satzLinksBound === "1") return;
-      doc.documentElement.dataset.satzLinksBound = "1";
+      if (boundEmailDocs.has(doc)) return;
+      boundEmailDocs.add(doc);
 
-      doc.querySelectorAll("a[href]").forEach((a) => {
-        const href = (a.getAttribute("href") ?? "").trim();
-        const webUrl = normalizeEmailLinkUrl(href);
-        if (webUrl) {
-          a.setAttribute("rel", "noopener noreferrer");
-          if (!a.getAttribute("title")) {
-            a.setAttribute("title", t("mail.open_conv_link", { url: webUrl }));
+      const safeBaseUri =
+        doc.baseURI && /^https?:\/\//i.test(doc.baseURI) ? doc.baseURI : undefined;
+
+      const annotateAnchors = () => {
+        if (!doc) return;
+        doc.querySelectorAll("a[href], area[href], a[xlink\\:href]").forEach((a) => {
+          const href = readEmailAnchorRawHref(a);
+          const webUrl = normalizeEmailLinkUrl(href, safeBaseUri);
+          if (webUrl) {
+            a.setAttribute("rel", "noopener noreferrer");
+            if (!a.getAttribute("title")) {
+              a.setAttribute("title", t("mail.open_conv_link", { url: webUrl }));
+            }
+            (a as HTMLElement).style.cursor = "pointer";
           }
-          (a as HTMLElement).style.cursor = "pointer";
-        }
-      });
+        });
+      };
+      annotateAnchors();
+      if (doc.readyState === "loading") {
+        doc.addEventListener("DOMContentLoaded", annotateAnchors, { once: true });
+      }
 
       const handleAnchorActivate = (ev: MouseEvent) => {
         if (ev.type === "auxclick" && ev.button !== 1) return;
-        const target = ev.target as HTMLElement | null;
-        const anchor = target?.closest("a[href]") as HTMLAnchorElement | null;
+        const target = ev.target as Element | null;
+        const anchor = target?.closest("a[href], area[href], a[xlink\\:href]");
         if (!anchor) return;
-        const rawHref = (anchor.getAttribute("href") ?? "").trim();
-        if (!rawHref || rawHref.startsWith("#")) return;
+        const rawHref = readEmailAnchorRawHref(anchor);
+        ev.preventDefault();
+        ev.stopPropagation();
+
+        if (!rawHref) return;
+        if (rawHref.startsWith("#")) {
+          const targetId = rawHref.slice(1);
+          if (targetId && doc) {
+            const targetEl =
+              doc.getElementById(targetId) ??
+              doc.querySelector(`[name="${CSS.escape(targetId)}"]`);
+            targetEl?.scrollIntoView({ block: "nearest" });
+          }
+          return;
+        }
 
         if (/^mailto:/i.test(rawHref)) {
-          ev.preventDefault();
-          ev.stopPropagation();
           opts.onOpenMailto?.(parseMailtoHref(rawHref));
           return;
         }
 
-        const webUrl = normalizeEmailLinkUrl(rawHref);
-        ev.preventDefault();
-        ev.stopPropagation();
+        const docBase =
+          doc?.baseURI && /^https?:\/\//i.test(doc.baseURI) ? doc.baseURI : safeBaseUri;
+        const webUrl = normalizeEmailLinkUrl(rawHref, docBase);
         if (webUrl) {
           const label = (
             anchor.textContent ||
             anchor.getAttribute("aria-label") ||
             anchor.getAttribute("title") ||
+            anchor.getAttribute("alt") ||
             anchor.querySelector("img")?.getAttribute("alt") ||
             ""
           )
@@ -316,8 +358,10 @@ export function bindMailIframeInteractions(
         "mousedown",
         (ev) => {
           if (ev.button === 1) {
-            const target = ev.target as HTMLElement | null;
-            if (target?.closest("a[href]")) ev.preventDefault();
+            const target = ev.target as Element | null;
+            if (target?.closest("a[href], area[href], a[xlink\\:href]")) {
+              ev.preventDefault();
+            }
           }
         },
         true
@@ -338,7 +382,7 @@ export function bindMailIframeInteractions(
               kLow === "n" ||
               kLow === "k" ||
               kLow === "l" ||
-              kLow === "b" ||
+              (ev.shiftKey && (kLow === "b" || ev.code === "KeyB")) ||
               kLow === "j" ||
               kLow === "m" ||
               kLow === "d" ||
@@ -374,12 +418,8 @@ export function bindMailIframeInteractions(
     };
 
     iframe.addEventListener("load", attach);
-    if (
-      iframe.contentDocument?.readyState === "complete" &&
-      iframe.contentDocument.body?.childNodes.length
-    ) {
-      attach();
-    }
+    iframe.contentDocument?.addEventListener("DOMContentLoaded", attach);
+    attach();
   });
 }
 
@@ -389,13 +429,15 @@ export function buildMailIframeSrcdoc(
   plainFallback: string,
   csp: string
 ): string {
-  const resolvedTheme = getResolvedTheme();
-  const cs = getComputedStyle(document.documentElement);
-  const panelBg = cs.getPropertyValue("--panel").trim();
-  const inkColor = cs.getPropertyValue("--ink").trim();
-  const mutedColor = cs.getPropertyValue("--muted").trim();
-  const accentColor = cs.getPropertyValue("--accent").trim();
-  const lineColor = cs.getPropertyValue("--line").trim();
+  const hasDom =
+    typeof document !== "undefined" && typeof getComputedStyle === "function";
+  const resolvedTheme = hasDom ? getResolvedTheme() : "light";
+  const cs = hasDom ? getComputedStyle(document.documentElement) : null;
+  const panelBg = cs?.getPropertyValue("--panel").trim() || "Canvas";
+  const inkColor = cs?.getPropertyValue("--ink").trim() || "CanvasText";
+  const mutedColor = cs?.getPropertyValue("--muted").trim() || "GrayText";
+  const accentColor = cs?.getPropertyValue("--accent").trim() || "LinkText";
+  const lineColor = cs?.getPropertyValue("--line").trim() || "GrayText";
   const themeMeta = `<meta name="color-scheme" content="${resolvedTheme}">`;
   const themeOverrideCss = `<style>
     html, body { background: ${panelBg} !important; color: ${inkColor} !important; font-family: 'Inter', system-ui, sans-serif !important; font-size: 14px; line-height: 1.55; margin: 0; padding: 16px; }
@@ -407,7 +449,8 @@ export function buildMailIframeSrcdoc(
   </style>`;
 
   if (rawHtml) {
-    return `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">${themeMeta}${rawHtml}${themeOverrideCss}`;
+    const safeHtml = rawHtml.replace(/<meta[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "");
+    return `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">${themeMeta}${safeHtml}${themeOverrideCss}`;
   }
   if (!plainFallback) return "";
   const fallbackDoc = `<!DOCTYPE html><html><head><meta charset="utf-8">${themeMeta}${themeOverrideCss}</head><body><pre>${linkifyPlainTextToHtml(plainFallback)}</pre></body></html>`;
@@ -1242,6 +1285,551 @@ function renderAcctBarHtml(
   `;
 }
 
+export interface EmailAccordionItem {
+  message_id: string;
+  source_id?: string;
+  thread_id?: string;
+  account_id?: string;
+  subject?: string;
+  from_name?: string;
+  from_addr?: string;
+  date?: number;
+  label?: string;
+  snippet?: string;
+  body_text?: string;
+  quoted_text?: string;
+  reason?: string;
+  needs_reply?: boolean | number;
+  due_date?: string | null;
+  ask?: string;
+  has_html?: boolean;
+  allow_remote_images?: boolean;
+  attachments?: Array<{
+    part_id: string;
+    filename: string;
+    mime: string;
+    size: number;
+  }>;
+  can_unsubscribe?: boolean;
+  unsubscribe_method?: string;
+  seen?: number;
+  to?: Array<Record<string, string>>;
+  cc?: Array<Record<string, string>>;
+  extracts?: Record<string, unknown>;
+}
+
+export interface EmailAccordionOptions {
+  initiallyExpanded: number;
+  namespace?: string;
+  includeOpenTabBtn?: boolean;
+  openTabLabel?: string;
+  emptyText?: string;
+  showMoreButton?: boolean;
+}
+
+const pendingAccordionHtmlIds = new Set<string>();
+const DEFAULT_EMAIL_CSP =
+  "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:";
+
+function normalizeAccordionItem(
+  raw: EmailAccordionItem | Record<string, unknown>
+): EmailAccordionItem {
+  const rec = raw as Record<string, unknown>;
+  const parts = (rec.parts ?? {}) as Record<string, string>;
+  const act = (rec.action ?? {}) as Record<string, unknown>;
+  const unsub = (rec.unsubscribe ?? {}) as Record<string, unknown>;
+  return {
+    message_id: String(rec.message_id ?? rec.id ?? rec.latest_message_id ?? ""),
+    source_id: rec.source_id ? String(rec.source_id) : undefined,
+    thread_id: rec.thread_id ? String(rec.thread_id) : undefined,
+    account_id: rec.account_id ? String(rec.account_id) : undefined,
+    subject: rec.subject !== undefined ? String(rec.subject) : undefined,
+    from_name: rec.from_name !== undefined ? String(rec.from_name) : undefined,
+    from_addr: rec.from_addr !== undefined ? String(rec.from_addr) : undefined,
+    date: rec.date !== undefined ? Number(rec.date) : undefined,
+    label: rec.label !== undefined ? String(rec.label) : undefined,
+    snippet: rec.snippet !== undefined ? String(rec.snippet) : undefined,
+    body_text:
+      rec.body_text !== undefined
+        ? String(rec.body_text)
+        : parts.new !== undefined
+          ? String(parts.new)
+          : undefined,
+    quoted_text:
+      rec.quoted_text !== undefined
+        ? String(rec.quoted_text)
+        : parts.quote !== undefined
+          ? String(parts.quote)
+          : undefined,
+    reason: rec.reason ? String(rec.reason) : undefined,
+    needs_reply:
+      rec.needs_reply !== undefined
+        ? (rec.needs_reply as boolean | number)
+        : (act.needs_reply as boolean | number | undefined),
+    due_date:
+      rec.due_date !== undefined
+        ? (rec.due_date as string | null)
+        : (act.due_date as string | null | undefined),
+    ask: rec.ask !== undefined ? String(rec.ask) : act.ask ? String(act.ask) : undefined,
+    has_html: Boolean(rec.has_html),
+    allow_remote_images: Boolean(rec.allow_remote_images),
+    attachments: (rec.attachments ?? []) as EmailAccordionItem["attachments"],
+    can_unsubscribe: Boolean(rec.can_unsubscribe ?? unsub.available),
+    unsubscribe_method: rec.unsubscribe_method
+      ? String(rec.unsubscribe_method)
+      : undefined,
+    seen: rec.seen !== undefined ? Number(rec.seen) : undefined,
+    to: (rec.to as Array<Record<string, string>> | undefined) ?? undefined,
+    cc: (rec.cc as Array<Record<string, string>> | undefined) ?? undefined,
+    extracts: (rec.extracts as Record<string, unknown> | undefined) ?? undefined,
+  };
+}
+
+function buildAccordionDetailObj(
+  item: EmailAccordionItem,
+  cachedDetail: Record<string, unknown> | undefined
+): Record<string, unknown> {
+  if (cachedDetail && (cachedDetail.message || cachedDetail.id)) {
+    return cachedDetail;
+  }
+  return {
+    id: item.message_id,
+    subject: item.subject ?? t("brain.no_subject"),
+    from_name: item.from_name ?? "",
+    from_addr: item.from_addr ?? "",
+    date: item.date ?? 0,
+    label: item.label ?? "email",
+    to: item.to ?? [],
+    cc: item.cc ?? [],
+    parts: {
+      new: item.body_text ?? item.snippet ?? "",
+      quote: item.quoted_text ?? "",
+    },
+    attachments: item.attachments ?? [],
+    allow_remote_images: Boolean(item.allow_remote_images),
+    unsubscribe: { available: Boolean(item.can_unsubscribe) },
+    extracts: item.extracts ?? {},
+    action: {
+      needs_reply: Number(Boolean(item.needs_reply)),
+      due_date: item.due_date ?? null,
+      ask: item.ask ?? "",
+    },
+  };
+}
+
+function deriveAccordionReason(
+  item: EmailAccordionItem,
+  msg: Record<string, unknown>
+): string {
+  if (item.reason && item.reason.trim()) return item.reason.trim();
+  const act = (msg.action ?? {}) as Record<string, unknown>;
+  const needsReply = Number(item.needs_reply ?? act.needs_reply ?? 0) === 1;
+  if (needsReply) return t("mail.reason_reply_needed");
+  const dueDate = String(item.due_date ?? act.due_date ?? "").trim();
+  if (dueDate) return t("mail.reason_deadline", { date: dueDate.slice(0, 10) });
+  const label = String(msg.label ?? item.label ?? "email").toLowerCase();
+  if (label === "ping") return t("mail.reason_ping");
+  if (label === "information") return t("mail.reason_order_info");
+  return "";
+}
+
+/** Shared accessible email accordion rendered identically by Inbox reading pane and Mail chat surfaces. */
+export function renderEmailAccordionHtml(
+  rawItems: Array<EmailAccordionItem | Record<string, unknown>>,
+  opts: EmailAccordionOptions
+): string {
+  const items = rawItems.map(normalizeAccordionItem);
+  if (items.length === 0) {
+    return opts.emptyText
+      ? `<div class="mail-empty">${escapeHtml(opts.emptyText)}</div>`
+      : "";
+  }
+
+  const ns = opts.namespace ?? "mail";
+  const includeOpenTabBtn = opts.includeOpenTabBtn ?? true;
+  const openTabLabel = opts.openTabLabel ?? t("mail.open_in_mail");
+  const collapsedTailIds: string[] = [];
+
+  const rowsHtml = items
+    .map((item, idx) => {
+      const mid = item.message_id || `idx-${idx}`;
+      const detailObj = mid ? state.mailMessageDetails[mid] : undefined;
+      const mergedDetail = buildAccordionDetailObj(item, detailObj);
+      const msg = (mergedDetail.message ?? mergedDetail) as Record<
+        string,
+        unknown
+      >;
+      const cachedHtml = mid ? state.mailMessageHtml[mid] : undefined;
+
+      const fromName = String(msg.from_name || item.from_name || "");
+      const fromAddr = String(msg.from_addr || item.from_addr || "");
+      const fromPrimary = fromName || fromAddr || t("mail.sender_fallback");
+      const subj = String(
+        msg.subject || item.subject || t("brain.no_subject")
+      );
+      const trObj =
+        (msg.translation as Record<string, unknown> | undefined) ?? undefined;
+      const showOrig = Boolean(mid && state.mailMessageShowOriginal[mid]);
+      const trSubj = String(
+        trObj?.subject || msg.translated_subject || ""
+      ).trim();
+      const dispSubj = !showOrig && trSubj ? trSubj : subj;
+      const rawSnip =
+        !showOrig && trObj?.snippet
+          ? String(trObj.snippet)
+          : String(item.snippet || msg.snippet || "");
+      const snip = rawSnip.replace(/\s+/g, " ").trim();
+
+      const ts = Number(msg.date ?? item.date ?? 0);
+      const dateLabel =
+        ts > 0 ? formatRelativeTime(String(Math.floor(ts))) : "";
+      const reasonLabel = deriveAccordionReason(item, msg);
+
+      const expandKey = `${ns}:${mid}`;
+      const explicit = state.expandedChatEmails[expandKey];
+      const isExpanded =
+        explicit !== undefined ? explicit : idx < opts.initiallyExpanded;
+      if (!isExpanded && idx >= opts.initiallyExpanded && item.message_id) {
+        collapsedTailIds.push(item.message_id);
+      }
+
+      const safeDomId = `${ns}-${mid}-${idx}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+      const btnId = `mail-acc-btn-${safeDomId}`;
+      const panelId = `mail-acc-panel-${safeDomId}`;
+
+      let panelInnerHtml = "";
+      if (isExpanded) {
+        const partsObj = (msg.parts ?? {}) as Record<string, string>;
+        const plainText = String(
+          partsObj.new || msg.body_text || item.body_text || item.snippet || ""
+        );
+        const quotedText = String(
+          partsObj.quote || item.quoted_text || ""
+        ).trim();
+        const trPlain = String(trObj?.new_text || trObj?.snippet || "").trim();
+        const displayPlain = !showOrig && trPlain ? trPlain : plainText;
+        const rawHtml =
+          !showOrig && cachedHtml?.translated_html
+            ? cachedHtml.translated_html
+            : cachedHtml?.html;
+        const effectiveCsp = cachedHtml?.csp || DEFAULT_EMAIL_CSP;
+        const iframeSrcdoc =
+          rawHtml || displayPlain
+            ? buildMailIframeSrcdoc(rawHtml, displayPlain, effectiveCsp)
+            : "";
+
+        const dueDate = String(
+          msg.due_date ||
+            item.due_date ||
+            (msg.action as Record<string, unknown> | undefined)?.due_date ||
+            ""
+        );
+        const extracts = (msg.extracts ?? item.extracts ?? {}) as Record<
+          string,
+          unknown
+        >;
+        const trackingNo = String(extracts.tracking_number ?? "");
+        const trackingUrl = String(extracts.tracking_url ?? "");
+
+        const fakeTab: BrowserTab = {
+          id: `acc-${safeDomId}`,
+          conversation_id:
+            state.activeDetail?.conversation.id ?? "conv-mail",
+          url: `satzmail://message/${mid}`,
+          title: dispSubj,
+          kind: "mail",
+          position: 0,
+          is_open: true,
+          created_at: "",
+        };
+
+        const quoteKey = expandKey;
+        const quoteOpen = Boolean(state.expandedMailQuotes[quoteKey]);
+
+        panelInnerHtml = `
+          ${renderEmailTabHeaderHtml(fakeTab, mergedDetail, includeOpenTabBtn, openTabLabel)}
+          ${
+            dueDate
+              ? `<div class="extract">
+                  ${icon("cal", "ico-sm")}
+                  <div><b>${escapeHtml(t("mail.action_date"))}</b> · ${escapeHtml(dueDate)}</div>
+                  <button
+                    type="button"
+                    class="btn primary"
+                    data-email-rail-ask="extract dates and action items from this email: ${escapeHtml(subj)}"
+                  >${escapeHtml(t("mail.add_to_calendar"))}</button>
+                </div>`
+              : ""
+          }
+          ${
+            trackingNo || trackingUrl
+              ? `<div class="extract">
+                  ${icon("box", "ico-sm")}
+                  <div><b>${escapeHtml(t("mail.tracking"))}</b> · ${escapeHtml(trackingNo || t("mail.shipment_link"))}</div>
+                  ${
+                    trackingUrl
+                      ? `<button type="button" class="btn primary" data-open-site-url="${escapeHtml(trackingUrl)}" data-open-site-title="${escapeHtml(t("mail.track_package"))}">${escapeHtml(t("mail.track_btn"))}</button>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
+          <div class="mail-acc-body">
+            ${
+              iframeSrcdoc
+                ? `<iframe
+                    class="email-frame"
+                    sandbox="allow-same-origin"
+                    referrerpolicy="no-referrer"
+                    data-mail-acc-frame="${escapeHtml(mid)}"
+                    srcdoc="${escapeHtml(iframeSrcdoc)}"
+                  ></iframe>`
+                : `<div class="mail-body"><p class="muted">${escapeHtml(t("mail.loading_from", { sender: fromPrimary }))}</p></div>`
+            }
+          </div>
+          ${
+            quotedText
+              ? `<div class="mail-acc-quote-wrap">
+                  <button
+                    type="button"
+                    class="btn-text mail-acc-quote-btn"
+                    data-mail-acc-quote="${escapeHtml(quoteKey)}"
+                    aria-expanded="${quoteOpen ? "true" : "false"}"
+                  >${escapeHtml(quoteOpen ? t("mail.acc_hide_quoted") : t("mail.acc_show_quoted"))}</button>
+                  ${quoteOpen ? `<blockquote class="mail-acc-quote">${linkifyPlainTextToHtml(quotedText)}</blockquote>` : ""}
+                </div>`
+              : ""
+          }
+        `;
+      }
+
+      return `
+        <div
+          class="mail-acc-item ${isExpanded ? "is-open" : ""}"
+          data-mail-acc-item="${escapeHtml(mid)}"
+          data-mail-acc-key="${escapeHtml(expandKey)}"
+          data-mail-acc-has-html="${item.has_html ? "1" : "0"}"
+        >
+          <button
+            type="button"
+            class="mail-acc-btn"
+            id="${escapeHtml(btnId)}"
+            aria-expanded="${isExpanded ? "true" : "false"}"
+            aria-controls="${escapeHtml(panelId)}"
+            aria-label="${escapeHtml(t("mail.acc_toggle_aria", { subject: dispSubj, sender: fromPrimary }))}"
+            data-mail-acc-toggle="${escapeHtml(expandKey)}"
+            data-mail-acc-mid="${escapeHtml(mid)}"
+            data-mail-acc-open-label="${escapeHtml(openTabLabel)}"
+          >
+            <div class="mail-acc-row-top">
+              <span class="mail-acc-sender">${escapeHtml(fromPrimary)}</span>
+              ${reasonLabel ? `<span class="badge soft mail-acc-reason">${escapeHtml(reasonLabel)}</span>` : ""}
+              <span class="mail-acc-meta-end">
+                ${dateLabel ? `<span class="mail-acc-date">${escapeHtml(dateLabel)}</span>` : ""}
+                <span class="mail-acc-chev" aria-hidden="true">${icon("chev", "ico-sm")}</span>
+              </span>
+            </div>
+            <div class="mail-acc-subj">${escapeHtml(dispSubj)}</div>
+            ${snip ? `<div class="mail-acc-snip">${escapeHtml(snip)}</div>` : ""}
+          </button>
+          <div
+            class="mail-acc-panel"
+            id="${escapeHtml(panelId)}"
+            role="region"
+            aria-labelledby="${escapeHtml(btnId)}"
+            ${isExpanded ? "" : "hidden"}
+          >
+            <div class="mail-acc-panel-inner">
+              ${panelInnerHtml}
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const showMoreRow =
+    (opts.showMoreButton ?? opts.initiallyExpanded > 0) &&
+    collapsedTailIds.length > 0
+      ? `<div class="mail-acc-more-row">
+          <button
+            type="button"
+            class="btn mail-acc-more-btn"
+            data-mail-acc-expand-rest="${escapeHtml(ns)}"
+            data-mail-acc-mids="${escapeHtml(collapsedTailIds.join(","))}"
+          >${escapeHtml(tCount("mail.acc_show_more", collapsedTailIds.length))}</button>
+        </div>`
+      : "";
+
+  return `
+    <div class="mail-acc-list" data-mail-acc-ns="${escapeHtml(ns)}">
+      ${rowsHtml}
+      ${showMoreRow}
+    </div>
+  `;
+}
+
+export function bindEmailAccordionEvents(
+  container: HTMLElement,
+  opts: {
+    onRerender: () => void;
+    onOpenEmailTab: (messageId: string, subject: string) => void;
+    onOpenSiteUrl: (url: string, title: string) => void;
+    onOpenComposeTab?: (seed?: {
+      to: string;
+      cc?: string;
+      subject?: string;
+      body?: string;
+    }) => void;
+    onBindEmailReader?: (
+      messageId: string,
+      detailObj: Record<string, unknown> | undefined,
+      scopeEl?: HTMLElement
+    ) => void;
+  }
+): void {
+  const hydrateAccordionMessage = (mid: string, forceHtml: boolean) => {
+    if (!mid || pendingAccordionHtmlIds.has(mid) || !state.knowledge.profile?.unlocked) {
+      return;
+    }
+    const needDetail = !state.mailMessageDetails[mid];
+    const needHtml = state.mailMessageHtml[mid] === undefined && (forceHtml || needDetail);
+    if (!needDetail && !needHtml) return;
+    pendingAccordionHtmlIds.add(mid);
+    void (async () => {
+      let updatedAny = false;
+      try {
+        const [detRes, htmlRes] = await Promise.all([
+          needDetail ? sidecarGetMailMessage(mid) : Promise.resolve(null),
+          needHtml ? sidecarGetMailMessageHtml(mid) : Promise.resolve(null),
+        ]);
+        if (detRes && detRes.ok) {
+          state.mailMessageDetails[mid] = detRes;
+          updatedAny = true;
+        }
+        if (htmlRes) {
+          state.mailMessageHtml[mid] = {
+            html: htmlRes.ok && htmlRes.html ? htmlRes.html : "",
+            csp: htmlRes.csp || DEFAULT_EMAIL_CSP,
+            translated_html: htmlRes.translated_html || undefined,
+            translation_source_lang: htmlRes.translation_source_lang || undefined,
+            translation_target_lang: htmlRes.translation_target_lang || undefined,
+          };
+          updatedAny = true;
+        }
+      } finally {
+        pendingAccordionHtmlIds.delete(mid);
+      }
+      if (updatedAny && container.isConnected) {
+        opts.onRerender();
+      }
+    })();
+  };
+
+  container.querySelectorAll("[data-mail-acc-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = btn as HTMLElement;
+      const key = el.getAttribute("data-mail-acc-toggle") ?? "";
+      const mid = el.getAttribute("data-mail-acc-mid") ?? "";
+      if (!key) return;
+      const wasOpen = el.getAttribute("aria-expanded") === "true";
+      state.expandedChatEmails[key] = !wasOpen;
+      if (!wasOpen && mid) {
+        hydrateAccordionMessage(mid, true);
+      }
+      opts.onRerender();
+    });
+  });
+
+  container.querySelectorAll("[data-mail-acc-expand-rest]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = btn as HTMLElement;
+      const ns = el.getAttribute("data-mail-acc-expand-rest") ?? "";
+      const mids = (el.getAttribute("data-mail-acc-mids") ?? "")
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean);
+      for (const mid of mids) {
+        state.expandedChatEmails[`${ns}:${mid}`] = true;
+        hydrateAccordionMessage(mid, true);
+      }
+      opts.onRerender();
+    });
+  });
+
+  container.querySelectorAll("[data-mail-acc-quote]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const key = (btn as HTMLElement).getAttribute("data-mail-acc-quote") ?? "";
+      if (!key) return;
+      state.expandedMailQuotes[key] = !state.expandedMailQuotes[key];
+      opts.onRerender();
+    });
+  });
+
+  container.querySelectorAll(".mail-acc-item.is-open").forEach((itemNode) => {
+    const itemEl = itemNode as HTMLElement;
+    const mid = itemEl.getAttribute("data-mail-acc-item") ?? "";
+    const hasHtmlFlag = itemEl.getAttribute("data-mail-acc-has-html") === "1";
+    if (mid) {
+      hydrateAccordionMessage(mid, hasHtmlFlag);
+      opts.onBindEmailReader?.(mid, state.mailMessageDetails[mid], itemEl);
+    }
+
+    itemEl.querySelectorAll("[data-mail-open-tab]").forEach((openBtn) => {
+      openBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const b = openBtn as HTMLElement;
+        const targetMid = b.getAttribute("data-mail-open-tab") || mid;
+        const subj = b.getAttribute("data-mail-open-subject") || t("common.mail");
+        if (targetMid) {
+          opts.onOpenEmailTab(targetMid, subj);
+        }
+      });
+    });
+
+    itemEl.querySelectorAll("[data-open-site-url]").forEach((siteBtn) => {
+      siteBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const b = siteBtn as HTMLElement;
+        const url = b.getAttribute("data-open-site-url") ?? "";
+        const title = b.getAttribute("data-open-site-title") ?? "";
+        if (url) {
+          opts.onOpenSiteUrl(url, title);
+        }
+      });
+    });
+
+    const iframe = itemEl.querySelector("iframe.email-frame") as HTMLIFrameElement | null;
+    if (iframe) {
+      const resizeFrame = () => {
+        try {
+          const doc = iframe.contentDocument;
+          if (!doc || !doc.documentElement) return;
+          const bodyH = doc.body ? doc.body.scrollHeight : 0;
+          const docH = doc.documentElement.scrollHeight || 0;
+          const contentH = Math.max(bodyH, docH);
+          if (contentH > 0) {
+            const clampedH = Math.min(Math.max(contentH, 80), 480);
+            iframe.style.height = `${clampedH}px`;
+          }
+        } catch {
+          // ignore sandbox frame measurement errors
+        }
+      };
+      iframe.addEventListener("load", resizeFrame);
+      resizeFrame();
+    }
+  });
+
+  bindMailIframeInteractions(container, {
+    onOpenUrl: opts.onOpenSiteUrl,
+    onOpenMailto: opts.onOpenComposeTab,
+  });
+}
+
 function renderSplitReadingPaneHtml(
   selectedRow: Record<string, unknown> | undefined
 ): string {
@@ -1252,116 +1840,30 @@ function renderSplitReadingPaneHtml(
       </div>
     `;
   }
-
   const mid = String(
     selectedRow.id ?? selectedRow.latest_message_id ?? ""
   );
   const detailObj = mid ? state.mailMessageDetails[mid] : undefined;
-  const cachedHtml = mid ? state.mailMessageHtml[mid] : undefined;
-  const msg = (detailObj?.message ?? detailObj ?? selectedRow) as Record<
-    string,
-    unknown
-  >;
-
-  const fromName = String(msg.from_name || selectedRow.from_name || "");
-  const fromAddr = String(msg.from_addr || selectedRow.from_addr || "");
-  const fromPrimary = fromName || fromAddr || t("mail.sender_fallback");
-  const subj = String(
-    msg.subject || selectedRow.subject || t("brain.no_subject")
-  );
-  const dueDate = String(
-    msg.due_date || selectedRow.due_date || ""
-  );
-  const extracts = ((msg.extracts ?? {}) as Record<string, unknown>);
-  const trackingNo = String(
-    extracts.tracking_number ?? selectedRow.tracking_number ?? ""
-  );
-  const trackingUrl = String(
-    extracts.tracking_url ?? selectedRow.tracking_url ?? ""
-  );
-
-  const partsObj = ((msg.parts ?? {}) as Record<string, string>);
-  const plainText = String(
-    partsObj.new ||
-      msg.body_text ||
-      selectedRow.snippet ||
-      ""
-  );
-  const trObj = (msg.translation as Record<string, unknown> | undefined) ?? undefined;
-  const showOrig = Boolean(mid && state.mailMessageShowOriginal[mid]);
-  const trPlain = String(trObj?.new_text || trObj?.snippet || "").trim();
-  const displayPlain = !showOrig && trPlain ? trPlain : plainText;
-  const rawHtml =
-    !showOrig && cachedHtml?.translated_html
-      ? cachedHtml.translated_html
-      : cachedHtml?.html;
-  const defaultCsp =
-    "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:";
-  const effectiveCsp = cachedHtml?.csp || defaultCsp;
-  const iframeSrcdoc = rawHtml
-    ? buildMailIframeSrcdoc(rawHtml, displayPlain, effectiveCsp)
-    : "";
-
-  const fakeTab: BrowserTab = {
-    id: `preview-${mid}`,
-    conversation_id: state.activeDetail?.conversation.id ?? "conv-mail",
-    url: `satzmail://message/${mid}`,
-    title: subj,
-    kind: "mail",
-    position: 0,
-    is_open: true,
-    created_at: "",
-  };
-
+  const threadMsgs = Array.isArray(detailObj?.thread_messages)
+    ? (detailObj.thread_messages as Array<Record<string, unknown>>)
+    : [];
+  const items: Array<Record<string, unknown>> =
+    threadMsgs.length > 1
+      ? threadMsgs
+      : [
+          detailObj && (detailObj.message || detailObj.id)
+            ? ((detailObj.message ?? detailObj) as Record<string, unknown>)
+            : selectedRow,
+        ];
   return `
     <div class="mail-read">
-      ${renderEmailTabHeaderHtml(fakeTab, detailObj ?? selectedRow, true)}
-      ${
-        dueDate
-          ? `<div class="extract">
-              ${icon("cal", "ico-sm")}
-              <div><b>${escapeHtml(t("mail.action_date"))}</b> · ${escapeHtml(dueDate)}</div>
-              <button
-                type="button"
-                class="btn primary"
-                data-email-rail-ask="extract dates and action items from this email: ${escapeHtml(subj)}"
-              >${escapeHtml(t("mail.add_to_calendar"))}</button>
-            </div>`
-          : ""
-      }
-      ${
-        trackingNo || trackingUrl
-          ? `<div class="extract">
-              ${icon("box", "ico-sm")}
-              <div><b>${escapeHtml(t("mail.tracking"))}</b> · ${escapeHtml(trackingNo || t("mail.shipment_link"))}</div>
-              ${
-                trackingUrl
-                  ? `<button type="button" class="btn primary" data-open-site-url="${escapeHtml(trackingUrl)}" data-open-site-title="${escapeHtml(t("mail.track_package"))}">${escapeHtml(t("mail.track_btn"))}</button>`
-                  : ""
-              }
-            </div>`
-          : ""
-      }
-      ${
-        iframeSrcdoc
-          ? `<iframe
-              class="email-frame"
-              sandbox="allow-same-origin"
-              referrerpolicy="no-referrer"
-              srcdoc="${escapeHtml(iframeSrcdoc)}"
-            ></iframe>`
-          : `<div class="mail-body">
-              ${
-                displayPlain
-                  ? displayPlain
-                      .split(/\n{2,}/)
-                      .filter((p) => p.trim())
-                      .map((p) => `<p>${linkifyPlainTextToHtml(p.trim())}</p>`)
-                      .join("")
-                  : `<p class="muted">${escapeHtml(t("mail.loading_from", { sender: fromPrimary }))}</p>`
-              }
-            </div>`
-      }
+      ${renderEmailAccordionHtml(items, {
+        initiallyExpanded: 1,
+        namespace: "inbox-pane",
+        includeOpenTabBtn: true,
+        openTabLabel: t("mail.open_tab"),
+        showMoreButton: false,
+      })}
     </div>
   `;
 }
@@ -2797,28 +3299,22 @@ export function renderMailLaneView(
       .querySelector(".mail-list .mail-row.on")
       ?.scrollIntoView({ block: "nearest" });
 
-    container
-      .querySelector("[data-mail-open-tab]")
-      ?.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const mid = (e.currentTarget as HTMLElement).getAttribute(
-          "data-mail-open-tab"
-        );
-        const subj =
-          (e.currentTarget as HTMLElement).getAttribute(
-            "data-mail-open-subject"
-          ) || t("common.mail");
-        if (mid) {
-          actions.onOpenEmailMessage(mid, subj);
-        }
-      });
-
-    if (selectedMsgId) {
-      actions.onBindEmailReader?.(
-        selectedMsgId,
-        state.mailMessageDetails[selectedMsgId] ?? selectedRow
-      );
-    }
+    const readPane = (container.querySelector(".mail-read") as HTMLElement | null) ?? container;
+    bindEmailAccordionEvents(readPane, {
+      onRerender: () => {
+        renderMailLaneView(container, actions);
+      },
+      onOpenEmailTab: (mid, subj) => {
+        actions.onOpenEmailMessage(mid, subj);
+      },
+      onOpenSiteUrl: (url, title) => {
+        actions.onOpenSiteUrl(url, title);
+      },
+      onOpenComposeTab: (seed) => {
+        actions.onOpenComposeTab(seed);
+      },
+      onBindEmailReader: actions.onBindEmailReader,
+    });
   } else {
     container.querySelectorAll("[data-mail-msg-id]").forEach((el) => {
       el.addEventListener("click", (e) => {
@@ -2834,6 +3330,7 @@ export function renderMailLaneView(
   }
 
   container.querySelectorAll("[data-open-site-url]").forEach((btn) => {
+    if ((btn as HTMLElement).closest(".mail-acc-panel")) return;
     const openSite = (e: Event) => {
       e.stopPropagation();
       const el = btn as HTMLElement;
@@ -2964,7 +3461,8 @@ function renderInboxRowsHtml(rows: Array<Record<string, unknown>>): string {
 export function renderEmailTabHeaderHtml(
   tab: BrowserTab,
   detailObj: Record<string, unknown> | undefined,
-  includeOpenTabBtn = false
+  includeOpenTabBtn = false,
+  openTabLabel?: string
 ): string {
   const msg = (detailObj?.message ?? detailObj ?? {}) as Record<string, unknown>;
   const mid = String(
@@ -3063,7 +3561,7 @@ export function renderEmailTabHeaderHtml(
         }
         ${
           includeOpenTabBtn
-            ? `<button type="button" class="btn-text" data-mail-open-tab="${escapeHtml(mid)}" data-mail-open-subject="${escapeHtml(dispSubj)}">${icon("external", "ico-sm")}<span>${escapeHtml(t("mail.open_tab"))}</span></button>`
+            ? `<button type="button" class="btn-text" data-mail-open-tab="${escapeHtml(mid)}" data-mail-open-subject="${escapeHtml(dispSubj)}">${icon("external", "ico-sm")}<span>${escapeHtml(openTabLabel || t("mail.open_tab"))}</span></button>`
             : ""
         }
         <div class="end">

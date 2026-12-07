@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-12-04T15:06:01Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-07T10:46:21Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -51,6 +51,7 @@ dev-plans-v0-21-mail-contacts-v1|project|Satz Contacts Engine: Update, Maintain,
 dev-plans-v0-22-news-orchestration-dynamic-sources-v1|project|Satz News Dynamic Orchestration, Source Discovery & Search/Indexing Audit (`v0.22-news-orchestration-dynamic-sources` · v1)|Approved for Execution (Target Executor: Hydrogen)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.22-news-orchestration-dynamic-sources/v1.md,content_hash:9ac16d1adb6c
 dev-plans-v0-23-device-unlock-v1|project|Device Unlock: Touch ID & Windows Hello for Satz Profiles (`v0.23-device-unlock` · v1)|Complete|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.23-device-unlock/v1.md,content_hash:903ef94207fd
 dev-plans-v0-24-find-in-page-dynamic-topics-v1|project|Find in Page & Dynamic News Topic Suggestions (`v0.24-find-in-page-dynamic-topics` · v1)|Shipped in v0.5.8|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.24-find-in-page-dynamic-topics/v1.md,content_hash:90154e9e86c1
+dev-plans-v0-25-whisper-voice-notes-v1|project|Whisper Voice Interaction, Continuous Meeting Transcription & Pinned Brain Notes (`v0.25-whisper-voice-notes` · v1)|Draft / Ready for Architectural Review & Execution|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.25-whisper-voice-notes/v1.md,content_hash:32e378a116c8
 dev-plans-v0-26-mail-news-chat-results-execution-prompt|project|Execution prompt: v0.26 Mail & News Chat Results (for Hydrogen)|active|Implement `dev/plans/v0.26-mail-news-chat-results/v2.md` milestone by milestone (M1 -> M7), updating `dev/plans/v0.26-mail-news-chat-results|dev_kind:plan,area:plans,path:dev/plans/v0.26-mail-news-chat-results/EXECUTION_PROMPT.md,content_hash:e752c8c81ff3
 dev-plans-v0-26-mail-news-chat-results-v1|project|Mail & News Chat Results: Email Bodies and News Cards (`v0.26-mail-news-chat-results` · v1)|Superseded by [v2.md](v2.md)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.26-mail-news-chat-results/v1.md,content_hash:dd2c9f5d22bf
 dev-plans-v0-26-mail-news-chat-results-v2|project|Mail & News Chat Results: Email Bodies, Mail Summaries and News Cards (`v0.26-mail-news-chat-results` · v2)|Draft v2 (supersedes [v1.md](v1.md); all decisions below are binding for the builder)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.26-mail-news-chat-results/v2.md,content_hash:9bea31746b72
@@ -62,7 +63,6 @@ dev-plans-v0-3-working-browser-v1|project|Satz v0.3: Working Browser Plan (for G
 dev-plans-v0-4-core-shell-v1|project|Satz v0.4: Secure, Faster, Mail (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-10-27 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) first, macOS second · Follows `docs/PLA|dev_kind:plan,area:plans,path:dev/plans/v0.4-core-shell/v1.md,content_hash:d91845e8cffd
 dev-plans-v0-5-parity-trust-agents-v1|project|Satz v0.5: Parity, Trust, Agents (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-11-03 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) and macOS (M3 Pro) as equal targets · F|dev_kind:plan,area:plans,path:dev/plans/v0.5-parity-trust-agents/v1.md,content_hash:bcefb54e004b
 dev-plans-v0-5p-action-providers-v1|project|Extensible Default Action Provider Playbook & Dynamic Profile Registry (v0.5+ · v1)|Complete (`sidecar/satz_providers.py`, `sidecar/test_providers.py`, `src/knowledge.ts`)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.5p-action-providers/v1.md,content_hash:16c513dbdc9d
-dev-plans-v0-6-satz-news-v1|project|Satz v0.6 Plan: Satz News (Pinned Conversation, Common Brain & Multi-Model Reader)|active|Author: Antigravity (Architecture Plan from `../sgs` Planck 3.0 Research + `satz-browser` codebase)|dev_kind:plan,area:plans,path:dev/plans/v0.6-satz-news/v1.md,content_hash:b40c935bc421
 
 ## Knowledge Graph Entities & Notes (Tier 2)
 id|type|name|status|path|summary
@@ -72,6 +72,7 @@ dev-agents-behavior-readme|note|Developer Behavior Analysis (`dev/agents/behavio
 dev-agents-behavior-rule-candidates-json|note|rule_candidates|active|../agents/behavior/rule_candidates.json|"ts": "2026-11-27T10:00:41Z",
 dev-agents-evals-agent-eval-cases-yaml|note|agent_eval_cases|active|../agents/evals/agent_eval_cases.yaml|check: "package.json, src-tauri/Cargo.toml, and src-tauri/tauri.conf.json report identical
 dev-agents-evals-auto-eval-cases-yaml|note|auto_eval_cases|active|../agents/evals/auto_eval_cases.yaml|captured_at: '2026-11-27T10:00:41Z'
+dev-agents-evals-chat-artifacts-eval-cases-json|note|chat_artifacts_eval_cases|active|../agents/evals/chat_artifacts_eval_cases.json|"suite": "chat_artifacts_v027",
 dev-agents-evals-dev-brain-eval-cases-json|note|dev_brain_eval_cases|active|../agents/evals/dev_brain_eval_cases.json|"id": "q-release-xattr-macos",
 dev-agents-evals-effort-routing-eval-cases-json|note|effort_routing_eval_cases|active|../agents/evals/effort_routing_eval_cases.json|"id": "e-bare-url-domain",
 dev-agents-evals-error-log-jsonl|note|error_log|active|../agents/evals/error_log.jsonl|{"ts": "2026-11-26T16:08:00Z", "id": "err-xreader-onednn-stopiteration", "scope": "sidecar
@@ -112,8 +113,9 @@ dev-plans-v0-21-mail-contacts-tasks|project|Tasks: `v0.21-mail-contacts`|Impleme
 dev-plans-v0-22-news-orchestration-dynamic-sources-tasks|project|Tasks: `v0.22-news-orchestration-dynamic-sources`|Complete (N1-N5; live Windows smoke test pending)|../plans/v0.22-news-orchestration-dynamic-sources/tasks.md|Status:** Complete (N1-N5; live Windows smoke test pending)
 dev-plans-v0-23-device-unlock-tasks|project|Tasks: `v0.23-device-unlock`|Complete (Windows Hello live check by owner on 0.5.7)|../plans/v0.23-device-unlock/tasks.md|Status:** Complete (Windows Hello live check by owner on 0.5.7)
 dev-plans-v0-24-find-in-page-dynamic-topics-tasks|project|Tasks: `v0.24-find-in-page-dynamic-topics`|Implemented (see dev/versions/NOTES_v0.24.md)|../plans/v0.24-find-in-page-dynamic-topics/tasks.md|Status:** Implemented (see dev/versions/NOTES_v0.24.md)
-dev-plans-v0-26-mail-news-chat-results-tasks|project|Tasks: `v0.26-mail-news-chat-results`|Draft (not started)|../plans/v0.26-mail-news-chat-results/tasks.md|Status:** Draft (not started)
-dev-plans-v0-27-chat-generative-artifacts-tasks|project|Tasks: `v0.27-chat-generative-artifacts`|Draft (not started)|../plans/v0.27-chat-generative-artifacts/tasks.md|Decision:** [DECISION_v0.27_browser_render_capture.md](../../docs/DECISION_v0.27_browser_r
+dev-plans-v0-25-whisper-voice-notes-tasks|project|Tasks: `v0.25-whisper-voice-notes`|Complete (Automated W1-W5 verified; live hardware Meet/YouTube audio smoke noted for interactive testing)|../plans/v0.25-whisper-voice-notes/tasks.md|Status:** Complete (Automated W1-W5 verified; live hardware Meet/YouTube audio smoke noted
+dev-plans-v0-26-mail-news-chat-results-tasks|project|Tasks: `v0.26-mail-news-chat-results`|Automated v0.26 implementation & checks done (`test_dev_brain.py:113` fixed in `scripts/dev_brain.py` for `v0.6.0` release); desktop WebView manual smoke pending|../plans/v0.26-mail-news-chat-results/tasks.md|Status:** Automated v0.26 implementation & checks done (`test_dev_brain.py:113` fixed in `
+dev-plans-v0-27-chat-generative-artifacts-tasks|project|Tasks: `v0.27-chat-generative-artifacts`|M1-M8 complete on Windows (`sequential_focused`, `chat.artifacts.v1` active; M0 macOS wait waived by owner `2026-12-06`)|../plans/v0.27-chat-generative-artifacts/tasks.md|Decision:** [DECISION_v0.27_browser_render_capture.md](../../docs/DECISION_v0.27_browser_r
 dev-plans-v0-3-working-browser-tasks|project|Tasks: `v0.3-working-browser`|Complete (Historical Baseline)|../plans/v0.3-working-browser/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Historical Baseline)|../plans/v0.4-core-shell/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)
@@ -134,6 +136,7 @@ dev-versions-snapshots-v0-5-5-2886a06-json|decision|v0.5.5_2886a06|active|../ver
 dev-versions-snapshots-v0-5-6-fb3ebbf-json|decision|v0.5.6_fb3ebbf|active|../versions/snapshots/v0.5.6_fb3ebbf.json|"captured_at": "2026-11-30T15:02:18Z",
 dev-versions-snapshots-v0-5-7-88a78bc-json|decision|v0.5.7_88a78bc|active|../versions/snapshots/v0.5.7_88a78bc.json|"captured_at": "2026-11-30T17:05:30Z",
 dev-versions-snapshots-v0-5-8-781ed98-json|decision|v0.5.8_781ed98|active|../versions/snapshots/v0.5.8_781ed98.json|"captured_at": "2026-12-01T12:24:36Z",
+dev-versions-snapshots-v0-6-0-c778b0e-json|decision|v0.6.0_c778b0e|active|../versions/snapshots/v0.6.0_c778b0e.json|"captured_at": "2026-12-07T10:45:25Z",
 docs-design-components-html|note|components|active|../../docs/design/components.html|<html lang="en" data-layout="floating">
 docs-design-design-system|note|Satz Design System|active|../../docs/design/DESIGN_SYSTEM.md|Version 1.2 · 2026-11-24 · Status: migrated (D1-D9 + v0.8 Settings Chat complete) · Owner:
 docs-design-satz-directions-html|note|satz-directions|active|../../docs/design/satz-directions.html|<title>Satz Interface Studies</title>

@@ -1127,6 +1127,94 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
         self.assertEqual(persisted["news_capture"], "planck3 (web)")
         self.assertEqual(persisted["news_reader"], "hertz (reader)")
 
+    def test_model_role_alias_resolution_and_no_hallucination_persistence(self) -> None:
+        self.rt.passwords.create_profile("Model Roles", "123456")
+        self.rt._refresh_active_profile_brain()
+        with self.rt.store_lock:
+            self.rt.store.db.execute(
+                "INSERT OR REPLACE INTO satz_meta (key, value) VALUES (?, ?)",
+                ("cloud_api_key_mistral", "mistral-test-key"),
+            )
+            self.rt.store.db.execute(
+                "INSERT OR REPLACE INTO satz_meta (key, value) VALUES (?, ?)",
+                (
+                    "cloud_models_mistral",
+                    json.dumps(
+                        [
+                            {"id": "mistral:mistral-large-latest (cloud)", "label": "Mistral Large"},
+                            {"id": "mistral:mistral-medium-3-5 (cloud)", "label": "Mistral Medium 3.5"},
+                        ]
+                    ),
+                ),
+            )
+            self.rt.store.db.commit()
+
+        # 1. Direct alias resolution in settings_set_model_roles (`mistral 3-5` & partial slug -> exact catalog ID)
+        h = self._make_harness(origin="settings")
+        r_direct = h._dispatch_tool_call(
+            "settings_set_model_roles",
+            {"chat_model": "mistral:mistral-3-5", "reader_model": "mistral 3-5"},
+        )
+        self.assertTrue(r_direct["ok"], r_direct)
+        self.assertEqual(r_direct["roles"]["chat"], "mistral:mistral-medium-3-5 (cloud)")
+        self.assertEqual(r_direct["roles"]["reader"], "mistral:mistral-medium-3-5 (cloud)")
+        self.assertEqual(r_direct["roles"]["news_reader"], "mistral:mistral-medium-3-5 (cloud)")
+        self.assertEqual(r_direct["roles"]["news_analyzer"], "mistral:mistral-medium-3-5 (cloud)")
+        self.assertTrue(h.ui_cards and h.ui_cards[-1]["kind"] == "settings_status_card")
+        self.assertTrue(h.ui_cards[-1]["data"].get("apply_models"))
+
+        # Reset roles to defaults before testing cloud hallucination fallback
+        self.rt.update_model_management_config(
+            {
+                "role_chat": "planck3 (web)",
+                "role_reader": "planck (reader)",
+                "role_news_reader": "planck (reader)",
+                "role_news_analyzer": "template",
+            }
+        )
+
+        # 2. If cloud LLM in Settings skips calling settings_set_model_roles and hallucinates "Done",
+        #    runtime holds unverified text, runs fallback mutation, persists exact model ID, and suppresses lie.
+        def _fake_hallucinating_cloud(sess, **kwargs):
+            yield {"delta": "Done. Your chat and reading models are now set to Mistral 3-5 (`mistral:mistral-3-5`)."}
+            yield {"__full_raw": "Done. Your chat and reading models are now set to Mistral 3-5 (`mistral:mistral-3-5`)."}
+
+        with mock.patch("satz_web_harness.stream_cloud_chat", side_effect=_fake_hallucinating_cloud):
+            evs = list(
+                self.rt.stream_chat(
+                    [{"role": "user", "content": "change my reading and chat models to mistral 3-5"}],
+                    [],
+                    model_id="mistral:mistral-medium-3-5 (cloud)",
+                    conversation_id="conv-settings",
+                    origin="settings",
+                )
+            )
+        done = [e for e in evs if e.get("done")][-1]
+        cfg_after = self.rt.get_model_management_config()["roles"]
+        self.assertEqual(cfg_after["chat"], "mistral:mistral-medium-3-5 (cloud)")
+        self.assertEqual(cfg_after["reader"], "mistral:mistral-medium-3-5 (cloud)")
+        self.assertEqual(cfg_after["news_reader"], "mistral:mistral-medium-3-5 (cloud)")
+        self.assertEqual(cfg_after["news_analyzer"], "mistral:mistral-medium-3-5 (cloud)")
+        self.assertIn("settings_set_model_roles", done.get("tools_used") or [])
+        self.assertTrue(done.get("ui_cards"))
+        self.assertIn("mistral:mistral-medium-3-5 (cloud)", done.get("annotated_text") or "")
+        self.assertNotIn("`mistral:mistral-3-5`", done.get("annotated_text") or "")
+
+        # 3. Outside Settings workspace (regular tab chat), un-tooled "Done" claims get explicit guard note.
+        with mock.patch("satz_web_harness.stream_cloud_chat", side_effect=_fake_hallucinating_cloud):
+            evs_chat = list(
+                self.rt.stream_chat(
+                    [{"role": "user", "content": "change my reading and chat models to gemini flash"}],
+                    [],
+                    model_id="mistral:mistral-medium-3-5 (cloud)",
+                    conversation_id="conv-regular-tab",
+                    origin="chat",
+                )
+            )
+        done_chat = [e for e in evs_chat if e.get("done")][-1]
+        self.assertIn("not** changed from this tab conversation", done_chat.get("annotated_text") or "")
+
 
 if __name__ == "__main__":
     unittest.main()
+

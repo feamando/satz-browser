@@ -1,0 +1,77 @@
+{
+  "suite": "chat_artifacts_v027",
+  "version": "1.0",
+  "cases": [
+    {
+      "id": "ca-clarify-hats-a",
+      "description": "Worked Example A: broad hats ask produces clarify_card with <=2 questions and Just show me",
+      "prompt": "Find me some good hats on the internet that I would want to get",
+      "expected_intent": "shopping",
+      "expected_readiness": "ask",
+      "expected_artifact_type": "clarify_card",
+      "max_questions": 2,
+      "require_just_show_me": true
+    },
+    {
+      "id": "ca-shop-hats-b",
+      "description": "Worked Example B: specific black hats, size M, under 60 EUR skips clarify -> product_grid",
+      "prompt": "Black hats, size M, under 60 EUR",
+      "expected_intent": "shopping",
+      "expected_readiness": "ready",
+      "expected_artifact_type": "product_grid",
+      "expected_slots": {"color": "black", "size": "M", "budget_amount": 60.0, "budget_currency": "EUR"}
+    },
+    {
+      "id": "ca-answer-c",
+      "description": "Worked Example C: factual question produces answer_sources with [n] read sources and uncited claims tagged",
+      "prompt": "What is the population of Lyon?",
+      "expected_intent": "answer",
+      "expected_readiness": "ready",
+      "expected_artifact_type": "answer_sources"
+    },
+    {
+      "id": "ca-compare-cars-d-clarify",
+      "description": "Worked Example D: generic car comparison asks for vehicles with model year and variant",
+      "prompt": "Compare two cars",
+      "expected_intent": "comparison",
+      "expected_readiness": "ask",
+      "expected_artifact_type": "clarify_card",
+      "require_just_show_me": true
+    },
+    {
+      "id": "ca-compare-cars-d-full",
+      "description": "Vehicle comparison with model year and variant builds comparison_table",
+      "prompt": "Compare 2024 compact sedan hybrid vs 2024 compact hatch ev for price and power",
+      "expected_intent": "comparison",
+      "expected_readiness": "ready",
+      "expected_artifact_type": "comparison_table"
+    },
+    {
+      "id": "ca-locate-e-clarify",
+      "description": "Worked Example E: near-me query without location clarifies location or allows Just show me without fabricating distance",
+      "prompt": "Where can I buy hiking boots near me",
+      "expected_intent": "locate",
+      "expected_readiness": "ask",
+      "expected_artifact_type": "clarify_card",
+      "follow_up": "Just show me",
+      "follow_up_readiness": "ready_with_assumptions",
+      "expected_follow_up_artifact_type": "place_list",
+      "require_empty_distance_without_location": true
+    },
+    {
+      "id": "ca-shop-source-statuses-empty",
+      "description": "Source status reporting handles needs_user challenge stop and empty state cleanly",
+      "artifact_fixture": {
+        "type": "product_grid",
+        "state": "done",
+        "sources": [
+          {"domain": "gate.example", "status": "needs_user", "product_count": 0, "tab_id": "tab-1"},
+          {"domain": "empty.example", "status": "no_products", "product_count": 0}
+        ],
+        "products": []
+      },
+      "expect_empty_message": true,
+      "expect_needs_user_action": "Open tab to continue"
+    }
+  ]
+}

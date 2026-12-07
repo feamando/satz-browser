@@ -133,6 +133,7 @@ export interface KnowledgeActions {
     token?: string;
     target_dir?: string;
     use_as_chat?: boolean;
+    role_slot?: string;
   }) => Promise<void>;
   onCancelHfDownload?: (downloadId: string) => Promise<void>;
   onPointLocalModel?: (payload: {
@@ -1016,12 +1017,14 @@ export function renderKnowledgeView(
   const roleNewsAnalyzer =
     modelCfg?.roles?.news_analyzer ??
     (roleChat === "planck3 (web)" ? "template" : roleChat);
+  const roleWhisper = modelCfg?.roles?.whisper ?? "whisper:small";
   const cloudSummaryBadge =
     configuredCloudProviders.length > 0
       ? t("settings.cloud_summary", { items: configuredCloudProviders.map((p) => `${p.id} (${(p.models ?? []).length})`).join(" · ") })
       : t("settings.local_only_summary");
 
   const localSnap = modelCfg?.local_models ?? null;
+  const whisperCatalog = localSnap?.whisper_catalog ?? [];
   const gemmaReady = localSnap
     ? Boolean(localSnap.gemma_ready)
     : doctorRoles.find((d) => d.role === "chat")?.state !== "missing";
@@ -1039,7 +1042,9 @@ export function renderKnowledgeView(
           ? slotOverrideMap.planck_reader_path
           : state.localModelSlotDraft === "brain_encoder"
             ? slotOverrideMap.planck13_encoder_path
-            : ""
+            : state.localModelSlotDraft === "whisper"
+              ? slotOverrideMap.whisper_path
+              : ""
   );
   const fmtBytes = (bytes?: number) => {
     const b = Number(bytes ?? 0);
@@ -1164,11 +1169,61 @@ export function renderKnowledgeView(
                     ${renderCloudOptionsHtml(roleNewsAnalyzer)}
                   </select>
                 </div>
+                <div class="kb-form-field">
+                  <label for="kb-role-whisper-select">${escapeHtml(t("settings.role_whisper"))}</label>
+                  <select id="kb-role-whisper-select" class="select">
+                    ${whisperCatalog
+                      .map(
+                        (w) =>
+                          `<option value="${escapeHtml(w.id)}" ${roleWhisper === w.id ? "selected" : ""}>${escapeHtml(w.label)} (${w.ready ? escapeHtml(t("settings.whisper_ready_badge")) : escapeHtml(w.approx_size)})</option>`
+                      )
+                      .join("")}
+                    ${
+                      roleWhisper && !whisperCatalog.some((w) => w.id === roleWhisper)
+                        ? `<option value="${escapeHtml(roleWhisper)}" selected>${escapeHtml(roleWhisper)}</option>`
+                        : ""
+                    }
+                  </select>
+                </div>
                 <button id="kb-save-roles-btn" type="button" class="btn primary">${escapeHtml(t("settings.apply_roles"))}</button>
               </div>
             </div>
 
             ${state.modelConfigStatusMsg ? renderKbBannerHtml(state.modelConfigStatusMsg) : ""}
+
+            ${
+              whisperCatalog.length > 0
+                ? `<div class="card inset lm-subcard">
+                     <div class="card-h">
+                       <b>${escapeHtml(t("settings.whisper_title"))}</b>
+                       <span class="end muted">${escapeHtml(t("settings.whisper_sub"))}</span>
+                     </div>
+                     <div class="lm-chip-row">
+                       ${whisperCatalog
+                         .map((w) => {
+                           const isActive = roleWhisper === w.id;
+                           return `
+                             <div class="source-row" style="width:100%;">
+                               <div class="source-row-top">
+                                 <span><b>${escapeHtml(w.label)}</b> · <span class="muted">${escapeHtml(w.approx_size)}</span>${w.notes ? ` · <span class="muted">${escapeHtml(w.notes)}</span>` : ""}</span>
+                                 <span class="end">
+                                   ${
+                                     isActive
+                                       ? `<span class="badge ok">${escapeHtml(t("settings.whisper_active_badge"))}</span>`
+                                       : w.ready
+                                         ? `<button type="button" class="btn" data-whisper-use="${escapeHtml(w.id)}">${escapeHtml(t("settings.whisper_use_btn"))}</button>`
+                                         : `<button type="button" class="btn primary" data-whisper-dl="${escapeHtml(w.repo_id)}">${escapeHtml(t("settings.whisper_download_btn"))}</button>`
+                                   }
+                                 </span>
+                               </div>
+                             </div>
+                           `;
+                         })
+                         .join("")}
+                     </div>
+                   </div>`
+                : ""
+            }
 
             <div class="label">${escapeHtml(t("settings.lm_packaging_label"))}</div>
             <div class="card inset lm-subcard">
@@ -1308,6 +1363,7 @@ export function renderKnowledgeView(
                   <option value="reader_hertz" ${state.localModelSlotDraft === "reader_hertz" ? "selected" : ""}>${escapeHtml(t("settings.lm_slot_hertz"))}</option>
                   <option value="reader_planck" ${state.localModelSlotDraft === "reader_planck" ? "selected" : ""}>${escapeHtml(t("settings.lm_slot_planck"))}</option>
                   <option value="brain_encoder" ${state.localModelSlotDraft === "brain_encoder" ? "selected" : ""}>${escapeHtml(t("settings.lm_slot_brain"))}</option>
+                  <option value="whisper" ${state.localModelSlotDraft === "whisper" ? "selected" : ""}>${escapeHtml(t("settings.lm_slot_whisper"))}</option>
                 </select>
                 <input
                   id="kb-local-path-input"
@@ -2126,6 +2182,7 @@ export function renderKnowledgeView(
     const ncSel = (container.querySelector("#kb-role-news-capture-select") as HTMLSelectElement | null)?.value ?? "planck3 (web)";
     const nrSel = (container.querySelector("#kb-role-news-reader-select") as HTMLSelectElement | null)?.value ?? "hertz (reader)";
     const naSel = (container.querySelector("#kb-role-news-analyzer-select") as HTMLSelectElement | null)?.value ?? (chatSel === "planck3 (web)" ? "template" : chatSel);
+    const whisperSel = (container.querySelector("#kb-role-whisper-select") as HTMLSelectElement | null)?.value;
     void actions.onSaveModelConfig({
       role_chat: chatSel,
       role_web_answer: webSel,
@@ -2134,6 +2191,28 @@ export function renderKnowledgeView(
       role_news_capture: ncSel,
       role_news_reader: nrSel,
       role_news_analyzer: naSel,
+      ...(whisperSel ? { role_whisper: whisperSel } : {}),
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>("[data-whisper-use]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!actions.onSaveModelConfig) return;
+      const wid = btn.getAttribute("data-whisper-use") ?? "";
+      if (wid) void actions.onSaveModelConfig({ role_whisper: wid });
+    });
+  });
+  container.querySelectorAll<HTMLButtonElement>("[data-whisper-dl]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!actions.onStartHfDownload) return;
+      const rid = btn.getAttribute("data-whisper-dl") ?? "";
+      if (!rid) return;
+      void actions.onStartHfDownload({
+        repo_id: rid,
+        token: (container.querySelector("#kb-hf-token-input") as HTMLInputElement | null)?.value.trim() ?? "",
+        role_slot: "whisper",
+        use_as_chat: true,
+      });
     });
   });
 
@@ -2215,7 +2294,7 @@ export function renderKnowledgeView(
   container.querySelector("#kb-local-browse-btn")?.addEventListener("click", async () => {
     if (!actions.onBrowseLocalModelPath) return;
     const slot = localSlotSelect?.value || state.localModelSlotDraft || "chat_llm";
-    const mode = slot === "chat_llm" || slot === "gemma_override" ? "directory" : "file";
+    const mode = slot === "chat_llm" || slot === "gemma_override" || slot === "whisper" ? "directory" : "file";
     const picked = await actions.onBrowseLocalModelPath(mode, t("settings.lm_point_title"));
     if (picked) {
       state.localModelPathDraft = picked;
@@ -2231,7 +2310,7 @@ export function renderKnowledgeView(
     void actions.onPointLocalModel({
       role_slot: slot,
       path: pVal,
-      set_active: slot === "chat_llm" || slot === "gemma_override",
+      set_active: slot === "chat_llm" || slot === "gemma_override" || slot === "whisper",
     });
   });
   container.querySelector("#kb-local-reset-slot-btn")?.addEventListener("click", () => {

@@ -13,13 +13,20 @@ export interface UnlockProgressStep {
 import type {
   AgentTaskCard,
   AnswerMeta,
+  AudioCapabilities,
+  AudioRecordingSession,
+  AudioStatusResponse,
   BookmarkItem,
+  NoteDetail,
+  NoteFilterMode,
+  NoteSummary,
   BrainCitationItem,
   BrainProposalItem,
   BrainSearchResponse,
   BrowserTab,
   ChatEmailCard,
   ChatImageAttachment,
+  ChatResultShape,
   CitedSourcePreview,
   CommandBarActionId,
   CommandBarRoute,
@@ -118,6 +125,32 @@ export function setUiLayoutPref(pref: UiLayoutPref): void {
     // Ignore storage access errors
   }
   applyUiPreferences();
+}
+
+const CHAT_ARTIFACTS_FLAG_KEY = "chat.artifacts.v1";
+let chatArtifactsFlagOverride: boolean | null = null;
+
+export function isChatArtifactsEnabled(): boolean {
+  if (chatArtifactsFlagOverride !== null) return chatArtifactsFlagOverride;
+  try {
+    if (typeof window === "undefined") return true;
+    const raw = window.localStorage.getItem(CHAT_ARTIFACTS_FLAG_KEY);
+    if (raw === "false" || raw === "0") return false;
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function setChatArtifactsEnabled(enabled: boolean): void {
+  chatArtifactsFlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(CHAT_ARTIFACTS_FLAG_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
 }
 
 export type RailAccordionKey = "pinned" | "conversations" | "sources" | "archived";
@@ -427,6 +460,7 @@ export interface AppState {
   bookmarks: BookmarkItem[];
   activeDetail: ConversationDetail | null;
   activeTabId: string; // "chat" or tab.id
+  openingTabUntil: Record<string, { startedAt: number; expiresAt: number }>;
   compareTabIds: string[];
   compareMode: boolean;
   agentRailOpen: boolean;
@@ -460,6 +494,7 @@ export interface AppState {
   pendingChatImagesByConv: Record<string, ChatImageAttachment[]>;
   pendingStagedFilesByConv: Record<string, StagedSettingsFile[]>;
   messageUiCards: Record<string, SettingsUiCard[]>;
+  messageArtifacts: Record<string, import("./chat_artifacts/types").ChatArtifact[]>;
   pendingSettingsCardIds: Record<string, boolean>;
   settingsActiveLane: SettingsLane;
   chatImagePreview: ChatImageAttachment | null;
@@ -565,7 +600,11 @@ export interface AppState {
   audibleConvIds: string[];
   watchStatusNotice: string;
   messageEmailCards: Record<string, ChatEmailCard[]>;
+  messageResultShape: Record<string, ChatResultShape>;
   expandedChatEmails: Record<string, boolean>;
+  expandedMailQuotes: Record<string, boolean>;
+  expandedSummaryHiddenPromos: Record<string, boolean>;
+  expandedSummaryWhy: Record<string, boolean>;
   previewedAttachments: Record<
     string,
     { filename: string; mime: string; data_url: string; size: number }
@@ -672,6 +711,7 @@ export interface AppState {
   newsReaderShowOriginal: boolean;
   newsStoryShowOriginal: Record<string, boolean>;
   newsStoryMenuId: string | null;
+  newsStoriesFilterQuery: string;
   contentTranslationConfig: ContentTranslationConfig | null;
   contentTranslationStatusMsg: string;
   tabTranslationState: Record<string, TabTranslationState>;
@@ -722,6 +762,35 @@ export interface AppState {
   drivesLoading: boolean;
   drivesSyncing: boolean;
   drivesStatusMessage: string;
+  recPopoverOpen: boolean;
+  audioRecording: AudioRecordingSession | null;
+  audioMicRms: number;
+  audioSystemRms: number;
+  audioVoiceTarget: {
+    target: "chat" | "command_start" | "command_overlay";
+    sessionId: string;
+    partialText: string;
+  } | null;
+  whisperPromptModalOpen: boolean;
+  whisperStatus: AudioStatusResponse | null;
+  notesTotalCount: number;
+  notesFilterMode: NoteFilterMode;
+  notesSearchQuery: string;
+  notesList: NoteSummary[];
+  notesCounts: {
+    all: number;
+    meeting: number;
+    thought: number;
+    manual: number;
+    pinned: number;
+  };
+  notesSelectedId: string | null;
+  notesActiveDetail: NoteDetail | null;
+  notesLoading: boolean;
+  notesSaving: boolean;
+  notesSummarizing: boolean;
+  notesSaveStatus: string;
+  notesDeleteConfirmId: string | null;
 }
 
 export const state: AppState = {
@@ -729,6 +798,7 @@ export const state: AppState = {
   bookmarks: [],
   activeDetail: null,
   activeTabId: "chat",
+  openingTabUntil: {},
   compareTabIds: [],
   compareMode: false,
   agentRailOpen: !getUiAgentFoldedPref(),
@@ -762,6 +832,7 @@ export const state: AppState = {
   pendingChatImagesByConv: {},
   pendingStagedFilesByConv: {},
   messageUiCards: {},
+  messageArtifacts: {},
   pendingSettingsCardIds: {},
   settingsActiveLane: "profiles",
   chatImagePreview: null,
@@ -882,7 +953,11 @@ export const state: AppState = {
   audibleConvIds: [],
   watchStatusNotice: "",
   messageEmailCards: {},
+  messageResultShape: {},
   expandedChatEmails: {},
+  expandedMailQuotes: {},
+  expandedSummaryHiddenPromos: {},
+  expandedSummaryWhy: {},
   previewedAttachments: {},
   settingsAccordionOpen: {
     models: true,
@@ -956,6 +1031,7 @@ export const state: AppState = {
   newsReaderShowOriginal: false,
   newsStoryShowOriginal: {},
   newsStoryMenuId: null,
+  newsStoriesFilterQuery: "",
   googleOAuthStatus: null,
   googleOAuthSessionId: null,
   googleOAuthMessage: "",
@@ -1013,6 +1089,25 @@ export const state: AppState = {
   drivesLoading: false,
   drivesSyncing: false,
   drivesStatusMessage: "",
+  recPopoverOpen: false,
+  audioRecording: null,
+  audioMicRms: 0,
+  audioSystemRms: 0,
+  audioVoiceTarget: null,
+  whisperPromptModalOpen: false,
+  whisperStatus: null,
+  notesTotalCount: 0,
+  notesFilterMode: "all",
+  notesSearchQuery: "",
+  notesList: [],
+  notesCounts: { all: 0, meeting: 0, thought: 0, manual: 0, pinned: 0 },
+  notesSelectedId: null,
+  notesActiveDetail: null,
+  notesLoading: false,
+  notesSaving: false,
+  notesSummarizing: false,
+  notesSaveStatus: "",
+  notesDeleteConfirmId: null,
 };
 
 export function escapeHtml(str: string): string {
@@ -1030,6 +1125,38 @@ export function extractDomain(rawUrl: string): string {
   } catch {
     return rawUrl;
   }
+}
+
+const MEETING_URL_HOSTS = [
+  "meet.google.com",
+  "zoom.us",
+  "us02web.zoom.us",
+  "us04web.zoom.us",
+  "us05web.zoom.us",
+  "us06web.zoom.us",
+  "teams.microsoft.com",
+  "teams.live.com",
+  "webex.com",
+  "whereby.com",
+  "meet.jit.si",
+  "around.co",
+  "gather.town",
+];
+
+export function isMeetingUrl(rawUrl: string): boolean {
+  const dom = extractDomain(rawUrl).toLowerCase();
+  if (!dom) return false;
+  return MEETING_URL_HOSTS.some((h) => dom === h || dom.endsWith(`.${h}`));
+}
+
+export function formatClockSecs(secs: number): string {
+  const total = Math.max(0, Math.floor(Number.isFinite(secs) ? secs : 0));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const rem = total % 60;
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  if (hrs > 0) return `${hrs}:${pad2(mins)}:${pad2(rem)}`;
+  return `${pad2(mins)}:${pad2(rem)}`;
 }
 
 const NON_URL_FILE_EXTS = new Set([
@@ -2430,4 +2557,40 @@ export function isContentLanguageAllowed(langCode: string | null | undefined): b
     const kn = normalizeLangTag(k);
     return kn === norm || kn.split("-")[0] === base;
   });
+}
+
+const openingTabTimers = new Map<string, number>();
+
+export function markTabOpening(tabId: string, durationMs = 1150): void {
+  const cleanId = (tabId || "").trim();
+  if (!cleanId) return;
+  const now = Date.now();
+  state.openingTabUntil[cleanId] = {
+    startedAt: now,
+    expiresAt: now + durationMs,
+  };
+  const existingTimer = openingTabTimers.get(cleanId);
+  if (existingTimer !== undefined) {
+    window.clearTimeout(existingTimer);
+  }
+  const timerId = window.setTimeout(() => {
+    openingTabTimers.delete(cleanId);
+    delete state.openingTabUntil[cleanId];
+    const el = document.querySelector(
+      `#region-tab-strip [data-site-tab-id="${CSS.escape(cleanId)}"]`
+    );
+    el?.classList.remove("tab-opening");
+  }, durationMs + 30);
+  openingTabTimers.set(cleanId, timerId);
+}
+
+export function getTabOpeningElapsedMs(tabId: string): number | null {
+  const entry = state.openingTabUntil[tabId];
+  if (!entry) return null;
+  const now = Date.now();
+  if (now >= entry.expiresAt) {
+    delete state.openingTabUntil[tabId];
+    return null;
+  }
+  return Math.max(0, now - entry.startedAt);
 }

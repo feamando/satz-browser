@@ -194,6 +194,8 @@ def faithful_news(
     )
     body = re.sub(r"\[([^\][]+)\]\(https?://[^\s)]+\)", r"\1", t)
     body = re.sub(r"\[B\d+\]", " ", CITE.sub(" ", body))
+    body = re.sub(r"\*\*|__|~~|`", "", body)
+    body = re.sub(r"(?<!\w)[*_]+|[*_]+(?!\w)", "", body)
     have_nums = set(re.findall(r"\d+", hay_raw))
     for n in re.findall(r"\d+", body):
         if n not in have_nums:
@@ -294,6 +296,123 @@ def _plan_news_search_query(raw_q: str) -> str:
     if "news" not in q.lower():
         q = f"{q} news"
     return q[:140]
+
+
+_NEWS_POLITICS_QUERY_RE = re.compile(
+    r"\b(?:politic|politics|political|policy|policies|brussels|european\s+(?:union|commission|parliament)|"
+    r"eu\s+(?:law|policy|summit|parliament)|election|elections|diplom|geopolit|minister|sanctions|legislation)\b",
+    re.IGNORECASE,
+)
+
+_NEWS_POLITICS_DOMINANT_RE = re.compile(
+    r"\b(?:eu\s+(?:commission|parliament|council|treaty|law|directive|summit|regulator)|"
+    r"european\s+(?:commission|parliament|council|union)|brussels|bundestag|parliament|"
+    r"election|elections|prime\s+minister|chancellor|foreign\s+minister|sanctions|coalition|"
+    r"lawmakers|legislation|diplomat|tariffs?|geopolit)\b",
+    re.IGNORECASE,
+)
+
+
+def _select_balanced_briefing_items(
+    candidates: list[dict[str, Any]],
+    active_topics: list[tuple[str, list[str]]],
+    *,
+    limit: int = 12,
+    explicit_politics_q: bool = False,
+    score_fn: Any = None,
+    fam_fn: Any = None,
+    tags_fn: Any = None,
+    text_fn: Any = None,
+) -> list[dict[str, Any]]:
+    """
+    Orders briefing articles/clusters to ensure active tracked topics and independent
+    source families are represented instead of letting the top 6 EU politics sources sweep all slots.
+    """
+    if len(candidates) <= 1:
+        return candidates[:limit]
+
+    get_score = score_fn or (lambda x: float(x.get("trust_effective") or x.get("story_rank") or 0.0))
+    get_fam = fam_fn or (lambda x: str(x.get("family") or x.get("domain") or ""))
+    get_tags = tags_fn or (lambda x: [str(t).lower() for t in (x.get("topic_tags") or []) if str(t).strip()])
+    get_text = text_fn or (lambda x: f"{x.get('title') or x.get('headline') or ''} {x.get('snippet') or x.get('summary_md') or ''}")
+
+    ranked = sorted(candidates, key=get_score, reverse=True)
+    if limit <= 0:
+        return []
+
+    def _item_matches_topic(item: dict[str, Any], t_name: str, t_kws: list[str]) -> bool:
+        t_low = t_name.strip().lower()
+        tags_l = get_tags(item)
+        if t_low and any(t_low == tg or t_low in tg or tg in t_low for tg in tags_l):
+            return True
+        hay_l = f"{' '.join(tags_l)} {get_text(item)}".lower()
+        terms = [t_low, *(str(k).strip().lower() for k in (t_kws or []))]
+        for kw in terms:
+            if not kw:
+                continue
+            if len(kw) <= 3:
+                if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", hay_l):
+                    return True
+            elif kw in hay_l:
+                return True
+        return False
+
+    chosen: list[dict[str, Any]] = []
+    chosen_ids: set[int] = set()
+    fam_counts: dict[str, int] = {}
+    distinct_fams = {get_fam(c) for c in ranked if get_fam(c)}
+    max_per_fam = 1 if len(distinct_fams) >= limit else 2
+
+    def _can_take(idx_c: int, item: dict[str, Any], *, fam_cap: int) -> bool:
+        if idx_c in chosen_ids:
+            return False
+        fam = get_fam(item)
+        if fam and fam_counts.get(fam, 0) >= fam_cap:
+            return False
+        return True
+
+    def _take(idx_c: int, item: dict[str, Any]) -> None:
+        chosen_ids.add(idx_c)
+        chosen.append(item)
+        fam = get_fam(item)
+        if fam:
+            fam_counts[fam] = fam_counts.get(fam, 0) + 1
+
+    # Phase 1: Guarantee at least 1 strong card/article per active tracked topic (respecting family diversity)
+    if active_topics:
+        topic_cap = max(2, min(limit - 1, len(active_topics)))
+        for t_name, t_kws in active_topics:
+            if len(chosen) >= topic_cap or len(chosen) >= limit:
+                break
+            for idx_c, item in enumerate(ranked):
+                if not _can_take(idx_c, item, fam_cap=1):
+                    continue
+                if _item_matches_topic(item, t_name, t_kws):
+                    _take(idx_c, item)
+                    break
+
+    # Check if pool has non-political content so politics-heavy wires don't saturate all remaining slots
+    has_non_politics = any(not _NEWS_POLITICS_DOMINANT_RE.search(get_text(it)) for it in ranked)
+    pol_cap = max(2, limit // 3) if (not explicit_politics_q and has_non_politics) else limit
+
+    def _pol_count() -> int:
+        return sum(1 for it in chosen if _NEWS_POLITICS_DOMINANT_RE.search(get_text(it)))
+
+    # Phase 2: Fill remaining slots preferring diverse families and avoiding unrequested politics domination
+    for enforce_pol_cap, fam_cap in ((True, 1), (True, max_per_fam), (False, max_per_fam), (False, limit)):
+        if len(chosen) >= limit:
+            break
+        for idx_c, item in enumerate(ranked):
+            if len(chosen) >= limit:
+                break
+            if not _can_take(idx_c, item, fam_cap=fam_cap):
+                continue
+            if enforce_pol_cap and _NEWS_POLITICS_DOMINANT_RE.search(get_text(item)) and _pol_count() >= pol_cap:
+                continue
+            _take(idx_c, item)
+
+    return chosen[:limit]
+
 
 
 def _is_section_index_url(url: str) -> bool:
@@ -3128,6 +3247,32 @@ class SatzNewsEngine:
                     ei += 1
             stories_out = combined[:limit]
         else:
+            if lane_l == "top" and not topic_l and len(stories_out) >= 3:
+                with self.runtime.store_lock:
+                    t_rows = self.runtime.store.db.execute(
+                        "SELECT name, keywords_json FROM satz_news_topics WHERE suppressed = 0 ORDER BY created_at DESC"
+                    ).fetchall()
+                active_topics: list[tuple[str, list[str]]] = []
+                for tr in t_rows:
+                    try:
+                        kws = [str(x).strip() for x in json.loads(tr["keywords_json"] or "[]") if str(x).strip()]
+                    except Exception:
+                        kws = []
+                    active_topics.append((str(tr["name"] or ""), kws))
+                if active_topics or len({(s.get("families") or [{}])[0].get("family", "") for s in stories_out}) >= 3:
+                    head_n = min(len(stories_out), max(6, min(12, limit)))
+                    head_cards = _select_balanced_briefing_items(
+                        stories_out,
+                        active_topics,
+                        limit=head_n,
+                        explicit_politics_q=False,
+                        score_fn=lambda c: (float(c.get("story_rank") or 0.0), float(c.get("updated_at") or 0.0)),
+                        fam_fn=lambda c: str(((c.get("families") or [{}])[0] or {}).get("family") or ""),
+                        tags_fn=lambda c: [str(tg).lower() for tg in (c.get("topic_tags") or []) if str(tg).strip()],
+                        text_fn=lambda c: f"{c.get('headline') or ''} {c.get('summary_md') or ''}",
+                    )
+                    head_cids = {str(c.get("cluster_id") or "") for c in head_cards}
+                    stories_out = [*head_cards, *(c for c in stories_out if str(c.get("cluster_id") or "") not in head_cids)]
             stories_out = stories_out[:limit]
 
         return {
@@ -3445,11 +3590,15 @@ class SatzNewsEngine:
         for item in scored_pre:
             item["lex_rank"] = lex_rank_by_id.get(item["id"])
 
-        fused = fuse_hybrid_candidates(scored_pre, limit=lim, min_relevance=0.20, min_sem_only=0.62)
+        fused = fuse_hybrid_candidates(scored_pre, limit=lim, min_relevance=0.20, min_sem_only=0.74)
         articles_out: list[dict[str, Any]] = []
         for f_item in fused:
             a_obj = dict(f_item["row"])
             a_obj["relevance_score"] = float(f_item["relevance_score"])
+            a_obj["_has_lex_match"] = bool(
+                (int(f_item.get("primary_hits") or 0) + int(f_item.get("acronym_hits") or 0) + int(f_item.get("synonym_hits") or 0)) > 0
+            )
+            a_obj["_sem_score"] = float(f_item.get("sem_score") or 0.0)
             articles_out.append(a_obj)
 
         if include_web_fallback and len(articles_out) < 2:
@@ -3564,6 +3713,219 @@ class SatzNewsEngine:
             "articles": [ar],
             "relevance_score": float(ar.get("relevance_score") or 0.0),
         }
+
+    def resolve_chat_news_stories(
+        self,
+        sources: list[dict[str, Any]] | None = None,
+        cited_urls: list[dict[str, Any]] | None = None,
+        *,
+        query: str = "",
+        limit: int = 12,
+    ) -> dict[str, Any]:
+        """
+        Resolve cited chat sources / article URLs / story search hits into structured
+        `NewsStoryCluster` cards (single-source card when an article has no cluster).
+        Strips `lead_image` so OG images/screenshots never render in News chat.
+        """
+        from src.planck3.registry import BAND_LABEL, band
+        from src.planck3.web import domain_of
+
+        lim = max(1, min(30, int(limit or 12)))
+        existing_clusters = self.get_stories(lane="top", topic="", explore=False, limit=150).get("stories") or []
+        by_cid: dict[str, dict[str, Any]] = {}
+        by_aid: dict[str, dict[str, Any]] = {}
+        by_url: dict[str, dict[str, Any]] = {}
+
+        for st in existing_clusters:
+            cid = str(st.get("cluster_id") or "")
+            if cid:
+                by_cid[cid] = st
+            for a in st.get("articles") or []:
+                aid = str(a.get("article_id") or "")
+                au = str(a.get("url") or "").strip()
+                if aid:
+                    by_aid[aid] = st
+                if au:
+                    by_url[au] = st
+            for f in st.get("families") or []:
+                fu = str(f.get("url") or "").strip()
+                if fu and fu not in by_url:
+                    by_url[fu] = st
+
+        raw_inputs = [*(sources or []), *(cited_urls or [])]
+        req_aids: list[str] = []
+        req_urls: list[str] = []
+        src_meta_by_url: dict[str, dict[str, Any]] = {}
+        for item in raw_inputs:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or item.get("source_id") or "").strip()
+            aid = str(item.get("article_id") or "").strip()
+            url = str(item.get("url") or "").strip()
+            if sid.startswith("news:cluster:"):
+                cid_cand = sid.split("news:cluster:", 1)[1].strip()
+                if cid_cand in by_cid:
+                    url = url or str(((by_cid[cid_cand].get("families") or [{}])[0]).get("url") or "")
+            elif sid.startswith("news:") and not aid:
+                aid = sid.split("news:", 1)[1].strip()
+            if aid and aid not in req_aids:
+                req_aids.append(aid)
+            if url.startswith(("http://", "https://")) and url not in src_meta_by_url:
+                req_urls.append(url)
+                src_meta_by_url[url] = item
+
+        # Look up synced articles by article_id or URL (including cluster-less articles)
+        t_target = self._primary_translation_target()
+        db_articles_by_aid: dict[str, dict[str, Any]] = {}
+        db_articles_by_url: dict[str, dict[str, Any]] = {}
+        if req_aids or req_urls:
+            with self.runtime.store_lock:
+                clauses: list[str] = []
+                params: list[Any] = [t_target]
+                if req_aids:
+                    clauses.append(f"ar.article_id IN ({','.join('?' for _ in req_aids)})")
+                    params.extend(req_aids)
+                if req_urls:
+                    clauses.append(f"ar.url IN ({','.join('?' for _ in req_urls)})")
+                    params.extend(req_urls)
+                rows = self.runtime.store.db.execute(
+                    f"""
+                    SELECT ar.*,
+                           COALESCE(nt.title_tr, '') AS title_tr,
+                           COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                           COALESCE(nt.body_tr, '') AS body_tr,
+                           COALESCE(nt.source_lang, '') AS tr_source_lang,
+                           COALESCE(nt.target_lang, '') AS tr_target_lang
+                    FROM satz_news_articles ar
+                    LEFT JOIN satz_news_translations nt ON nt.article_id = ar.article_id AND nt.target_lang = ?
+                    WHERE {' OR '.join(clauses)}
+                    """,
+                    tuple(params),
+                ).fetchall()
+                for row in rows:
+                    dom = str(row["domain"] or "")
+                    t_rec = self._trust_for_domain(dom, use_personal=True)
+                    t_sys = self._trust_for_domain(dom, use_personal=False)
+                    ar_dict = {
+                        "article_id": row["article_id"],
+                        "cluster_id": row["cluster_id"] or "",
+                        "url": row["url"],
+                        "domain": dom,
+                        "family": row["family"],
+                        "title": row["title"],
+                        "title_tr": str(row["title_tr"] or ""),
+                        "snippet": row["snippet"],
+                        "snippet_tr": str(row["snippet_tr"] or ""),
+                        "body_text": row["body_text"],
+                        "translated_text": str(row["body_tr"] or row["translated_text"] or row["snippet_tr"] or "") or None,
+                        "language": row["language"] or "en",
+                        "translation_source_lang": str(row["tr_source_lang"] or ""),
+                        "translation_target_lang": str(row["tr_target_lang"] or ""),
+                        "image_url": "",
+                        "author": row["author"] or "",
+                        "published_at": float(row["published_at"] or 0.0),
+                        "trust_system": float(t_sys["system"]),
+                        "trust_effective": float(t_rec["effective"]),
+                        "category": t_rec["category"],
+                        "conflict": bool(t_rec["conflict"]),
+                    }
+                    db_articles_by_aid[str(ar_dict["article_id"])] = ar_dict
+                    db_articles_by_url[str(ar_dict["url"])] = ar_dict
+
+        cards: list[dict[str, Any]] = []
+        seen_card_keys: set[str] = set()
+
+        def _append_sanitized_card(card_obj: dict[str, Any]) -> None:
+            cid = str(card_obj.get("cluster_id") or "").strip()
+            h_key = str(card_obj.get("headline") or "").strip().lower()
+            dedup_key = f"c:{cid}" if cid else f"h:{h_key}"
+            if dedup_key in seen_card_keys:
+                return
+            seen_card_keys.add(dedup_key)
+            cleaned = dict(card_obj)
+            # Invariant: no OG images or page screenshots in News chat cards
+            cleaned["lead_image"] = ""
+            cleaned["articles"] = [
+                {**a, "image_url": ""}
+                for a in (cleaned.get("articles") or [])
+            ]
+            cards.append(cleaned)
+
+        for item in raw_inputs:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or item.get("source_id") or "").strip()
+            aid = str(item.get("article_id") or "").strip()
+            if sid.startswith("news:") and not sid.startswith("news:cluster:") and not aid:
+                aid = sid.split("news:", 1)[1].strip()
+            cid = str(item.get("cluster_id") or "").strip()
+            if sid.startswith("news:cluster:") and not cid:
+                cid = sid.split("news:cluster:", 1)[1].strip()
+            url = str(item.get("url") or "").strip()
+
+            ar_hit = (aid and db_articles_by_aid.get(aid)) or (url and db_articles_by_url.get(url))
+            matched_cluster = (
+                (cid and by_cid.get(cid))
+                or (ar_hit and ar_hit.get("cluster_id") and by_cid.get(str(ar_hit["cluster_id"])))
+                or (aid and by_aid.get(aid))
+                or (url and by_url.get(url))
+            )
+            if matched_cluster:
+                _append_sanitized_card(matched_cluster)
+            elif ar_hit:
+                _append_sanitized_card(self._build_article_story_card(ar_hit))
+            elif url.startswith(("http://", "https://")):
+                dom = str(item.get("domain") or domain_of(url) or "").strip()
+                t_rec = self._trust_for_domain(dom, use_personal=True)
+                t_sys = self._trust_for_domain(dom, use_personal=False)
+                conf10 = round(max(1.0, min(9.5, float(t_rec["effective"]) * 0.85)), 1)
+                b_code = band(conf10)
+                title_s = str(item.get("title") or dom or url).strip()
+                snip_s = str(item.get("snippet") or "").strip()[:360]
+                _append_sanitized_card(
+                    {
+                        "cluster_id": cid or aid or f"ext:{url}",
+                        "headline": title_s,
+                        "translated_headline": "",
+                        "summary_md": snip_s,
+                        "translated_summary_md": "",
+                        "confidence10": conf10,
+                        "band": b_code,
+                        "band_label": BAND_LABEL.get(b_code, b_code),
+                        "independent_families": 1,
+                        "collapsed_mirrors": 0,
+                        "topic_tags": [],
+                        "brain_match_reasons": [],
+                        "outside_usual": False,
+                        "story_rank": conf10,
+                        "updated_at": time.time(),
+                        "is_read": False,
+                        "has_conflict": False,
+                        "lead_image": "",
+                        "families": [
+                            {
+                                "family": str(t_rec.get("family") or dom or url),
+                                "domain": dom,
+                                "url": url,
+                                "trust_system": round(float(t_sys["system"]), 1),
+                                "trust_effective": round(float(t_rec["effective"]), 1),
+                                "category": str(t_rec.get("category") or ""),
+                                "conflict": bool(t_rec.get("conflict")),
+                                "language": "en",
+                            }
+                        ],
+                        "articles": [],
+                    }
+                )
+
+        if query and len(cards) < lim:
+            searched = self.search_stories(query=query, limit=lim).get("stories") or []
+            for st in searched:
+                _append_sanitized_card(st)
+                if len(cards) >= lim:
+                    break
+
+        return {"stories": cards[:lim], "total_available": len(cards)}
 
     def search_stories(
         self,
@@ -4615,28 +4977,66 @@ class SatzNewsEngine:
 
         t_target = self._primary_translation_target()
         local_candidates: list[dict[str, Any]] = []
+        briefing_topics: list[tuple[str, list[str]]] = []
+        briefing_explicit_politics = bool(_NEWS_POLITICS_QUERY_RE.search(scrubbed_q))
         if is_briefing:
             with self.runtime.store_lock:
+                t_rows = self.runtime.store.db.execute(
+                    "SELECT name, keywords_json FROM satz_news_topics WHERE suppressed = 0 ORDER BY created_at DESC"
+                ).fetchall()
                 local_rows = self.runtime.store.db.execute(
                     """
-                    SELECT ar.article_id, ar.url, ar.domain, ar.title, ar.snippet, ar.body_text,
+                    SELECT ar.article_id, ar.url, ar.domain, ar.family, ar.title, ar.snippet, ar.body_text,
                            ar.image_url, ar.published_at, ar.trust_effective, ar.language,
                            COALESCE(nt.title_tr, '') AS title_tr,
                            COALESCE(nt.snippet_tr, '') AS snippet_tr,
-                           COALESCE(nt.body_tr, '') AS body_tr
+                           COALESCE(nt.body_tr, '') AS body_tr,
+                           COALESCE(c.topic_tags_json, '[]') AS topic_tags_json,
+                           COALESCE(c.story_rank, 0.0) AS story_rank
                     FROM satz_news_articles ar
                     LEFT JOIN satz_news_translations nt
                       ON nt.article_id = ar.article_id AND nt.target_lang = ?
+                    LEFT JOIN satz_news_clusters c
+                      ON c.cluster_id = ar.cluster_id
                     ORDER BY ar.published_at DESC, ar.trust_effective DESC
-                    LIMIT 60
+                    LIMIT 120
                     """,
                     (t_target,),
                 ).fetchall()
+            for tr in t_rows:
+                try:
+                    kws = [str(x).strip() for x in json.loads(tr["keywords_json"] or "[]") if str(x).strip()]
+                except Exception:
+                    kws = []
+                briefing_topics.append((str(tr["name"] or ""), kws))
             now_news = time.time()
+            raw_briefing_cands: list[dict[str, Any]] = []
             for ar in local_rows:
                 d = dict(ar)
+                try:
+                    d["topic_tags"] = [str(x).strip() for x in json.loads(d.get("topic_tags_json") or "[]") if str(x).strip()]
+                except Exception:
+                    d["topic_tags"] = []
+                if not d.get("family"):
+                    fam_r, _ = self.resolve_article_family(str(d.get("domain") or ""), str(d.get("snippet") or ""))
+                    d["family"] = fam_r
                 d["relevance_score"] = 1.0
-                local_candidates.append(d)
+                d["_has_lex_match"] = True
+                raw_briefing_cands.append(d)
+            local_candidates = _select_balanced_briefing_items(
+                raw_briefing_cands,
+                briefing_topics,
+                limit=14,
+                explicit_politics_q=briefing_explicit_politics,
+                score_fn=lambda a: (
+                    round(float(a.get("trust_effective") or 0.0) / 10.0, 2),
+                    round(max(0.0, 1.0 - max(0.0, now_news - float(a.get("published_at") or now_news)) / (72.0 * 3600.0)), 2),
+                    float(a.get("story_rank") or 0.0),
+                ),
+                fam_fn=lambda a: str(a.get("family") or a.get("domain") or ""),
+                tags_fn=lambda a: [str(tg).lower() for tg in (a.get("topic_tags") or []) if str(tg).strip()],
+                text_fn=lambda a: f"{a.get('title_tr') or a.get('title') or ''} {a.get('snippet_tr') or a.get('snippet') or ''}",
+            )
         else:
             yield {"status": "searching synced local news index (FTS5 + Planck13)...", "phase": "news_weigh"}
             h_news = self.hybrid_search_articles(
@@ -4656,8 +5056,9 @@ class SatzNewsEngine:
             }
 
         strong_rel_rss = 0
+        strong_rel_families: set[str] = set()
         for ar in local_candidates:
-            if len(results) >= (8 if is_briefing else 6):
+            if len(results) >= (12 if is_briefing else 6):
                 break
             u = str(ar.get("url") or "")
             if not u or u in seen_urls:
@@ -4665,6 +5066,7 @@ class SatzNewsEngine:
             seen_urls.add(u)
             pub_ts = float(ar.get("published_at") or 0.0)
             rel_sc = float(ar.get("relevance_score") or 0.0)
+            has_lex = bool(ar.get("_has_lex_match", True))
             eff_title = str(ar.get("title_tr") or "").strip() or str(ar.get("title") or "")
             eff_snip_raw = str(ar.get("snippet_tr") or "").strip() or str(ar.get("snippet") or "")
             eff_body_raw = str(ar.get("body_tr") or "").strip() or str(ar.get("body_text") or "")
@@ -4672,11 +5074,18 @@ class SatzNewsEngine:
             pub_lbl = _utc_iso_from_ts(pub_ts)[:16].replace("T", " ") + "Z" if pub_ts > 0 else ""
             raw_snip = eff_snip_raw or body_or_snip[:400]
             dated_snip = f"[{pub_lbl}] {raw_snip}" if (pub_lbl and raw_snip) else raw_snip
+            fam_val = str(ar.get("family") or "") or self.resolve_article_family(str(ar.get("domain") or ""), eff_snip_raw)[0]
+            try:
+                tags_list = list(ar.get("topic_tags") or json.loads(str(ar.get("topic_tags_json") or "[]")))
+            except Exception:
+                tags_list = []
             results.append(
                 {
                     "article_id": str(ar.get("article_id") or ""),
                     "url": u,
                     "domain": ar.get("domain") or "",
+                    "family": fam_val,
+                    "topic_tags": tags_list,
                     "title": eff_title,
                     "snippet": dated_snip,
                     "image_url": ar.get("image_url") or "",
@@ -4685,6 +5094,8 @@ class SatzNewsEngine:
                     "already_translated": bool(str(ar.get("title_tr") or "").strip() or str(ar.get("snippet_tr") or "").strip()),
                     "capture_mode": "rss",
                     "relevance_score": rel_sc,
+                    "_has_lex_match": has_lex,
+                    "_sem_score": float(ar.get("_sem_score") or 0.0),
                 }
             )
             if body_or_snip:
@@ -4697,30 +5108,63 @@ class SatzNewsEngine:
                         "capture_mode": "rss",
                     }
                 )
-                if rel_sc >= 0.35:
+                is_grounded_strong = rel_sc >= 0.35 and (has_lex or float(ar.get("_sem_score") or 0.0) >= 0.74)
+                if is_grounded_strong:
                     strong_rel_rss += 1
+                    if fam_val:
+                        strong_rel_families.add(fam_val)
 
-        open_strong_rel = sum(
-            1
-            for r in results
-            if r.get("capture_mode") == "dom" and float(r.get("relevance_score") or 0.0) >= 0.35
-        )
+        open_strong_rel = 0
+        for r in results:
+            if r.get("capture_mode") == "dom" and float(r.get("relevance_score") or 0.0) >= 0.35:
+                open_strong_rel += 1
+                dom_r = str(r.get("domain") or "")
+                fam_r = str(r.get("family") or "") or (self.resolve_article_family(dom_r, "")[0] if dom_r else "")
+                if fam_r:
+                    strong_rel_families.add(fam_r)
+
         need_live_web = not (
             (is_briefing and len(docs) >= 4 and (has_fresh_sync or not getattr(self.runtime.web.cache, "online", True)))
-            or (not is_briefing and (strong_rel_rss + open_strong_rel) >= 2 and len(docs) >= 2)
+            or (
+                not is_briefing
+                and (strong_rel_rss + open_strong_rel) >= 2
+                and len(strong_rel_families) >= 2
+                and len(docs) >= 2
+            )
         )
         if need_live_web:
             yield {"status": f"searching web for '{search_queries[0][:40]}'...", "phase": "web_search"}
             try:
-                web_res = self.runtime.web.search(search_queries[0]) or []
+                web_obj = self.runtime.web
+                is_patched_ws = "search" in getattr(web_obj, "__dict__", {})
+                allow_wiki_news = "wikipedia" in scrubbed_q.lower()
+                restore_fb = False
+                orig_fb = None
+                if not is_patched_ws and not allow_wiki_news and hasattr(web_obj, "fallback") and getattr(web_obj, "fallback", False):
+                    orig_fb = web_obj.fallback
+                    web_obj.fallback = False
+                    restore_fb = True
+                try:
+                    web_res = web_obj.search(search_queries[0]) or []
+                    used_news_b = str(getattr(web_obj, "last_backend", "") or "").lower()
+                finally:
+                    if restore_fb:
+                        web_obj.fallback = orig_fb
+                if not allow_wiki_news and used_news_b == "wikipedia":
+                    web_res = []
                 for r in web_res:
                     u = str(r.get("url") or "").strip()
+                    if not allow_wiki_news and "wikipedia.org" in u.lower():
+                        continue
                     if u and u not in seen_urls:
                         seen_urls.add(u)
                         d_r = dict(r)
                         d_r.setdefault("capture_mode", "snippet")
+                        if not d_r.get("family") and d_r.get("domain"):
+                            d_r["family"] = self.resolve_article_family(str(d_r.get("domain") or ""), str(d_r.get("snippet") or ""))[0]
                         if is_briefing:
                             d_r["relevance_score"] = 1.0
+                            d_r["_has_lex_match"] = True
                         else:
                             wlx = score_lexical_idf(
                                 {"title": str(d_r.get("title") or ""), "domain": str(d_r.get("domain") or ""), "snippet": str(d_r.get("snippet") or "")},
@@ -4729,6 +5173,7 @@ class SatzNewsEngine:
                                 fuzzy_enable=True,
                             )
                             d_r["relevance_score"] = round(max(float(wlx["lex_score"]), 0.25 if wlx["has_strong_match"] else float(wlx["lex_score"])), 4)
+                            d_r["_has_lex_match"] = bool(wlx.get("has_strong_match"))
                         results.append(d_r)
             except Exception as e:
                 steps.append(f"2. Web search note: {e} (using {len(results)} local news source(s))")
@@ -4869,22 +5314,63 @@ class SatzNewsEngine:
                 f"({div['system_value']} at {div['system_confidence']}/10 -> {cons['value']} at {cons['confidence']}/10)"
             )
 
-        rel_results = [r for r in results if float(r.get("relevance_score") or 0.0) >= 0.15]
-        cand_for_order = results if (is_briefing or not rel_results) else rel_results
-        ordered_sources = sorted(
-            cand_for_order,
-            key=lambda r: (
-                not _is_section_index_url(str(r.get("url") or "")),
-                (
+        if is_briefing:
+            ordered_sources = _select_balanced_briefing_items(
+                results,
+                briefing_topics,
+                limit=6,
+                explicit_politics_q=briefing_explicit_politics,
+                score_fn=lambda r: (
+                    not _is_section_index_url(str(r.get("url") or "")),
+                    float((r.get("trust_record") or {}).get("effective", 5.0)) / 10.0,
+                    r.get("capture_mode") in ("dom", "rss", "fetch"),
+                ),
+                fam_fn=lambda r: str(r.get("family") or r.get("domain") or ""),
+                tags_fn=lambda r: [str(tg).lower() for tg in (r.get("topic_tags") or []) if str(tg).strip()],
+                text_fn=lambda r: f"{r.get('title') or ''} {r.get('snippet') or ''}",
+            )
+        else:
+            rel_grounded = [
+                r
+                for r in results
+                if float(r.get("relevance_score") or 0.0) >= 0.15
+                and (r.get("_has_lex_match", True) or float(r.get("relevance_score") or 0.0) >= 0.38)
+            ]
+            rel_results = rel_grounded or [r for r in results if float(r.get("relevance_score") or 0.0) >= 0.15]
+            cand_for_order = rel_results or results
+            sorted_cands = sorted(
+                cand_for_order,
+                key=lambda r: (
+                    not _is_section_index_url(str(r.get("url") or "")),
                     round(float(r.get("relevance_score") or 0.0), 3) * 0.65
-                    + (float(r["trust_record"]["effective"]) / 10.0) * 0.35
-                )
-                if not is_briefing
-                else (float(r["trust_record"]["effective"]) / 10.0),
-                r.get("capture_mode") in ("dom", "rss", "fetch"),
-            ),
-            reverse=True,
-        )[:6]
+                    + (float(r["trust_record"]["effective"]) / 10.0) * 0.35,
+                    r.get("capture_mode") in ("dom", "rss", "fetch"),
+                ),
+                reverse=True,
+            )
+            distinct_c_fams = {str(r.get("family") or r.get("domain") or "") for r in sorted_cands}
+            if len(distinct_c_fams) >= 2:
+                picked_o: list[dict[str, Any]] = []
+                fam_cnt_o: dict[str, int] = {}
+                for r in sorted_cands:
+                    f_o = str(r.get("family") or r.get("domain") or "")
+                    if f_o and fam_cnt_o.get(f_o, 0) >= 2:
+                        continue
+                    picked_o.append(r)
+                    if f_o:
+                        fam_cnt_o[f_o] = fam_cnt_o.get(f_o, 0) + 1
+                    if len(picked_o) >= 6:
+                        break
+                if len(picked_o) < min(6, len(sorted_cands)):
+                    seen_o_u = {str(p.get("url") or "") for p in picked_o}
+                    for r in sorted_cands:
+                        if str(r.get("url") or "") not in seen_o_u:
+                            picked_o.append(r)
+                        if len(picked_o) >= 6:
+                            break
+                ordered_sources = picked_o[:6]
+            else:
+                ordered_sources = sorted_cands[:6]
         docs_by_url = {str(d.get("url") or ""): str(d.get("text") or "") for d in docs}
 
         translator = getattr(self.runtime, "translator", None)
@@ -5259,39 +5745,45 @@ class SatzNewsEngine:
                 if passages:
                     self.runtime.store.add_passages(passages[:6], scrubbed_q[:40], f"[conv:conv-news] {scrubbed_q}")
 
-        findings_out: list[dict[str, Any]] = []
-        seen_finding_imgs: set[str] = set()
-        for s in sources_for_card:
-            if s.get("image_url"):
-                img_u = str(s["image_url"]).strip()
-                seen_finding_imgs.add(img_u)
-                findings_out.append(
-                    {
-                        "image_url": img_u,
-                        "title": s["title"],
-                        "page_url": s["url"],
-                    }
-                )
-            else:
-                for fd in self.runtime.get_source_findings(s["url"], s["url"])[:1]:
-                    img_u = str(fd.get("image_url") or "").strip()
-                    if img_u:
-                        seen_finding_imgs.add(img_u)
-                        if not s.get("image_url"):
-                            s["image_url"] = img_u
-                    findings_out.append(fd)
-
-        if sources_for_card and hasattr(self.runtime, "merge_previews_into_sources"):
-            try:
-                self.runtime.merge_previews_into_sources(
-                    sources_for_card,
-                    findings_out,
-                    seen_finding_imgs,
-                    max_items=8,
-                    max_findings=6,
-                )
-            except Exception:
-                pass
+        # Invariant: News chat cards never render OG images, page screenshots, or web preview grids.
+        sanitized_sources = [
+            {
+                **{k: v for k, v in s.items() if k != "image_url"},
+                "image_url": "",
+            }
+            for s in sources_for_card
+        ]
+        resolved_news = self.resolve_chat_news_stories(
+            sanitized_sources,
+            query=raw_q,
+            limit=12,
+        )
+        resolved_stories = list(resolved_news.get("stories") or [])
+        news_items = [
+            {
+                "cluster_id": str(st.get("cluster_id") or ""),
+                "article_id": str(((st.get("articles") or [{}])[0]).get("article_id") or "")
+                if isinstance(st.get("articles"), list) and st.get("articles")
+                else "",
+                "source_id": str(
+                    st.get("cluster_id")
+                    or (
+                        ((st.get("families") or [{}])[0]).get("url")
+                        if isinstance(st.get("families"), list) and st.get("families")
+                        else ""
+                    )
+                    or ""
+                ),
+            }
+            for st in resolved_stories[:6]
+        ]
+        result_shape = {
+            "kind": "news_stories",
+            "items": news_items,
+            "stories": resolved_stories[:6],
+            "query": raw_q,
+            "total_available": int(resolved_news.get("total_available") or len(resolved_stories)),
+        }
 
         cloud_used = [m for m in (planner_m, reader_m, used_writer) if self.runtime._parse_cloud_model_id(m)]
         privacy_note = (
@@ -5315,7 +5807,7 @@ class SatzNewsEngine:
             "conflicts": cons.get("conflicts") or [],
             "divergence": div,
             "steps": steps,
-            "sources": sources_for_card,
+            "sources": sanitized_sources,
             "passages": [
                 {"domain": p.get("domain", ""), "url": p.get("url", ""), "title": p.get("title", ""), "trust": round(float(p.get("trust", 0.5)), 2), "text": str(p.get("text") or "")[:360]}
                 for p in passages[:8]
@@ -5337,14 +5829,15 @@ class SatzNewsEngine:
                     "title": s["title"],
                     "domain": s["domain"],
                     "snippet": str(s.get("snippet") or "")[:240],
-                    "image_url": str(s.get("image_url") or ""),
+                    "image_url": "",
                     **({"favicon_url": str(s["favicon_url"])} if s.get("favicon_url") else {}),
                 }
-                for s in sources_for_card
+                for s in sanitized_sources
             ],
             "source_stats": source_stats_out,
-            "findings": findings_out[:6],
+            "findings": [],
             "answer_meta": answer_meta,
+            "result_shape": result_shape,
         }
 
     def answer_news_question(

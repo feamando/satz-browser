@@ -554,6 +554,270 @@ class TestNewsOrchestration(unittest.TestCase):
             self.rt.news.manage_topic({"action": "delete", "topic_id": tid})
             self.assertTrue(m_rc.called)
 
+    def test_topic_search_does_not_halt_on_single_domain_and_balances_top_stories(self) -> None:
+        # Track non-political beats alongside high-trust EU politics outlets
+        self.rt.news.manage_topic({"action": "add", "name": "Gaming", "keywords": ["gaming", "video games", "nintendo"], "watch": False, "recluster": False})
+        self.rt.news.manage_topic({"action": "add", "name": "Sci-Fi", "keywords": ["sci-fi", "science fiction", "dystopian"], "watch": False, "recluster": False})
+        now = time.time()
+
+        # Seed 8 EU politics stories on euronews.com + dw.com with fresher timestamps,
+        # plus an unrelated same-domain euronews article ("Unfinished Beginnings").
+        for i in range(4):
+            self.rt.news.upsert_article(
+                {
+                    "url": f"https://euronews.com/my-europe/2026/12/eu-policy-{i}",
+                    "domain": "euronews.com",
+                    "title": f"Brussels EU Commission parliamentary treaty summit debate {i}",
+                    "snippet": "European Parliament lawmakers reviewed new Brussels summit legislation.",
+                    "published_at": now - i * 60,
+                }
+            )
+            self.rt.news.upsert_article(
+                {
+                    "url": f"https://www.dw.com/en/eu-minister-policy-{i}/a-10{i}",
+                    "domain": "dw.com",
+                    "title": f"EU foreign minister sanctions and parliamentary coalition talks {i}",
+                    "snippet": "German chancellor and EU ministers discussed policy tariffs in Brussels.",
+                    "published_at": now - (i + 1) * 60,
+                }
+            )
+
+        self.rt.news.upsert_article(
+            {
+                "url": "https://euronews.com/culture/hunger-games-tourism",
+                "domain": "euronews.com",
+                "title": "The Hunger Games effect: European filming locations set for a tourism boom",
+                "snippet": "Dystopian sci-fi filming locations attract tourism growth.",
+                "body_text": "Fans of dystopian sci-fi blockbuster franchise visit filming locations.",
+                "published_at": now - 900,
+            }
+        )
+        self.rt.news.upsert_article(
+            {
+                "url": "https://euronews.com/culture/unfinished-beginnings-conflict",
+                "domain": "euronews.com",
+                "title": "Unfinished Beginnings: 20,000 empty baby bottles honour children affected by conflict",
+                "snippet": "Exhibition explores how conflict affects children.",
+                "body_text": "Art installation highlights humanitarian conflict impact.",
+                "published_at": now - 1000,
+            }
+        )
+        self.rt.news.recluster_and_rank()
+
+        # 1. Non-briefing topic query "what about news on gaming and sci-fi" with ONLY euronews.com local hits:
+        #    only 1 family matches locally ("euronews.com" for Hunger Games; Unfinished Beginnings is off-topic)
+        #    -> MUST NOT suppress live web search, and off-topic baby bottles stays excluded!
+        web_calls: list[str] = []
+
+        def fake_gaming_scifi_web(q: str):
+            web_calls.append(q)
+            return [
+                {
+                    "url": "https://www.pcgamer.com/best-sci-fi-rpg-gaming-2026/",
+                    "domain": "pcgamer.com",
+                    "title": "Top sci-fi and RPG gaming launches closing out 2026",
+                    "snippet": "Major PC gaming and sci-fi strategy expansions arrive this month.",
+                }
+            ]
+
+        with mock.patch.object(self.rt.web, "search", side_effect=fake_gaming_scifi_web), mock.patch.object(
+            self.rt.web, "fetch", return_value={"html": ""}
+        ):
+            evs = list(self.rt.news._iter_news_evidence("what about news on gaming and sci-fi"))
+        self.assertTrue(web_calls, "Expected live web search when local hits come from <=1 family")
+        ctx_gs = [e["__ctx"] for e in evs if "__ctx" in e][-1]
+        urls_gs = [s["url"] for s in ctx_gs["sources_for_card"]]
+        self.assertIn("https://www.pcgamer.com/best-sci-fi-rpg-gaming-2026/", urls_gs)
+        self.assertNotIn("https://euronews.com/culture/unfinished-beginnings-conflict", urls_gs)
+
+        # Now seed tracked Gaming & Sci-Fi articles on independent domains slightly older than EU politics
+        self.rt.news.upsert_article(
+            {
+                "url": "https://www.ign.com/articles/rpg-indie-gaming-awards-2026",
+                "domain": "ign.com",
+                "title": "Indie RPG video games sweep winter gaming showcase awards",
+                "snippet": "Strategy and RPG gaming studios announced major 2027 releases.",
+                "body_text": "PC gaming and Nintendo Switch players saw 12 new RPG previews.",
+                "published_at": now - 1800,
+            }
+        )
+        self.rt.news.upsert_article(
+            {
+                "url": "https://www.theverge.com/2026/12/sci-fi-anthology-series",
+                "domain": "theverge.com",
+                "title": "New cyberpunk sci-fi anthology series debuts at top of streaming charts",
+                "snippet": "Science fiction directors blend practical effects in new series.",
+                "body_text": "Critics praised the sci-fi worldbuilding.",
+                "published_at": now - 2000,
+            }
+        )
+        self.rt.news.recluster_and_rank()
+
+        # 2. Briefing "what are today's top stories?" & get_stories(lane="top")
+        #    MUST represent active Gaming & Sci-Fi topics across diverse families instead of 6 EU politics stories.
+        stories_top = self.rt.news.get_stories(lane="top", limit=6)["stories"]
+        top_headlines = " ".join(s["headline"].lower() for s in stories_top)
+        self.assertTrue("gaming" in top_headlines or "rpg" in top_headlines, top_headlines)
+        self.assertTrue("sci-fi" in top_headlines or "cyberpunk" in top_headlines, top_headlines)
+
+        with mock.patch.object(self.rt.web, "search", return_value=[]):
+            evs_top = list(self.rt.news._iter_news_evidence("what are today's top stories?"))
+        ctx_top = [e["__ctx"] for e in evs_top if "__ctx" in e][-1]
+        top_domains = [s["domain"] for s in ctx_top["sources_for_card"]]
+        top_titles = " ".join((s.get("title") or "").lower() for s in ctx_top["sources_for_card"])
+        self.assertGreaterEqual(len(set(top_domains)), 4, top_domains)
+        self.assertTrue("gaming" in top_titles or "rpg" in top_titles, top_titles)
+        self.assertTrue("sci-fi" in top_titles or "cyberpunk" in top_titles or "hunger games" in top_titles, top_titles)
+
+    def test_v026_m5_m7_chat_story_cards_clusterless_and_cap_across_3_feed_sets(self) -> None:
+        now = time.time()
+
+        # Feed set 1: Deep-sea autonomous robotics (1 multi-source cluster + 1 unclustered cited article)
+        self.rt.news.upsert_article(
+            {
+                "url": "https://dw.com/en/abyssal-auv-mapper/a-8001",
+                "domain": "dw.com",
+                "title": "Deep sea autonomous AUV maps hydrothermal vent trench",
+                "snippet": "Acoustic sonar array maps 4200m seafloor ridge.",
+                "body_text": "Oceanographic engineers deployed a long-range autonomous underwater vehicle.",
+                "lead_image": "https://cdn.dw.com/og/auv-1.jpg",
+                "published_at": now - 1200,
+            }
+        )
+        self.rt.news.upsert_article(
+            {
+                "url": "https://nature.com/articles/deep-sea-auv-sonar-2026",
+                "domain": "nature.com",
+                "title": "Autonomous underwater vehicle completes hydrothermal trench survey",
+                "snippet": "Multibeam sonar confirms new mineral chimneys.",
+                "body_text": "Marine robotics researchers verified hydrothermal vent mapping metrics.",
+                "lead_image": "https://cdn.nature.com/og/auv-2.jpg",
+                "published_at": now - 1300,
+            }
+        )
+        self.rt.news.recluster_and_rank()
+
+        # Insert an unclustered article AFTER clustering so cluster_id is NULL/empty
+        solo_aid = self.rt.news.upsert_article(
+            {
+                "url": "https://mit.edu/research/glider-salinity-sensor",
+                "domain": "mit.edu",
+                "title": "Low power ocean glider tests optical salinity sensor in North Atlantic",
+                "snippet": "Six-month mission logs battery endurance gains.",
+                "body_text": "A standalone clusterless article on buoyancy-driven ocean gliders.",
+                "lead_image": "https://mit.edu/og/glider.jpg",
+                "published_at": now - 400,
+            }
+        )
+        with self.rt.store_lock:
+            self.rt.store.db.execute(
+                "UPDATE satz_news_articles SET cluster_id = '' WHERE article_id = ?",
+                (solo_aid,),
+            )
+            self.rt.store.db.commit()
+
+        res_set1 = self.rt.news.resolve_chat_news_stories(
+            query="deep sea robotics glider",
+            sources=[
+                {"id": f"news:{solo_aid}", "article_id": solo_aid, "url": "https://mit.edu/research/glider-salinity-sensor"},
+                {"url": "https://dw.com/en/abyssal-auv-mapper/a-8001"},
+            ],
+            cited_urls=[],
+            limit=6,
+        )
+        cards_set1 = res_set1.get("stories") or []
+        total_set1 = int(res_set1.get("total_available") or 0)
+        self.assertGreaterEqual(total_set1, 2)
+        self.assertEqual(len(cards_set1), 2)
+        for card in cards_set1:
+            self.assertFalse(card.get("lead_image"), "Chat news cards must never carry OG lead_image")
+            for ar in card.get("articles") or []:
+                self.assertFalse(ar.get("lead_image"))
+        solo_cards = [c for c in cards_set1 if any(a.get("article_id") == solo_aid for a in c.get("articles") or [])]
+        self.assertEqual(len(solo_cards), 1, f"Cluster-less article must become a single-source card: {cards_set1}")
+        self.assertEqual(solo_cards[0]["independent_families"], 1)
+
+        # Feed set 2: European high-speed rail viaduct engineering via stream_news_question
+        with self.rt.store_lock:
+            self.rt.store.db.executescript("DELETE FROM satz_news_clusters; DELETE FROM satz_news_articles; DELETE FROM satz_news_fts; DELETE FROM satz_news_embeddings;")
+            self.rt.store.db.commit()
+        rail_aid = self.rt.news.upsert_article(
+            {
+                "url": "https://railjournal.example.com/brenner-box-girder-viaduct",
+                "domain": "railjournal.example.com",
+                "title": "Brenner high-speed rail concrete box girder viaduct span completed",
+                "snippet": "Dual-track ballastless slab deck tested under dynamic bogie load.",
+                "body_text": "Rail civil engineers finished the 140-meter viaduct span for high-speed trains.",
+                "lead_image": "https://railjournal.example.com/og-viaduct.png",
+                "published_at": now - 600,
+            }
+        )
+        evs_stream = list(
+            self.rt.news.stream_news_question(
+                "Brenner high-speed rail viaduct span",
+            )
+        )
+        done_news = [e for e in evs_stream if e.get("done")][-1]
+        self.assertEqual(done_news.get("findings") or [], [], "News chat must never return OG image findings")
+        rs_news = done_news.get("result_shape") or {}
+        self.assertEqual(rs_news.get("kind"), "news_stories")
+        self.assertTrue(rs_news.get("stories"))
+        for st in rs_news["stories"]:
+            self.assertFalse(st.get("lead_image"))
+            self.assertFalse(st.get("image_url"))
+        self.assertTrue(
+            any(rail_aid in str(a.get("article_id") or "") for st in rs_news["stories"] for a in (st.get("articles") or [])),
+            f"Expected {rail_aid} card in {rs_news}",
+        )
+
+        # Feed set 3: Semiconductor EUV lithography & wafer packaging (8 distinct clusters -> capped at 6 in result_shape)
+        with self.rt.store_lock:
+            self.rt.store.db.executescript("DELETE FROM satz_news_clusters; DELETE FROM satz_news_articles; DELETE FROM satz_news_fts; DELETE FROM satz_news_embeddings;")
+            self.rt.store.db.commit()
+        euv_items = [
+            ("semieng.example.com", "ASML high-NA EUV lithography lens optics calibration report", "Sub-nanometer interferometer test."),
+            ("wafertech.example.org", "TSMC hybrid copper wafer bonding packaging capacity doubles", "HBM4 stacked die interconnects."),
+            ("photonics.example.net", "Nikon pellicle membrane durability milestone in EUV scanners", "Silicon nitride film resists plasma."),
+            ("fabtimes.example.com", "Intel glass core substrate wafer packaging enters pilot line", "Co-packaged optical interconnects."),
+            ("chipsource.example.org", "Samsung dry metal-oxide photoresist cuts EUV dose variability", "Deterministic stochastics control."),
+            ("euvdigest.example.net", "Imec demonstrates tin droplet plasma source power scaling for EUV", "Collector mirror coating extended."),
+            ("packwire.example.com", "Applied Materials selective cobalt etch chamber supports 2nm GAA", "Bottom-up metallization void reduction."),
+            ("metrology.example.org", "Rapidus cleanroom installs automated wafer overlay electron beam tool", "Die-to-database defect inspection."),
+        ]
+        for idx, (dom, headline_s, snip_s) in enumerate(euv_items):
+            self.rt.news.upsert_article(
+                {
+                    "url": f"https://{dom}/euv-story-{idx}",
+                    "domain": dom,
+                    "title": f"{headline_s}",
+                    "snippet": f"{snip_s} EUV lithography wafer packaging analysis.",
+                    "body_text": f"{headline_s}. {snip_s} Detailed EUV lithography and wafer packaging engineering metrics.",
+                    "lead_image": f"https://{dom}/og/{idx}.jpg",
+                    "published_at": now - idx * 300,
+                }
+            )
+        self.rt.news.recluster_and_rank()
+        chat_evs = list(
+            self.rt.stream_chat(
+                messages=[{"role": "user", "content": "High-NA EUV lithography wafer packaging updates"}],
+                sources=[],
+                web_enabled=False,
+                mail_enabled=False,
+                model_id="planck (reader)",
+                conversation_id="conv-news-euv-cap",
+                origin="news",
+            )
+        )
+        done_chat = [e for e in chat_evs if e.get("done")][-1]
+        rs_cap = done_chat.get("result_shape") or {}
+        self.assertEqual(rs_cap.get("kind"), "news_stories")
+        self.assertLessEqual(len(rs_cap.get("stories") or []), 6)
+        self.assertGreaterEqual(int(rs_cap.get("total_available") or 0), 7)
+        self.assertEqual(done_chat.get("findings") or [], [])
+        for st in rs_cap.get("stories") or []:
+            self.assertFalse(st.get("lead_image"))
+            self.assertFalse(st.get("image_url"))
+
 
 if __name__ == "__main__":
     unittest.main()

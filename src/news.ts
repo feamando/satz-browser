@@ -20,6 +20,7 @@ import {
 import { bindChatThreadEvents, formatCitationsInText, renderMessageBlock, type ChatActions } from "./chat";
 import { drawWordmark, fontsReady } from "./design-system/brand";
 import { icon } from "./design-system/icons";
+import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount } from "./i18n";
 import {
   escapeHtml,
@@ -63,9 +64,10 @@ export async function refreshNewsState(
   const target = lane ?? state.newsActiveLane ?? "stories";
   onProgress?.(t("profile.detail_news_fetch"), t("profile.status_loading_news"));
   if (target === "stories") {
+    const queryFilter = (state.newsStoriesFilterQuery || "").trim();
     const fetchLane = async () => {
       const [storiesRes, topicsRes, followedRes] = await Promise.all([
-        sidecarFetchNewsStories("top", "", false, 30),
+        sidecarFetchNewsStories("top", queryFilter, false, 30),
         sidecarFetchNewsTopics(),
         sidecarFetchFollowedStories(true),
       ]);
@@ -158,9 +160,216 @@ function renderBandPillHtml(band: string, conf10: number): string {
   return `<span class="conf ${isLow ? "low" : ""}" style="--c:${pct}%" title="${escapeHtml(tip)}"><i></i>${num.toFixed(1)}</span>`;
 }
 
+export interface RenderNewsStoryCardOptions {
+  inChat?: boolean;
+  pinnedByCluster?: Map<string, string>;
+  primaryLang?: string;
+}
+
+/** Shared news story cluster card used by both the News lane and News chat results. */
+export function renderNewsStoryCardHtml(
+  s: NewsStoryCluster,
+  opts?: RenderNewsStoryCardOptions
+): string {
+  const inChat = Boolean(opts?.inChat);
+  let pinnedByCluster = opts?.pinnedByCluster;
+  if (!pinnedByCluster) {
+    pinnedByCluster = new Map<string, string>();
+    for (const fs of state.newsFollowedStories) {
+      if (fs.seed_cluster_id) {
+        pinnedByCluster.set(fs.seed_cluster_id, fs.story_id);
+      }
+    }
+  }
+  const primaryLang =
+    opts?.primaryLang || state.contentTranslationConfig?.primary_language || "en";
+
+  const showOrig = Boolean(state.newsStoryShowOriginal[s.cluster_id]);
+  const hasClusterTr = Boolean(s.translated_headline || s.translated_summary_md);
+  const dispHeadline = !showOrig && s.translated_headline ? s.translated_headline : s.headline;
+  const dispSummaryMd =
+    !showOrig && s.translated_summary_md ? s.translated_summary_md : s.summary_md;
+  const bulletLines = dispSummaryMd
+    .split("\n")
+    .map((ln) => ln.replace(/^[-*•]\s+/, "").trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  const bulletsHtml =
+    bulletLines.length > 0
+      ? `<ul>${bulletLines.map((ln) => `<li>${escapeHtml(ln)}</li>`).join("")}</ul>`
+      : "";
+
+  const fams = s.families ?? [];
+  const isExpanded = expandedStoryFamilyPills.has(s.cluster_id);
+  const shownFams = isExpanded ? fams : fams.slice(0, 2);
+  const hiddenFams = isExpanded ? [] : fams.slice(2);
+  const famHtml = shownFams
+    .map((f) => {
+      const confMark = f.conflict ? " · !" : "";
+      const langTag =
+        f.language && !isContentLanguageAllowed(f.language) ? ` (${f.language})` : "";
+      const favHtml = inChat ? renderSiteFaviconHtml(f.url, undefined, "globe") : "";
+      return `<button type="button" class="pill" data-news-open-url="${escapeHtml(f.url)}" data-news-open-title="${escapeHtml(dispHeadline)}" title="${escapeHtml(t("news.trust_title", { trust: f.trust_effective.toFixed(1), category: f.category, langTag }))}">${favHtml}${escapeHtml(f.domain)} · ${f.trust_effective.toFixed(1)}${escapeHtml(confMark)}${escapeHtml(langTag)}</button>`;
+    })
+    .join("");
+  const moreFamsTooltip = hiddenFams
+    .map((f) => `${f.domain} (${f.trust_effective.toFixed(1)})`)
+    .join(", ");
+  const moreFamsPill =
+    hiddenFams.length > 0
+      ? `<button type="button" class="pill" data-news-expand-fams="${escapeHtml(s.cluster_id)}" title="${escapeHtml(moreFamsTooltip)}">+${hiddenFams.length}</button>`
+      : isExpanded && fams.length > 2
+        ? `<button type="button" class="pill" data-news-expand-fams="${escapeHtml(s.cluster_id)}" title="${escapeHtml(t("news.collapse_sources"))}">${escapeHtml(t("news.less"))}</button>`
+        : "";
+
+  const reasonsParts = s.brain_match_reasons ?? [];
+  const reasonsHtml =
+    reasonsParts.length > 0 || s.outside_usual
+      ? `<div class="story-match">
+          ${reasonsParts.length > 0 ? `<span>${escapeHtml(t("news.match_prefix", { reasons: reasonsParts.join(" · ") }))}</span>` : ""}
+          ${s.outside_usual ? `<span class="flag">${escapeHtml(t("news.outside_usual"))}</span>` : ""}
+        </div>`
+      : "";
+
+  const leadArt = s.articles?.[0];
+  const leadUrl = fams[0]?.url || leadArt?.url || "";
+  const artLang = leadArt?.language || s.language || "";
+  const hasUnsupportedLang = Boolean(artLang && !isContentLanguageAllowed(artLang));
+  const trSrc = s.translation_source_lang || artLang || "?";
+  const trTgt = s.translation_target_lang || primaryLang;
+  const compareUrls = fams
+    .slice(0, 3)
+    .map((f) => `${f.url}|||${dispHeadline}`)
+    .join(";;;");
+
+  const relAge = formatRelativeTime(String(Math.floor(s.updated_at)));
+  const statusHtml = s.has_conflict
+    ? `<span class="live">${escapeHtml(t("news.contested_age", { age: relAge }))}</span>`
+    : `<span>${escapeHtml(t("news.fam_age", { count: s.independent_families, age: relAge }))}</span>`;
+  const primaryTopic = s.topic_tags?.[0] ?? "";
+  const secondActionKind: "perspectives" | "translate" | "ask" =
+    fams.length >= 2
+      ? "perspectives"
+      : hasUnsupportedLang && leadArt && !hasClusterTr
+        ? "translate"
+        : inChat
+          ? "perspectives"
+          : "ask";
+
+  const secondActionHtml =
+    secondActionKind === "perspectives"
+      ? `<button type="button" class="btn-text" data-news-open-perspectives="${escapeHtml(s.cluster_id)}">${escapeHtml(t("news.perspectives_n", { count: Math.max(1, fams.length) }))}</button>`
+      : secondActionKind === "translate" && leadArt
+        ? `<button type="button" class="btn-text" data-news-translate="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.translate_arrow", { lang: artLang, target: primaryLang }))}</button>`
+        : `<button type="button" class="btn-text" data-news-ask-chat="${escapeHtml(dispHeadline)}">${escapeHtml(t("news.ask_in_chat"))}</button>`;
+
+  const menuOpen = state.newsStoryMenuId === s.cluster_id;
+  const pinnedStoryId = pinnedByCluster.get(s.cluster_id) ?? "";
+
+  // Invariant: no OG images, screenshots, or site iframes in News chat cards.
+  const thumbHtml =
+    !inChat && s.lead_image
+      ? `<img class="story-thumb" src="${escapeHtml(s.lead_image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+      : "";
+
+  return `
+    <article class="story ${thumbHtml ? "" : "no-thumb"}" data-news-cluster="${escapeHtml(s.cluster_id)}">
+      ${thumbHtml}
+      <div class="story-c">
+        <div class="story-meta">
+          ${statusHtml}
+          ${primaryTopic ? `<span>${escapeHtml(primaryTopic)}</span>` : ""}
+          ${s.collapsed_mirrors > 0 ? `<span>${escapeHtml(t("news.plus_wire", { count: s.collapsed_mirrors }))}</span>` : ""}
+          ${
+            hasClusterTr && !showOrig
+              ? `<span class="badge soft">${escapeHtml(t("news.tr_pill", { src: trSrc, tgt: trTgt }))}</span>`
+              : ""
+          }
+          ${renderBandPillHtml(s.has_conflict ? "contested" : s.band, s.confidence10)}
+        </div>
+        <h3 class="story-title">${escapeHtml(dispHeadline)}</h3>
+        ${bulletsHtml}
+        ${reasonsHtml}
+        <div class="story-foot">
+          <div class="pills ${isExpanded ? "expanded" : ""}">
+            ${famHtml}${moreFamsPill}
+          </div>
+          <div class="acts">
+            ${
+              !inChat && leadArt
+                ? `<button type="button" class="btn-text pri" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
+                : ""
+            }
+            ${
+              inChat && leadUrl
+                ? `<button type="button" class="btn-text pri" data-news-open-url="${escapeHtml(leadUrl)}" data-news-open-title="${escapeHtml(dispHeadline)}">${escapeHtml(t("news.open_original"))}</button>`
+                : ""
+            }
+            ${
+              inChat && leadArt
+                ? `<button type="button" class="btn-text" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
+                : ""
+            }
+            ${
+              hasClusterTr
+                ? `<button type="button" class="btn-text" data-news-toggle-orig="${escapeHtml(s.cluster_id)}">${escapeHtml(
+                    showOrig
+                      ? t("news.tr_show_tr", { src: trSrc, tgt: trTgt })
+                      : t("news.tr_show_orig", { src: trSrc })
+                  )}</button>`
+                : ""
+            }
+            ${secondActionHtml}
+            <button
+              type="button"
+              class="btn-text ${pinnedStoryId ? "pri" : ""}"
+              data-news-pin-story="${escapeHtml(s.cluster_id)}"
+              data-news-pinned-id="${escapeHtml(pinnedStoryId)}"
+            >${icon("pin", "ico-sm")}<span>${escapeHtml(
+                pinnedStoryId ? t("news.pinned_story") : t("news.pin_story")
+              )}</span></button>
+            <button type="button" class="btn-text" data-news-save-brain="${escapeHtml(s.cluster_id)}">${escapeHtml(t("common.save"))}</button>
+            <div class="story-more-anchor">
+              <button
+                type="button"
+                class="icon-btn"
+                data-news-story-menu="${escapeHtml(s.cluster_id)}"
+                title="${escapeHtml(t("news.more_actions"))}"
+                aria-expanded="${menuOpen ? "true" : "false"}"
+              >${icon("more", "ico-sm")}</button>
+              ${
+                menuOpen
+                  ? `<div class="menu story-more-menu" role="menu">
+                      ${
+                        fams.length >= 2
+                          ? `<button type="button" class="menu-item" data-news-compare-urls="${escapeHtml(compareUrls)}">${icon("compare", "ico-sm")}<span>${escapeHtml(t("news.compare_n", { count: Math.min(3, fams.length) }))}</span></button>`
+                          : ""
+                      }
+                      ${
+                        hasUnsupportedLang && leadArt && secondActionKind !== "translate"
+                          ? `<button type="button" class="menu-item" data-news-translate="${escapeHtml(leadArt.article_id)}">${icon("translate", "ico-sm")}<span>${escapeHtml(t("news.translate_arrow", { lang: artLang, target: primaryLang }))}</span></button>`
+                          : ""
+                      }
+                      ${
+                        secondActionKind !== "ask"
+                          ? `<button type="button" class="menu-item" data-news-ask-chat="${escapeHtml(s.headline)}">${icon("chat", "ico-sm")}<span>${escapeHtml(t("news.ask_in_chat"))}</span></button>`
+                          : ""
+                      }
+                      <button type="button" class="menu-item danger" data-news-hide-cluster="${escapeHtml(s.cluster_id)}">${icon("trash", "ico-sm")}<span>${escapeHtml(t("news.hide"))}</span></button>
+                    </div>`
+                  : ""
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
 function renderStoryCardsHtml(
   stories: NewsStoryCluster[],
-  lane: "stories"
+  _lane: "stories"
 ): string {
   const pinnedByCluster = new Map<string, string>();
   for (const fs of state.newsFollowedStories) {
@@ -184,178 +393,13 @@ function renderStoryCardsHtml(
   const primaryLang = state.contentTranslationConfig?.primary_language || "en";
 
   return `<div class="news-story-list">${stories
-    .map((s) => {
-      const showOrig = Boolean(state.newsStoryShowOriginal[s.cluster_id]);
-      const hasClusterTr = Boolean(s.translated_headline || s.translated_summary_md);
-      const dispHeadline = !showOrig && s.translated_headline ? s.translated_headline : s.headline;
-      const dispSummaryMd =
-        !showOrig && s.translated_summary_md ? s.translated_summary_md : s.summary_md;
-      const bulletLines = dispSummaryMd
-        .split("\n")
-        .map((ln) => ln.replace(/^[-*•]\s+/, "").trim())
-        .filter(Boolean)
-        .slice(0, 3);
-      const bulletsHtml =
-        bulletLines.length > 0
-          ? `<ul>${bulletLines.map((ln) => `<li>${escapeHtml(ln)}</li>`).join("")}</ul>`
-          : "";
-
-      const fams = s.families ?? [];
-      const isExpanded = expandedStoryFamilyPills.has(s.cluster_id);
-      const shownFams = isExpanded ? fams : fams.slice(0, 2);
-      const hiddenFams = isExpanded ? [] : fams.slice(2);
-      const famHtml = shownFams
-        .map((f) => {
-          const confMark = f.conflict ? " · !" : "";
-          const langTag =
-            f.language && !isContentLanguageAllowed(f.language) ? ` (${f.language})` : "";
-          return `<button type="button" class="pill" data-news-open-url="${escapeHtml(f.url)}" data-news-open-title="${escapeHtml(dispHeadline)}" title="${escapeHtml(t("news.trust_title", { trust: f.trust_effective.toFixed(1), category: f.category, langTag }))}">${escapeHtml(f.domain)} · ${f.trust_effective.toFixed(1)}${escapeHtml(confMark)}${escapeHtml(langTag)}</button>`;
-        })
-        .join("");
-      const moreFamsTooltip = hiddenFams
-        .map((f) => `${f.domain} (${f.trust_effective.toFixed(1)})`)
-        .join(", ");
-      const moreFamsPill =
-        hiddenFams.length > 0
-          ? `<button type="button" class="pill" data-news-expand-fams="${escapeHtml(s.cluster_id)}" title="${escapeHtml(moreFamsTooltip)}">+${hiddenFams.length}</button>`
-          : isExpanded && fams.length > 2
-            ? `<button type="button" class="pill" data-news-expand-fams="${escapeHtml(s.cluster_id)}" title="${escapeHtml(t("news.collapse_sources"))}">${escapeHtml(t("news.less"))}</button>`
-            : "";
-
-      const reasonsParts = s.brain_match_reasons ?? [];
-      const reasonsHtml =
-        reasonsParts.length > 0 || s.outside_usual
-          ? `<div class="story-match">
-              ${reasonsParts.length > 0 ? `<span>${escapeHtml(t("news.match_prefix", { reasons: reasonsParts.join(" · ") }))}</span>` : ""}
-              ${s.outside_usual ? `<span class="flag">${escapeHtml(t("news.outside_usual"))}</span>` : ""}
-            </div>`
-          : "";
-
-      const leadArt = s.articles?.[0];
-      const artLang = leadArt?.language || s.language || "";
-      const hasUnsupportedLang = Boolean(artLang && !isContentLanguageAllowed(artLang));
-      const trSrc = s.translation_source_lang || artLang || "?";
-      const trTgt = s.translation_target_lang || primaryLang;
-      const compareUrls = fams
-        .slice(0, 3)
-        .map((f) => `${f.url}|||${dispHeadline}`)
-        .join(";;;");
-
-      const relAge = formatRelativeTime(String(Math.floor(s.updated_at)));
-      const statusHtml = s.has_conflict
-        ? `<span class="live">${escapeHtml(t("news.contested_age", { age: relAge }))}</span>`
-        : `<span>${escapeHtml(t("news.fam_age", { count: s.independent_families, age: relAge }))}</span>`;
-      const primaryTopic = s.topic_tags?.[0] ?? "";
-      const secondActionKind: "perspectives" | "translate" | "ask" =
-        fams.length >= 2
-          ? "perspectives"
-          : hasUnsupportedLang && leadArt && !hasClusterTr
-            ? "translate"
-            : "ask";
-
-      const secondActionHtml =
-        secondActionKind === "perspectives"
-          ? `<button type="button" class="btn-text" data-news-open-perspectives="${escapeHtml(s.cluster_id)}">${escapeHtml(t("news.perspectives_n", { count: fams.length }))}</button>`
-          : secondActionKind === "translate" && leadArt
-            ? `<button type="button" class="btn-text" data-news-translate="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.translate_arrow", { lang: artLang, target: primaryLang }))}</button>`
-            : `<button type="button" class="btn-text" data-news-ask-chat="${escapeHtml(dispHeadline)}">${escapeHtml(t("news.ask_in_chat"))}</button>`;
-
-      const menuOpen = state.newsStoryMenuId === s.cluster_id;
-      const pinnedStoryId = pinnedByCluster.get(s.cluster_id) ?? "";
-
-      return `
-        <article class="story ${s.lead_image ? "" : "no-thumb"}" data-news-cluster="${escapeHtml(s.cluster_id)}">
-          ${
-            s.lead_image
-              ? `<img class="story-thumb" src="${escapeHtml(s.lead_image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-              : ""
-          }
-          <div class="story-c">
-            <div class="story-meta">
-              ${statusHtml}
-              ${primaryTopic ? `<span>${escapeHtml(primaryTopic)}</span>` : ""}
-              ${s.collapsed_mirrors > 0 ? `<span>${escapeHtml(t("news.plus_wire", { count: s.collapsed_mirrors }))}</span>` : ""}
-              ${
-                hasClusterTr && !showOrig
-                  ? `<span class="badge soft">${escapeHtml(t("news.tr_pill", { src: trSrc, tgt: trTgt }))}</span>`
-                  : ""
-              }
-              ${renderBandPillHtml(s.has_conflict ? "contested" : s.band, s.confidence10)}
-            </div>
-            <h3 class="story-title">${escapeHtml(dispHeadline)}</h3>
-            ${bulletsHtml}
-            ${reasonsHtml}
-            <div class="story-foot">
-              <div class="pills ${isExpanded ? "expanded" : ""}">
-                ${famHtml}${moreFamsPill}
-              </div>
-              <div class="acts">
-                ${
-                  leadArt
-                    ? `<button type="button" class="btn-text pri" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
-                    : ""
-                }
-                ${
-                  hasClusterTr
-                    ? `<button type="button" class="btn-text" data-news-toggle-orig="${escapeHtml(s.cluster_id)}">${escapeHtml(
-                        showOrig
-                          ? t("news.tr_show_tr", { src: trSrc, tgt: trTgt })
-                          : t("news.tr_show_orig", { src: trSrc })
-                      )}</button>`
-                    : ""
-                }
-                ${secondActionHtml}
-                <button
-                  type="button"
-                  class="btn-text ${pinnedStoryId ? "pri" : ""}"
-                  data-news-pin-story="${escapeHtml(s.cluster_id)}"
-                  data-news-pinned-id="${escapeHtml(pinnedStoryId)}"
-                >${icon("pin", "ico-sm")}<span>${escapeHtml(
-                    pinnedStoryId ? t("news.pinned_story") : t("news.pin_story")
-                  )}</span></button>
-                <button type="button" class="btn-text" data-news-save-brain="${escapeHtml(s.cluster_id)}">${escapeHtml(t("common.save"))}</button>
-                <div class="story-more-anchor">
-                  <button
-                    type="button"
-                    class="icon-btn"
-                    data-news-story-menu="${escapeHtml(s.cluster_id)}"
-                    title="${escapeHtml(t("news.more_actions"))}"
-                    aria-expanded="${menuOpen ? "true" : "false"}"
-                  >${icon("more", "ico-sm")}</button>
-                  ${
-                    menuOpen
-                      ? `<div class="menu story-more-menu" role="menu">
-                          ${
-                            fams.length >= 2
-                              ? `<button type="button" class="menu-item" data-news-compare-urls="${escapeHtml(compareUrls)}">${icon("compare", "ico-sm")}<span>${escapeHtml(t("news.compare_n", { count: Math.min(3, fams.length) }))}</span></button>`
-                              : ""
-                          }
-                          ${
-                            hasUnsupportedLang && leadArt && secondActionKind !== "translate"
-                              ? `<button type="button" class="menu-item" data-news-translate="${escapeHtml(leadArt.article_id)}">${icon("translate", "ico-sm")}<span>${escapeHtml(t("news.translate_arrow", { lang: artLang, target: primaryLang }))}</span></button>`
-                              : ""
-                          }
-                          ${
-                            secondActionKind !== "ask"
-                              ? `<button type="button" class="menu-item" data-news-ask-chat="${escapeHtml(s.headline)}">${icon("chat", "ico-sm")}<span>${escapeHtml(t("news.ask_in_chat"))}</span></button>`
-                              : ""
-                          }
-                          ${
-                            false
-                              ? `<button type="button" class="menu-item" data-news-less-topic="${escapeHtml(s.topic_tags[0])}">${icon("x", "ico-sm")}<span>${escapeHtml(t("news.less_like_this"))}</span></button>`
-                              : ""
-                          }
-                          <button type="button" class="menu-item danger" data-news-hide-cluster="${escapeHtml(s.cluster_id)}">${icon("trash", "ico-sm")}<span>${escapeHtml(t("news.hide"))}</span></button>
-                        </div>`
-                      : ""
-                  }
-                </div>
-              </div>
-            </div>
-          </div>
-        </article>
-      `;
-    })
+    .map((s) =>
+      renderNewsStoryCardHtml(s, {
+        inChat: false,
+        pinnedByCluster,
+        primaryLang,
+      })
+    )
     .join("")}</div>`;
 }
 
@@ -910,6 +954,16 @@ export function renderNewsLaneView(
       }${nStat.brain_stories ? ` · ${t("news.in_brain_n", { count: nStat.brain_stories })}` : ""}`
     : "";
 
+  const filterBannerHtml =
+    lane === "stories" && state.newsStoriesFilterQuery
+      ? `
+      <div class="banner news-filter-bar">
+        <span>${escapeHtml(t("news.filtered_by", { query: state.newsStoriesFilterQuery }))}</span>
+        <button id="news-clear-filter-btn" type="button" class="btn sm">${escapeHtml(t("news.clear_filter"))}</button>
+      </div>
+    `
+      : "";
+
   container.innerHTML = `
     <div class="news-view">
       <div class="view-h">
@@ -943,6 +997,7 @@ export function renderNewsLaneView(
           ? renderStatusBannerHtml(state.newsStatusMessage)
           : ""
       }
+      ${filterBannerHtml}
       ${onboardBannerHtml}
       ${renderReaderOverlayHtml()}
       ${bodyHtml}
@@ -1061,17 +1116,311 @@ export function renderNewsSettingsManualView(
   bindNewsViewEvents(container, actions, () => renderNewsSettingsManualView(container, actions));
 }
 
+export interface BindNewsStoryCardEventsOptions {
+  onOpenSiteUrl: (url: string, title: string, activate?: boolean) => void;
+  onCompareUrls?: (urls: Array<{ url: string; title: string }>) => Promise<void>;
+  onAskInNewsChat?: (prompt: string) => Promise<void>;
+  onSendPerspectivesTopic?: (
+    topic: string,
+    clusterId?: string,
+    followedStoryId?: string
+  ) => Promise<void>;
+  onOpenNewsReader?: (articleId: string, clusterId?: string) => void;
+  onRerender: () => void;
+  onRefreshShell: () => void;
+  onStatusToast?: (msg: string, variant?: "info" | "danger") => void;
+  refreshLaneOnMutate?: NewsLane;
+  getExtraClusters?: () => NewsStoryCluster[];
+  skipInChat?: boolean;
+}
+
+export function bindNewsStoryCardEvents(
+  container: HTMLElement,
+  opts: BindNewsStoryCardEventsOptions
+): void {
+  const reRender = opts.onRerender;
+  const setStatus = (msg: string, variant: "info" | "danger" = "info") => {
+    state.newsStatusMessage = msg;
+    opts.onStatusToast?.(msg, variant);
+  };
+  const allKnownClusters = (): NewsStoryCluster[] => [
+    ...state.newsStories,
+    ...state.newsPerspectivesStories,
+    ...(opts.getExtraClusters?.() ?? []),
+  ];
+  const eachTarget = (sel: string, fn: (el: HTMLElement) => void): void => {
+    container.querySelectorAll(sel).forEach((el) => {
+      if (opts.skipInChat && el.closest(".news-chat-stories")) return;
+      fn(el as HTMLElement);
+    });
+  };
+
+  bindFaviconFallbacks(container);
+
+  eachTarget("img.story-thumb", (imgEl) => {
+    imgEl.addEventListener("error", () => {
+      const card = imgEl.closest(".story");
+      imgEl.remove();
+      card?.classList.add("no-thumb");
+    });
+  });
+
+  eachTarget("[data-news-expand-fams]", (btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.getAttribute("data-news-expand-fams") ?? "";
+      if (!cid) return;
+      if (expandedStoryFamilyPills.has(cid)) {
+        expandedStoryFamilyPills.delete(cid);
+      } else {
+        expandedStoryFamilyPills.add(cid);
+      }
+      reRender();
+    });
+  });
+
+  eachTarget("[data-news-story-menu]", (btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const cid = btn.getAttribute("data-news-story-menu") ?? "";
+      if (!cid) return;
+      state.newsStoryMenuId = state.newsStoryMenuId === cid ? null : cid;
+      reRender();
+    });
+  });
+
+  eachTarget("[data-news-open-url]", (btn) => {
+    const readNewsTarget = () => ({
+      url: btn.getAttribute("data-news-open-url") ?? "",
+      title: btn.getAttribute("data-news-open-title") ?? "",
+    });
+    btn.addEventListener("click", () => {
+      const { url, title } = readNewsTarget();
+      if (url) opts.onOpenSiteUrl(url, title, true);
+    });
+    btn.addEventListener("mousedown", (e) => {
+      if ((e as MouseEvent).button === 1) e.preventDefault();
+    });
+    btn.addEventListener("auxclick", (e) => {
+      const me = e as MouseEvent;
+      if (me.button !== 1) return;
+      me.preventDefault();
+      me.stopPropagation();
+      const { url, title } = readNewsTarget();
+      if (url) opts.onOpenSiteUrl(url, title, false);
+    });
+  });
+
+  eachTarget("[data-news-compare-urls]", (btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const raw = btn.getAttribute("data-news-compare-urls") ?? "";
+      const pairs = raw
+        .split(";;;")
+        .filter(Boolean)
+        .map((p) => {
+          const [url, title] = p.split("|||");
+          return { url, title: title || url };
+        });
+      if (pairs.length >= 2 && opts.onCompareUrls) {
+        void opts.onCompareUrls(pairs);
+      }
+    });
+  });
+
+  eachTarget("[data-news-ask-chat]", (btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const prompt = btn.getAttribute("data-news-ask-chat") ?? "";
+      if (prompt && opts.onAskInNewsChat) void opts.onAskInNewsChat(prompt);
+    });
+  });
+
+  eachTarget("[data-news-open-perspectives]", (btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.getAttribute("data-news-open-perspectives") ?? "";
+      if (!cid) return;
+      state.newsStoryMenuId = null;
+      state.newsActiveLane = "perspectives";
+      state.activeTabId = "news-lane:perspectives";
+      state.newsSelectedClusterId = cid;
+      const cl = allKnownClusters().find((s) => s.cluster_id === cid);
+      const fallbackTitle = (btn.closest(".story")?.querySelector(".story-title")?.textContent ?? "").trim();
+      const topicPrompt = cl?.translated_headline || cl?.headline || fallbackTitle;
+      opts.onRefreshShell();
+      if (topicPrompt && opts.onSendPerspectivesTopic) {
+        void opts.onSendPerspectivesTopic(topicPrompt, cid);
+      } else {
+        void refreshNewsState("perspectives").then(() => {
+          opts.onRefreshShell();
+        });
+      }
+    });
+  });
+
+  eachTarget("[data-news-pin-story]", (btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.getAttribute("data-news-pin-story") ?? "";
+      const pinnedId = btn.getAttribute("data-news-pinned-id") ?? "";
+      if (!cid) return;
+      void (async () => {
+        if (pinnedId) {
+          const r = await sidecarUnpinFollowedStory(pinnedId);
+          setStatus(
+            r.ok
+              ? t("news.unpinned_story_toast")
+              : `${t("common.error_prefix")} ${r.error ?? ""}`,
+            r.ok ? "info" : "danger"
+          );
+        } else {
+          const r = await sidecarPinFollowedStory({ cluster_id: cid });
+          setStatus(
+            r.ok
+              ? t("news.pinned_story_toast")
+              : `${t("common.error_prefix")} ${r.error ?? ""}`,
+            r.ok ? "info" : "danger"
+          );
+        }
+        await refreshNewsState("stories");
+        reRender();
+        opts.onRefreshShell();
+      })();
+    });
+  });
+
+  eachTarget("[data-news-save-brain]", (btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.getAttribute("data-news-save-brain") ?? "";
+      if (!cid) return;
+      void sidecarSaveNewsClusterToBrain(cid).then((r) => {
+        setStatus(
+          r.ok
+            ? t("news.saved_brain_status")
+            : `${t("common.error_prefix")} ${r.error ?? t("news.unlock_to_save_brain")}`,
+          r.ok ? "info" : "danger"
+        );
+        reRender();
+      });
+    });
+  });
+
+  eachTarget("[data-news-hide-cluster]", (btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const cid = btn.getAttribute("data-news-hide-cluster") ?? "";
+      if (!cid) return;
+      void sidecarHideNewsCluster(cid).then(async () => {
+        await refreshNewsState(opts.refreshLaneOnMutate ?? state.newsActiveLane);
+        reRender();
+      });
+    });
+  });
+
+  eachTarget("[data-news-less-topic]", (btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const name = btn.getAttribute("data-news-less-topic") ?? "";
+      if (!name) return;
+      void sidecarManageNewsTopic({ action: "suppress", name }).then(async () => {
+        setStatus(t("news.reduced_topic_status", { name }), "info");
+        await refreshNewsState("stories");
+        reRender();
+      });
+    });
+  });
+
+  eachTarget("[data-news-open-reader]", (btn) => {
+    btn.addEventListener("click", () => {
+      const aid = btn.getAttribute("data-news-open-reader") ?? "";
+      if (!aid) return;
+      const cid = btn.closest("[data-news-cluster]")?.getAttribute("data-news-cluster") ?? "";
+      if (opts.onOpenNewsReader) {
+        opts.onOpenNewsReader(aid, cid || undefined);
+        return;
+      }
+      state.newsReaderArticleId = aid;
+      state.newsReaderShowOriginal = false;
+      reRender();
+    });
+  });
+
+  eachTarget("[data-news-toggle-orig]", (btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.getAttribute("data-news-toggle-orig") ?? "";
+      if (!cid) return;
+      state.newsStoryShowOriginal[cid] = !state.newsStoryShowOriginal[cid];
+      reRender();
+    });
+  });
+
+  eachTarget("[data-news-translate]", (btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const aid = btn.getAttribute("data-news-translate") ?? "";
+      if (!aid) return;
+      setStatus(t("news.translating_article"), "info");
+      reRender();
+      const targetLang = state.contentTranslationConfig?.primary_language || "";
+      void sidecarTranslateNewsArticle(aid, targetLang).then(async (r) => {
+        if (r.ok && (r.translated_text || r.title_tr || r.snippet_tr)) {
+          for (const s of allKnownClusters()) {
+            for (const a of s.articles) {
+              if (a.article_id === aid) {
+                if (r.translated_text) a.translated_text = r.translated_text;
+                if (r.title_tr) a.title_tr = r.title_tr;
+                if (r.snippet_tr) a.snippet_tr = r.snippet_tr;
+                if (!s.translated_headline && r.title_tr) s.translated_headline = r.title_tr;
+                if (!s.translated_summary_md && r.snippet_tr) s.translated_summary_md = r.snippet_tr;
+              }
+            }
+          }
+          for (const fs of state.newsFollowedStories) {
+            for (const u of fs.updates) {
+              if (u.article_id === aid) {
+                if (r.translated_text) u.translated_text = r.translated_text;
+                if (r.title_tr) u.title_tr = r.title_tr;
+                if (r.snippet_tr) u.snippet_tr = r.snippet_tr;
+              }
+            }
+          }
+          if (!opts.onOpenNewsReader) {
+            state.newsReaderArticleId = aid;
+            state.newsReaderShowOriginal = false;
+          }
+          setStatus(t("news.translated_article"), "info");
+        } else {
+          setStatus(
+            `${t("common.error_prefix")} ${r.error ?? t("news.translation_failed")}`,
+            "danger"
+          );
+        }
+        reRender();
+      });
+    });
+  });
+}
+
 function bindNewsViewEvents(
   container: HTMLElement,
   actions: NewsViewActions,
   onReRender?: () => void
 ): void {
   const reRender = onReRender ?? (() => renderNewsLaneView(container, actions));
-  container.querySelectorAll("img.story-thumb").forEach((imgEl) => {
-    imgEl.addEventListener("error", () => {
-      const card = imgEl.closest(".story");
-      imgEl.remove();
-      card?.classList.add("no-thumb");
+
+  bindNewsStoryCardEvents(container, {
+    onOpenSiteUrl: actions.onOpenSiteUrl,
+    onCompareUrls: actions.onCompareUrls,
+    onAskInNewsChat: actions.onAskInNewsChat,
+    onSendPerspectivesTopic: actions.onSendPerspectivesTopic,
+    onRerender: reRender,
+    onRefreshShell: actions.onRefreshShell,
+    skipInChat: true,
+  });
+
+  container.querySelector("#news-clear-filter-btn")?.addEventListener("click", () => {
+    state.newsStoriesFilterQuery = "";
+    void refreshNewsState("stories").then(() => {
+      reRender();
+      actions.onRefreshShell();
     });
   });
 
@@ -1121,127 +1470,6 @@ function bindNewsViewEvents(
     btn.addEventListener("click", () => {
       const tab = (btn as HTMLElement).getAttribute("data-news-open-settings") ?? "chat";
       actions.onOpenNewsSettings?.(tab);
-    });
-  });
-
-  container.querySelectorAll("[data-news-expand-fams]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cid = (btn as HTMLElement).getAttribute("data-news-expand-fams") ?? "";
-      if (!cid) return;
-      if (expandedStoryFamilyPills.has(cid)) {
-        expandedStoryFamilyPills.delete(cid);
-      } else {
-        expandedStoryFamilyPills.add(cid);
-      }
-      reRender();
-    });
-  });
-
-  container.querySelectorAll("[data-news-story-menu]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const cid = (btn as HTMLElement).getAttribute("data-news-story-menu") ?? "";
-      if (!cid) return;
-      state.newsStoryMenuId = state.newsStoryMenuId === cid ? null : cid;
-      reRender();
-    });
-  });
-
-  container.querySelectorAll("[data-news-open-url]").forEach((btn) => {
-    const readNewsTarget = () => {
-      const el = btn as HTMLElement;
-      return {
-        url: el.getAttribute("data-news-open-url") ?? "",
-        title: el.getAttribute("data-news-open-title") ?? "",
-      };
-    };
-    btn.addEventListener("click", () => {
-      const { url, title } = readNewsTarget();
-      if (url) actions.onOpenSiteUrl(url, title, true);
-    });
-    btn.addEventListener("mousedown", (e) => {
-      if ((e as MouseEvent).button === 1) e.preventDefault();
-    });
-    btn.addEventListener("auxclick", (e) => {
-      const me = e as MouseEvent;
-      if (me.button !== 1) return;
-      me.preventDefault();
-      me.stopPropagation();
-      const { url, title } = readNewsTarget();
-      if (url) actions.onOpenSiteUrl(url, title, false);
-    });
-  });
-
-  container.querySelectorAll("[data-news-compare-urls]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.newsStoryMenuId = null;
-      const raw = (btn as HTMLElement).getAttribute("data-news-compare-urls") ?? "";
-      const pairs = raw
-        .split(";;;")
-        .filter(Boolean)
-        .map((p) => {
-          const [url, title] = p.split("|||");
-          return { url, title: title || url };
-        });
-      if (pairs.length >= 2) {
-        void actions.onCompareUrls(pairs);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-news-ask-chat]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.newsStoryMenuId = null;
-      const prompt = (btn as HTMLElement).getAttribute("data-news-ask-chat") ?? "";
-      if (prompt) void actions.onAskInNewsChat(prompt);
-    });
-  });
-
-  container.querySelectorAll("[data-news-open-perspectives]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cid = (btn as HTMLElement).getAttribute("data-news-open-perspectives") ?? "";
-      if (!cid) return;
-      state.newsStoryMenuId = null;
-      state.newsActiveLane = "perspectives";
-      state.activeTabId = "news-lane:perspectives";
-      state.newsSelectedClusterId = cid;
-      const cl = [...state.newsStories, ...state.newsPerspectivesStories].find(
-        (s) => s.cluster_id === cid
-      );
-      const topicPrompt = cl?.translated_headline || cl?.headline || "";
-      actions.onRefreshShell();
-      if (topicPrompt && actions.onSendPerspectivesTopic) {
-        void actions.onSendPerspectivesTopic(topicPrompt, cid);
-      } else {
-        void refreshNewsState("perspectives").then(() => {
-          actions.onRefreshShell();
-        });
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-news-pin-story]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const el = btn as HTMLElement;
-      const cid = el.getAttribute("data-news-pin-story") ?? "";
-      const pinnedId = el.getAttribute("data-news-pinned-id") ?? "";
-      if (!cid) return;
-      void (async () => {
-        if (pinnedId) {
-          const r = await sidecarUnpinFollowedStory(pinnedId);
-          state.newsStatusMessage = r.ok
-            ? t("news.unpinned_story_toast")
-            : `${t("common.error_prefix")} ${r.error ?? ""}`;
-        } else {
-          const r = await sidecarPinFollowedStory({ cluster_id: cid });
-          state.newsStatusMessage = r.ok
-            ? t("news.pinned_story_toast")
-            : `${t("common.error_prefix")} ${r.error ?? ""}`;
-        }
-        await refreshNewsState("stories");
-        reRender();
-        actions.onRefreshShell();
-      })();
     });
   });
 
@@ -1310,52 +1538,6 @@ function bindNewsViewEvents(
     });
   });
 
-  container.querySelectorAll("[data-news-save-brain]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cid = (btn as HTMLElement).getAttribute("data-news-save-brain") ?? "";
-      if (!cid) return;
-      void sidecarSaveNewsClusterToBrain(cid).then((r) => {
-        state.newsStatusMessage = r.ok
-          ? t("news.saved_brain_status")
-          : `${t("common.error_prefix")} ${r.error ?? t("news.unlock_to_save_brain")}`;
-        reRender();
-      });
-    });
-  });
-
-  container.querySelectorAll("[data-news-hide-cluster]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.newsStoryMenuId = null;
-      const cid = (btn as HTMLElement).getAttribute("data-news-hide-cluster") ?? "";
-      if (!cid) return;
-      void sidecarHideNewsCluster(cid).then(async () => {
-        await refreshNewsState(state.newsActiveLane);
-        reRender();
-      });
-    });
-  });
-
-  container.querySelectorAll("[data-news-less-topic]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.newsStoryMenuId = null;
-      const name = (btn as HTMLElement).getAttribute("data-news-less-topic") ?? "";
-      if (!name) return;
-      void sidecarManageNewsTopic({ action: "suppress", name }).then(async () => {
-        state.newsStatusMessage = t("news.reduced_topic_status", { name });
-        await refreshNewsState("stories");
-        reRender();
-      });
-    });
-  });
-
-  container.querySelectorAll("[data-news-open-reader]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.newsReaderArticleId = (btn as HTMLElement).getAttribute("data-news-open-reader") ?? null;
-      state.newsReaderShowOriginal = false;
-      reRender();
-    });
-  });
-
   container.querySelector("#news-reader-close-btn")?.addEventListener("click", () => {
     state.newsReaderArticleId = null;
     reRender();
@@ -1364,56 +1546,6 @@ function bindNewsViewEvents(
   container.querySelector("#news-reader-toggle-orig-btn")?.addEventListener("click", () => {
     state.newsReaderShowOriginal = !state.newsReaderShowOriginal;
     reRender();
-  });
-
-  container.querySelectorAll("[data-news-toggle-orig]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cid = (btn as HTMLElement).getAttribute("data-news-toggle-orig") ?? "";
-      if (!cid) return;
-      state.newsStoryShowOriginal[cid] = !state.newsStoryShowOriginal[cid];
-      reRender();
-    });
-  });
-
-  container.querySelectorAll("[data-news-translate]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.newsStoryMenuId = null;
-      const aid = (btn as HTMLElement).getAttribute("data-news-translate") ?? "";
-      if (!aid) return;
-      state.newsStatusMessage = t("news.translating_article");
-      reRender();
-      const targetLang = state.contentTranslationConfig?.primary_language || "";
-      void sidecarTranslateNewsArticle(aid, targetLang).then(async (r) => {
-        if (r.ok && (r.translated_text || r.title_tr || r.snippet_tr)) {
-          for (const s of [...state.newsStories, ...state.newsPerspectivesStories]) {
-            for (const a of s.articles) {
-              if (a.article_id === aid) {
-                if (r.translated_text) a.translated_text = r.translated_text;
-                if (r.title_tr) a.title_tr = r.title_tr;
-                if (r.snippet_tr) a.snippet_tr = r.snippet_tr;
-                if (!s.translated_headline && r.title_tr) s.translated_headline = r.title_tr;
-                if (!s.translated_summary_md && r.snippet_tr) s.translated_summary_md = r.snippet_tr;
-              }
-            }
-          }
-          for (const fs of state.newsFollowedStories) {
-            for (const u of fs.updates) {
-              if (u.article_id === aid) {
-                if (r.translated_text) u.translated_text = r.translated_text;
-                if (r.title_tr) u.title_tr = r.title_tr;
-                if (r.snippet_tr) u.snippet_tr = r.snippet_tr;
-              }
-            }
-          }
-          state.newsReaderArticleId = aid;
-          state.newsReaderShowOriginal = false;
-          state.newsStatusMessage = t("news.translated_article");
-        } else {
-          state.newsStatusMessage = `${t("common.error_prefix")} ${r.error ?? t("news.translation_failed")}`;
-        }
-        reRender();
-      });
-    });
   });
 
   // Chat-based Perspectives events

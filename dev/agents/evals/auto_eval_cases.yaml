@@ -45,3 +45,31 @@ cases:
     429): Individual quota reached. Please upgrade your subscription to increase your
     limits. Resets in 4h40m24s.: RE'
   check_type: runtime_regression
+- id: auto-err-2d9bd13d
+  captured_at: '2026-12-03T15:46:06Z'
+  source_event: tool_error
+  description: 'Could not successfully apply any edits. Please review the file and
+    try smaller edits that you are more confident about.: chunk 0: target content
+    not found in file'
+  check_type: runtime_regression
+- id: auto-err-819b590a
+  captured_at: '2026-12-04T14:47:35Z'
+  source_event: stop_error
+  description: 'Created At: 2026-12-04T15:44:27+01:00 Completed At: 2026-12-04T15:44:28+01:00
+    Encountered error in step execution: Could not successfully apply any edits. Please
+    review the file an'
+  check_type: runtime_regression
+- id: auto-err-9a182643
+  captured_at: '2026-12-04T15:43:26Z'
+  source_event: stop_error
+  description: 'Created At: 2026-12-04T16:41:28+01:00 Completed At: 2026-12-04T16:42:05+01:00
+    Encountered error in step execution: Could not successfully apply any edits. Please
+    review the file an'
+  check_type: runtime_regression
+- id: auto-err-ff033141
+  captured_at: '2026-12-06T09:06:41Z'
+  source_event: stop_error
+  description: 'Created At: 2026-12-06T10:05:55+01:00 Completed At: 2026-12-06T10:06:01+01:00
+    Encountered error in step execution: Could not successfully apply any edits. Please
+    review the file an'
+  check_type: runtime_regression

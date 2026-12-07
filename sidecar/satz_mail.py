@@ -4653,7 +4653,7 @@ class SatzMailManager:
             empty_meta = {"is_triage_query": True, "matched_count": 0, "thread_expanded": False, "query_analysis": {}}
             return ([], empty_meta) if return_meta else []
         low = q_raw.lower()
-        lim = max(1, min(12, int(limit or 6)))
+        lim = max(1, min(25, int(limit or 6)))
 
         acct_id = ""
         with self.db_lock:

@@ -193,6 +193,20 @@ class TestSatzNewsEngine(unittest.TestCase):
         ok_bad_cite, _ = faithful_news("Plan approved [3].", "EU grid plan", srcs)
         self.assertFalse(ok_bad_cite)
 
+        ok_bold_valid, probs_bold = faithful_news(
+            "**European Ministers** approved the **42 Billion** EUR plan in November 2026 [1].",
+            "EU grid plan",
+            srcs,
+        )
+        self.assertTrue(ok_bold_valid, probs_bold)
+
+        ok_bold_halluc, probs_bh = faithful_news(
+            "Ministers launched **Galactic Fantasy Tourism** plan in November 2026 [1].",
+            "EU grid plan",
+            srcs,
+        )
+        self.assertFalse(ok_bold_halluc, probs_bh)
+
         # Mock `_complete_role_prompt` to test trust-blind SatzLLMReader + answer_news_question + divergence
         now = time.time()
         self.rt.news.upsert_article(
@@ -662,7 +676,7 @@ class TestSatzNewsEngine(unittest.TestCase):
             cached = self.rt.enrich_url_previews([{"url": art_url}], fetch_missing=False, max_items=4)
         self.assertEqual(cached[art_url]["image_url"], "https://static.euronews.com/articles/montenegro.jpg")
 
-        # News answer `sources` and `findings` carry snippet and image_url from DB + OpenGraph backfill
+        # News chat answers preserve snippets while stripping OG images and preview grids (v0.26 Section 2 invariant)
         self.rt.news.recluster_and_rank()
         self.rt.update_model_management_config(
             {"role_news_reader": "template", "role_news_analyzer": "template"}
@@ -672,9 +686,13 @@ class TestSatzNewsEngine(unittest.TestCase):
         self.assertTrue(ans["ok"])
         matched_src = [s for s in ans["sources"] if s.get("url") == art_url]
         self.assertTrue(matched_src, ans["sources"])
-        self.assertEqual(matched_src[0].get("image_url"), "https://static.euronews.com/articles/montenegro.jpg")
+        self.assertEqual(matched_src[0].get("image_url"), "")
         self.assertIn("Draft accession treaty", matched_src[0].get("snippet", ""))
-        self.assertTrue(any(f.get("image_url") == "https://static.euronews.com/articles/montenegro.jpg" for f in ans["findings"]))
+        self.assertEqual(ans["findings"], [])
+        self.assertEqual((ans.get("result_shape") or {}).get("kind"), "news_stories")
+        self.assertTrue(
+            all(not str(st.get("lead_image") or "") for st in ((ans.get("result_shape") or {}).get("stories") or []))
+        )
 
     def test_stream_topic_perspectives_finds_dedupes_and_streams(self) -> None:
         now = time.time()

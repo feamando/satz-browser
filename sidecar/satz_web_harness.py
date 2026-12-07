@@ -794,6 +794,85 @@ BRAIN_TOOLS_SPEC: list[dict[str, Any]] = [
     },
 ]
 
+NOTES_TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "name": "search_notes",
+        "description": (
+            "Search the unlocked local Satz Notes workspace (meeting transcripts, voice thoughts, and Markdown notes) "
+            "using hybrid keyword + semantic retrieval. Returns matching note_ids, titles, summaries, action items, and [n] cite tags."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords, attendee, decision, or topic to search across notes and transcripts (empty string lists recent notes).",
+                },
+                "mode": {
+                    "type": "string",
+                    "description": "Optional note kind filter: 'meeting', 'thought', 'manual', or 'pinned'.",
+                },
+                "days": {
+                    "type": "integer",
+                    "description": "Optional lookback window in days (e.g. 7 or 30).",
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "read_note",
+        "description": (
+            "Read the complete Markdown content, AI summary, action items, and speaker-attributed transcript segments "
+            "for a local note by `note_id`, registering it as a cited [n] source."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "note_id": {
+                    "type": "string",
+                    "description": "Exact note_id returned by search_notes or shown in the Notes workspace.",
+                },
+            },
+            "required": ["note_id"],
+        },
+    },
+    {
+        "name": "save_note",
+        "description": (
+            "Create or update a Markdown note in the user's unlocked Satz Notes workspace with optional summary and action items. "
+            "ONLY call when the user explicitly asks to save, write, create, or add a note."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Concise title for the Markdown note.",
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Markdown body content to save.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Optional concise summary text.",
+                },
+                "action_items": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of action item strings.",
+                },
+                "mode": {
+                    "type": "string",
+                    "description": "Note mode: 'manual' (default), 'meeting', or 'thought'.",
+                },
+            },
+            "required": ["title", "body"],
+        },
+    },
+]
+
 NEWS_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "search_news",
@@ -1047,6 +1126,131 @@ def _is_search_howto_noise(url: str, title: str, clean_query: str) -> bool:
     if "how to search the internet" in t_low or "google advanced search" in t_low:
         return True
     return False
+
+
+_WELL_KNOWN_RETAIL_SITES: dict[str, str] = {
+    "asos": "asos.com",
+    "zalando": "zalando.de",
+    "amazon": "amazon.com",
+    "ebay": "ebay.com",
+    "zara": "zara.com",
+    "hm": "hm.com",
+    "h&m": "hm.com",
+    "uniqlo": "uniqlo.com",
+    "nike": "nike.com",
+    "adidas": "adidas.com",
+    "nordstrom": "nordstrom.com",
+    "farfetch": "farfetch.com",
+    "ssense": "ssense.com",
+    "etsy": "etsy.com",
+    "ikea": "ikea.com",
+    "mediamarkt": "mediamarkt.de",
+    "saturn": "saturn.de",
+    "otto": "otto.de",
+    "aboutyou": "aboutyou.de",
+    "booking": "booking.com",
+    "airbnb": "airbnb.com",
+    "expedia": "expedia.com",
+    "reddit": "reddit.com",
+    "github": "github.com",
+}
+
+_COMMERCIAL_OR_PRODUCT_QUERY_RE = re.compile(
+    r"\b(?:boots?|shoes?|sneakers?|trainers?|heels?|sandals?|jacket|coat|jeans|trousers|pants|"
+    r"dress|shirt|hoodie|sweater|bag|backpack|price|prices|pricing|buy|shop|shopping|store|"
+    r"availability|in\s+stock|size|sizes|brand|brands|cheaper|deal|deals|compare|comparison|"
+    r"hotel|hotels|flight|flights|restaurant|menu|rent|rental|order|shipping|delivery)\b",
+    re.IGNORECASE,
+)
+
+_ENCYCLOPEDIC_QUERY_RE = re.compile(
+    r"\b(?:wikipedia|wiki|biography|history\s+of|who\s+(?:was|is)|what\s+is\s+(?:the\s+)?(?:definition|meaning|capital|population|formula)|"
+    r"invented|born|died|theorem|equation|etymology)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_target_site_domains(
+    query: str,
+    combined_sources: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Extracts explicit `domain.tld`, `site:domain`, or named retail site domains referenced in a query."""
+    q = str(query or "").strip()
+    q_low = q.lower()
+    if not q_low:
+        return []
+
+    open_doms_by_root: dict[str, str] = {}
+    for src in combined_sources or []:
+        if not isinstance(src, dict):
+            continue
+        raw_d = str(src.get("domain") or "").strip().lower().removeprefix("www.")
+        if not raw_d:
+            u_s = str(src.get("url") or "").strip()
+            if u_s.startswith(("http://", "https://")):
+                raw_d = urllib.parse.urlsplit(u_s).netloc.lower().removeprefix("www.")
+        if not raw_d or "." not in raw_d:
+            continue
+        parts = [p for p in raw_d.split(".") if p]
+        root = parts[-2] if len(parts) >= 2 else parts[0]
+        if root and root not in open_doms_by_root:
+            open_doms_by_root[root] = raw_d
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(dom: str) -> None:
+        clean_d = str(dom or "").strip().lower().strip(".,;:()[]{}").removeprefix("www.")
+        if clean_d and "." in clean_d and clean_d not in seen:
+            seen.add(clean_d)
+            out.append(clean_d)
+
+    for m in re.finditer(r"(?:site:|https?://)([a-z0-9.-]+\.[a-z]{2,})", q_low):
+        _add(m.group(1))
+    for m in re.finditer(r"\b([a-z0-9-]{2,}\.(?:com|de|co\.uk|uk|org|net|io|eu|fr|es|it|nl|shop|store))\b", q_low):
+        _add(m.group(1))
+
+    for name_tok, default_dom in _WELL_KNOWN_RETAIL_SITES.items():
+        if re.search(rf"(?<![a-z0-9]){re.escape(name_tok)}(?![a-z0-9])", q_low):
+            _add(open_doms_by_root.get(name_tok, default_dom))
+
+    for root, full_dom in open_doms_by_root.items():
+        if len(root) >= 3 and re.search(rf"(?<![a-z0-9]){re.escape(root)}(?![a-z0-9])", q_low):
+            _add(full_dom)
+
+    for m in re.finditer(
+        r"\b(?:across|between|on|from)\s+([a-z][a-z0-9-]{2,})(?:\s+(?:and|&|vs\.?|versus|,)\s+([a-z][a-z0-9-]{2,}))+",
+        q_low,
+    ):
+        span_txt = m.group(0)
+        for w in re.findall(r"[a-z][a-z0-9-]{2,}", span_txt):
+            if w in {"across", "between", "from", "and", "versus", "the", "both", "sites", "site", "pages", "page", "tabs", "tab", "web", "online", "store", "stores"}:
+                continue
+            if w in open_doms_by_root:
+                _add(open_doms_by_root[w])
+            elif w in _WELL_KNOWN_RETAIL_SITES:
+                _add(_WELL_KNOWN_RETAIL_SITES[w])
+    return out
+
+
+def _build_scoped_site_core_query(query: str, target_domains: list[str]) -> str:
+    """Strips conversational scaffolding and site names so `core site:<dom>` searches cleanly."""
+    core = _strip_question_scaffolding(query)
+    core = re.sub(r"\bsite:[a-z0-9.-]+\b", " ", core, flags=re.IGNORECASE)
+    core = re.sub(
+        r"\b(?:find|show|compare|check|across|between|both|sites?|pages?|tabs?|and|on|from|for\s+me)\b",
+        " ",
+        core,
+        flags=re.IGNORECASE,
+    )
+    for dom in target_domains:
+        parts = [p for p in dom.lower().split(".") if len(p) >= 2 and p not in {"com", "co", "uk", "de", "org", "net", "en", "www"}]
+        for p in parts:
+            core = re.sub(rf"\b{re.escape(p)}\b", " ", core, flags=re.IGNORECASE)
+        core = re.sub(rf"\b{re.escape(dom)}\b", " ", core, flags=re.IGNORECASE)
+    core = re.sub(r"\s+", " ", core).strip(" ,.;:!?")
+    return core[:120]
+
 
 
 _SENSITIVE_CONTROL_RE = re.compile(
@@ -1493,6 +1697,8 @@ def build_cloud_web_system_addendum(
         parts = [
             f"SATZ SETTINGS WORKSPACE HARNESS (local date: {today_str}):\n"
             "- You are inside Satz Browser's encrypted Settings conversation. Use the provided `settings_*` function tools directly instead of telling the user to hunt through menus.\n"
+            "- STRICT TOOL EXECUTION RULE: Whenever the user asks to change, switch, set, enable, disable, or inspect a setting (including model roles via `settings_set_model_roles` or `settings_get_model_roles`), you MUST call the corresponding `settings_*` tool BEFORE claiming 'Done', 'updated', or 'changed'. NEVER claim a setting was changed unless a `settings_*` tool call in this turn returned `ok: true` with exact saved IDs.\n"
+            "- MODEL ROLES: When resolving friendly model names (like 'mistral 3-5', 'gemini flash', 'gemma', 'planck', 'hertz'), call `settings_get_model_roles` if unsure of the exact model ID string, then pass the exact model ID (e.g. `mistral:mistral-medium-3-5 (cloud)`) to `settings_set_model_roles`.\n"
             "- ZERO-SECRET BOUNDARY: Never ask the user to type or paste raw 6-digit PINs, API keys, app passwords, or OAuth client_secret strings into chat messages. Always call `settings_prepare_*` / `settings_stage_api_key_or_env` / `settings_configure_google_oauth` / `settings_start_google_oauth` so the inline interactive UI card captures secrets out-of-band into encrypted `vault.enc`.\n"
             "- APP-WIDE & RECENT CONTROLS: Use `settings_manage_app_updates` (toggle automatic update checks / background update downloads, trigger checks), `settings_manage_appearance` (theme/layout), `settings_manage_telemetry_and_feedback` (telemetry summary, opt-in sync, bug report popup, routing reset confirmation), and `settings_manage_content_translation` (Mail/News translation).\n"
             "- MODEL ROLES: Inspect available models with `settings_get_model_roles` and apply updates with `settings_set_model_roles` (set `apply_to_all=True` / `all_roles_model` when the user asks to use one model across all settings roles; Mail classifier and Brain encoder stay local).\n"
@@ -1544,6 +1750,10 @@ def build_cloud_web_system_addendum(
         local_lines.append(
             "- **Brain**: Call `search_brain(query)` and `get_brain_entity(slug)` when pre-loaded BRAIN context is missing details."
         )
+    if not active_tools or "search_notes" in active_names or "read_note" in active_names or "save_note" in active_names:
+        local_lines.append(
+            "- **Notes & Transcripts**: Call `search_notes(query, mode, days)` and `read_note(note_id)` to query saved meeting transcripts, action items, and Markdown notes (`[n]` citations). NEVER invoke audio recording from chat; call `save_note` only when the user explicitly asks to create or save a note."
+        )
     if not active_tools or "search_news" in active_names or "get_news_perspectives" in active_names:
         local_lines.append(
             "- **News**: Call `search_news(query, lane)` (`top`/`for_you`/`perspectives`) and `get_news_perspectives(cluster_id)` for clustered news and framing spread."
@@ -1561,7 +1771,8 @@ def build_cloud_web_system_addendum(
             "LATENCY & TOOL DISCIPLINE:\n"
             "- Answer directly from `SOURCES`, `SATZ BRAIN`, or your own knowledge in a single pass whenever sufficient; do NOT call tools speculatively.\n"
             "- When multiple independent lookups are genuinely needed, emit those tool calls together in one parallel batch.\n"
-            "- Never call overlapping tools (`fetch_webpage` and `open_and_read_url`) for the same URL, and never fabricate or guess unmentioned URLs with `[web: off]`."
+            "- Never call overlapping tools (`fetch_webpage` and `open_and_read_url`) for the same URL, and never fabricate or guess unmentioned URLs with `[web: off]`.\n"
+            "- SETTINGS BOUNDARY: You cannot change Satz browser Settings, model roles, API keys, or profiles from a normal tab conversation. If asked, direct the user to open **Settings -> Models** or the **Settings** workspace chat, and never claim a settings change is 'Done' or saved."
         )
     if allow_actor_tools or any(n.startswith("propose_") for n in active_names):
         blocks.append(
@@ -1639,6 +1850,7 @@ class WebSearchSessionHarness:
         self.read_source_calls = 0
         self.mail_tool_calls = 0
         self.brain_tool_calls = 0
+        self.notes_tool_calls = 0
         self.news_tool_calls = 0
         self.nav_tool_calls = 0
         self.max_searches = 4
@@ -1646,6 +1858,7 @@ class WebSearchSessionHarness:
         self.max_read_sources = 12
         self.max_mail_tools = 8
         self.max_brain_tools = 6
+        self.max_notes_tools = 8
         self.max_news_tools = 6
         self.max_nav_tools = 8
         self.effort_level = ""
@@ -2200,6 +2413,57 @@ class WebSearchSessionHarness:
             except Exception:
                 pass
 
+        target_domains = _extract_target_site_domains(scrubbed_q, getattr(self, "combined_sources", None))
+        explicit_wiki = (
+            "wikipedia.org" in target_domains
+            or bool(_ENCYCLOPEDIC_QUERY_RE.search(scrubbed_q))
+            or (category or "").strip().lower() == "search.knowledge"
+        )
+        is_comm_or_site = (not explicit_wiki) and bool(
+            target_domains or _COMMERCIAL_OR_PRODUCT_QUERY_RE.search(scrubbed_q)
+        )
+
+        def _is_wiki_hit(item: dict[str, Any]) -> bool:
+            dom_i = str(item.get("domain") or "").lower()
+            url_i = str(item.get("url") or "").lower()
+            return "wikipedia.org" in dom_i or "wikipedia.org" in url_i or "wikimedia.org" in dom_i
+
+        def _filter_offtopic_wiki(items: list[dict[str, Any]], used_backend: str) -> list[dict[str, Any]]:
+            if not items or explicit_wiki or not is_comm_or_site:
+                return items
+            if str(used_backend or "").lower() == "wikipedia":
+                return []
+            if target_domains:
+                non_wiki = [it for it in items if not _is_wiki_hit(it)]
+                return non_wiki
+            if all(_is_wiki_hit(it) for it in items):
+                return []
+            return items
+
+        def _run_web_obj_search(q_txt: str) -> tuple[list[dict[str, Any]], str]:
+            with web_lock:
+                restore_fallback = False
+                orig_fallback = None
+                if (
+                    not is_patched_web_search
+                    and is_comm_or_site
+                    and hasattr(web_obj, "fallback")
+                    and getattr(web_obj, "fallback", False)
+                ):
+                    orig_fallback = web_obj.fallback
+                    web_obj.fallback = False
+                    restore_fallback = True
+                try:
+                    hits_raw = list(web_obj.search(q_txt) or [])
+                    used_b = str(getattr(web_obj, "last_backend", "") or getattr(web_obj, "backend", "ddgs"))
+                finally:
+                    if restore_fallback:
+                        web_obj.fallback = orig_fallback
+            cleaned_hits = _filter_offtopic_wiki(hits_raw, used_b)
+            if used_b == "wikipedia" and not cleaned_hits:
+                used_b = ""
+            return cleaned_hits, used_b
+
         raw_results: list[dict[str, Any]] = []
         backend_used = ""
         failover_notes: list[str] = []
@@ -2220,13 +2484,13 @@ class WebSearchSessionHarness:
                 drv = str(b_prov.get("api_driver") or b_prov.get("provider_slug") or "ddgs").lower()
                 if drv in seen_drv:
                     continue
+                if explicit_wiki is False and is_comm_or_site and drv == "wikipedia_api":
+                    continue
                 seen_drv.add(drv)
                 b_name = str(b_prov.get("display_name") or drv)
                 if drv == "ddgs":
                     try:
-                        with web_lock:
-                            raw_results = list(web_obj.search(scrubbed_q) or [])
-                            backend_used = str(getattr(web_obj, "last_backend", "") or getattr(web_obj, "backend", "ddgs"))
+                        raw_results, backend_used = _run_web_obj_search(scrubbed_q)
                         if raw_results:
                             break
                     except Exception as exc:
@@ -2245,11 +2509,12 @@ class WebSearchSessionHarness:
                         continue
                     try:
                         self._emit_status(f"searching via {b_name} (#{idx_b + 1})...", "web_search")
-                        raw_results = self._run_search_api_driver(drv, scrubbed_q, api_k, limit)
+                        api_hits = self._run_search_api_driver(drv, scrubbed_q, api_k, limit)
                         backend_used = drv
+                        raw_results = _filter_offtopic_wiki(api_hits, drv)
                         if raw_results:
                             break
-                        failover_notes.append(f"{b_name} returned 0 results")
+                        failover_notes.append(f"{b_name} returned 0 relevant results")
                     except Exception as exc:
                         self.runtime.record_error(f"search_api_{drv}", exc)
                         code_val = getattr(exc, "code", None)
@@ -2262,9 +2527,7 @@ class WebSearchSessionHarness:
 
         if not raw_results and not backend_used:
             try:
-                with web_lock:
-                    raw_results = list(web_obj.search(scrubbed_q) or [])
-                    backend_used = str(getattr(web_obj, "last_backend", "") or getattr(web_obj, "backend", "ddgs"))
+                raw_results, backend_used = _run_web_obj_search(scrubbed_q)
             except Exception as exc:
                 self.runtime.record_error("web_harness_search", exc)
                 return {
@@ -2275,12 +2538,46 @@ class WebSearchSessionHarness:
                     "results": [],
                 }
 
+        # When the user asked across explicit site(s) (e.g. "black boots across asos and zalando")
+        # and the un-scoped query missed one or all named domains, retry cleanly with `core site:<dom>`.
+        if target_domains and ("site:" not in scrubbed_q.lower()) and (not raw_results or not is_patched_web_search):
+            def _root_of(dom_s: str) -> str:
+                parts = [p for p in str(dom_s or "").lower().removeprefix("www.").split(".") if p]
+                return parts[-2] if len(parts) >= 2 else (parts[0] if parts else "")
+
+            present_roots = {
+                _root_of(str(r.get("domain") or domain_of(str(r.get("url") or "")) or ""))
+                for r in raw_results
+            }
+            missing_doms = [d for d in target_domains if _root_of(d) not in present_roots]
+            if missing_doms:
+                core_q = _build_scoped_site_core_query(scrubbed_q, target_domains) or scrubbed_q
+                seen_r_urls = {str(r.get("url") or "").strip() for r in raw_results if r.get("url")}
+                for t_dom in missing_doms[:2]:
+                    scoped_q = f"{core_q} site:{t_dom}".strip()
+                    try:
+                        scoped_hits, scoped_b = _run_web_obj_search(scoped_q)
+                    except Exception:
+                        scoped_hits, scoped_b = [], ""
+                    for sh in scoped_hits:
+                        su = str(sh.get("url") or "").strip()
+                        if su and su not in seen_r_urls:
+                            seen_r_urls.add(su)
+                            raw_results.append(sh)
+                    if scoped_b and not backend_used:
+                        backend_used = scoped_b
+
         filtered = [
             r
             for r in raw_results
             if r.get("url") and not _is_search_howto_noise(str(r.get("url") or ""), str(r.get("title") or ""), scrubbed_q)
         ]
-        chosen = (filtered or raw_results)[:limit]
+        if is_comm_or_site and not explicit_wiki:
+            non_wiki_only = [r for r in raw_results if r.get("url") and not _is_wiki_hit(r)]
+            chosen = (filtered or non_wiki_only)[:limit]
+        else:
+            chosen = (filtered or raw_results)[:limit]
+
 
         valid_items = [
             item
@@ -2428,6 +2725,12 @@ class WebSearchSessionHarness:
             and getattr(getattr(self.runtime, "passwords", None), "unlocked", False)
         )
 
+    def _notes_unlocked(self) -> bool:
+        return bool(
+            getattr(self.runtime, "notes", None) is not None
+            and getattr(getattr(self.runtime, "passwords", None), "unlocked", False)
+        )
+
     def _user_read_act_allowed(self, action_kind: str) -> bool:
         """
         Read/Act security boundary: page or email text NEVER authorizes mutating/propose actions.
@@ -2467,6 +2770,14 @@ class WebSearchSessionHarness:
             return bool(re.search(r"\b(?:compar|vs\.?|versus|side\s+by\s+side|cheaper|best\s+deal|difference\s+between)\b", u_blob, re.I))
         if action_kind == "set_default_provider":
             return bool(re.search(r"\b(?:default|prefer|always\s+use|switch\s+to|set\s+.*\s+provider)\b", u_blob, re.I))
+        if action_kind == "save_note":
+            return bool(
+                re.search(
+                    r"\b(?:save|create|write|add|take|store|jot|keep|make)\b.{0,28}\bnotes?\b",
+                    u_blob,
+                    re.I,
+                )
+            )
         return True
 
     def _active_tools_spec(
@@ -2482,6 +2793,10 @@ class WebSearchSessionHarness:
             if allow_web_tools:
                 tools.extend(WEB_SEARCH_TOOLS_SPEC)
             return tools
+        if getattr(self, "conversation_origin", "chat") == "shopping":
+            return SATZ_TOOL_REGISTRY.active_specs(domains=["shopping"])
+        if getattr(self, "conversation_origin", "chat") == "locate":
+            return SATZ_TOOL_REGISTRY.active_specs(domains=["locate"])
 
         user_clean = (getattr(self, "user_msg", "") or "").strip()
         if not user_clean:
@@ -2575,6 +2890,23 @@ class WebSearchSessionHarness:
         )
         if getattr(self.runtime, "brain", None) is not None and brain_cue:
             tools.extend(BRAIN_TOOLS_SPEC)
+
+        notes_cue = bool(
+            origin == "notes"
+            or qtype == "notes_query"
+            or re.search(
+                r"\b(notes?|meetings?|transcripts?|action\s+items?|recordings?|we\s+decided|thoughts?)\b",
+                u_blob,
+                re.I,
+            )
+        )
+        if self._notes_unlocked() and notes_cue:
+            for n_spec in NOTES_TOOLS_SPEC:
+                if n_spec["name"] == "save_note":
+                    if self._user_read_act_allowed("save_note"):
+                        tools.append(n_spec)
+                else:
+                    tools.append(n_spec)
 
         news_cue = bool(
             origin == "news"
@@ -3130,6 +3462,230 @@ class WebSearchSessionHarness:
             "attributes": rec.get("attributes") or {},
             "relationships": rec.get("relationships") or [],
             "body_md": neutralize_brain_directives_in_source(str(rec.get("body_md") or ""))[:6000],
+        }
+
+    def execute_search_notes(self, query: str = "", mode: str = "", days: int | None = None) -> dict[str, Any]:
+        """Searches local Notes & transcripts and registers matching notes for `[n]` citations."""
+        from satz_brain import neutralize_brain_directives_in_source
+
+        if not self._notes_unlocked():
+            return {"ok": False, "error": "Notes workspace is locked or unavailable."}
+        with self._state_lock:
+            if self.notes_tool_calls >= self.max_notes_tools:
+                return {"ok": False, "error": "Per-turn notes tool budget reached."}
+            self.notes_tool_calls += 1
+
+        q_val = str(query or "").strip()
+        m_val = str(mode or "all").strip().lower() or "all"
+        self._emit_status(f"searching local notes ({q_val or m_val})...", "notes_search")
+        try:
+            res = self.runtime.notes.list_notes(query=q_val, mode=m_val, limit=25, offset=0)
+        except Exception as exc:
+            self.runtime.record_error("harness_search_notes", exc)
+            return {"ok": False, "error": str(exc)}
+
+        notes_rows = list(res.get("notes") or [])
+        if days is not None:
+            try:
+                cutoff = time.time() - max(1, int(days)) * 86400.0
+                notes_rows = [
+                    n for n in notes_rows
+                    if float(n.get("updated_at") or n.get("created_at") or 0.0) >= cutoff
+                ]
+            except Exception:
+                pass
+
+        out_notes: list[dict[str, Any]] = []
+        for row in notes_rows[:6]:
+            nid = str(row.get("note_id") or "")
+            title = str(row.get("title") or row.get("slug") or nid or "Note").strip()
+            n_mode = str(row.get("mode") or "manual")
+            summ = neutralize_brain_directives_in_source(str(row.get("summary") or "")).strip()
+            snip = neutralize_brain_directives_in_source(str(row.get("snippet") or "")).strip()
+            actions = row.get("action_items") if isinstance(row.get("action_items"), list) else []
+            act_lines = [
+                f"[{'x' if a.get('done') else ' '}] {str(a.get('text') or '').strip()}"
+                for a in actions[:8]
+                if isinstance(a, dict) and str(a.get("text") or "").strip()
+            ]
+            body_preview = "\n".join(
+                p for p in [
+                    f"Mode: {n_mode}",
+                    f"Summary: {summ}" if summ else "",
+                    ("Action items:\n" + "\n".join(f"- {ln}" for ln in act_lines)) if act_lines else "",
+                    f"Excerpt: {snip}" if snip else "",
+                ] if p
+            )
+            cite_tag = ""
+            if nid:
+                idx_n, _ = self.register_or_update_source(
+                    source_id=f"note:{nid}",
+                    url=f"satznotes://{nid}",
+                    title=title,
+                    domain="notes",
+                    snippet=summ or snip,
+                    fetched_text=body_preview or title,
+                    capture_mode="notes",
+                    is_open_tab=False,
+                    cache_in_db=False,
+                )
+                cite_tag = f"[{idx_n}]"
+            out_notes.append(
+                {
+                    "note_id": nid,
+                    "slug": str(row.get("slug") or ""),
+                    "title": title,
+                    "mode": n_mode,
+                    "cite_tag": cite_tag,
+                    "summary": summ[:400],
+                    "snippet": snip[:320],
+                    "action_items": act_lines,
+                }
+            )
+        return {
+            "ok": True,
+            "query": q_val,
+            "mode": m_val,
+            "notes": out_notes,
+            "note": "Call read_note(note_id) for complete transcript segments and Markdown notes, and cite [n] inline.",
+        }
+
+    def execute_read_note(self, note_id: str) -> dict[str, Any]:
+        """Reads complete Markdown note, action items, and speaker-attributed transcript segments."""
+        from satz_brain import neutralize_brain_directives_in_source
+
+        if not self._notes_unlocked():
+            return {"ok": False, "error": "Notes workspace is locked or unavailable."}
+        with self._state_lock:
+            if self.notes_tool_calls >= self.max_notes_tools:
+                return {"ok": False, "error": "Per-turn notes tool budget reached."}
+            self.notes_tool_calls += 1
+
+        nid = str(note_id or "").strip()
+        if nid.startswith("satznotes://"):
+            nid = nid.split("satznotes://", 1)[1].strip()
+        elif nid.startswith("note:"):
+            nid = nid.split("note:", 1)[1].strip()
+        if not nid:
+            return {"ok": False, "error": "note_id is required."}
+
+        self._emit_status(f"reading note '{nid[:28]}'...", "notes_search")
+        try:
+            det = self.runtime.notes.get_note_detail(nid)
+        except Exception as exc:
+            self.runtime.record_error("harness_read_note", exc)
+            return {"ok": False, "error": str(exc)}
+        if not det:
+            return {"ok": False, "error": f"Note '{nid}' not found."}
+
+        title = str(det.get("title") or det.get("slug") or nid).strip()
+        summ = neutralize_brain_directives_in_source(str(det.get("summary") or "")).strip()
+        body_md = neutralize_brain_directives_in_source(str(det.get("notes_body") or "")).strip()
+        actions = det.get("action_items") if isinstance(det.get("action_items"), list) else []
+        transcript = det.get("transcript") if isinstance(det.get("transcript"), list) else []
+        tr_lines = [
+            f"[{str(s.get('ts_label') or '00:00')}] {str(s.get('speaker') or 'You')}: "
+            f"{neutralize_brain_directives_in_source(str(s.get('text') or '')).strip()}"
+            for s in transcript[:120]
+            if isinstance(s, dict) and str(s.get("text") or "").strip()
+        ]
+        act_lines = [
+            f"[{'x' if a.get('done') else ' '}] {neutralize_brain_directives_in_source(str(a.get('text') or '')).strip()}"
+            for a in actions[:40]
+            if isinstance(a, dict) and str(a.get("text") or "").strip()
+        ]
+        full_doc = "\n\n".join(
+            part for part in [
+                f"Mode: {det.get('mode') or 'manual'}",
+                f"Summary:\n{summ}" if summ else "",
+                ("Action Items:\n" + "\n".join(f"- {ln}" for ln in act_lines)) if act_lines else "",
+                f"Notes:\n{body_md}" if body_md else "",
+                ("Transcript:\n" + "\n".join(tr_lines)) if tr_lines else "",
+            ] if part
+        )
+        cite_idx, _ = self.register_or_update_source(
+            source_id=f"note:{det.get('note_id') or nid}",
+            url=f"satznotes://{det.get('note_id') or nid}",
+            title=title,
+            domain="notes",
+            snippet=summ or body_md[:240],
+            fetched_text=full_doc[:14000],
+            capture_mode="notes",
+            is_open_tab=False,
+            cache_in_db=False,
+        )
+        return {
+            "ok": True,
+            "cite_tag": f"[{cite_idx}]",
+            "note_id": str(det.get("note_id") or nid),
+            "title": title,
+            "mode": str(det.get("mode") or "manual"),
+            "summary": summ[:1200],
+            "action_items": actions[:40],
+            "notes_body": body_md[:6000],
+            "transcript": transcript[:120],
+        }
+
+    def execute_save_note(
+        self,
+        title: str,
+        body: str = "",
+        summary: str = "",
+        action_items: list[Any] | None = None,
+        mode: str = "manual",
+    ) -> dict[str, Any]:
+        """Saves a Markdown note in the user's unlocked Notes workspace (Read/Act gated to explicit user intent)."""
+        if not self._user_read_act_allowed("save_note"):
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "Blocked by Read/Act boundary: user's prompt did not ask to save or create a note.",
+            }
+        if not self._notes_unlocked():
+            return {"ok": False, "error": "Notes workspace is locked or unavailable."}
+        with self._state_lock:
+            if self.notes_tool_calls >= self.max_notes_tools:
+                return {"ok": False, "error": "Per-turn notes tool budget reached."}
+            self.notes_tool_calls += 1
+
+        clean_title = str(title or "").strip()[:160]
+        clean_body = str(body or "").strip()
+        if not clean_title and not clean_body:
+            return {"ok": False, "error": "Either title or body is required to save a note."}
+
+        self._emit_status(f"saving note '{(clean_title or 'Note')[:32]}'...", "notes_save")
+        try:
+            saved = self.runtime.notes.create_note(
+                title=clean_title,
+                mode=str(mode or "manual").strip().lower(),
+                summary=str(summary or "").strip(),
+                action_items=list(action_items or []),
+                notes_body=clean_body,
+                conversation_id=self.conversation_id,
+            )
+        except Exception as exc:
+            self.runtime.record_error("harness_save_note", exc)
+            return {"ok": False, "error": str(exc)}
+
+        nid = str(saved.get("note_id") or "")
+        idx_n, _ = self.register_or_update_source(
+            source_id=f"note:{nid}",
+            url=f"satznotes://{nid}",
+            title=str(saved.get("title") or clean_title or "Note"),
+            domain="notes",
+            snippet=str(saved.get("summary") or clean_body[:240]),
+            fetched_text=f"{saved.get('title') or clean_title}\n\n{clean_body}"[:6000],
+            capture_mode="notes",
+            is_open_tab=False,
+            cache_in_db=False,
+        )
+        return {
+            "ok": True,
+            "cite_tag": f"[{idx_n}]",
+            "note_id": nid,
+            "title": str(saved.get("title") or clean_title),
+            "mode": str(saved.get("mode") or "manual"),
+            "md_rel_path": str(saved.get("md_rel_path") or ""),
         }
 
     def execute_search_news(self, query: str = "", lane: str = "top") -> dict[str, Any]:
@@ -3731,11 +4287,25 @@ class WebSearchSessionHarness:
             if tool_domain == "news_settings" and origin_now != "news_settings":
                 return {
                     "ok": False,
+                    "blocked": True,
                     "error": "News Settings tools are restricted to the News Settings workspace conversation.",
                 }
-            if tool_domain != "news_settings" and origin_now != "settings":
+            if tool_domain == "shopping" and origin_now != "shopping":
                 return {
                     "ok": False,
+                    "blocked": True,
+                    "error": "Shopping tools cannot be invoked from page or untrusted chat context.",
+                }
+            if tool_domain == "locate" and origin_now != "locate":
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error": "Locate tools cannot be invoked from page or untrusted chat context.",
+                }
+            if tool_domain not in ("news_settings", "shopping", "locate") and origin_now != "settings":
+                return {
+                    "ok": False,
+                    "blocked": True,
                     "error": "Settings tools are restricted to the Settings workspace conversation.",
                 }
             return SATZ_TOOL_REGISTRY.dispatch(
@@ -3794,6 +4364,24 @@ class WebSearchSessionHarness:
             return self.execute_search_brain(query=str(args.get("query") or ""))
         if name == "get_brain_entity":
             return self.execute_get_brain_entity(slug=str(args.get("slug") or args.get("entity") or ""))
+        if name == "search_notes":
+            return self.execute_search_notes(
+                query=str(args.get("query") or ""),
+                mode=str(args.get("mode") or ""),
+                days=args.get("days"),
+            )
+        if name == "read_note":
+            return self.execute_read_note(note_id=str(args.get("note_id") or args.get("id") or ""))
+        if name == "save_note":
+            raw_actions = args.get("action_items")
+            act_list = list(raw_actions) if isinstance(raw_actions, list) else []
+            return self.execute_save_note(
+                title=str(args.get("title") or ""),
+                body=str(args.get("body") or args.get("notes_body") or ""),
+                summary=str(args.get("summary") or ""),
+                action_items=act_list,
+                mode=str(args.get("mode") or "manual"),
+            )
         if name == "search_news":
             return self.execute_search_news(
                 query=str(args.get("query") or ""),

@@ -4,6 +4,7 @@ export type ConversationOrigin =
   | "mail"
   | "news"
   | "drives"
+  | "notes"
   | "settings"
   | "news_settings"
   | "news_perspectives";
@@ -149,7 +150,92 @@ export interface ChatEmailCard {
   attachments: EmailAttachmentItem[];
   can_unsubscribe?: boolean;
   unsubscribe_method?: string;
+  reason?: "action" | "deadline" | "question" | "change" | "info" | string;
+  needs_reply?: boolean;
+  due_date?: string;
+  ask?: string;
+  has_html?: boolean;
+  allow_remote_images?: boolean;
+  account_id?: string;
 }
+
+export interface MailSummaryTopicSentence {
+  text: string;
+  message_ids: string[];
+}
+
+export interface MailSummaryTopic {
+  topic_id?: string;
+  title: string;
+  sentences: MailSummaryTopicSentence[];
+  cue: "deadline" | "question" | "change" | "money" | "action" | "info" | string;
+  message_ids: string[];
+}
+
+export interface MailSummaryHiddenPromo {
+  message_id: string;
+  subject: string;
+  sender?: string;
+  from_name?: string;
+  from_addr?: string;
+  reason: "promotion" | "bulk" | string;
+}
+
+export interface MailSummaryPayload {
+  window_days?: number;
+  date_range?: string;
+  window?: {
+    days: number;
+    start_ts?: number;
+    end_ts?: number;
+    label: string;
+  };
+  counts: {
+    total_in_window: number;
+    candidates?: number;
+    candidate_count?: number;
+    threads?: number;
+    topics?: number;
+    hidden_promotions?: number;
+    hidden_promotions_count?: number;
+    surfaced_emails_count?: number;
+    dropped_notices?: number;
+    dropped_automated_count?: number;
+  };
+  topics: MailSummaryTopic[];
+  messages: ChatEmailCard[];
+  hidden_promotions: MailSummaryHiddenPromo[];
+  why_these?: string;
+  empty_reason?: string | null;
+}
+
+export type ChatResultShape =
+  | {
+      kind: "mail_messages";
+      items: ChatEmailCard[];
+      query?: string;
+      window_days?: number;
+      no_match?: boolean;
+      total_available?: number;
+    }
+  | ({
+      kind: "mail_summary";
+    } & MailSummaryPayload)
+  | {
+      kind: "news_stories";
+      items: Array<{
+        cluster_id?: string;
+        article_id?: string;
+        source_id: string;
+      }>;
+      stories?: NewsStoryCluster[];
+      query?: string;
+      total_available?: number;
+    }
+  | {
+      kind: "page_previews";
+      items: CitedSourcePreview[];
+    };
 
 export interface ChatImageAttachment {
   id: string;
@@ -190,7 +276,8 @@ export interface SettingsUiCard {
     | "news_source_suggestions_card"
     | "news_perspectives_preview_card"
     | "news_source_trust_card"
-    | "news_add_feed_card";
+    | "news_add_feed_card"
+    | "clarify_card";
   title: string;
   title_key?: string;
   title_vars?: Record<string, string | number>;
@@ -234,12 +321,14 @@ export interface ChatMessage {
   proposals?: BrainProposalItem[];
   findings?: FindingItem[];
   email_cards?: ChatEmailCard[];
+  result_shape?: ChatResultShape;
   email_draft?: MailComposeDraft;
   answer_meta?: AnswerMeta;
   tools_used?: string[];
   images?: ChatImageAttachment[];
   staged_files?: StagedSettingsFile[];
   ui_cards?: SettingsUiCard[];
+  chat_artifacts?: import("./chat_artifacts/types").ChatArtifact[];
 }
 
 export interface AnswerMetaSourceTrust {
@@ -615,8 +704,30 @@ export interface LocalCustomLlmEntry {
   added_at: number;
 }
 
+export interface WhisperCatalogItem {
+  id: string;
+  repo_id: string;
+  label: string;
+  approx_size: string;
+  approx_bytes: number;
+  gated: boolean;
+  recommended: boolean;
+  multilingual: boolean;
+  backend: string;
+  notes: string;
+  path: string;
+  ready: boolean;
+  size_bytes: number;
+  source: string;
+  download?: HfDownloadJob | null;
+}
+
 export interface LocalModelsSnapshot {
   models_dir: string;
+  whisper_dir?: string;
+  whisper_model_id?: string;
+  whisper_ready?: boolean;
+  whisper_catalog?: WhisperCatalogItem[];
   gemma_path: string;
   gemma_ready: boolean;
   local_llm_ready: boolean;
@@ -659,6 +770,7 @@ export interface ModelManagementConfig {
     news_capture?: string;
     news_reader?: string;
     news_analyzer?: string;
+    whisper?: string;
     mail_classifier: string;
     brain_encoder: string;
   };
@@ -692,6 +804,17 @@ export interface SidecarHealth {
     syncing?: boolean;
   } | null;
   drives?: DrivesStatusResponse | null;
+  notes?: {
+    total_notes: number;
+    meetings_count?: number;
+    thoughts_count?: number;
+    manual_count?: number;
+    active_session_id?: string | null;
+    recording?: boolean;
+    mode?: string | null;
+    note_slug?: string | null;
+    locked?: boolean;
+  } | null;
   profile?: {
     unlocked?: boolean;
     active_profile_id?: string | null;
@@ -1207,6 +1330,7 @@ export interface ConvStreamState {
   startedAt: number;
   steps: string[];
   lastUserPrompt: string;
+  artifacts?: import("./chat_artifacts/types").ChatArtifact[];
 }
 
 export interface GoogleOAuthStatus {
@@ -1746,3 +1870,133 @@ export interface ContactsCleanupReport {
   }>;
   total_issues: number;
 }
+
+export type NoteMode = "meeting" | "thought" | "manual";
+export type NoteFilterMode = "all" | "meeting" | "thought" | "manual" | "pinned";
+export type AudioRecordingMode = "meeting" | "thought" | "voice_prompt" | "command_prompt";
+
+export interface NoteActionItem {
+  text: string;
+  done: boolean;
+  owner?: string;
+}
+
+export interface NoteTranscriptSegment {
+  ts_secs: number;
+  ts_label: string;
+  speaker: string;
+  channel?: string;
+  text: string;
+}
+
+export interface NoteSummary {
+  note_id: string;
+  slug: string;
+  entity_type: "note" | "meeting_note" | string;
+  mode: NoteMode;
+  title: string;
+  md_rel_path: string;
+  summary: string;
+  action_items: NoteActionItem[];
+  action_items_count: number;
+  source_url: string;
+  source_title: string;
+  conversation_id: string;
+  duration_secs: number;
+  word_count: number;
+  pinned: boolean;
+  created_at: number;
+  updated_at: number;
+  created_iso: string;
+  updated_iso: string;
+  snippet?: string;
+  score?: number;
+}
+
+export interface NoteDetail extends NoteSummary {
+  abs_path: string;
+  notes_body: string;
+  transcript: NoteTranscriptSegment[];
+  transcript_text: string;
+  raw_markdown: string;
+}
+
+export interface NotesListResponse {
+  ok?: boolean;
+  notes: NoteSummary[];
+  total: number;
+  counts: {
+    all: number;
+    meeting: number;
+    thought: number;
+    manual: number;
+    pinned: number;
+  };
+  locked: boolean;
+}
+
+export interface AudioCapabilities {
+  mic_available: boolean;
+  mic_device_name: string;
+  system_audio_supported: boolean;
+  system_audio_mode: string;
+  system_audio_note: string;
+}
+
+export interface AudioCaptureStartResult {
+  ok: boolean;
+  session_id: string;
+  mode: string;
+  mic_active: boolean;
+  system_active: boolean;
+  system_audio_mode: string;
+  fallback_notice: string;
+}
+
+export interface AudioRecordingSession {
+  session_id: string;
+  mode: AudioRecordingMode;
+  model_id: string;
+  backend: string;
+  state: "recording" | "paused" | "stopping" | "completed" | "error";
+  note_id: string;
+  note_slug: string;
+  elapsed_secs: number;
+  mic_rms: number;
+  system_rms: number;
+  segments_count: number;
+  last_error: string;
+}
+
+export interface AudioStatusResponse {
+  ok: boolean;
+  ram_only_pcm: boolean;
+  default_local: boolean;
+  role_whisper: string;
+  resolved_model_id: string;
+  model_ready: boolean;
+  loaded_model_id: string;
+  loaded_backend: string;
+  active_session: AudioRecordingSession | null;
+  whisper_catalog: WhisperCatalogItem[];
+  privacy_disclosure: string;
+}
+
+export interface AudioStreamEvent {
+  type: "state" | "segment" | "partial" | "done" | "error";
+  session?: AudioRecordingSession;
+  session_id?: string;
+  segment?: NoteTranscriptSegment;
+  transcript?: NoteTranscriptSegment[];
+  transcript_text?: string;
+  note?: NoteDetail | null;
+  error?: string;
+}
+
+export interface AudioLevelEvent {
+  session_id: string;
+  channel: "mic" | "system";
+  rms: number;
+  paused: boolean;
+}
+

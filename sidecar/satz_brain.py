@@ -51,6 +51,7 @@ ENTITY_TYPE_DIRS: dict[str, str] = {
     "promotion": "Entities/Promotions",
     "project": "Projects",
     "note": "Notes",
+    "meeting_note": "Notes/Meetings",
     "fact": "Notes",
     "decision": "Decisions",
     "story": "News/Stories",
@@ -129,6 +130,14 @@ def _parse_ts(val: Any) -> float | None:
         return None
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    return str(val or "").strip().lower() in ("1", "true", "yes")
+
+
 def _entity_event_ts(meta: dict[str, Any]) -> float:
     attrs = meta.get("attributes") or {}
     for cand in (
@@ -136,6 +145,8 @@ def _entity_event_ts(meta: dict[str, Any]) -> float:
         attrs.get("published_at"),
         attrs.get("event_time"),
         meta.get("published_at"),
+        attrs.get("updated_at"),
+        meta.get("updated_at"),
         attrs.get("$synced_ts"),
         attrs.get("synced_at"),
         meta.get("synced_at"),
@@ -145,6 +156,33 @@ def _entity_event_ts(meta: dict[str, Any]) -> float:
         if parsed is not None:
             return parsed
     return 0.0
+
+
+def _effective_entity_tier(meta: dict[str, Any], now_ts: float | None = None) -> int:
+    """Computes effective entity tier; notes/meeting_notes promote to Tier 1 when pinned or updated within 7 days."""
+    etype = str(meta.get("$type") or meta.get("type") or "").strip().lower()
+    attrs = meta.get("attributes") or {}
+    pinned = _is_truthy_flag(meta.get("pinned")) or _is_truthy_flag(attrs.get("pinned")) or _is_truthy_flag(attrs.get("$pinned"))
+    if etype in ("note", "meeting_note") and (
+        etype == "meeting_note"
+        or "pinned" in meta
+        or "pinned" in attrs
+        or "mode" in attrs
+        or "note_id" in attrs
+    ):
+        if pinned:
+            return 1
+        ev_ts = _entity_event_ts(meta)
+        cur = float(now_ts if now_ts is not None else time.time())
+        if ev_ts > 0.0 and (cur - ev_ts) <= 7.0 * 86400.0:
+            return 1
+        return 2
+    if pinned:
+        return 1
+    try:
+        return 1 if int(meta.get("tier") or 2) == 1 else 2
+    except (TypeError, ValueError):
+        return 2
 
 
 def _format_time_tag(ts: float, now_ts: float | None = None) -> str:
@@ -668,7 +706,9 @@ class SatzBrain:
             effective_summary = (summary or fm.get("summary") or content[:160] or clean_name).strip()
             effective_summary = re.sub(r"\s+", " ", effective_summary)[:220]
 
-            effective_tier = tier if tier in (1, 2) else int(fm.get("tier") or (1 if norm_type in TIER1_TYPES else 2))
+            effective_tier = tier if tier in (1, 2) else _effective_entity_tier(
+                {"$type": norm_type, "tier": fm.get("tier") or (1 if norm_type in TIER1_TYPES else 2), "attributes": merged_attrs, "updated": now_iso}
+            )
 
             events: list[dict[str, Any]] = list(fm.get("$events") or [])
             events.append(
@@ -868,9 +908,10 @@ class SatzBrain:
             tier1_rows: list[str] = []
             tier2_rows: list[str] = []
 
+            cur_now = time.time()
             sorted_items = sorted(
                 entities.items(),
-                key=lambda kv: (int(kv[1].get("tier") or 2), str(kv[1].get("updated") or ""), kv[0]),
+                key=lambda kv: (_effective_entity_tier(kv[1], cur_now), str(kv[1].get("updated") or ""), kv[0]),
                 reverse=False,
             )
 
@@ -890,7 +931,7 @@ class SatzBrain:
                         break
                 attr_str = ",".join(attr_pairs) if attr_pairs else ref
 
-                if int(meta.get("tier") or 2) == 1:
+                if _effective_entity_tier(meta, cur_now) == 1:
                     tier1_rows.append(f"{slug}|{etype}|{name}|{status}|{summary}|{attr_str}")
                 else:
                     tier2_rows.append(f"{slug}|{etype}|{name}|{status}|{ref}|{summary[:90]}")
@@ -982,7 +1023,7 @@ class SatzBrain:
             "slug": slug,
             "type": str(meta.get("$type") or "note"),
             "name": str(meta.get("name") or slug),
-            "tier": int(meta.get("tier") or 2),
+            "tier": _effective_entity_tier(meta, cur_now),
             "summary": str(meta.get("summary") or ""),
             "path": ref,
             "source_url": source_url,
@@ -1276,15 +1317,29 @@ class SatzBrain:
                         if t_l and (t_l in search_blob or (query_tokens and any(tok in t_l for tok in query_tokens))):
                             score += 4.0
                             break
-                if int(meta.get("tier") or 2) == 1:
+                eff_tier = _effective_entity_tier(meta, cur_now)
+                if eff_tier == 1:
                     score += 1.0
 
+                has_lex_signal = score > (1.0 if eff_tier == 1 else 0.2)
                 sim = sim_scores.get(slug, 0.0)
-                if sim > 0.12:
+                if sim > 0.24 or (sim > 0.14 and has_lex_signal):
                     score += sim * 2.5
 
+                # Do not inject news 'story' entities into unrelated non-news chats via weak similarity alone.
+                is_news_story_ent = etype_l in ("story", "news_story") or bool(attrs_dict.get("cluster_id"))
+                if is_news_story_ent and not temporal["is_news_query"]:
+                    strong_story_hit = (
+                        (slug in search_blob)
+                        or (name_l and name_l in search_blob)
+                        or matched_name_toks >= 2
+                        or sim >= 0.62
+                    )
+                    if not strong_story_hit:
+                        score = 0.0
+
                 # Time-aware ranking for synced news stories and timestamped knowledge
-                has_topical_signal = score > (1.0 if int(meta.get("tier") or 2) == 1 else 0.2)
+                has_topical_signal = has_lex_signal or sim >= 0.32
                 is_news_story_temporal = temporal["is_news_query"] and etype_l in ("story", "claim")
                 if ev_ts > 0.0 and (has_topical_signal or is_news_story_temporal):
                     if temporal["start_ts"] is not None:
@@ -1296,7 +1351,7 @@ class SatzBrain:
                             score -= 2.5
                     elif temporal["recency_bias"]:
                         score += 2.8 * math.exp(-age_hours / 48.0)
-                    elif etype_l in ("story", "claim", "note"):
+                    elif etype_l in ("claim", "note", "meeting_note") or temporal["is_news_query"]:
                         score += 0.9 * math.exp(-age_hours / 72.0)
 
                     if etype_l == "story" and score > 0.0:
@@ -1764,3 +1819,93 @@ class SatzBrain:
             actor="harness/store_intent",
         )
         return [ent]
+
+    def register_note_file(
+        self,
+        *,
+        slug: str,
+        entity_type: str,
+        rel_path: str,
+        name: str,
+        summary: str,
+        attributes: dict[str, Any] | None = None,
+        updated_iso: str | None = None,
+        pinned: bool = False,
+        aliases: list[str] | None = None,
+        rebuild_index: bool = True,
+    ) -> dict[str, Any]:
+        """Registers or refreshes a structured note Markdown file in registry.yaml and BRAIN.md."""
+        if self.locked:
+            return {
+                "slug": slug,
+                "type": entity_type,
+                "name": name,
+                "path": rel_path,
+                "tier": 2,
+                "summary": summary,
+            }
+        with self.lock:
+            self._entity_emb_cache.pop(slug, None)
+            reg = self._load_registry(copy_for_write=True)
+            now_iso = str(updated_iso or _utc_iso()).strip() or _utc_iso()
+            norm_rel = str(rel_path or "").replace("\\", "/")
+            clean_attrs = dict(attributes or {})
+            clean_attrs["pinned"] = bool(pinned)
+            clean_attrs["updated_at"] = now_iso
+            clean_name = str(name or slug).strip() or slug
+            clean_summary = re.sub(r"\s+", " ", str(summary or clean_name)).strip()[:220]
+            reg_rec: dict[str, Any] = {
+                "$type": "meeting_note" if entity_type == "meeting_note" else "note",
+                "$status": "active",
+                "$ref": norm_rel,
+                "name": clean_name,
+                "tier": 2,
+                "pinned": bool(pinned),
+                "summary": clean_summary,
+                "aliases": [str(a).strip() for a in (aliases or []) if str(a).strip()][:12],
+                "attributes": clean_attrs,
+                "updated_at": now_iso,
+                "updated": now_iso,
+            }
+            eff_tier = _effective_entity_tier(reg_rec)
+            reg_rec["tier"] = eff_tier
+            reg.setdefault("entities", {})[slug] = reg_rec
+            self._save_registry(reg)
+            if rebuild_index:
+                self.regenerate_brain_md()
+            self.invalidate_summary_cache()
+            return {
+                "slug": slug,
+                "type": reg_rec["$type"],
+                "name": clean_name,
+                "path": norm_rel,
+                "tier": eff_tier,
+                "summary": clean_summary,
+                "pinned": bool(pinned),
+                "updated": now_iso,
+            }
+
+    def unregister_note(self, slug: str, *, delete_file: bool = False, rebuild_index: bool = True) -> bool:
+        """Removes a note entity from registry.yaml (and optionally deletes its Markdown file)."""
+        if self.locked or not slug:
+            return False
+        with self.lock:
+            self._entity_emb_cache.pop(slug, None)
+            reg = self._load_registry(copy_for_write=True)
+            entry = (reg.get("entities") or {}).pop(slug, None)
+            if not entry:
+                return False
+            if delete_file:
+                ref = entry.get("$ref")
+                if ref:
+                    p = self.brain_dir / str(ref)
+                    if p.exists():
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+            self._save_registry(reg)
+            if rebuild_index:
+                self.regenerate_brain_md()
+            self.invalidate_summary_cache()
+            return True

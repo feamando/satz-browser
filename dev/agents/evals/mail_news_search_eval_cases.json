@@ -576,5 +576,115 @@
     "surface": "news_briefing",
     "query": "what are today's top stories?",
     "expect_is_briefing": true
+  },
+  {
+    "id": "mail-chat-reader-result-shape-v026",
+    "surface": "mail_chat_reader",
+    "query": "did I get an answer from IT re: a hardware request?",
+    "model_id": "planck (reader)",
+    "expect_contains_any": ["approved", "Friday", "workstation", "laptop", "Hardware request"],
+    "expect_result_shape": "mail_messages",
+    "expect_no_page_previews": true,
+    "expect_ids_in_store": true
+  },
+  {
+    "id": "mail-summary-excludes-promo-and-grounds-v026",
+    "surface": "mail_summary",
+    "query": "summarize my emails from the last 7 days",
+    "docs": [
+      {
+        "id": "eval-sum-human",
+        "thread_id": "thr-eval-roof",
+        "from_name": "Nora Architect",
+        "from_addr": "nora@civicbuild.invalid",
+        "subject": "Bridge timber permit signature due Thursday",
+        "snippet": "Please sign the structural amendment before 16:00.",
+        "body_text": "Hello, please return the signed structural permit amendment before Thursday 16:00.",
+        "label": "email",
+        "needs_reply": 1,
+        "age_hours": 6
+      },
+      {
+        "id": "eval-sum-promo",
+        "thread_id": "thr-eval-promo",
+        "from_name": "ToolsMegaSale",
+        "from_addr": "offers@toolsmegasale.invalid",
+        "subject": "Save 35% on laser levels today",
+        "snippet": "Weekend flash discount code",
+        "body_text": "Shop huge weekend discounts on workshop equipment.",
+        "label": "promotion",
+        "age_hours": 3
+      },
+      {
+        "id": "eval-sum-bulk",
+        "thread_id": "thr-eval-bulk",
+        "from_name": "Architecture Weekly",
+        "from_addr": "digest@archweekly.invalid",
+        "subject": "Digest #44: Ten timber pavilions",
+        "snippet": "Click here to view weekly roundup",
+        "body_text": "Issue 44 covers pavilions in Zurich and Oslo.",
+        "label": "email",
+        "list_unsubscribe": "https://archweekly.invalid/unsub",
+        "age_hours": 4
+      },
+      {
+        "id": "eval-sum-noise",
+        "thread_id": "thr-eval-noise",
+        "from_name": "CloudBackup",
+        "from_addr": "noreply@cloudbackup.invalid",
+        "subject": "Daily snapshot succeeded",
+        "snippet": "Routine backup completed cleanly",
+        "body_text": "All volumes backed up without errors.",
+        "label": "information",
+        "age_hours": 5
+      }
+    ],
+    "expect_result_shape": "mail_summary",
+    "expected_candidate_ids": ["eval-sum-human"],
+    "expected_hidden_promo_ids": ["eval-sum-promo", "eval-sum-bulk"],
+    "expected_dropped_noise_ids": ["eval-sum-noise"]
+  },
+  {
+    "id": "news-chat-cards-cluster-and-single-source-v026",
+    "surface": "news_chat_cards",
+    "query": "solid state battery manufacturing ceramics",
+    "articles": [
+      {
+        "article_id": "eval-nc-c1",
+        "url": "https://spectrum.example.org/solid-state-ceramics-1",
+        "domain": "spectrum.example.org",
+        "title": "Solid state battery ceramic electrolyte manufacturing line opens",
+        "snippet": "Dry-coated ceramic separators double cell cyclability.",
+        "body_text": "Battery engineers demonstrated pilot solid state battery ceramic electrolyte manufacturing.",
+        "trust_effective": 8.4,
+        "age_hours": 3
+      },
+      {
+        "article_id": "eval-nc-c2",
+        "url": "https://ft.example.com/solid-state-ceramics-2",
+        "domain": "ft.example.com",
+        "title": "Automakers fund solid state battery ceramic manufacturing plant",
+        "snippet": "Consortium commits capital for ceramic separator sintering.",
+        "body_text": "Pilot production targets solid state battery ceramic electrolyte scaling.",
+        "trust_effective": 8.3,
+        "age_hours": 4
+      },
+      {
+        "article_id": "eval-nc-solo",
+        "url": "https://ceramicslab.example.edu/garnet-separator-solo",
+        "domain": "ceramicslab.example.edu",
+        "title": "Garnet oxide separator sintered for solid state battery manufacturing",
+        "snippet": "Independent academic paper shows crack-free densification.",
+        "body_text": "Ceramic researchers tested rapid microwave sintering for solid state battery cells.",
+        "trust_effective": 8.6,
+        "age_hours": 2,
+        "unclustered": true
+      }
+    ],
+    "extra_matching_articles": 6,
+    "expect_result_shape": "news_stories",
+    "expected_article_ids": ["eval-nc-c1", "eval-nc-solo"],
+    "expect_max_cards": 6,
+    "expect_no_og_images": true
   }
 ]

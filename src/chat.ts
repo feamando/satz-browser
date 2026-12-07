@@ -4,7 +4,22 @@ import { icon } from "./design-system/icons";
 import { getConfiguredDriveProviders } from "./drives";
 import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount, tDynamic } from "./i18n";
-import { bindComposeEditorEvents, renderComposeEditorHtml } from "./mail";
+import {
+  bindComposeEditorEvents,
+  bindEmailAccordionEvents,
+  renderComposeEditorHtml,
+  renderEmailAccordionHtml,
+  type EmailAccordionItem,
+} from "./mail";
+import {
+  bindNewsStoryCardEvents,
+  renderNewsStoryCardHtml,
+} from "./news";
+import {
+  bindChatArtifactsEvents,
+  renderChatArtifactsHtml,
+  type ChatArtifact,
+} from "./chat_artifacts";
 import { scheduleWebviewLayoutSync } from "./tabs";
 import {
   cacheUrlPreviews,
@@ -21,6 +36,7 @@ import {
   getUiLayoutPref,
   getUiThemePref,
   IS_MAC,
+  isChatArtifactsEnabled,
   isConvStreaming,
   MOD_LABEL,
   normalizePreviewUrlKey,
@@ -36,11 +52,13 @@ import type {
   ChatEmailCard,
   ChatImageAttachment,
   ChatMessage,
+  ChatResultShape,
   CitationCheckEntry,
   CitedSourcePreview,
   FindingItem,
   LocalModelId,
   MailComposeDraft,
+  NewsStoryCluster,
   SettingsUiCard,
   SourceItem,
   StagedSettingsFile,
@@ -151,6 +169,10 @@ const hoverContainerActions = new WeakMap<HTMLElement, ChatActions>();
 
 export function applyCachedPreviewsToChatDom(previews: CitedSourcePreview[]): void {
   if (!previews || previews.length === 0) return;
+  const orig = state.activeDetail?.conversation.origin ?? "chat";
+  if (isChatArtifactsEnabled() && orig !== "mail" && orig !== "news" && orig !== "news_perspectives") {
+    return;
+  }
   for (const pv of previews) {
     patchPreviewCardsInContainer(document.body, pv);
   }
@@ -602,8 +624,11 @@ function renderLinkPreviewPopoverDom(
           return;
         }
         cacheUrlPreviews(values);
-        for (const pv of values) {
-          patchPreviewCardsInContainer(container, pv);
+        const origNow = state.activeDetail?.conversation.origin ?? "chat";
+        if (!isChatArtifactsEnabled() || origNow === "mail" || origNow === "news" || origNow === "news_perspectives") {
+          for (const pv of values) {
+            patchPreviewCardsInContainer(container, pv);
+          }
         }
         if (
           document.getElementById(LINK_PREVIEW_POPOVER_ID) &&
@@ -971,6 +996,14 @@ export interface ChatActions {
     stagedFiles?: StagedSettingsFile[]
   ) => void;
   onRetryMessage?: (text: string, images?: ChatImageAttachment[], msgId?: string) => void;
+  onClarifyCardChoice?: (
+    msgId: string,
+    cardId: string,
+    choiceValue: string,
+    choiceLabel?: string
+  ) => void;
+  onSearchAgainShopping?: (query: string) => void;
+  onDismissShopSource?: (msgId: string, artifactId: string, domain: string) => void;
   onStageConfigFiles?: (files: File[], convId: string) => Promise<void>;
   onSettingsCardCreateProfile?: (msgId: string, cardId: string, name: string, pin: string) => Promise<void>;
   onSettingsCardUnlockProfile?: (msgId: string, cardId: string, profileId: string, pin: string, useKeychain?: boolean) => Promise<void>;
@@ -1006,6 +1039,8 @@ export interface ChatActions {
   onToggleMail?: () => void;
   onToggleDrives?: () => void;
   onOpenDrivesFiles?: () => void;
+  onOpenNotesList?: () => void;
+  onToggleVoicePrompt?: () => void;
   onStartInlineCompose?: () => void;
   onPopoutInlineCompose?: (draft: MailComposeDraft) => void;
   onComposeDraftUpdated?: (msgId: string, draft: MailComposeDraft) => void;
@@ -1013,6 +1048,10 @@ export interface ChatActions {
   onToast?: (msg: string, variant?: "info" | "danger") => void;
   onNewsTrustDelta?: (msgId: string, domain: string, delta: number) => void;
   onOpenNewsLane?: (lane: string) => void;
+  onShowMoreInNews?: (query: string) => void;
+  onCompareNewsUrls?: (urls: Array<{ url: string; title: string }>) => Promise<void>;
+  onOpenNewsReader?: (articleId: string, clusterId?: string) => void;
+  onAskInNewsChat?: (prompt: string) => Promise<void>;
   onOpenNewsSettings?: (targetTab?: string) => void;
   onNewsSettingsToggleFeed?: (
     msgId: string,
@@ -1062,6 +1101,21 @@ export interface ChatActions {
   onConfirmTaskStep?: (taskId: string, stepId: string, confirmToken: string) => void;
   onCancelTaskStep?: (taskId: string, stepId: string) => void;
   onOpenEmailTab?: (messageId: string, subject: string) => void;
+  onOpenComposeTab?: (seed?: {
+    account_id?: string;
+    to?: string;
+    cc?: string;
+    subject?: string;
+    body?: string;
+    in_reply_to?: string;
+    references?: string;
+    reply_to_message_id?: string;
+  }) => void;
+  onBindEmailReader?: (
+    messageId: string,
+    detailObj: Record<string, unknown> | undefined,
+    scopeEl?: HTMLElement
+  ) => void;
   onPrepareUnsubscribe?: (messageId: string, senderName: string) => void;
   onArchiveSenderFromTask?: (taskId: string, senderEmail: string) => void;
   onPreviewMailAttachment?: (messageId: string, partId: string) => void;
@@ -1298,6 +1352,7 @@ export function renderChatPanel(
   const isMailConv = detail.conversation.origin === "mail";
   const isNewsConv = detail.conversation.origin === "news";
   const isDrivesConv = detail.conversation.origin === "drives";
+  const isNotesConv = detail.conversation.origin === "notes";
   const mailEffectiveOn = isMailConv || state.mailContextEnabled;
   const drivesEffectiveOn = isDrivesConv || state.drivesContextEnabled;
   const triageSourceIds = state.mailTriageSources.map((s) => s.id);
@@ -1350,7 +1405,16 @@ export function renderChatPanel(
         </div>
       `;
             })()
-          : isNewsSettingsConv && !isStreamingHere
+          : isNotesConv && !isStreamingHere
+            ? `
+        <div class="sugg">
+          <button class="pill" type="button" data-chat-suggest="Summarize my recent meeting notes">${escapeHtml(t("chat.sugg_notes_recent"))}</button>
+          <button class="pill" type="button" data-chat-suggest="What open action items do I have across my notes?">${escapeHtml(t("chat.sugg_notes_actions"))}</button>
+          <button class="pill" type="button" data-chat-suggest="Search my voice notes">${escapeHtml(t("chat.sugg_notes_search"))}</button>
+          <button class="pill" type="button" data-notes-jump-list="1">${icon("doc", "ico-sm")}<span>${escapeHtml(t("chat.sugg_notes_browse"))}</span></button>
+        </div>
+      `
+            : isNewsSettingsConv && !isStreamingHere
             ? `
         <div class="sugg">
           <button class="pill" type="button" data-chat-suggest="Suggest news topics to follow">${escapeHtml(t("chat.sugg_ns_topics"))}</button>
@@ -1432,7 +1496,9 @@ export function renderChatPanel(
                       m.email_draft,
                       m.images,
                       m.staged_files,
-                      state.messageUiCards[m.id] ?? m.ui_cards
+                      state.messageUiCards[m.id] ?? m.ui_cards,
+                      m.result_shape ?? state.messageResultShape[m.id],
+                      m.chat_artifacts ?? state.messageArtifacts[m.id]
                     )
                   )
                   .join("")
@@ -1456,6 +1522,7 @@ export function renderChatPanel(
                 <div id="streaming-steps-list">${stepsHtml}</div>
               </div>
               <div class="msg-text" id="streaming-msg-text">${escapeHtml(convStream.text)}</div>
+              <div id="streaming-artifacts-list">${renderChatArtifactsHtml(`stream-${convId}`, convStream.artifacts)}</div>
             </div>
           `
               : ""
@@ -1595,16 +1662,32 @@ export function renderChatPanel(
                 )}</span>
               </button>
             </div>
-            <button
-              id="chat-send-btn"
-              type="button"
-              class="send ${isStreamingHere ? "stop" : ""}"
-              ${isStreamingHere ? "disabled" : ""}
-              title="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_title"))}"
-              aria-label="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_aria"))}"
-            >
-              ${isStreamingHere ? `<span class="stop-sq"></span>` : icon("send", "ico-sm")}
-            </button>
+            <div class="composer-end-btns">
+              <button
+                id="chat-mic-btn"
+                type="button"
+                class="chip mic-btn ${
+                  state.audioRecording && state.audioVoiceTarget?.target === "chat"
+                    ? "active rec"
+                    : ""
+                }"
+                ${isStreamingHere ? "disabled" : ""}
+                title="${escapeHtml(t("voice.chat_mic_title", { mod: MOD_LABEL }))}"
+                aria-label="${escapeHtml(t("voice.chat_mic_aria"))}"
+              >
+                ${icon("mic", "ico-sm")}
+              </button>
+              <button
+                id="chat-send-btn"
+                type="button"
+                class="send ${isStreamingHere ? "stop" : ""}"
+                ${isStreamingHere ? "disabled" : ""}
+                title="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_title"))}"
+                aria-label="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_aria"))}"
+              >
+                ${isStreamingHere ? `<span class="stop-sq"></span>` : icon("send", "ico-sm")}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1722,6 +1805,25 @@ export function updateStreamingStatus(
   const list = document.getElementById("chat-messages-list");
   if (list) {
     list.scrollTop = list.scrollHeight;
+  }
+}
+
+export function updateStreamingArtifacts(
+  convId: string,
+  artifacts: ChatArtifact[]
+): void {
+  const s = state.streamsByConv[convId];
+  if (!s) return;
+  s.artifacts = artifacts;
+  const blockEl = document.getElementById("streaming-msg-block");
+  if (blockEl?.getAttribute("data-streaming-conv-id") !== convId) return;
+  const box = document.getElementById("streaming-artifacts-list");
+  if (box) {
+    box.innerHTML = renderChatArtifactsHtml(`stream-${convId}`, artifacts);
+    const list = document.getElementById("chat-messages-list");
+    if (list) {
+      list.scrollTop = list.scrollHeight;
+    }
   }
 }
 
@@ -2616,6 +2718,54 @@ function renderSettingsUiCardsHtml(
       `;
     }
 
+    if (c.kind === "clarify_card") {
+      const questions = Array.isArray(d.questions)
+        ? (d.questions as Array<{
+            id?: string;
+            slot?: string;
+            prompt?: string;
+            chips?: Array<{ label?: string; value?: string }>;
+          }>).slice(0, 2)
+        : [];
+      const justShowLabel = String(d.just_show_me_label ?? t("chat.clarify_just_show_me"));
+      const qsHtml = questions
+        .map((q) => {
+          const promptTxt = String(q?.prompt ?? "").trim();
+          const chips = Array.isArray(q?.chips) ? q.chips.slice(0, 6) : [];
+          const chipsHtml =
+            chips.length > 0
+              ? `<div class="clarify-chips">${chips
+                  .map((ch) => {
+                    const lbl = String(ch?.label ?? ch?.value ?? "").trim();
+                    const val = String(ch?.value ?? lbl).trim();
+                    if (!lbl) return "";
+                    return `<button type="button" class="btn pill clarify-chip" data-sc-clarify-chip="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" data-sc-choice-val="${escapeHtml(val)}" data-sc-choice-lbl="${escapeHtml(lbl)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(lbl)}</button>`;
+                  })
+                  .join("")}</div>`
+              : "";
+          return promptTxt || chipsHtml
+            ? `<div class="clarify-q-block">${promptTxt ? `<div class="clarify-q-prompt">${escapeHtml(promptTxt)}</div>` : ""}${chipsHtml}</div>`
+            : "";
+        })
+        .filter(Boolean)
+        .join("");
+
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="clarify_card">
+          <div class="card-h">
+            <b>${escapeHtml(cardTitle)}</b>
+          </div>
+          ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+          ${cardErrHtml}
+          ${qsHtml ? `<div class="clarify-card-qs">${qsHtml}</div>` : ""}
+          <div class="clarify-actions">
+            <button type="button" class="btn" data-sc-clarify-skip="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" data-sc-choice-val="Just show me" data-sc-choice-lbl="${escapeHtml(justShowLabel)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(justShowLabel)}</button>
+            <span class="settings-card-note">${escapeHtml(t("chat.clarify_reply_hint"))}</span>
+          </div>
+        </div>
+      `;
+    }
+
     return `
       <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-kind="${escapeHtml(c.kind)}">
         <div class="card-h">
@@ -2651,7 +2801,9 @@ export function renderMessageBlock(
   emailDraft?: MailComposeDraft,
   images?: ChatImageAttachment[],
   stagedFiles?: StagedSettingsFile[],
-  uiCards?: SettingsUiCard[]
+  uiCards?: SettingsUiCard[],
+  resultShape?: ChatResultShape,
+  chatArtifacts?: ChatArtifact[]
 ): string {
   let sourceIds: string[] = [];
   if (sourceIdsJson) {
@@ -2867,13 +3019,22 @@ export function renderMessageBlock(
       )
   );
 
-  const effectiveCitedSources: CitedSourcePreview[] = [
-    ...(citedSources ?? []),
-  ];
+  const isNonBrowsingArtifactOrigin =
+    originNow === "mail" ||
+    originNow === "news" ||
+    originNow === "news_perspectives";
+  const allowPagePreviewCards =
+    !isNonBrowsingArtifactOrigin &&
+    !isChatArtifactsEnabled() &&
+    (!resultShape || resultShape.kind === "page_previews");
+
+  const effectiveCitedSources: CitedSourcePreview[] = allowPagePreviewCards
+    ? [...(citedSources ?? [])]
+    : [];
   const seenPreviewUrls = new Set(
     effectiveCitedSources.map((cs) => cs.url.trim()).filter(Boolean)
   );
-  if (role === "assistant" && !isErrorMsg) {
+  if (allowPagePreviewCards && role === "assistant" && !isErrorMsg) {
     // 1. Hydrate from inline Markdown links `[Title](https://...)` (excluding YouTube already rendered as players)
     for (const mLink of content.matchAll(
       /\[([^\][]+)\]\((https?:\/\/[^\s)]+)\)/g
@@ -2909,7 +3070,7 @@ export function renderMessageBlock(
   }
 
   const pagePreviewCardsHtml =
-    effectiveCitedSources.length > 0
+    allowPagePreviewCards && effectiveCitedSources.length > 0
       ? `
       <div class="chat-section-block">
         <div class="label">${escapeHtml(t("chat.page_previews"))} <span class="ct">${effectiveCitedSources.length}</span></div>
@@ -2987,7 +3148,7 @@ export function renderMessageBlock(
       : "";
 
   const findingsHtml =
-    nonVideoFindings.length > 0
+    allowPagePreviewCards && nonVideoFindings.length > 0
       ? `
       <div class="chat-section-block">
         <div class="label">${escapeHtml(t("chat.findings"))} <span class="ct">${nonVideoFindings.length}</span></div>
@@ -3019,7 +3180,40 @@ export function renderMessageBlock(
     `
       : "";
 
-  const emailCardsHtml = renderChatEmailCardsHtml(msgId, emailCards, sourceIds);
+  const emailCardsHtml = renderChatMailResultHtml(
+    msgId,
+    emailCards,
+    sourceIds,
+    resultShape
+  );
+  const newsStoriesHtml =
+    resultShape?.kind === "news_stories" && (resultShape.stories?.length ?? 0) > 0
+      ? (() => {
+          const allStories = resultShape.stories ?? [];
+          const shown = allStories.slice(0, 6);
+          const totalAvail = Math.max(
+            shown.length,
+            resultShape.total_available ?? shown.length
+          );
+          const showMoreBtn =
+            totalAvail > 6 || shown.length >= 6
+              ? `<div class="news-chat-more-row">
+                  <button type="button" class="btn" data-chat-show-more-news="${escapeHtml(resultShape.query ?? "")}">${escapeHtml(t("news.show_more_in_news"))}</button>
+                </div>`
+              : "";
+          return `
+            <div class="chat-section-block news-chat-stories">
+              <div class="label">${escapeHtml(t("news.chat_stories_label"))} <span class="ct">${shown.length}</span></div>
+              <div class="news-story-list">
+                ${shown
+                  .map((st) => renderNewsStoryCardHtml(st, { inChat: true }))
+                  .join("")}
+              </div>
+              ${showMoreBtn}
+            </div>
+          `;
+        })()
+      : "";
   const inlineComposeHtml =
     emailDraft && !isErrorMsg
       ? (() => {
@@ -3122,14 +3316,16 @@ export function renderMessageBlock(
         ${citeStatsLabel ? `<span>${escapeHtml(citeStatsLabel)}</span>` : ""}
         ${msgActBtns ? `<span class="msg-meta-acts">${msgActBtns}</span>` : ""}
       </div>
-      <div class="msg-text">${formattedBody}</div>
+      ${resultShape?.kind === "mail_summary" ? "" : `<div class="msg-text">${formattedBody}</div>`}
       ${answerAuditHtml}
       ${readFooterHtml}
       ${brainCitationsListHtml}
       ${embeddedVideosHtml}
       ${emailCardsHtml}
+      ${newsStoriesHtml}
       ${inlineComposeHtml}
       ${renderSettingsUiCardsHtml(msgId, uiCards)}
+      ${renderChatArtifactsHtml(msgId, chatArtifacts)}
       ${findingsHtml}
       ${pagePreviewCardsHtml}
       ${proposalsHtml}
@@ -3241,139 +3437,270 @@ function renderAnswerMetaSectionHtml(
   `;
 }
 
-function renderChatEmailCardsHtml(
-  msgId: string,
-  emailCards: ChatEmailCard[] | undefined,
+function collectChatEmailAccordionItems(
+  rawCards: ChatEmailCard[] | EmailAccordionItem[] | undefined,
   sourceIds: string[]
-): string {
-  const cards: ChatEmailCard[] = [...(emailCards ?? [])];
-  const seenIds = new Set(cards.map((c) => c.message_id));
+): EmailAccordionItem[] {
+  const items: EmailAccordionItem[] = [...(rawCards ?? [])];
+  const seenIds = new Set(items.map((c) => c.message_id).filter(Boolean));
 
   for (const sid of sourceIds) {
-    if (sid.startsWith("mail:")) {
-      const mid = sid.slice(5).trim();
-      if (mid && !seenIds.has(mid)) {
-        const cached = state.mailMessageDetails[mid];
-        const mObj = (cached?.message ?? cached) as Record<string, unknown> | undefined;
-        if (mObj && mObj.id) {
-          seenIds.add(mid);
-          const parts = (mObj.parts ?? {}) as Record<string, string>;
-          cards.push({
-            message_id: mid,
-            source_id: sid,
-            subject: String(mObj.subject ?? t("brain.no_subject")),
-            from_name: String(mObj.from_name ?? ""),
-            from_addr: String(mObj.from_addr ?? ""),
-            date: Number(mObj.date ?? 0),
-            label: String(mObj.label ?? "email"),
-            snippet: String(mObj.snippet ?? ""),
-            body_text: String(parts.new || mObj.body_text || ""),
-            quoted_text: String(parts.quote || ""),
-            attachments: (mObj.attachments as ChatEmailCard["attachments"]) ?? [],
-          });
-        }
-      }
+    if (!sid.startsWith("mail:")) continue;
+    const mid = sid.slice(5).trim();
+    if (!mid || seenIds.has(mid)) continue;
+    const cached = state.mailMessageDetails[mid];
+    const mObj = (cached?.message ?? cached) as Record<string, unknown> | undefined;
+    if (mObj && (mObj.id || mObj.subject)) {
+      seenIds.add(mid);
+      const parts = (mObj.parts ?? {}) as Record<string, string>;
+      items.push({
+        message_id: mid,
+        source_id: sid,
+        thread_id: String(mObj.thread_id ?? ""),
+        account_id: String(mObj.account_id ?? ""),
+        subject: String(mObj.subject ?? t("brain.no_subject")),
+        from_name: String(mObj.from_name ?? ""),
+        from_addr: String(mObj.from_addr ?? ""),
+        date: Number(mObj.date ?? 0),
+        label: String(mObj.label ?? "email"),
+        snippet: String(mObj.snippet ?? ""),
+        body_text: String(parts.new || mObj.body_text || ""),
+        quoted_text: String(parts.quote || ""),
+        has_html: Boolean(mObj.has_html),
+        allow_remote_images: Boolean(mObj.allow_remote_images),
+        attachments: (mObj.attachments as ChatEmailCard["attachments"]) ?? [],
+      });
     }
   }
+  return items;
+}
 
+function renderChatMailResultHtml(
+  msgId: string,
+  emailCards: ChatEmailCard[] | undefined,
+  sourceIds: string[],
+  resultShape?: ChatResultShape
+): string {
+  if (resultShape?.kind === "mail_messages") {
+    const days = Math.max(1, Number(resultShape.window_days || 7));
+    if (resultShape.no_match) {
+      return `
+        <div class="chat-section-block">
+          <div class="mail-empty">${escapeHtml(tCount("mail.no_matching_emails_days", days, { days }))}</div>
+        </div>
+      `;
+    }
+    const items = collectChatEmailAccordionItems(
+      resultShape.items?.length ? resultShape.items : emailCards,
+      sourceIds
+    );
+    if (items.length === 0) {
+      return `
+        <div class="chat-section-block">
+          <div class="mail-empty">${escapeHtml(tCount("mail.no_matching_emails_days", days, { days }))}</div>
+        </div>
+      `;
+    }
+    return `
+      <div class="chat-section-block">
+        <div class="label">${escapeHtml(t("chat.referenced_emails"))} <span class="ct">${items.length}</span></div>
+        ${renderEmailAccordionHtml(items, {
+          initiallyExpanded: 5,
+          namespace: msgId,
+          includeOpenTabBtn: true,
+          openTabLabel: t("mail.open_in_mail"),
+          showMoreButton: true,
+        })}
+      </div>
+    `;
+  }
+
+  if (resultShape?.kind === "mail_summary") {
+    const days = Math.max(
+      1,
+      Number(resultShape.window_days ?? resultShape.window?.days ?? 7)
+    );
+    const dateRange =
+      resultShape.date_range ?? resultShape.window?.label ?? "";
+    const summaryMsgs = collectChatEmailAccordionItems(
+      resultShape.messages?.length ? resultShape.messages : emailCards,
+      []
+    );
+    const msgById = new Map(summaryMsgs.map((m) => [m.message_id, m]));
+    const topics = resultShape.topics ?? [];
+    const hiddenPromos = resultShape.hidden_promotions ?? [];
+    const counts = resultShape.counts;
+    const candCount =
+      counts?.candidates ?? counts?.candidate_count ?? summaryMsgs.length;
+    const hiddenCount =
+      hiddenPromos.length ||
+      counts?.hidden_promotions ||
+      counts?.hidden_promotions_count ||
+      0;
+    const whyThese = String(resultShape.why_these || "").trim();
+    const showHidden = Boolean(state.expandedSummaryHiddenPromos[msgId]);
+    const showWhy = Boolean(state.expandedSummaryWhy[msgId]);
+
+    const headHtml = `
+      <div class="mail-sum-head">
+        <div class="mail-sum-head-meta">
+          <b>${escapeHtml(tCount("mail.sum_header_counts", candCount))}</b>
+          ${dateRange ? `<span>· ${escapeHtml(dateRange)}</span>` : ""}
+          ${hiddenCount > 0 ? `<span>· ${escapeHtml(tCount("mail.sum_promos_hidden", hiddenCount))}</span>` : ""}
+        </div>
+        <div class="mail-sum-head-acts">
+          ${
+            hiddenPromos.length > 0
+              ? `<button type="button" class="btn-text" data-mail-sum-toggle-hidden="${escapeHtml(msgId)}" aria-expanded="${showHidden ? "true" : "false"}">${escapeHtml(showHidden ? t("mail.sum_hide_hidden") : t("mail.sum_show_hidden"))}</button>`
+              : ""
+          }
+          ${
+            whyThese
+              ? `<button type="button" class="btn-text" data-mail-sum-toggle-why="${escapeHtml(msgId)}" aria-expanded="${showWhy ? "true" : "false"}">${escapeHtml(t("mail.sum_why_these"))}</button>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+
+    const hiddenListHtml =
+      showHidden && hiddenPromos.length > 0
+        ? `
+      <div class="mail-sum-hidden-list">
+        ${hiddenPromos
+          .map((hp) => {
+            const who = hp.sender || hp.from_name || hp.from_addr || "";
+            const rLabel =
+              hp.reason === "bulk_sender" || hp.reason === "bulk"
+                ? t("mail.sum_promo_reason_bulk")
+                : t("mail.sum_promo_reason_label");
+            return `
+              <div class="mail-sum-hidden-row">
+                <span class="mail-sum-hidden-subj" title="${escapeHtml(hp.subject)}">${escapeHtml(hp.subject)}</span>
+                <span class="mail-sum-hidden-sender">${escapeHtml(who)}${rLabel ? ` · ${escapeHtml(rLabel)}` : ""}</span>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    `
+        : "";
+
+    const isEmptySummary =
+      resultShape.empty_reason === "no_actionable_mail" ||
+      (topics.length === 0 && summaryMsgs.length === 0);
+
+    if (isEmptySummary) {
+      return `
+        <div class="chat-section-block mail-sum-card">
+          ${headHtml}
+          ${hiddenListHtml}
+          <div class="mail-empty">
+            ${escapeHtml(tCount("mail.sum_empty_days", days, { days }))}${
+              hiddenCount > 0
+                ? ` (${escapeHtml(tCount("mail.sum_promos_hidden", hiddenCount))})`
+                : ""
+            }
+          </div>
+          ${showWhy && whyThese ? `<div class="banner">${escapeHtml(whyThese)}</div>` : ""}
+        </div>
+      `;
+    }
+
+    const topicsHtml =
+      topics.length > 0
+        ? `
+      <div class="label">${escapeHtml(t("mail.sum_topics_heading"))} <span class="ct">${topics.length}</span></div>
+      <div class="mail-sum-topics">
+        ${topics
+          .map((tp) => {
+            const sentText = (tp.sentences ?? [])
+              .map((s) => s.text)
+              .filter(Boolean)
+              .join(" ");
+            const uniqMids = Array.from(new Set(tp.message_ids ?? [])).filter(
+              (mid) => Boolean(mid)
+            );
+            const chipsHtml = uniqMids
+              .map((mid) => {
+                const m = msgById.get(mid);
+                const senderLabel =
+                  m?.from_name || m?.from_addr || mid;
+                return `<button type="button" class="pill mail-sum-chip" data-mail-focus-msg="${escapeHtml(msgId)}" data-mail-focus-mid="${escapeHtml(mid)}">${escapeHtml(t("mail.sum_from_chip", { sender: senderLabel }))}</button>`;
+              })
+              .join("");
+            return `
+              <div class="mail-sum-topic">
+                <div class="mail-sum-topic-h">
+                  <h4 class="mail-sum-topic-title">${escapeHtml(tp.title)}</h4>
+                  <span class="badge soft">${escapeHtml(tp.cue)}</span>
+                </div>
+                <p class="mail-sum-topic-body">${escapeHtml(sentText)}</p>
+                ${chipsHtml ? `<div class="mail-sum-chips">${chipsHtml}</div>` : ""}
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    `
+        : "";
+
+    const emailsHtml =
+      summaryMsgs.length > 0
+        ? `
+      <div class="label">${escapeHtml(t("mail.sum_emails_heading"))} <span class="ct">${summaryMsgs.length}</span></div>
+      ${renderEmailAccordionHtml(summaryMsgs, {
+        initiallyExpanded: 0,
+        namespace: msgId,
+        includeOpenTabBtn: true,
+        openTabLabel: t("mail.open_in_mail"),
+        showMoreButton: false,
+      })}
+    `
+        : "";
+
+    const footerHtml = `
+      <div class="mail-sum-footer">
+        <span>${escapeHtml(
+          tCount("mail.sum_footer", summaryMsgs.length, {
+            count: summaryMsgs.length,
+            days,
+          })
+        )}</span>
+        ${
+          whyThese
+            ? `<button type="button" class="btn-text" data-mail-sum-toggle-why="${escapeHtml(msgId)}" aria-expanded="${showWhy ? "true" : "false"}">${escapeHtml(t("mail.sum_why_these"))}</button>`
+            : ""
+        }
+      </div>
+      ${showWhy && whyThese ? `<div class="banner">${escapeHtml(whyThese)}</div>` : ""}
+    `;
+
+    return `
+      <div class="chat-section-block mail-sum-card">
+        ${headHtml}
+        ${hiddenListHtml}
+        ${topicsHtml}
+        ${emailsHtml}
+        ${footerHtml}
+      </div>
+    `;
+  }
+
+  if (msgId === "mail-triage-overview") return "";
+  const cards = collectChatEmailAccordionItems(emailCards, sourceIds);
   if (cards.length === 0) return "";
 
   return `
     <div class="chat-section-block">
       <div class="label">${escapeHtml(t("chat.referenced_emails"))} <span class="ct">${cards.length}</span></div>
-      ${cards
-        .map((ec) => {
-          const expandKey = `${msgId}:${ec.message_id}`;
-          const isExpanded = Boolean(state.expandedChatEmails[expandKey]);
-          const fromDisp = ec.from_name
-            ? `${ec.from_name} <${ec.from_addr}>`
-            : ec.from_addr;
-          const atts = ec.attachments ?? [];
-          const attsHtml =
-            atts.length > 0
-              ? `
-            <div class="chat-audit-row">
-              <span class="muted">${escapeHtml(t("mail.attachments_n", { count: atts.length }))}</span>
-              ${atts
-                .map((att) => {
-                  const attKey = `${ec.message_id}:${att.part_id}`;
-                  const previewObj = state.previewedAttachments[attKey];
-                  const sizeKb = Math.max(1, Math.round((att.size || 0) / 1024));
-                  return `
-                    <span class="pill">
-                      <span>${escapeHtml(att.filename)} (${escapeHtml(t("mail.att_kb", { size: sizeKb }))})</span>
-                      <button
-                        type="button"
-                        class="btn-text"
-                        data-chat-preview-att="${escapeHtml(ec.message_id)}"
-                        data-part-id="${escapeHtml(String(att.part_id))}"
-                      >${escapeHtml(previewObj ? t("mail.att_hide") : t("chat.att_preview"))}</button>
-                      <button
-                        type="button"
-                        class="btn-text"
-                        data-chat-download-att="${escapeHtml(ec.message_id)}"
-                        data-part-id="${escapeHtml(String(att.part_id))}"
-                      >${escapeHtml(t("chat.download"))}</button>
-                    </span>
-                  `;
-                })
-                .join("")}
-            </div>
-            ${atts
-              .map((att) => {
-                const attKey = `${ec.message_id}:${att.part_id}`;
-                const prev = state.previewedAttachments[attKey];
-                if (!prev || !prev.data_url) return "";
-                if (prev.mime.startsWith("image/")) {
-                  return `<img class="attach-img" src="${escapeHtml(prev.data_url)}" alt="${escapeHtml(prev.filename)}" />`;
-                }
-                return `<embed class="attach-embed" type="${escapeHtml(prev.mime)}" src="${escapeHtml(prev.data_url)}" />`;
-              })
-              .join("")}
-          `
-              : "";
-
-          return `
-            <div class="card inset">
-              <div class="card-h">
-                <b>${escapeHtml(ec.subject)}</b>
-                <span class="badge soft">${escapeHtml(ec.label)}</span>
-                <span class="end">
-                  <button
-                    type="button"
-                    class="btn-text"
-                    data-chat-toggle-email="${escapeHtml(expandKey)}"
-                    data-email-mid="${escapeHtml(ec.message_id)}"
-                  >${escapeHtml(isExpanded ? t("chat.hide_body") : t("chat.show_body"))}</button>
-                  <button
-                    type="button"
-                    class="btn-text"
-                    data-chat-open-email-tab="${escapeHtml(ec.message_id)}"
-                    data-email-subj="${escapeHtml(ec.subject)}"
-                  >${escapeHtml(t("mail.open_tab"))}</button>
-                  ${
-                    ec.can_unsubscribe || ec.label === "promotion"
-                      ? `<button
-                    type="button"
-                    class="btn-text"
-                    data-chat-unsub-email="${escapeHtml(ec.message_id)}"
-                    data-unsub-sender="${escapeHtml(ec.from_name || ec.from_addr)}"
-                  >${escapeHtml(t("mail.unsubscribe"))}</button>`
-                      : ""
-                  }
-                </span>
-              </div>
-              <div class="muted">${escapeHtml(t("chat.from_addr_line", { sender: fromDisp }))}</div>
-              ${
-                isExpanded
-                  ? `<div class="chat-inline-email"><pre>${escapeHtml(ec.body_text || ec.snippet || t("chat.empty_body"))}${ec.quoted_text ? `\n\n--- ${escapeHtml(t("chat.quoted_thread"))} ---\n${escapeHtml(ec.quoted_text)}` : ""}</pre></div>`
-                  : `<div class="muted truncate">${escapeHtml(ec.snippet || ec.body_text.slice(0, 160))}</div>`
-              }
-              ${attsHtml}
-            </div>
-          `;
-        })
-        .join("")}
+      ${renderEmailAccordionHtml(cards, {
+        initiallyExpanded: 5,
+        namespace: msgId,
+        includeOpenTabBtn: true,
+        openTabLabel: t("mail.open_in_mail"),
+        showMoreButton: true,
+      })}
     </div>
   `;
 }
@@ -3839,6 +4166,9 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
   }
 
   container.querySelector("#chat-send-btn")?.addEventListener("click", submit);
+  container.querySelector("#chat-mic-btn")?.addEventListener("click", () => {
+    actions.onToggleVoicePrompt?.();
+  });
 
   container
     .querySelector("#chat-context-expand-btn")
@@ -3892,6 +4222,14 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
     .forEach((btn) => {
       btn.addEventListener("click", () => {
         actions.onOpenDrivesFiles?.();
+      });
+    });
+
+  container
+    .querySelectorAll("[data-notes-jump-list]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        actions.onOpenNotesList?.();
       });
     });
 
@@ -4012,17 +4350,57 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
     });
   });
 
-  container.querySelectorAll("[data-chat-toggle-email]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const el = btn as HTMLElement;
-      const key = el.getAttribute("data-chat-toggle-email") ?? "";
-      const mid = el.getAttribute("data-email-mid") ?? "";
-      if (!key) return;
-      state.expandedChatEmails[key] = !state.expandedChatEmails[key];
-      if (state.expandedChatEmails[key] && mid && actions.onPreviewMailAttachment) {
-        // Ensure full message detail is loaded if not cached yet
-      }
+  bindEmailAccordionEvents(container, {
+    onRerender: () => {
       renderChatPanel(container, actions);
+    },
+    onOpenEmailTab: (mid, subj) => {
+      actions.onOpenEmailTab?.(mid, subj);
+    },
+    onOpenSiteUrl: (url, title) => {
+      actions.onOpenUrlAsTab(url, title, true);
+    },
+    onOpenComposeTab: actions.onOpenComposeTab,
+    onBindEmailReader: actions.onBindEmailReader,
+  });
+
+  container.querySelectorAll("[data-mail-sum-toggle-hidden]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const msgId = (btn as HTMLElement).getAttribute("data-mail-sum-toggle-hidden") ?? "";
+      if (!msgId) return;
+      state.expandedSummaryHiddenPromos[msgId] = !state.expandedSummaryHiddenPromos[msgId];
+      renderChatPanel(container, actions);
+    });
+  });
+
+  container.querySelectorAll("[data-mail-sum-toggle-why]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const msgId = (btn as HTMLElement).getAttribute("data-mail-sum-toggle-why") ?? "";
+      if (!msgId) return;
+      state.expandedSummaryWhy[msgId] = !state.expandedSummaryWhy[msgId];
+      renderChatPanel(container, actions);
+    });
+  });
+
+  container.querySelectorAll("[data-mail-focus-mid]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = btn as HTMLElement;
+      const msgId = el.getAttribute("data-mail-focus-msg") ?? "";
+      const mid = el.getAttribute("data-mail-focus-mid") ?? "";
+      if (!msgId || !mid) return;
+      state.expandedChatEmails[`${msgId}:${mid}`] = true;
+      renderChatPanel(container, actions);
+      const targetRow = container.querySelector(
+        `[data-msg-id="${CSS.escape(msgId)}"] .mail-acc-item[data-mail-acc-item="${CSS.escape(mid)}"]`
+      ) as HTMLElement | null;
+      if (targetRow) {
+        targetRow.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        const toggleBtn = targetRow.querySelector(".mail-acc-btn") as HTMLElement | null;
+        toggleBtn?.focus({ preventScroll: true });
+      }
     });
   });
 
@@ -4066,28 +4444,6 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       if (tid && actions.onSaveAsSkill) {
         el.textContent = t("chat.saved_skill_btn");
         actions.onSaveAsSkill({ taskId: tid });
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-chat-preview-att]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const el = btn as HTMLElement;
-      const mid = el.getAttribute("data-chat-preview-att") ?? "";
-      const partId = el.getAttribute("data-part-id") ?? "";
-      if (mid && actions.onPreviewMailAttachment) {
-        actions.onPreviewMailAttachment(mid, partId);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-chat-download-att]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const el = btn as HTMLElement;
-      const mid = el.getAttribute("data-chat-download-att") ?? "";
-      const partId = el.getAttribute("data-part-id") ?? "";
-      if (mid && actions.onDownloadMailAttachment) {
-        actions.onDownloadMailAttachment(mid, partId);
       }
     });
   });
@@ -4530,6 +4886,22 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
     });
   });
 
+  container.querySelectorAll("[data-sc-clarify-chip], [data-sc-clarify-skip]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const cid =
+        el.getAttribute("data-sc-clarify-chip") ??
+        el.getAttribute("data-sc-clarify-skip") ??
+        "";
+      const mid = el.getAttribute("data-sc-msg") ?? "";
+      const val = el.getAttribute("data-sc-choice-val") ?? "";
+      const lbl = el.getAttribute("data-sc-choice-lbl") ?? "";
+      if (cid && val) {
+        actions.onClarifyCardChoice?.(mid, cid, val, lbl || undefined);
+      }
+    });
+  });
+
   bindChatThreadEvents(container, actions);
 }
 
@@ -4553,6 +4925,27 @@ export function bindChatThreadEvents(
   };
   const getSources = () => opts?.getSources?.() ?? state.activeDetail?.sources ?? [];
   const getMessages = () => opts?.getMessages?.() ?? state.activeDetail?.messages ?? [];
+
+  bindChatArtifactsEvents(container, {
+    onOpenUrlAsTab: (url, title, activate = true) => {
+      actions.onOpenUrlAsTab(url, title, activate);
+    },
+    onSelectTab: (tabId) => {
+      actions.onSelectTab?.(tabId);
+    },
+    onClickCitation: (idx, sid) => {
+      actions.onClickCitation(idx, sid);
+    },
+    onClarifyChoice: (msgId, cardId, choiceVal, choiceLbl) => {
+      actions.onClarifyCardChoice?.(msgId, cardId, choiceVal, choiceLbl);
+    },
+    onSearchAgainShopping: (query) => {
+      actions.onSearchAgainShopping?.(query);
+    },
+    onDismissShopSource: (msgId, artifactId, domain) => {
+      actions.onDismissShopSource?.(msgId, artifactId, domain);
+    },
+  });
 
   container.querySelectorAll("[data-citation-idx]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -4901,4 +5294,42 @@ export function bindChatThreadEvents(
       scheduleCloseLinkPreviewPopover(130);
     }
   });
+
+  container.querySelectorAll("[data-chat-show-more-news]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const q = (btn as HTMLElement).getAttribute("data-chat-show-more-news") ?? "";
+      actions.onShowMoreInNews?.(q);
+    });
+  });
+
+  container
+    .querySelectorAll<HTMLElement>(".news-chat-stories")
+    .forEach((blockEl) => {
+      bindNewsStoryCardEvents(blockEl, {
+        onOpenSiteUrl: (url, title, activate) => {
+          actions.onOpenUrlAsTab(url, title, activate);
+        },
+        onCompareUrls: actions.onCompareNewsUrls,
+        onAskInNewsChat:
+          actions.onAskInNewsChat ??
+          (async (prompt) => {
+            actions.onSendMessage(prompt);
+          }),
+        onSendPerspectivesTopic: actions.onOpenTopicPerspectives,
+        onOpenNewsReader: actions.onOpenNewsReader,
+        onRerender: reRender,
+        onRefreshShell: reRender,
+        onStatusToast: actions.onToast,
+        getExtraClusters: () => {
+          const clusters: NewsStoryCluster[] = [];
+          for (const m of getMessages()) {
+            const sh = state.messageResultShape[m.id] ?? m.result_shape;
+            if (sh?.kind === "news_stories" && sh.stories) {
+              clusters.push(...sh.stories);
+            }
+          }
+          return clusters;
+        },
+      });
+    });
 }

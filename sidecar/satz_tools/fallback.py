@@ -315,7 +315,81 @@ def maybe_fallback_settings_cards(
             session.fallback_reply_text = str(ct_res.get("error") or "Unlock your profile to manage content translation.")
         return list(getattr(session, "ui_cards", []) or [])
 
-    if re.search(r"\b(model|models|gemma|planck|hertz|llm|hugging\s*face|local\s+model)\b", low):
+    if re.search(r"\b(model|models|gemma|planck|hertz|llm|hugging\s*face|local\s+model|gemini|claude|openai|gpt|mistral|anthropic)\b", low):
+        m_role_verb = re.search(
+            r"\b(?:change|set|switch|use|update|make|assign)\b",
+            low,
+        )
+        m_role_noun = re.search(
+            r"\b(?:model|models|chat|reading|reader|planner|web\s+answer|news\s+reader|news\s+analyzer|news\s+planner|analyzer)\b",
+            low,
+        )
+        if m_role_verb and m_role_noun and not re.search(r"\b(?:api\s*key|key|download|install|remove|clear|delete)\b", low):
+            target_spec = ""
+            m_to = re.search(
+                r"\b(?:to|into)\s+([A-Za-z0-9_.:/()+\s-]{2,80}?)(?:\s*(?:please|now|[.!]|$|\band\s+use\b))",
+                q,
+                re.IGNORECASE,
+            )
+            if m_to:
+                target_spec = m_to.group(1).strip()
+            else:
+                m_use_for = re.search(
+                    r"\b(?:use|switch\s+to)\s+([A-Za-z0-9_.:/()+\s-]{2,60}?)\s+(?:for|as)\s+(?:my\s+)?(.+)$",
+                    q,
+                    re.IGNORECASE,
+                )
+                if m_use_for:
+                    target_spec = m_use_for.group(1).strip()
+
+            if target_spec:
+                role_kwargs: dict[str, str] = {}
+                wants_all = bool(re.search(r"\ball\s+(?:my\s+)?models?\b|\bevery\s+role\b", low))
+                if wants_all or re.search(r"\b(?:chat|primary|conversation)\b", low):
+                    role_kwargs["chat_model"] = target_spec
+                if wants_all or re.search(r"\b(?:reading|reader)\b", low) and not re.search(r"\bonly\s+news\s+reader\b", low):
+                    role_kwargs["reader_model"] = target_spec
+                if re.search(r"\bnews\s+reader\b", low) and "reader_model" not in role_kwargs:
+                    role_kwargs["news_reader_model"] = target_spec
+                if wants_all or re.search(r"\b(?:planner|news\s+planner)\b", low):
+                    role_kwargs["planner_model"] = target_spec
+                if wants_all or re.search(r"\b(?:web|web\s+answer)\b", low):
+                    role_kwargs["web_model"] = target_spec
+                if re.search(r"\b(?:analyzer|news\s+analyzer)\b", low) and "chat_model" not in role_kwargs:
+                    role_kwargs["news_analyzer_model"] = target_spec
+                if not role_kwargs:
+                    if re.search(r"\bmodels\b", low):
+                        role_kwargs["chat_model"] = target_spec
+                        role_kwargs["reader_model"] = target_spec
+                    else:
+                        role_kwargs["chat_model"] = target_spec
+
+                upd_res = REGISTRY.dispatch("settings_set_model_roles", role_kwargs, runtime=runtime, session=session)
+                if session is not None and isinstance(getattr(session, "tool_trace", None), list):
+                    session.tool_trace.append({"name": "settings_set_model_roles", "ok": bool(upd_res.get("ok"))})
+                if session is not None:
+                    if upd_res.get("ok"):
+                        roles_saved = upd_res.get("roles") or {}
+                        lines_ok = ["Updated model routing (saved to Satz settings):"]
+                        if "chat_model" in role_kwargs:
+                            lines_ok.append(f"- Chat / News analyzer: `{roles_saved.get('chat', '')}`")
+                        if "reader_model" in role_kwargs:
+                            lines_ok.append(f"- Reader / News reader: `{roles_saved.get('reader', '')}`")
+                        if "news_reader_model" in role_kwargs:
+                            lines_ok.append(f"- News reader: `{roles_saved.get('news_reader', '')}`")
+                        if "planner_model" in role_kwargs:
+                            lines_ok.append(f"- News planner: `{roles_saved.get('news_planner', '')}`")
+                        if "web_model" in role_kwargs:
+                            lines_ok.append(f"- Web answer: `{roles_saved.get('web_answer', '')}`")
+                        if "news_analyzer_model" in role_kwargs:
+                            lines_ok.append(f"- News analyzer: `{roles_saved.get('news_analyzer', '')}`")
+                        session.fallback_reply_text = "\n".join(lines_ok)
+                    else:
+                        session.fallback_reply_text = (
+                            f"Could not update model roles: {upd_res.get('error') or 'Unknown model.'}"
+                        )
+                return list(getattr(session, "ui_cards", []) or [])
+
         m_res = REGISTRY.dispatch("settings_get_model_roles", {}, runtime=runtime, session=session)
         roles = m_res.get("roles") or {}
         provs = [p for p in (m_res.get("cloud_providers") or []) if p.get("configured")]
@@ -330,6 +404,7 @@ def maybe_fallback_settings_cards(
                 f"- Chat: `{roles.get('chat', 'planck3 (web)')}` (effective: `{roles.get('effective_chat', roles.get('chat', 'planck3 (web)'))}`)\n"
                 f"- Web answers: `{roles.get('web_answer', 'planck3 (web)')}`\n"
                 f"- Reader: `{roles.get('reader', 'planck (reader)')}`\n"
+                f"- News reader: `{roles.get('news_reader', roles.get('reader', 'planck (reader)'))}`\n"
                 f"- News analyzer: `{roles.get('news_analyzer', 'template')}`\n"
                 f"- Cloud providers: {prov_txt}\n\n"
                 "Open **Settings -> Models** to download/link Gemma or another local model, or say **add gemini api key** to configure cloud chat."
