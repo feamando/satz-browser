@@ -818,6 +818,168 @@ class TestNewsOrchestration(unittest.TestCase):
             self.assertFalse(st.get("lead_image"))
             self.assertFalse(st.get("image_url"))
 
+    def test_topic_scoped_queries_and_beat_feed_matching(self) -> None:
+        now = time.time()
+        with self.rt.store_lock:
+            self.rt.store.db.executescript(
+                "DELETE FROM satz_news_clusters; DELETE FROM satz_news_articles; DELETE FROM satz_news_fts; DELETE FROM satz_news_embeddings;"
+            )
+            self.rt.store.db.commit()
+
+        # 1) Briefing detection & search query planning: topic-qualified queries must NOT become generic briefings.
+        self.assertFalse(satz_news._is_briefing_news_query("top stories about sci-fi"))
+        self.assertFalse(satz_news._is_briefing_news_query("latest cyberpunk news"))
+        self.assertTrue(satz_news._is_briefing_news_query("what are today's top stories?"))
+        self.assertTrue(satz_news._is_briefing_news_query("What are today's top corroborated European news stories?"))
+        planned = satz_news._plan_news_search_query("top stories about sci-fi")
+        self.assertIn("sci-fi", planned.lower())
+        self.assertNotIn("top stories", planned.lower())
+
+        # Seed unrelated European starter-feed articles (DW / Tagesschau).
+        for idx, (dom, title_s, snip_s) in enumerate(
+            [
+                ("dw.com", "Brussels debates European steel tariff adjustments", "Trade ministers met in Brussels on Monday."),
+                ("tagesschau.de", "Bundestag votes on regional rail modernization bill", "Lawmakers approved funding for regional rail lines."),
+            ]
+        ):
+            self.rt.news.upsert_article(
+                {
+                    "url": f"https://{dom}/world-{idx}",
+                    "domain": dom,
+                    "title": title_s,
+                    "snippet": snip_s,
+                    "body_text": f"{title_s}. {snip_s}",
+                    "published_at": now - idx * 60,
+                }
+            )
+        self.rt.news.recluster_and_rank()
+
+        # With zero matching local/web sci-fi items, unrelated DW/Tagesschau stories must NEVER leak into "top stories about sci-fi".
+        empty_evs = list(
+            self.rt.stream_chat(
+                messages=[{"role": "user", "content": "top stories about sci-fi"}],
+                sources=[],
+                web_enabled=True,
+                mail_enabled=False,
+                model_id="planck (reader)",
+                conversation_id="conv-scifi-empty",
+                origin="news",
+            )
+        )
+        done_empty = [e for e in empty_evs if e.get("done")][-1]
+        rs_empty = done_empty.get("result_shape") or {}
+        empty_txt = str(done_empty.get("answer") or done_empty.get("text") or "") or "".join(
+            str(e.get("delta") or "") for e in empty_evs
+        )
+        self.assertEqual(rs_empty.get("kind"), "news_stories")
+        self.assertEqual(rs_empty.get("stories") or [], [])
+        self.assertNotIn("Brussels", empty_txt)
+        self.assertNotIn("Bundestag", empty_txt)
+
+        empty_ask_evs = list(self.rt.news.stream_news_question("top stories about sci-fi"))
+        done_ask_empty = [e for e in empty_ask_evs if e.get("done")][-1]
+        empty_ask_txt = str(done_ask_empty.get("answer") or done_ask_empty.get("text") or "") or "".join(
+            str(e.get("delta") or "") for e in empty_ask_evs
+        )
+        self.assertEqual((done_ask_empty.get("result_shape") or {}).get("stories") or [], [])
+        self.assertNotIn("Brussels", empty_ask_txt)
+        self.assertNotIn("Bundestag", empty_ask_txt)
+
+        # 2) When web search runs for "top stories about sci-fi", cleaned query finds sci-fi web results and fallback never truncates mid-word.
+        captured_queries: list[str] = []
+        long_scifi_snip = (
+            "Science fiction studios unveiled three major speculative cinema adaptations across international "
+            "festivals, spotlighting independent worldbuilding, practical spacecraft miniatures, and orbital station cinematography."
+        )
+
+        def _fake_scifi_web(query: str, max_results: int = 10, **_kw):
+            captured_queries.append(query)
+            return [
+                {
+                    "url": "https://reactormag.com/new-wave-scifi-adaptations-2026",
+                    "domain": "reactormag.com",
+                    "title": "New Wave Sci-Fi Adaptations Lead Autumn Festival Slate",
+                    "snippet": long_scifi_snip,
+                }
+            ]
+
+        with mock.patch.object(self.rt.web, "search", side_effect=_fake_scifi_web):
+            scifi_evs = list(self.rt.news.stream_news_question("top stories about sci-fi"))
+            scifi_chat_evs = list(
+                self.rt.stream_chat(
+                    messages=[{"role": "user", "content": "top stories about sci-fi"}],
+                    sources=[],
+                    web_enabled=True,
+                    mail_enabled=False,
+                    model_id="planck (reader)",
+                    conversation_id="conv-scifi-web",
+                    origin="news",
+                )
+            )
+        self.assertTrue(captured_queries, "Expected live web search to fire for topic-qualified query")
+        self.assertTrue(any("sci-fi" in q.lower() and "top stories about" not in q.lower() for q in captured_queries), captured_queries)
+        done_scifi = [e for e in scifi_evs if e.get("done")][-1]
+        done_scifi_chat = [e for e in scifi_chat_evs if e.get("done")][-1]
+        for done_item in (done_scifi, done_scifi_chat):
+            rs_scifi = done_item.get("result_shape") or {}
+            stories = rs_scifi.get("stories") or []
+            self.assertTrue(stories, f"Expected sci-fi stories, got {rs_scifi}")
+            domains_out = {
+                str(a.get("domain") or "")
+                for st in stories
+                for a in [*(st.get("articles") or []), *(st.get("families") or [])]
+            }
+            self.assertIn("reactormag.com", domains_out)
+            self.assertNotIn("dw.com", domains_out)
+            self.assertNotIn("tagesschau.de", domains_out)
+        # Ensure clean word-boundary ellipsis (no cut mid-word right before '...' or end of line)
+        answer_txt = str(done_scifi.get("answer") or done_scifi.get("text") or "") or "".join(
+            str(e.get("delta") or "") for e in scifi_evs
+        )
+        self.assertIn("reactormag", answer_txt.lower())
+        for line in answer_txt.splitlines():
+            if line.rstrip().endswith("..."):
+                stem = line.rstrip()[:-3]
+                words = stem.split()
+                self.assertTrue(
+                    stem.endswith((".", "!", "?", " ")) or (bool(words) and words[-1] in long_scifi_snip.split()),
+                    line,
+                )
+
+        # 3) Topic management auto-enables specialist beat RSS feeds and respects explicit user feed disables.
+        res_add = self.rt.news.manage_topic(
+            {"action": "add", "name": "movies", "keywords": ["sci-fi"], "watch": False, "recluster": False}
+        )
+        self.assertTrue(res_add.get("ok"))
+        self.assertGreaterEqual(int(res_add.get("feeds_enabled") or 0), 1)
+        with self.rt.store_lock:
+            feed_rows = self.rt.store.db.execute(
+                "SELECT feed_id, domain, enabled FROM satz_news_feeds WHERE enabled = 1"
+            ).fetchall()
+        active_domains = {str(r["domain"]) for r in feed_rows}
+        scifi_movie_seeds = {"reactormag.com", "slashfilm.com", "screenrant.com", "indiewire.com"}
+        self.assertTrue(active_domains & scifi_movie_seeds, f"Expected beat feeds active, got {active_domains}")
+
+        # Explicitly disable one matched feed and confirm batch rematch does not re-enable it.
+        victim = next(r for r in feed_rows if str(r["domain"]) in scifi_movie_seeds)
+        self.rt.news.add_or_toggle_feed({"action": "toggle", "feed_id": str(victim["feed_id"]), "enabled": False})
+        self.rt.news.manage_topic(
+            {"action": "add", "name": "cyberpunk", "keywords": ["cyberpunk"], "watch": False, "recluster": False}
+        )
+        batch_res = self.rt.news.enable_beat_feeds_for_topics(None, respect_user_disabled=True, trigger_refresh=False)
+        with self.rt.store_lock:
+            v_row = self.rt.store.db.execute(
+                "SELECT enabled FROM satz_news_feeds WHERE feed_id = ?", (str(victim["feed_id"]),)
+            ).fetchone()
+            all_active = {
+                str(r["domain"])
+                for r in self.rt.store.db.execute("SELECT domain FROM satz_news_feeds WHERE enabled = 1").fetchall()
+            }
+        self.assertIsNotNone(v_row)
+        self.assertEqual(int(v_row["enabled"]), 0, "User-disabled feed must remain disabled on rematch")
+        self.assertTrue(all_active & {"wired.com", "arstechnica.com", "reactormag.com"}, all_active)
+        self.assertIn("feeds_enabled", batch_res)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ import {
   sidecarManageNewsFeed,
   sidecarManageNewsTopic,
   sidecarMarkFollowedStoryRead,
+  sidecarMatchNewsTopicFeeds,
   sidecarPinFollowedStory,
   sidecarRefreshFollowedStories,
   sidecarRefreshNews,
@@ -657,10 +658,24 @@ function renderPerspectivesLaneHtml(): string {
 
 function renderTopicsLaneHtml(): string {
   const topics = state.newsTopics;
+  const queryTextForTopic = (tp: (typeof topics)[number]): string => {
+    const nameLow = tp.name.trim().toLowerCase();
+    const extraKws = (tp.keywords ?? [])
+      .map((k) => String(k || "").trim())
+      .filter((k) => k && !nameLow.includes(k.toLowerCase()))
+      .slice(0, 2);
+    const subj = extraKws.length > 0 ? `${tp.name} ${extraKws.join(" ")}` : tp.name;
+    return t("news.latest_news_query", { name: subj });
+  };
   return `
     <div class="card">
       <div class="card-h">
         <b>${escapeHtml(t("news.tracked_topics_title"))}</b>
+        ${
+          topics.length > 0
+            ? `<button id="news-match-topic-feeds-btn" type="button" class="btn-text">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.match_topic_feeds_btn"))}</span></button>`
+            : ""
+        }
         <span class="end muted">${escapeHtml(t("news.topics_scrubber_note"))}</span>
       </div>
       <div class="form-row">
@@ -683,7 +698,7 @@ function renderTopicsLaneHtml(): string {
                     ${tp.suppressed ? ` <span class="flag">${escapeHtml(t("news.suppressed"))}</span>` : ""}
                     ${tp.badge_unread ? ` <span class="badge">${escapeHtml(t("news.watch_badge"))}</span>` : ""}
                   </span>
-                  <button type="button" class="btn-text" data-news-ask-chat="${escapeHtml(t("news.latest_news_query", { name: tp.name }))}">${escapeHtml(t("news.query_now"))}</button>
+                  <button type="button" class="btn-text" data-news-ask-chat="${escapeHtml(queryTextForTopic(tp))}">${escapeHtml(t("news.query_now"))}</button>
                   <button type="button" class="btn-text" data-news-topic-del="${escapeHtml(tp.topic_id)}">${escapeHtml(t("news.remove"))}</button>
                 </div>
                 <div class="source-row-meta">
@@ -1622,6 +1637,30 @@ function bindNewsViewEvents(
   }
 
   // Topics events
+  const matchFeedsBtn = container.querySelector("#news-match-topic-feeds-btn") as HTMLButtonElement | null;
+  matchFeedsBtn?.addEventListener("click", () => {
+    if (matchFeedsBtn.disabled) return;
+    matchFeedsBtn.disabled = true;
+    void sidecarMatchNewsTopicFeeds(true)
+      .then(async (r) => {
+        const cnt = Number(r.feeds_enabled ?? 0);
+        state.newsStatusMessage = r.ok
+          ? t("news.match_topic_feeds_done", { count: cnt })
+          : `${t("common.error_prefix")} ${r.error ?? ""}`;
+        if (cnt > 0) {
+          await sidecarRefreshNews(true).catch(() => {});
+        }
+        await refreshNewsState(onReRender ? "settings" : "topics");
+      })
+      .catch((err) => {
+        state.newsStatusMessage = `${t("common.error_prefix")} ${String(err)}`;
+      })
+      .finally(() => {
+        reRender();
+        actions.onRefreshShell();
+      });
+  });
+
   const addTopicBtn = container.querySelector("#news-topic-add-btn") as HTMLButtonElement | null;
   addTopicBtn?.addEventListener("click", () => {
     const nameEl = container.querySelector("#news-topic-name-input") as HTMLInputElement | null;

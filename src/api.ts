@@ -3582,12 +3582,27 @@ export async function sidecarFetchNewsTopics(): Promise<{
 
 export async function sidecarManageNewsTopic(
   payload: Record<string, unknown>
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; feeds_enabled?: number }> {
   try {
     const res = await sidecarFetch("/news/topics", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarMatchNewsTopicFeeds(
+  refresh = true
+): Promise<{ ok: boolean; feeds_enabled?: number; domains?: string[]; error?: string }> {
+  try {
+    const res = await sidecarFetch("/news/topics/match_feeds", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh }),
     });
     return await res.json();
   } catch (e) {

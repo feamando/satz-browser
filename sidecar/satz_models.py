@@ -14707,6 +14707,17 @@ def make_sidecar_server(
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
+            if self.path == "/news/topics/match_feeds":
+                try:
+                    res = runtime.news.enable_beat_feeds_for_topics(
+                        None,
+                        respect_user_disabled=True,
+                        trigger_refresh=bool(data.get("refresh", True)),
+                    )
+                    return self._json({"ok": True, **res})
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
             if self.path == "/news/followed_stories/pin":
                 try:
                     kws = data.get("keywords") if isinstance(data.get("keywords"), list) else None

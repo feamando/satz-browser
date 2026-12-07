@@ -207,6 +207,28 @@ class TestSatzNewsEngine(unittest.TestCase):
         )
         self.assertFalse(ok_bold_halluc, probs_bh)
 
+        demo_srcs = [
+            {
+                "title": "China space agency marks 9 years on WW2-era sci-fi archive digitisation",
+                "domain": "reactormag.com",
+                "snippet": "Nine institutions in China completed the World War II sci-fi print archive today.",
+                "text": "Nine institutions in China completed the World War II sci-fi print archive today.",
+            }
+        ]
+        ok_equiv, probs_equiv = faithful_news(
+            "Chinese researchers completed nine years of WW2 science fiction archiving [1].",
+            "sci-fi archive",
+            demo_srcs,
+        )
+        self.assertTrue(ok_equiv, probs_equiv)
+
+        ok_bad_num, probs_bad_num = faithful_news(
+            "Chinese researchers digitized 999 collections in Mumbai [1].",
+            "sci-fi archive",
+            demo_srcs,
+        )
+        self.assertFalse(ok_bad_num, probs_bad_num)
+
         # Mock `_complete_role_prompt` to test trust-blind SatzLLMReader + answer_news_question + divergence
         now = time.time()
         self.rt.news.upsert_article(

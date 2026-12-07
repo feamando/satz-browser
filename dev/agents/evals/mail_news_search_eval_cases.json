@@ -578,6 +578,18 @@
     "expect_is_briefing": true
   },
   {
+    "id": "news-topic-top-stories-not-generic-briefing",
+    "surface": "news_briefing",
+    "query": "top stories about sci-fi",
+    "expect_is_briefing": false
+  },
+  {
+    "id": "news-topic-latest-cyberpunk-not-generic-briefing",
+    "surface": "news_briefing",
+    "query": "latest cyberpunk news",
+    "expect_is_briefing": false
+  },
+  {
     "id": "mail-chat-reader-result-shape-v026",
     "surface": "mail_chat_reader",
     "query": "did I get an answer from IT re: a hardware request?",

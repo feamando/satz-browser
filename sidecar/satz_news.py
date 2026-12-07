@@ -196,7 +196,38 @@ def faithful_news(
     body = re.sub(r"\[B\d+\]", " ", CITE.sub(" ", body))
     body = re.sub(r"\*\*|__|~~|`", "", body)
     body = re.sub(r"(?<!\w)[*_]+|[*_]+(?!\w)", "", body)
+    word_num_pairs = (
+        ("0", "zero"),
+        ("1", "one"), ("1", "first"),
+        ("2", "two"), ("2", "second"),
+        ("3", "three"), ("3", "third"),
+        ("4", "four"), ("4", "fourth"),
+        ("5", "five"), ("5", "fifth"),
+        ("6", "six"), ("6", "sixth"),
+        ("7", "seven"), ("7", "seventh"),
+        ("8", "eight"), ("8", "eighth"),
+        ("9", "nine"), ("9", "ninth"),
+        ("10", "ten"), ("10", "tenth"),
+        ("11", "eleven"),
+        ("12", "twelve"),
+        ("13", "thirteen"),
+        ("14", "fourteen"),
+        ("15", "fifteen"),
+        ("16", "sixteen"),
+        ("17", "seventeen"),
+        ("18", "eighteen"),
+        ("19", "nineteen"),
+        ("20", "twenty"),
+        ("30", "thirty"),
+        ("40", "forty"),
+        ("50", "fifty"),
+        ("100", "hundred"),
+    )
+    hay_low = hay_raw.lower()
     have_nums = set(re.findall(r"\d+", hay_raw))
+    for dig, w_num in word_num_pairs:
+        if dig in have_nums or re.search(rf"\b{w_num}\b", hay_low):
+            have_nums.add(dig)
     for n in re.findall(r"\d+", body):
         if n not in have_nums:
             problems.append(f"number {n} is not in cited sources")
@@ -213,6 +244,29 @@ def faithful_news(
         "september", "october", "november", "december",
     }
     hay_words = set(norm_text(hay_raw).split())
+    demonym_groups = (
+        {"china", "chinese"},
+        {"germany", "german", "deutschland"},
+        {"france", "french"},
+        {"britain", "british", "uk"},
+        {"america", "american", "us", "usa", "united", "states"},
+        {"russia", "russian"},
+        {"ukraine", "ukrainian"},
+        {"brazil", "brazilian"},
+        {"malaysia", "malaysian"},
+        {"japan", "japanese"},
+        {"europe", "european"},
+        {"india", "indian"},
+        {"israel", "israeli"},
+        {"iran", "iranian"},
+        {"taiwan", "taiwanese"},
+        {"korea", "korean"},
+        {"ww2", "wwii", "world", "war", "ii"},
+        {"scifi", "sci", "fi", "science", "fiction"},
+    )
+    for grp in demonym_groups:
+        if grp & hay_words:
+            hay_words |= grp
     long_hay = [hw for hw in hay_words if len(hw) >= 5]
     for sent in re.split(r"(?<=[.!?\n])\s+", body):
         for ent, _off in _entities(sent):
@@ -243,6 +297,26 @@ _BRIEFING_NEWS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BRIEFING_GENERIC_MODS = {
+    "today", "today's", "todays", "top", "latest", "corroborated", "current", "recent",
+    "breaking", "daily", "morning", "evening", "week", "this", "the", "a", "an",
+    "world", "global", "international", "europe", "european", "eu", "german", "germany",
+    "local", "major", "main", "biggest", "all", "news", "stories", "story", "headlines",
+    "developments", "digest", "briefing", "summary", "roundup", "my", "our", "me", "for",
+}
+
+_TOPIC_QUALIFIER_RE = re.compile(
+    r"\b(?:top|corroborated|today'?s|latest|current|recent)?\s*(?:\w+\s+){0,3}"
+    r"(?:stories|news|headlines|developments|perspectives|digest|briefing|summary|roundup)\s+"
+    r"(?:about|on|for|regarding|concerning|around|in)\s+(.+)$",
+    re.IGNORECASE,
+)
+
+_MODIFIED_BRIEFING_SPAN_RE = re.compile(
+    r"\b(?:top|latest|today'?s|corroborated)\s+((?:[\w'\-]+\s+){1,3})(?:stories|news|headlines|developments)\b",
+    re.IGNORECASE,
+)
+
 _SCALAR_FACT_RE = re.compile(
     r"^\s*(?:how\s+(?:much|many|old|long|tall|far)|who\s+(?:won|is|was|are)|when\s+(?:did|was|will)|what\s+(?:year|date|percent|percentage|price|amount))\b",
     re.IGNORECASE,
@@ -253,7 +327,28 @@ def _is_briefing_news_query(q: str) -> bool:
     txt = (q or "").strip()
     if not txt or _SCALAR_FACT_RE.match(txt):
         return False
-    return bool(_BRIEFING_NEWS_RE.search(txt))
+    if not _BRIEFING_NEWS_RE.search(txt):
+        return False
+    # Topic-scoped queries ("top stories about sci-fi", "perspectives on energy policy")
+    # must run topic retrieval rather than dumping general world headlines.
+    m_qual = _TOPIC_QUALIFIER_RE.search(txt)
+    if m_qual:
+        qual_toks = [
+            t.lower()
+            for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9'\-]*", m_qual.group(1))
+            if t.lower() not in _BRIEFING_GENERIC_MODS
+        ]
+        if qual_toks:
+            return False
+    for m_span in _MODIFIED_BRIEFING_SPAN_RE.finditer(txt):
+        span_toks = [
+            t.lower()
+            for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9'\-]*", m_span.group(1))
+            if t.lower() not in _BRIEFING_GENERIC_MODS
+        ]
+        if span_toks:
+            return False
+    return True
 
 
 def _expand_news_topic_tokens(tokens: set[str]) -> set[str]:
@@ -270,6 +365,8 @@ def _expand_news_topic_tokens(tokens: set[str]) -> set[str]:
         "global": {"world", "international"},
         "energy": {"grid", "power", "electricity", "renewables", "gas"},
         "grid": {"energy", "power", "electricity"},
+        "sci-fi": {"scifi", "science"},
+        "scifi": {"sci-fi", "science"},
     }
     out = set(tokens)
     for t in list(tokens):
@@ -283,12 +380,19 @@ def _plan_news_search_query(raw_q: str) -> str:
     q = re.sub(
         r"^(?:what\s+(?:are|is)\s+(?:today'?s|the|current)?\s*|"
         r"compare\s+perspectives\s+(?:on|about)\s+|"
-        r"summarize\s+(?:the\s+)?|tell\s+me\s+(?:about\s+)?)",
+        r"summarize\s+(?:the\s+)?|tell\s+me\s+(?:about\s+)?|"
+        r"(?:show|find|get)\s+(?:me\s+)?)",
         "",
         q,
         flags=re.IGNORECASE,
     ).strip()
-    q = re.sub(r"\b(?:top|corroborated|current|stories|story|today'?s)\b", " ", q, flags=re.IGNORECASE)
+    q = re.sub(
+        r"^(?:the\s+)?(?:top|latest|corroborated|today'?s|current|recent)\s+(?:news\s+)?(?:stories|headlines|news|developments)\s+(?:about|on|for|regarding|in)\s+",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    ).strip()
+    q = re.sub(r"\b(?:top|corroborated|current|stories|story|headlines|today'?s)\b", " ", q, flags=re.IGNORECASE)
     q = re.sub(r"\beuropean\b", "Europe European", q, flags=re.IGNORECASE)
     q = re.sub(r"\s+", " ", q).strip(" ?.!")
     if not q or q.lower() == "news":
@@ -2284,6 +2388,16 @@ class SatzNewsEngine:
             if min_interval_secs is not None
             else getattr(self.runtime, "news_refresh_interval_secs", 3600.0)
         )
+
+        if (
+            fetcher is None
+            and not getattr(self.runtime, "_news_sync_disabled", False)
+            and not self._get_meta_float("news_auto_topic_feeds_synced_v1")
+        ):
+            try:
+                self.enable_beat_feeds_for_topics(None, respect_user_disabled=True, trigger_refresh=False)
+            except Exception:
+                pass
 
         with self.runtime.store_lock:
             self.seed_starter_feeds(self.runtime.store.db)
@@ -4874,7 +4988,7 @@ class SatzNewsEngine:
             qt = "news"
         steps: list[str] = []
 
-        planned_q = _plan_news_search_query(scrubbed_q) if is_briefing else scrubbed_q
+        planned_q = _plan_news_search_query(scrubbed_q) or scrubbed_q
         search_queries = [planned_q]
         steps.append(f"1. Planned query ({qt.replace('_', ' ')}): \"{planned_q}\" via {planner_m}")
         yield {"status": f"planning news query ({planned_q[:42]})...", "phase": "news_weigh"}
@@ -5336,8 +5450,12 @@ class SatzNewsEngine:
                 if float(r.get("relevance_score") or 0.0) >= 0.15
                 and (r.get("_has_lex_match", True) or float(r.get("relevance_score") or 0.0) >= 0.38)
             ]
-            rel_results = rel_grounded or [r for r in results if float(r.get("relevance_score") or 0.0) >= 0.15]
-            cand_for_order = rel_results or results
+            rel_results = rel_grounded or [
+                r
+                for r in results
+                if float(r.get("relevance_score") or 0.0) >= 0.15 or bool(r.get("_has_lex_match"))
+            ]
+            cand_for_order = rel_results
             sorted_cands = sorted(
                 cand_for_order,
                 key=lambda r: (
@@ -5611,13 +5729,23 @@ class SatzNewsEngine:
                 "fallback_writer": "template",
             }
 
+        def _clean_snip_preview(raw_snip: str, max_len: int = 180) -> str:
+            txt = re.sub(r"\s+", " ", str(raw_snip or "")).strip()
+            if len(txt) <= max_len:
+                return txt
+            cut = txt[: max_len - 3].rsplit(" ", 1)[0].rstrip(" ,;:-")
+            return f"{cut or txt[: max_len - 3]}..."
+
         if sources_for_card:
             fb_answer = "\n".join(
-                f"- **[{s['title']}]({s['url']})** ({s['domain']} · {s['trust']['effective']:.1f}/10) — {s['snippet'][:180]} [{s['idx']}]"
+                f"- **[{s['title']}]({s['url']})** ({s['domain']} · {s['trust']['effective']:.1f}/10) — {_clean_snip_preview(s['snippet'], 180)} [{s['idx']}]"
                 for s in sources_for_card[:5]
             )
         else:
-            fb_answer = "No verified news reporting was found for this query. Try refreshing feeds or widening search terms."
+            fb_answer = (
+                f"No verified news reporting matching \"{raw_q}\" was found in your active feeds or web search. "
+                "Try matching beat RSS feeds to your tracked topics, refreshing feeds, or widening search terms."
+            )
 
         if not sources_for_card or analyzer_m in _NON_GENERATIVE_NEWS_MODELS:
             return {
@@ -6138,6 +6266,143 @@ class SatzNewsEngine:
         ]
         return {"ok": True, "topics": topics}
 
+    def enable_beat_feeds_for_topics(
+        self,
+        topics: list[tuple[str, list[str]]] | None = None,
+        *,
+        max_per_topic: int = 2,
+        max_total: int = 12,
+        respect_user_disabled: bool = True,
+        trigger_refresh: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Matches tracked topic names + keywords against curated `_NEWS_BEAT_SEEDS` and enables
+        specialist RSS feeds automatically (respecting user tombstones and explicit feed disables).
+        """
+        from satz_search import _word_boundary_match
+
+        mark_synced = topics is None
+        topic_list: list[tuple[str, list[str]]] = []
+        if topics is None:
+            with self.runtime.store_lock:
+                t_rows = self.runtime.store.db.execute(
+                    "SELECT name, keywords_json FROM satz_news_topics WHERE suppressed = 0 ORDER BY created_at DESC"
+                ).fetchall()
+            for tr in t_rows:
+                try:
+                    kws = [str(x).strip() for x in json.loads(str(tr["keywords_json"] or "[]")) if str(x).strip()]
+                except Exception:
+                    kws = []
+                topic_list.append((str(tr["name"] or "").strip(), kws))
+        else:
+            topic_list = [(str(n or "").strip(), [str(k).strip() for k in (kws or []) if str(k).strip()]) for n, kws in topics if str(n or "").strip()]
+
+        if not topic_list:
+            if mark_synced:
+                self._set_meta_float("news_auto_topic_feeds_synced_v1", time.time())
+            return {"feeds_enabled": 0, "domains": []}
+
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            try:
+                tomb_rows = db.execute(
+                    "SELECT row_key FROM satz_sync_tombstones WHERE table_name = 'satz_news_feeds'"
+                ).fetchall()
+                tombstones = {str(r[0]) for r in tomb_rows}
+            except Exception:
+                tombstones = set()
+            existing_rows = db.execute(
+                "SELECT feed_id, domain, feed_url, enabled, topic_tags_json, source_origin FROM satz_news_feeds"
+            ).fetchall()
+
+        by_url = {str(r["feed_url"]): dict(r) for r in existing_rows}
+        by_id = {str(r["feed_id"]): dict(r) for r in existing_rows}
+
+        enabled_domains: list[str] = []
+        enabled_urls: set[str] = set()
+        for t_name, t_kws in topic_list:
+            if len(enabled_domains) >= max_total:
+                break
+            terms = self._topic_terms_for_discovery(" ".join([t_name, *(t_kws or [])]))
+            if not terms:
+                continue
+            scored_seeds: list[tuple[float, dict[str, Any]]] = []
+            for seed in _NEWS_BEAT_SEEDS:
+                beat_blob = " ".join(seed.get("beats") or [])
+                sc = 0.0
+                for pos, term in enumerate(terms):
+                    if _word_boundary_match(beat_blob, beat_blob.lower(), term):
+                        sc += 2.0 if pos <= 1 else 1.0
+                if sc > 0:
+                    eff = float(self._trust_for_domain(seed["domain"], use_personal=True).get("effective") or 5.0)
+                    scored_seeds.append((sc * 10.0 + eff, seed))
+            scored_seeds.sort(key=lambda x: (-x[0], x[1]["domain"]))
+
+            picked_here = 0
+            for _sc, seed in scored_seeds:
+                if picked_here >= max_per_topic or len(enabled_domains) >= max_total:
+                    break
+                furl = str(seed["feed_url"])
+                dom = str(seed["domain"])
+                fid = f"feed-{slugify(dom)}"
+                if fid in tombstones or furl in tombstones:
+                    continue
+                prev = by_url.get(furl) or by_id.get(fid)
+                if prev is not None:
+                    if not bool(prev["enabled"]) and respect_user_disabled:
+                        continue
+                    try:
+                        tags = [str(x) for x in json.loads(str(prev.get("topic_tags_json") or "[]"))]
+                    except Exception:
+                        tags = []
+                    if t_name not in tags:
+                        tags.append(t_name)
+                        with self.runtime.store_lock:
+                            self.runtime.store.db.execute(
+                                "UPDATE satz_news_feeds SET topic_tags_json = ? WHERE feed_id = ?",
+                                (json.dumps(tags[:12], ensure_ascii=False), prev["feed_id"]),
+                            )
+                            self.runtime.store.db.commit()
+                    picked_here += 1
+                    continue
+
+                if furl in enabled_urls:
+                    continue
+                reg_rec = self._trust_for_domain(dom, use_personal=True)
+                with self.runtime.store_lock:
+                    self.runtime.store.db.execute(
+                        """
+                        INSERT OR IGNORE INTO satz_news_feeds
+                        (feed_id, domain, feed_url, title, category, language, enabled, sync_status, topic_tags_json, source_origin)
+                        VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, 'dynamic')
+                        """,
+                        (
+                            fid,
+                            dom,
+                            furl,
+                            str(seed.get("title") or dom),
+                            str(reg_rec.get("category") or "unscored"),
+                            str(seed.get("language") or "en"),
+                            json.dumps([t_name], ensure_ascii=False),
+                        ),
+                    )
+                    self.runtime.store.db.commit()
+                by_url[furl] = {"feed_id": fid, "feed_url": furl, "enabled": 1, "topic_tags_json": json.dumps([t_name])}
+                enabled_urls.add(furl)
+                enabled_domains.append(dom)
+                picked_here += 1
+
+        if mark_synced:
+            self._set_meta_float("news_auto_topic_feeds_synced_v1", time.time())
+        if (
+            enabled_domains
+            and trigger_refresh
+            and not getattr(self.runtime, "_news_sync_disabled", False)
+            and getattr(self.runtime, "news_wake_event", None) is not None
+        ):
+            self.runtime.news_wake_event.set()
+        return {"feeds_enabled": len(enabled_domains), "domains": enabled_domains}
+
     def manage_topic(self, data: dict[str, Any]) -> dict[str, Any]:
         action = str(data.get("action") or "add").strip().lower()
         now_ts = time.time()
@@ -6224,10 +6489,24 @@ class SatzNewsEngine:
             except Exception:
                 pass
 
+        feeds_enabled_cnt = 0
+        if data.get("auto_enable_feeds", True):
+            try:
+                ef = self.enable_beat_feeds_for_topics(
+                    [(name, list(kws or []))],
+                    max_per_topic=2,
+                    max_total=4,
+                    respect_user_disabled=True,
+                    trigger_refresh=bool(data.get("recluster", True)),
+                )
+                feeds_enabled_cnt = int(ef.get("feeds_enabled") or 0)
+            except Exception:
+                pass
+
         # v0.22 N1: batch callers pass `recluster=False` and coalesce a single non-blocking refresh afterwards.
         if data.get("recluster", True):
             self.recluster_and_rank()
-        return {"ok": True, "topic_id": tid, "name": name, "watch_id": watch_id}
+        return {"ok": True, "topic_id": tid, "name": name, "watch_id": watch_id, "feeds_enabled": feeds_enabled_cnt}
 
     def save_cluster_to_brain(self, cluster_id: str) -> dict[str, Any]:
         if self.runtime.brain.locked:

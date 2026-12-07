@@ -73,3 +73,24 @@ cases:
     Encountered error in step execution: Could not successfully apply any edits. Please
     review the file an'
   check_type: runtime_regression
+- id: auto-err-a402697d
+  captured_at: '2026-12-07T10:46:23Z'
+  source_event: stop_error
+  description: 'Created At: 2026-12-07T11:45:13+01:00 Completed At: 2026-12-07T11:45:19+01:00
+    Encountered error in step execution: Could not successfully apply any edits. Please
+    review the file an'
+  check_type: runtime_regression
+- id: auto-err-fbee05a4
+  captured_at: '2026-12-07T13:58:13Z'
+  source_event: stop_error
+  description: 'Created At: 2026-12-07T14:57:01+01:00 Completed At: 2026-12-07T14:57:03+01:00
+    Encountered error in step execution: declaring permissions: cortex tool view_file:
+    convert tool call f'
+  check_type: runtime_regression
+- id: auto-err-266fd0c9
+  captured_at: '2026-12-07T14:06:08Z'
+  source_event: stop_error
+  description: 'Created At: 2026-12-07T15:05:31+01:00 Completed At: 2026-12-07T15:05:31+01:00
+    Encountered error in step execution: declaring permissions: cortex tool view_file:
+    convert tool call f'
+  check_type: runtime_regression

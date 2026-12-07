@@ -322,6 +322,8 @@ export const EN_CATALOG = {
   "news.remove": { text: "Remove" },
   "news.topic_meta": { text: "Keywords: {keywords} · Last checked: {checked}" },
   "news.latest_news_query": { text: "{name} latest news" },
+  "news.match_topic_feeds_btn": { text: "Match feeds to topics" },
+  "news.match_topic_feeds_done": { text: "Enabled {count} RSS feed(s) matching your tracked topics." },
   "news.trust_registry_title": { text: "Source trust registry & RSS feeds" },
   "news.as_of": { text: "As of {date}" },
   "news.trust_cap_note": { text: "Personal trust counts for at most 30% (0.7 system + 0.3 yours)" },
