@@ -6,6 +6,7 @@ import {
   sidecarFetchNewsStories,
   sidecarFetchNewsTopics,
   sidecarHideNewsCluster,
+  sidecarBulkManageNewsFeeds,
   sidecarManageNewsFeed,
   sidecarManageNewsTopic,
   sidecarMarkFollowedStoryRead,
@@ -719,7 +720,11 @@ function renderTopicsLaneHtml(): string {
 
 function renderSourcesLaneHtml(): string {
   const cats = state.newsCategories ?? [];
-  const srcs = state.newsSources ?? [];
+  const allSrcs = state.newsSources ?? [];
+  const srcs = state.newsSourcesEligibleOnly
+    ? allSrcs.filter((s) => s.feed_eligible !== false || (s.feeds?.length ?? 0) > 0)
+    : allSrcs;
+  const shownFeedCount = srcs.reduce((acc, s) => acc + (s.feeds?.length ?? 0), 0);
 
   return `
     <div class="card">
@@ -753,6 +758,7 @@ function renderSourcesLaneHtml(): string {
         </select>
         <div class="news-src-checks">
           <label><input type="checkbox" id="news-src-rss-chk" ${state.newsSourcesRssOnly ? "checked" : ""} /> ${escapeHtml(t("news.with_rss"))}</label>
+          <label><input type="checkbox" id="news-src-eligible-chk" ${state.newsSourcesEligibleOnly ? "checked" : ""} /> ${escapeHtml(t("news.eligible_only"))}</label>
           <label><input type="checkbox" id="news-src-conf-chk" ${state.newsSourcesConflictedOnly ? "checked" : ""} /> ${escapeHtml(t("news.conflicts"))}</label>
         </div>
       </div>
@@ -760,6 +766,13 @@ function renderSourcesLaneHtml(): string {
         <input id="news-add-feed-url" class="input" placeholder="${escapeHtml(t("news.add_feed_placeholder"))}" />
         <input id="news-add-feed-title" class="input" placeholder="${escapeHtml(t("news.optional_label"))}" />
         <button id="news-add-feed-btn" type="button" class="btn">${icon("plus", "ico-sm")}<span>${escapeHtml(t("news.add_feed_btn"))}</span></button>
+        <button id="news-capture-interests-btn" type="button" class="btn-text">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.capture_interests_btn"))}</span></button>
+        ${
+          shownFeedCount > 0
+            ? `<button id="news-sync-shown-btn" type="button" class="btn-text">${escapeHtml(t("news.sync_shown_btn"))}</button>
+               <button id="news-pause-shown-btn" type="button" class="btn-text">${escapeHtml(t("news.pause_shown_btn"))}</button>`
+            : ""
+        }
       </div>
     </div>
 
@@ -786,20 +799,27 @@ function renderSourcesLaneHtml(): string {
                       : "";
                     const rubricTag = d.rubric ? ` · rubric: ${d.rubric}` : "";
                     const feedsHtml = d.feeds
-                      .map(
-                        (f) => `
-                      <div class="news-src-rss-row">
-                        <span class="truncate">RSS (${escapeHtml(f.language)}): ${escapeHtml(f.feed_url)}</span>
-                        <span class="badge ${f.enabled && f.last_fetched_at > 0 ? "good" : "soft"}">${escapeHtml(
-                          !f.enabled
+                      .map((f) => {
+                        const topicHint = (f.topic_tags ?? []).join(", ");
+                        const badgeText = !f.enabled
+                          ? f.user_paused
                             ? t("common.paused")
-                            : f.last_fetched_at > 0
-                              ? t("news.synced_age", { age: formatRelativeTime(String(Math.floor(f.last_fetched_at))) })
-                              : t("common.pending")
-                        )}</span>
+                            : t("news.available")
+                          : f.last_fetched_at > 0
+                            ? t("news.synced_age", { age: formatRelativeTime(String(Math.floor(f.last_fetched_at))) })
+                            : t("common.pending");
+                        const autoBadge =
+                          f.source_origin === "dynamic" && topicHint
+                            ? `<span class="badge soft" title="${escapeHtml(topicHint)}">${escapeHtml(t("news.auto_captured_badge"))}</span>`
+                            : "";
+                        return `
+                      <div class="news-src-rss-row"${topicHint ? ` title="${escapeHtml(topicHint)}"` : ""}>
+                        <span class="truncate">RSS (${escapeHtml(f.language)}): ${escapeHtml(f.feed_url)}</span>
+                        ${autoBadge}
+                        <span class="badge ${f.enabled && f.last_fetched_at > 0 ? "good" : "soft"}">${escapeHtml(badgeText)}</span>
                         <button type="button" class="btn-text" data-news-toggle-feed="${escapeHtml(f.feed_id)}" data-enabled="${f.enabled ? "0" : "1"}">${escapeHtml(f.enabled ? t("news.pause") : t("news.sync"))}</button>
-                      </div>`
-                      )
+                      </div>`;
+                      })
                       .join("");
                     return `
                       <tr>
@@ -1737,10 +1757,68 @@ function bindNewsViewEvents(
     state.newsSourcesRssOnly = rssChk.checked;
     reloadSources();
   });
+  const eligibleChk = container.querySelector("#news-src-eligible-chk") as HTMLInputElement | null;
+  eligibleChk?.addEventListener("change", () => {
+    state.newsSourcesEligibleOnly = eligibleChk.checked;
+    reRender();
+  });
   const confChk = container.querySelector("#news-src-conf-chk") as HTMLInputElement | null;
   confChk?.addEventListener("change", () => {
     state.newsSourcesConflictedOnly = confChk.checked;
     reloadSources();
+  });
+
+  const runBulkSourcesAction = (
+    btn: HTMLButtonElement | null,
+    action: "capture_interests" | "enable_filtered" | "pause_filtered"
+  ) => {
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    void sidecarBulkManageNewsFeeds({
+      action,
+      query: state.newsSourcesFilterQuery,
+      category: state.newsSourcesFilterCategory,
+      band: state.newsSourcesFilterBand,
+      conflicted_only: state.newsSourcesConflictedOnly,
+      with_rss_only: state.newsSourcesRssOnly,
+      eligible_only: state.newsSourcesEligibleOnly,
+      refresh: true,
+    })
+      .then((r) => {
+        if (!r.ok) {
+          state.newsStatusMessage = `${t("common.error_prefix")} ${r.error ?? ""}`;
+        } else if (action === "capture_interests") {
+          state.newsStatusMessage = t("news.capture_interests_done", {
+            enabled: Number(r.feeds_enabled ?? 0),
+            probed: Number(r.probed ?? 0),
+          });
+        } else {
+          state.newsStatusMessage = t("news.bulk_updated", {
+            count: Number(r.updated ?? 0),
+          });
+        }
+      })
+      .catch((err) => {
+        state.newsStatusMessage = `${t("common.error_prefix")} ${String(err)}`;
+      })
+      .finally(() => {
+        reloadSources();
+      });
+  };
+
+  const captureInterestsBtn = container.querySelector(
+    "#news-capture-interests-btn"
+  ) as HTMLButtonElement | null;
+  captureInterestsBtn?.addEventListener("click", () => {
+    runBulkSourcesAction(captureInterestsBtn, "capture_interests");
+  });
+  const syncShownBtn = container.querySelector("#news-sync-shown-btn") as HTMLButtonElement | null;
+  syncShownBtn?.addEventListener("click", () => {
+    runBulkSourcesAction(syncShownBtn, "enable_filtered");
+  });
+  const pauseShownBtn = container.querySelector("#news-pause-shown-btn") as HTMLButtonElement | null;
+  pauseShownBtn?.addEventListener("click", () => {
+    runBulkSourcesAction(pauseShownBtn, "pause_filtered");
   });
 
   const addFeedBtn = container.querySelector("#news-add-feed-btn") as HTMLButtonElement | null;

@@ -603,6 +603,35 @@ _DISCOVERY_BLOCKED_DOMAINS = {
 }
 _BLOCKED_HOSTNAMES = {"localhost", "metadata", "metadata.google.internal", "instance-data"}
 _FEED_LINK_TYPES = ("application/rss+xml", "application/atom+xml", "application/xml", "text/xml", "application/rdf+xml")
+_DEFAULT_FEED_ELIGIBLE_CATEGORIES = {
+    "independent",
+    "news_eu",
+    "news_us_uk",
+    "news_other",
+    "public_broadcaster",
+    "science",
+    "health_reference",
+    "us_agency",
+    "intergov",
+    "primary_official",
+}
+_SLOW_FEED_CATEGORIES = {"science", "health_reference", "us_agency", "intergov", "primary_official"}
+_NON_FEED_CATEGORIES = {
+    "encyclopedia",
+    "specialist_db",
+    "scraped_db",
+    "content_farm",
+    "user_generated",
+    "reference_db",
+    "ai_generated",
+    "betting",
+    "state_media_authoritarian",
+    "company_self",
+}
+_PROBE_NONE_TTL_SECS = 14 * 86400.0
+_MAX_FEEDS_PER_SYNC_PASS = 45
+_MAX_CLUSTER_ARTICLES = 2000
+_MAX_CLUSTER_PER_DOMAIN = 12
 
 # Beat seed directory: reputable outlets with live-verified RSS/Atom URLs (verified 2026-11-30), matched on word boundaries.
 _NEWS_BEAT_SEEDS: list[dict[str, Any]] = [
@@ -883,6 +912,8 @@ class SatzNewsEngine:
         self.runtime = runtime
         self.overlay_path = overlay_path or DEFAULT_OVERLAY_PATH
         self.overlay = self._load_overlay()
+        self._passive_probe_lock = threading.Lock()
+        self._passive_probe_inflight: set[str] = set()
 
     def _load_overlay(self) -> dict[str, Any]:
         if self.overlay_path.exists():
@@ -910,7 +941,18 @@ class SatzNewsEngine:
                 last_synced_at REAL DEFAULT 0.0,
                 sync_status TEXT NOT NULL DEFAULT 'pending',
                 error_count INTEGER DEFAULT 0,
-                backoff_until REAL DEFAULT 0.0
+                backoff_until REAL DEFAULT 0.0,
+                user_override TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS satz_news_domain_probes (
+                domain TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'pending',
+                feed_url TEXT NOT NULL DEFAULT '',
+                trigger_reason TEXT NOT NULL DEFAULT '',
+                probed_at REAL NOT NULL DEFAULT 0.0,
+                retry_after REAL NOT NULL DEFAULT 0.0,
+                error_count INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS satz_news_articles (
@@ -1057,6 +1099,8 @@ class SatzNewsEngine:
             db_conn.execute("ALTER TABLE satz_news_feeds ADD COLUMN topic_tags_json TEXT NOT NULL DEFAULT '[]'")
         if "source_origin" not in feed_cols:
             db_conn.execute("ALTER TABLE satz_news_feeds ADD COLUMN source_origin TEXT NOT NULL DEFAULT 'starter'")
+        if "user_override" not in feed_cols:
+            db_conn.execute("ALTER TABLE satz_news_feeds ADD COLUMN user_override TEXT NOT NULL DEFAULT ''")
 
         cl_cols = {
             r[1] for r in db_conn.execute("PRAGMA table_info('satz_news_clusters')").fetchall()
@@ -1098,7 +1142,7 @@ class SatzNewsEngine:
                 SET updated_at = (julianday('now') - 2440587.5) * 86400.0
                 WHERE feed_id = NEW.feed_id;
             END;
-            CREATE TRIGGER IF NOT EXISTS trg_news_feeds_au_ts AFTER UPDATE OF domain, feed_url, title, category, language, enabled ON satz_news_feeds
+            CREATE TRIGGER IF NOT EXISTS trg_news_feeds_au_ts AFTER UPDATE OF domain, feed_url, title, category, language, enabled, user_override ON satz_news_feeds
             WHEN COALESCE(NEW.updated_at, 0.0) <= COALESCE(OLD.updated_at, 0.0)
             BEGIN
                 UPDATE satz_news_feeds
@@ -1132,11 +1176,12 @@ class SatzNewsEngine:
             fid = str(f.get("feed_id") or slugify(str(f.get("feed_url") or "")))
             if fid in deleted_ids:
                 continue
+            beats_json = json.dumps([str(b).strip() for b in (f.get("beats") or []) if str(b).strip()][:12], ensure_ascii=False)
             conn.execute(
                 """
                 INSERT OR IGNORE INTO satz_news_feeds
-                (feed_id, domain, feed_url, title, category, language, enabled)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (feed_id, domain, feed_url, title, category, language, enabled, topic_tags_json, source_origin, user_override)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'starter', '')
                 """,
                 (
                     fid,
@@ -1146,8 +1191,47 @@ class SatzNewsEngine:
                     str(f.get("category") or "unscored"),
                     str(f.get("language") or "en"),
                     1 if f.get("default_enabled", True) else 0,
+                    beats_json,
                 ),
             )
+
+        # v0.28: un-pause untouched starter news feeds on upgraded profiles without overriding explicit user pauses.
+        try:
+            has_meta = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='satz_meta'"
+            ).fetchone()
+            if has_meta:
+                migrated = conn.execute(
+                    "SELECT value FROM satz_meta WHERE key = 'news_starter_unpaused_v2'"
+                ).fetchone()
+                if not migrated:
+                    enable_ids = [
+                        str(f.get("feed_id") or slugify(str(f.get("feed_url") or "")))
+                        for f in feeds
+                        if f.get("default_enabled", True)
+                    ]
+                    enable_ids = [fid for fid in enable_ids if fid and fid not in deleted_ids]
+                    if enable_ids:
+                        ph = ",".join("?" for _ in enable_ids)
+                        conn.execute(
+                            f"""
+                            UPDATE satz_news_feeds
+                            SET enabled = 1,
+                                sync_status = CASE WHEN sync_status = 'paused' THEN 'pending' ELSE sync_status END
+                            WHERE feed_id IN ({ph})
+                              AND enabled = 0
+                              AND COALESCE(user_override, '') = ''
+                              AND COALESCE(source_origin, 'starter') = 'starter'
+                              AND COALESCE(last_fetched_at, 0.0) <= 0.0
+                            """,
+                            enable_ids,
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO satz_meta (key, value) VALUES ('news_starter_unpaused_v2', ?)",
+                        (str(time.time()),),
+                    )
+        except Exception:
+            pass
         conn.commit()
 
     def resolve_article_family(
@@ -1185,6 +1269,78 @@ class SatzNewsEngine:
     def _trust_for_domain(self, domain: str, use_personal: bool = True) -> dict[str, Any]:
         return self.runtime.store.trust(domain, personal=use_personal)
 
+    def _feed_eligible_categories(self) -> set[str]:
+        raw = self.overlay.get("feed_eligible_categories") or []
+        cats = {str(c).strip().lower() for c in raw if str(c).strip()}
+        return cats or set(_DEFAULT_FEED_ELIGIBLE_CATEGORIES)
+
+    def _is_domain_feed_eligible(
+        self,
+        domain: str,
+        category: str = "",
+        *,
+        visits: int = 0,
+        dwell_seconds: float = 0.0,
+        sys_score: float = 5.0,
+    ) -> bool:
+        dom = str(domain or "").strip().lower().removeprefix("www.")
+        if not dom or dom in _DISCOVERY_BLOCKED_DOMAINS:
+            return False
+        if any(dom.endswith(f".{bd}") for bd in _DISCOVERY_BLOCKED_DOMAINS):
+            return False
+        cat = str(category or "").strip().lower()
+        if cat in _NON_FEED_CATEGORIES:
+            return False
+        if cat in self._feed_eligible_categories():
+            return True
+        if (visits >= 2 or dwell_seconds >= 30.0) and sys_score >= 5.0:
+            return True
+        return False
+
+    def _domain_beat_terms(self, domain: str, category: str = "", why: str = "") -> list[str]:
+        dom = str(domain or "").strip().lower().removeprefix("www.")
+        cat = str(category or "").strip().lower()
+        terms: list[str] = []
+        d_beats = (self.overlay.get("domain_beats") or {}).get(dom) or []
+        c_beats = (self.overlay.get("category_beats") or {}).get(cat) or []
+        for item in [*d_beats, *c_beats]:
+            s = str(item or "").strip().lower()
+            if s and s not in terms:
+                terms.append(s)
+        if why:
+            for tok in re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", str(why).lower()):
+                if tok not in {"owner", "score", "rubric", "news", "media", "proposed"} and tok not in terms:
+                    terms.append(tok)
+        return terms
+
+    def _iter_curated_beat_feeds(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        for f in self.overlay.get("starter_feeds") or []:
+            furl = str(f.get("feed_url") or "").strip()
+            beats = [str(b).strip().lower() for b in (f.get("beats") or []) if str(b).strip()]
+            if not furl or not beats or furl in seen_urls:
+                continue
+            seen_urls.add(furl)
+            out.append(
+                {
+                    "feed_id": str(f.get("feed_id") or ""),
+                    "domain": str(f.get("domain") or "").strip().lower().removeprefix("www."),
+                    "title": str(f.get("title") or ""),
+                    "feed_url": furl,
+                    "language": str(f.get("language") or "en"),
+                    "category": str(f.get("category") or ""),
+                    "beats": beats,
+                }
+            )
+        for seed in _NEWS_BEAT_SEEDS:
+            furl = str(seed.get("feed_url") or "").strip()
+            if not furl or furl in seen_urls:
+                continue
+            seen_urls.add(furl)
+            out.append(dict(seed))
+        return out
+
     # ── M26: Source Registry Listing & Feed Management ──────────────────────
     def list_sources(
         self,
@@ -1205,30 +1361,58 @@ class SatzNewsEngine:
                 for r in self.runtime.store.db.execute("SELECT domain, score FROM personal").fetchall()
             }
             visit_rows = {
-                r["domain"]: int(r["visits"] or 0)
-                for r in self.runtime.store.db.execute("SELECT domain, visits FROM satz_domain_visits").fetchall()
+                r["domain"]: (int(r["visits"] or 0), float(r["dwell_seconds"] or 0.0))
+                for r in self.runtime.store.db.execute(
+                    "SELECT domain, visits, dwell_seconds FROM satz_domain_visits"
+                ).fetchall()
             }
             feed_rows = self.runtime.store.db.execute(
-                "SELECT feed_id, domain, feed_url, title, category, language, enabled, last_fetched_at, last_synced_at, sync_status, error_count FROM satz_news_feeds"
+                """
+                SELECT feed_id, domain, feed_url, title, category, language, enabled,
+                       last_fetched_at, last_synced_at, sync_status, error_count,
+                       COALESCE(topic_tags_json, '[]') AS topic_tags_json,
+                       COALESCE(source_origin, 'starter') AS source_origin,
+                       COALESCE(user_override, '') AS user_override
+                FROM satz_news_feeds
+                """
             ).fetchall()
+            probe_rows = {
+                str(r["domain"] or "").lower().removeprefix("www."): dict(r)
+                for r in self.runtime.store.db.execute(
+                    "SELECT domain, status, trigger_reason, probed_at FROM satz_news_domain_probes"
+                ).fetchall()
+            }
 
         feeds_by_domain: dict[str, list[dict[str, Any]]] = {}
         for fr in feed_rows:
             d = str(fr["domain"] or "").lower().removeprefix("www.")
             lf = float(fr["last_fetched_at"] or 0.0)
             ls = float(fr["last_synced_at"] or lf or 0.0)
+            enabled_b = bool(fr["enabled"])
+            sync_st = str(fr["sync_status"] or ("synced" if (enabled_b and lf > 0) else "pending"))
+            uo = str(fr["user_override"] or "").strip().lower()
+            origin = str(fr["source_origin"] or "starter").strip().lower()
+            try:
+                t_tags = [str(x) for x in json.loads(str(fr["topic_tags_json"] or "[]")) if str(x).strip()]
+            except Exception:
+                t_tags = []
+            user_paused = (not enabled_b) and (uo == "paused" or sync_st == "paused")
             feeds_by_domain.setdefault(d, []).append(
                 {
                     "feed_id": fr["feed_id"],
                     "feed_url": fr["feed_url"],
                     "title": fr["title"],
                     "language": fr["language"],
-                    "enabled": bool(fr["enabled"]),
+                    "enabled": enabled_b,
                     "last_fetched_at": lf,
                     "last_synced_at": ls,
-                    "sync_status": str(fr["sync_status"] or ("synced" if (fr["enabled"] and lf > 0) else "pending")),
-                    "synced": bool(fr["enabled"] and (lf > 0 or ls > 0)),
+                    "sync_status": sync_st,
+                    "synced": bool(enabled_b and (lf > 0 or ls > 0)),
                     "error_count": int(fr["error_count"] or 0),
+                    "user_override": uo,
+                    "user_paused": user_paused,
+                    "source_origin": origin,
+                    "topic_tags": t_tags,
                 }
             )
 
@@ -1280,6 +1464,8 @@ class SatzNewsEngine:
                 continue
 
             cat_meta = categories_map.get(dom_cat) or {}
+            v_cnt, v_dwell = visit_rows.get(dom, (0, 0.0))
+            probe_info = probe_rows.get(dom)
             items.append(
                 {
                     "domain": dom,
@@ -1294,7 +1480,12 @@ class SatzNewsEngine:
                     "why": trec["why"],
                     "scored": bool(trec["scored"]),
                     "conflict": bool(trec["conflict"]),
-                    "visits": visit_rows.get(dom, 0),
+                    "visits": v_cnt,
+                    "feed_eligible": self._is_domain_feed_eligible(
+                        dom, dom_cat, visits=v_cnt, dwell_seconds=v_dwell, sys_score=sys_score
+                    )
+                    or bool(dom_feeds),
+                    "probe_status": str(probe_info.get("status") or "") if probe_info else "",
                     "feeds": dom_feeds,
                 }
             )
@@ -1327,15 +1518,17 @@ class SatzNewsEngine:
         feed_id = str(data.get("feed_id") or "").strip()
         if action == "toggle" and feed_id:
             enabled = 1 if data.get("enabled", True) else 0
+            user_explicit = bool(data.get("user_explicit", True))
+            override_val = ("enabled" if enabled else "paused") if user_explicit else ""
             with self.runtime.store_lock:
                 self.runtime.store.db.execute(
-                    "UPDATE satz_news_feeds SET enabled = ?, sync_status = ? WHERE feed_id = ?",
-                    (enabled, "pending" if enabled else "paused", feed_id),
+                    "UPDATE satz_news_feeds SET enabled = ?, sync_status = ?, user_override = ? WHERE feed_id = ?",
+                    (enabled, "pending" if enabled else "paused", override_val, feed_id),
                 )
                 self.runtime.store.db.commit()
             if enabled and getattr(self.runtime, "news_wake_event", None) is not None:
                 self.runtime.news_wake_event.set()
-            return {"ok": True, "feed_id": feed_id, "enabled": bool(enabled)}
+            return {"ok": True, "feed_id": feed_id, "enabled": bool(enabled), "user_override": override_val}
 
         if action == "delete" and feed_id:
             with self.runtime.store_lock:
@@ -1387,7 +1580,7 @@ class SatzNewsEngine:
             reg_rec = self.runtime.store.registry.lookup(dom)
             with self.runtime.store_lock:
                 prev = self.runtime.store.db.execute(
-                    "SELECT topic_tags_json, source_origin FROM satz_news_feeds WHERE feed_url = ? OR feed_id = ?",
+                    "SELECT topic_tags_json, source_origin, COALESCE(user_override, '') AS user_override FROM satz_news_feeds WHERE feed_url = ? OR feed_id = ?",
                     (raw_url, fid),
                 ).fetchone()
                 merged_tags: list[str] = []
@@ -1402,11 +1595,17 @@ class SatzNewsEngine:
                 store_origin = origin or (str(prev["source_origin"]) if prev is not None else "manual")
                 if store_origin not in ("starter", "dynamic", "manual"):
                     store_origin = "manual"
+                prev_override = str(prev["user_override"] or "") if prev is not None else ""
+                override_val = (
+                    "enabled"
+                    if (store_origin == "manual" or bool(data.get("user_explicit")))
+                    else prev_override
+                )
                 self.runtime.store.db.execute(
                     """
                     INSERT OR REPLACE INTO satz_news_feeds
-                    (feed_id, domain, feed_url, title, category, language, enabled, sync_status, topic_tags_json, source_origin)
-                    VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)
+                    (feed_id, domain, feed_url, title, category, language, enabled, sync_status, topic_tags_json, source_origin, user_override)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?, ?)
                     """,
                     (
                         fid,
@@ -1417,7 +1616,16 @@ class SatzNewsEngine:
                         lang,
                         json.dumps(merged_tags[:12], ensure_ascii=False),
                         store_origin,
+                        override_val,
                     ),
+                )
+                self.runtime.store.db.execute(
+                    """
+                    INSERT OR REPLACE INTO satz_news_domain_probes
+                    (domain, status, feed_url, trigger_reason, probed_at, retry_after, error_count)
+                    VALUES (?, 'found', ?, ?, ?, 0.0, 0)
+                    """,
+                    (dom, raw_url, store_origin, time.time()),
                 )
                 self.runtime.store.db.execute(
                     """
@@ -2389,13 +2597,17 @@ class SatzNewsEngine:
             else getattr(self.runtime, "news_refresh_interval_secs", 3600.0)
         )
 
-        if (
-            fetcher is None
-            and not getattr(self.runtime, "_news_sync_disabled", False)
-            and not self._get_meta_float("news_auto_topic_feeds_synced_v1")
-        ):
+        if fetcher is None and not getattr(self.runtime, "_news_sync_disabled", False):
             try:
-                self.enable_beat_feeds_for_topics(None, respect_user_disabled=True, trigger_refresh=False)
+                if not self._get_meta_float("news_auto_topic_feeds_synced_v1"):
+                    self.enable_beat_feeds_for_topics(None, respect_user_disabled=True, trigger_refresh=False)
+                self.sync_interest_driven_sources(
+                    max_curated=8,
+                    max_probes=6,
+                    discover_live=True,
+                    trigger_refresh=False,
+                    min_probe_interval_secs=1800.0,
+                )
             except Exception:
                 pass
 
@@ -2415,13 +2627,25 @@ class SatzNewsEngine:
         for fr in feeds:
             last_f = float(fr["last_fetched_at"] or 0.0)
             backoff_until = float(fr["backoff_until"] or 0.0)
+            cat = str(fr["category"] or "").strip().lower()
+            eff_interval = max(interval_secs, 21600.0) if cat in _SLOW_FEED_CATEGORIES else interval_secs
             if not force and backoff_until > now_ts:
                 skipped_interval += 1
                 continue
-            if not force and last_f > 0 and (now_ts - last_f) < interval_secs:
+            if not force and last_f > 0 and (now_ts - last_f) < eff_interval:
                 skipped_interval += 1
                 continue
             due_feeds.append(fr)
+
+        due_feeds.sort(
+            key=lambda fr: (
+                0 if float(fr["last_fetched_at"] or 0.0) <= 0.0 else 1,
+                float(fr["last_fetched_at"] or 0.0),
+            )
+        )
+        if not force and len(due_feeds) > _MAX_FEEDS_PER_SYNC_PASS:
+            skipped_interval += len(due_feeds) - _MAX_FEEDS_PER_SYNC_PASS
+            due_feeds = due_feeds[:_MAX_FEEDS_PER_SYNC_PASS]
 
         fetch_outcomes: list[tuple[Any, dict[str, Any] | None, Exception | None]] = []
         if len(due_feeds) <= 1:
@@ -2510,11 +2734,16 @@ class SatzNewsEngine:
             if translate_recent
             else {"translated_articles": 0}
         )
+        prune_stats: dict[str, int] = {"articles_pruned": 0}
+        try:
+            prune_stats = self.prune_old_news_articles(max_age_days=30)
+        except Exception as exc:
+            errors.append(f"prune: {exc}")
         # v0.22 N4: index BEFORE clustering + followed-story matching so freshly ingested (and translated) articles
         # already have `satz_news_fts` rows and Planck13 `satz_news_embeddings` when recluster_and_rank /
         # sync_followed_stories run.
         try:
-            self.backfill_news_search_indexes(batch_limit=120)
+            self.backfill_news_search_indexes(batch_limit=400, fts_limit=2500)
         except Exception as exc:
             errors.append(f"index backfill: {exc}")
         clusters_count = self.recluster_and_rank()
@@ -2532,6 +2761,7 @@ class SatzNewsEngine:
             "not_modified": not_modified,
             "skipped_interval": skipped_interval,
             "articles_ingested": new_articles,
+            "articles_pruned": int(prune_stats.get("articles_pruned") or 0),
             "articles_translated": int(tr_stats.get("translated_articles") or 0),
             "clusters": clusters_count,
             "sources_indexed": sources_indexed,
@@ -2941,16 +3171,21 @@ class SatzNewsEngine:
         with self.runtime.store_lock:
             art_rows = self.runtime.store.db.execute(
                 """
-                SELECT a.*, COALESCE(nt.title_tr, '') AS title_tr,
-                       COALESCE(nt.snippet_tr, '') AS snippet_tr,
-                       COALESCE(nt.body_tr, '') AS body_tr
-                FROM satz_news_articles a
-                LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
-                WHERE a.published_at >= ?
-                ORDER BY a.published_at DESC
-                LIMIT 500
+                WITH ranked AS (
+                    SELECT a.*, COALESCE(nt.title_tr, '') AS title_tr,
+                           COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                           COALESCE(nt.body_tr, '') AS body_tr,
+                           ROW_NUMBER() OVER (PARTITION BY a.domain ORDER BY a.published_at DESC) AS dom_rn
+                    FROM satz_news_articles a
+                    LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
+                    WHERE a.published_at >= ?
+                )
+                SELECT * FROM ranked
+                WHERE dom_rn <= ?
+                ORDER BY published_at DESC
+                LIMIT ?
                 """,
-                (t_target, cutoff),
+                (t_target, cutoff, _MAX_CLUSTER_PER_DOMAIN, _MAX_CLUSTER_ARTICLES),
             ).fetchall()
 
         if not art_rows:
@@ -2988,16 +3223,25 @@ class SatzNewsEngine:
             )
 
         clusters: list[dict[str, Any]] = []
+        token_clusters: dict[str, list[int]] = {}
         for art in articles:
+            toks = art["tokens"]
             best_idx = -1
             best_sim = 0.0
-            for idx, cl in enumerate(clusters):
+            cand_counts: dict[int, int] = {}
+            for tok in toks:
+                for c_idx in token_clusters.get(tok, ()):
+                    cand_counts[c_idx] = cand_counts.get(c_idx, 0) + 1
+            for idx, shared in cand_counts.items():
+                if shared < 2:
+                    continue
+                cl = clusters[idx]
                 if abs(art["published_at"] - cl["anchor_ts"]) > 3 * 86400.0:
                     continue
-                inter = len(art["tokens"] & cl["tokens"])
+                inter = len(toks & cl["tokens"])
                 if inter < 2:
                     continue
-                union = max(1, len(art["tokens"] | cl["tokens"]))
+                union = max(1, len(toks | cl["tokens"]))
                 jacc = inter / union
                 if (jacc >= 0.28 or inter >= 3) and jacc > best_sim:
                     best_sim = jacc
@@ -3005,15 +3249,22 @@ class SatzNewsEngine:
             if best_idx >= 0:
                 cl = clusters[best_idx]
                 cl["articles"].append(art)
-                cl["tokens"] |= art["tokens"]
+                new_toks = toks - cl["tokens"]
+                if new_toks:
+                    cl["tokens"] |= new_toks
+                    for nt in new_toks:
+                        token_clusters.setdefault(nt, []).append(best_idx)
             else:
+                new_idx = len(clusters)
                 clusters.append(
                     {
                         "anchor_ts": art["published_at"],
-                        "tokens": set(art["tokens"]),
+                        "tokens": set(toks),
                         "articles": [art],
                     }
                 )
+                for tok in toks:
+                    token_clusters.setdefault(tok, []).append(new_idx)
 
         signals = self.build_local_interest_signals()
         # v0.22 N4: semantic topic vectors + lead-article embeddings (Planck13 only; hash encoder never used for matching)
@@ -6266,6 +6517,85 @@ class SatzNewsEngine:
         ]
         return {"ok": True, "topics": topics}
 
+    @staticmethod
+    def _is_feed_user_paused(row: dict[str, Any]) -> bool:
+        uo = str(row.get("user_override") or "").strip().lower()
+        if uo == "paused":
+            return True
+        if uo == "enabled":
+            return False
+        enabled_b = bool(row.get("enabled"))
+        sync_st = str(row.get("sync_status") or "").strip().lower()
+        return (not enabled_b) and sync_st == "paused"
+
+    def _collect_user_interest_topics(self) -> tuple[list[tuple[str, list[str]]], list[tuple[str, int, float]]]:
+        """Collects on-device user interests (tracked topics, Brain/asks signals, and visited domains)."""
+        topics: list[tuple[str, list[str]]] = []
+        seen_names: set[str] = set()
+        suppressed_names: set[str] = set()
+
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            for tr in db.execute(
+                "SELECT name, keywords_json, suppressed FROM satz_news_topics ORDER BY created_at DESC"
+            ).fetchall():
+                nm = str(tr["name"] or "").strip()
+                if not nm:
+                    continue
+                if tr["suppressed"]:
+                    suppressed_names.add(nm.lower())
+                    continue
+                if nm.lower() in seen_names:
+                    continue
+                seen_names.add(nm.lower())
+                try:
+                    kws = [str(x).strip() for x in json.loads(str(tr["keywords_json"] or "[]")) if str(x).strip()]
+                except Exception:
+                    kws = []
+                topics.append((nm, kws))
+
+            visit_rows = [
+                (str(r["domain"] or "").lower().removeprefix("www."), int(r["visits"] or 0), float(r["dwell_seconds"] or 0.0))
+                for r in db.execute(
+                    """
+                    SELECT domain, visits, dwell_seconds
+                    FROM satz_domain_visits
+                    WHERE visits >= 2 OR dwell_seconds >= 30.0
+                    ORDER BY visits DESC, dwell_seconds DESC
+                    LIMIT 40
+                    """
+                ).fetchall()
+                if str(r["domain"] or "").strip()
+            ]
+
+        for sig in self.build_local_interest_signals():
+            term = str(sig.get("term") or "").strip()
+            if not term or term.lower() in seen_names or term.lower() in suppressed_names:
+                continue
+            if len(topics) >= 16:
+                break
+            seen_names.add(term.lower())
+            kws = [str(k).strip() for k in (sig.get("keywords") or []) if str(k).strip()]
+            topics.append((term, kws[:6]))
+
+        try:
+            from satz_tools.topic_signals import TopicSignalCollector
+
+            tracked_snap = [(n, k) for n, k in topics]
+            for sg in TopicSignalCollector(self.runtime).collect(tracked=tracked_snap, limit=6):
+                nm = str(sg.get("name") or "").strip()
+                if not nm or nm.lower() in seen_names or nm.lower() in suppressed_names:
+                    continue
+                if len(topics) >= 20:
+                    break
+                seen_names.add(nm.lower())
+                kws = [str(k).strip() for k in (sg.get("keywords") or []) if str(k).strip()]
+                topics.append((nm, kws[:6]))
+        except Exception:
+            pass
+
+        return topics, visit_rows
+
     def enable_beat_feeds_for_topics(
         self,
         topics: list[tuple[str, list[str]]] | None = None,
@@ -6276,8 +6606,8 @@ class SatzNewsEngine:
         trigger_refresh: bool = True,
     ) -> dict[str, Any]:
         """
-        Matches tracked topic names + keywords against curated `_NEWS_BEAT_SEEDS` and enables
-        specialist RSS feeds automatically (respecting user tombstones and explicit feed disables).
+        Matches tracked topic names + keywords against curated feeds and existing available feeds,
+        enabling matching RSS feeds automatically while respecting tombstones and user pauses.
         """
         from satz_search import _word_boundary_match
 
@@ -6312,11 +6642,16 @@ class SatzNewsEngine:
             except Exception:
                 tombstones = set()
             existing_rows = db.execute(
-                "SELECT feed_id, domain, feed_url, enabled, topic_tags_json, source_origin FROM satz_news_feeds"
+                """
+                SELECT feed_id, domain, feed_url, title, enabled, topic_tags_json,
+                       source_origin, COALESCE(user_override, '') AS user_override, sync_status
+                FROM satz_news_feeds
+                """
             ).fetchall()
 
         by_url = {str(r["feed_url"]): dict(r) for r in existing_rows}
         by_id = {str(r["feed_id"]): dict(r) for r in existing_rows}
+        curated_catalog = self._iter_curated_beat_feeds()
 
         enabled_domains: list[str] = []
         enabled_urls: set[str] = set()
@@ -6327,7 +6662,8 @@ class SatzNewsEngine:
             if not terms:
                 continue
             scored_seeds: list[tuple[float, dict[str, Any]]] = []
-            for seed in _NEWS_BEAT_SEEDS:
+            seen_seed_urls: set[str] = set()
+            for seed in curated_catalog:
                 beat_blob = " ".join(seed.get("beats") or [])
                 sc = 0.0
                 for pos, term in enumerate(terms):
@@ -6336,6 +6672,33 @@ class SatzNewsEngine:
                 if sc > 0:
                     eff = float(self._trust_for_domain(seed["domain"], use_personal=True).get("effective") or 5.0)
                     scored_seeds.append((sc * 10.0 + eff, seed))
+                    seen_seed_urls.add(str(seed["feed_url"]))
+            for er in existing_rows:
+                furl = str(er["feed_url"])
+                if furl in seen_seed_urls:
+                    continue
+                try:
+                    e_tags = [str(x) for x in json.loads(str(er["topic_tags_json"] or "[]"))]
+                except Exception:
+                    e_tags = []
+                hay = " ".join([str(er["title"] or ""), str(er["domain"] or ""), *e_tags])
+                sc = 0.0
+                for pos, term in enumerate(terms):
+                    if _word_boundary_match(hay, hay.lower(), term):
+                        sc += 2.0 if pos <= 1 else 1.0
+                if sc > 0:
+                    eff = float(self._trust_for_domain(str(er["domain"]), use_personal=True).get("effective") or 5.0)
+                    scored_seeds.append(
+                        (
+                            sc * 10.0 + eff,
+                            {
+                                "feed_id": str(er["feed_id"]),
+                                "domain": str(er["domain"]),
+                                "feed_url": furl,
+                                "title": str(er["title"] or er["domain"]),
+                            },
+                        )
+                    )
             scored_seeds.sort(key=lambda x: (-x[0], x[1]["domain"]))
 
             picked_here = 0
@@ -6344,25 +6707,40 @@ class SatzNewsEngine:
                     break
                 furl = str(seed["feed_url"])
                 dom = str(seed["domain"])
-                fid = f"feed-{slugify(dom)}"
+                fid = str(seed.get("feed_id") or f"feed-{slugify(dom)}")
                 if fid in tombstones or furl in tombstones:
                     continue
                 prev = by_url.get(furl) or by_id.get(fid)
                 if prev is not None:
-                    if not bool(prev["enabled"]) and respect_user_disabled:
+                    if respect_user_disabled and self._is_feed_user_paused(prev):
                         continue
                     try:
                         tags = [str(x) for x in json.loads(str(prev.get("topic_tags_json") or "[]"))]
                     except Exception:
                         tags = []
-                    if t_name not in tags:
+                    was_disabled = not bool(prev["enabled"])
+                    changed_tags = t_name not in tags
+                    if changed_tags:
                         tags.append(t_name)
+                    if was_disabled or changed_tags:
                         with self.runtime.store_lock:
                             self.runtime.store.db.execute(
-                                "UPDATE satz_news_feeds SET topic_tags_json = ? WHERE feed_id = ?",
+                                """
+                                UPDATE satz_news_feeds
+                                SET enabled = 1,
+                                    sync_status = CASE WHEN enabled = 0 THEN 'pending' ELSE sync_status END,
+                                    topic_tags_json = ?
+                                WHERE feed_id = ?
+                                """,
                                 (json.dumps(tags[:12], ensure_ascii=False), prev["feed_id"]),
                             )
                             self.runtime.store.db.commit()
+                        prev["enabled"] = 1
+                        prev["sync_status"] = "pending" if was_disabled else prev.get("sync_status")
+                        prev["topic_tags_json"] = json.dumps(tags[:12], ensure_ascii=False)
+                    if was_disabled and furl not in enabled_urls:
+                        enabled_urls.add(furl)
+                        enabled_domains.append(dom)
                     picked_here += 1
                     continue
 
@@ -6373,8 +6751,8 @@ class SatzNewsEngine:
                     self.runtime.store.db.execute(
                         """
                         INSERT OR IGNORE INTO satz_news_feeds
-                        (feed_id, domain, feed_url, title, category, language, enabled, sync_status, topic_tags_json, source_origin)
-                        VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, 'dynamic')
+                        (feed_id, domain, feed_url, title, category, language, enabled, sync_status, topic_tags_json, source_origin, user_override)
+                        VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, 'dynamic', '')
                         """,
                         (
                             fid,
@@ -6387,7 +6765,14 @@ class SatzNewsEngine:
                         ),
                     )
                     self.runtime.store.db.commit()
-                by_url[furl] = {"feed_id": fid, "feed_url": furl, "enabled": 1, "topic_tags_json": json.dumps([t_name])}
+                by_url[furl] = {
+                    "feed_id": fid,
+                    "feed_url": furl,
+                    "enabled": 1,
+                    "user_override": "",
+                    "sync_status": "pending",
+                    "topic_tags_json": json.dumps([t_name]),
+                }
                 enabled_urls.add(furl)
                 enabled_domains.append(dom)
                 picked_here += 1
@@ -6402,6 +6787,597 @@ class SatzNewsEngine:
         ):
             self.runtime.news_wake_event.set()
         return {"feeds_enabled": len(enabled_domains), "domains": enabled_domains}
+
+    def sync_interest_driven_sources(
+        self,
+        *,
+        max_curated: int = 8,
+        max_probes: int = 6,
+        discover_live: bool = True,
+        trigger_refresh: bool = True,
+        min_probe_interval_secs: float = 1800.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Matches user interests/topics + repeated reading visits against curated feeds and unmapped
+        feed-eligible registry/visited domains, trickle-probing RSS/Atom links with 14-day caching.
+        """
+        from satz_search import _word_boundary_match
+        from src.planck3.registry import trust_record
+
+        if getattr(self.runtime, "pause_learning", False) and not force:
+            return {"feeds_enabled": 0, "probed": 0, "discovered": 0, "domains": [], "skipped": "paused"}
+
+        now_ts = time.time()
+        interest_topics, visit_rows = self._collect_user_interest_topics()
+        curated_res = self.enable_beat_feeds_for_topics(
+            interest_topics,
+            max_per_topic=2,
+            max_total=max_curated,
+            respect_user_disabled=True,
+            trigger_refresh=False,
+        )
+        enabled_domains: list[str] = list(curated_res.get("domains") or [])
+
+        online = getattr(getattr(getattr(self.runtime, "web", None), "cache", None), "online", True)
+        last_probe_at = self._get_meta_float("news_last_interest_probe_at")
+        if (
+            not discover_live
+            or max_probes <= 0
+            or not online
+            or (not force and min_probe_interval_secs > 0 and last_probe_at > 0 and (now_ts - last_probe_at) < min_probe_interval_secs)
+        ):
+            if enabled_domains and trigger_refresh and not getattr(self.runtime, "_news_sync_disabled", False):
+                if getattr(self.runtime, "news_wake_event", None) is not None:
+                    self.runtime.news_wake_event.set()
+            return {
+                "feeds_enabled": len(enabled_domains),
+                "probed": 0,
+                "discovered": 0,
+                "domains": enabled_domains,
+            }
+
+        visit_map = {dom: (cnt, dwell) for dom, cnt, dwell in visit_rows}
+        topic_term_entries: list[tuple[str, list[str], float]] = []
+        for idx, (t_name, t_kws) in enumerate(interest_topics):
+            terms = self._topic_terms_for_discovery(" ".join([t_name, *(t_kws or [])]))
+            if terms:
+                # Explicitly tracked topics are first in interest_topics and carry stronger weight.
+                topic_term_entries.append((t_name, terms, 2.0 if idx < 8 else 1.0))
+
+        reg = self.runtime.store.registry
+        domains_pool = set((getattr(reg, "domains", None) or {}).keys()) | set(visit_map.keys())
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            feed_rows = db.execute(
+                "SELECT domain, enabled, COALESCE(user_override, '') AS user_override, sync_status FROM satz_news_feeds"
+            ).fetchall()
+            probe_rows = {
+                str(r["domain"] or "").lower().removeprefix("www."): dict(r)
+                for r in db.execute("SELECT * FROM satz_news_domain_probes").fetchall()
+            }
+            try:
+                tomb_domains = {
+                    str(r[0]).lower().removeprefix("www.")
+                    for r in db.execute(
+                        "SELECT row_key FROM satz_sync_tombstones WHERE table_name = 'satz_news_feeds'"
+                    ).fetchall()
+                }
+            except Exception:
+                tomb_domains = set()
+
+        domains_with_feed: set[str] = set()
+        paused_domains: set[str] = set()
+        for fr in feed_rows:
+            d = str(fr["domain"] or "").lower().removeprefix("www.")
+            if not d:
+                continue
+            if self._is_feed_user_paused(dict(fr)):
+                paused_domains.add(d)
+            elif bool(fr["enabled"]):
+                domains_with_feed.add(d)
+
+        candidates: list[tuple[float, bool, str, list[str], str]] = []
+        for dom_raw in sorted(domains_pool):
+            dom = str(dom_raw or "").strip().lower().removeprefix("www.")
+            if not dom or dom in domains_with_feed or dom in paused_domains or dom in tomb_domains:
+                continue
+            pr = probe_rows.get(dom)
+            if pr is not None:
+                st = str(pr.get("status") or "")
+                if st == "found" or float(pr.get("retry_after") or 0.0) > now_ts:
+                    continue
+            trec = trust_record(dom, personal=None, registry=reg)
+            dom_cat = str(trec.get("category") or "")
+            sys_sc = float(trec.get("system") or 5.0)
+            v_cnt, v_dwell = visit_map.get(dom, (0, 0.0))
+            if not self._is_domain_feed_eligible(dom, dom_cat, visits=v_cnt, dwell_seconds=v_dwell, sys_score=sys_sc):
+                continue
+
+            beat_terms = self._domain_beat_terms(dom, dom_cat, str(trec.get("why") or ""))
+            beat_blob = " ".join(beat_terms)
+            matched_topics: list[str] = []
+            topic_score = 0.0
+            for t_name, terms, w in topic_term_entries:
+                hits = 0.0
+                for pos, term in enumerate(terms):
+                    if _word_boundary_match(beat_blob, beat_blob.lower(), term):
+                        hits += 2.0 if pos <= 1 else 1.0
+                if hits > 0:
+                    topic_score += hits * w
+                    if t_name not in matched_topics:
+                        matched_topics.append(t_name)
+
+            has_visit_signal = v_cnt >= 2 or v_dwell >= 30.0
+            visit_score = (40.0 + min(20.0, float(v_cnt) * 4.0)) if has_visit_signal else 0.0
+            total_score = topic_score * 10.0 + visit_score
+            if total_score <= 0.0:
+                continue
+            total_score += sys_sc * 0.5
+            reason = f"topics:{','.join(matched_topics[:3])}" if matched_topics else f"visits:{v_cnt}"
+            candidates.append((total_score, has_visit_signal, dom, matched_topics, reason))
+
+        candidates.sort(key=lambda x: (-x[0], x[2]))
+        visit_cands = [c for c in candidates if c[1]]
+        topic_cands = [c for c in candidates if not c[1]]
+        visit_quota = min(len(visit_cands), max(2, max_probes // 2))
+        batch_full = visit_cands[:visit_quota] + topic_cands[: max(0, max_probes - visit_quota)]
+        if len(batch_full) < max_probes:
+            seen_batch_doms = {c[2] for c in batch_full}
+            for c in candidates:
+                if c[2] not in seen_batch_doms:
+                    batch_full.append(c)
+                    seen_batch_doms.add(c[2])
+                    if len(batch_full) >= max_probes:
+                        break
+        batch = [(c[0], c[2], c[3], c[4]) for c in batch_full[:max_probes]]
+        if not batch:
+            self._set_meta_float("news_last_interest_probe_at", now_ts)
+            if enabled_domains and trigger_refresh and not getattr(self.runtime, "_news_sync_disabled", False):
+                if getattr(self.runtime, "news_wake_event", None) is not None:
+                    self.runtime.news_wake_event.set()
+            return {
+                "feeds_enabled": len(enabled_domains),
+                "probed": 0,
+                "discovered": 0,
+                "domains": enabled_domains,
+            }
+
+        probe_outcomes: list[tuple[str, list[str], str, list[dict[str, Any]] | None, Exception | None]] = []
+        with ThreadPoolExecutor(max_workers=min(3, len(batch))) as pool:
+            fut_map = {
+                pool.submit(
+                    self.discover_rss_feeds_for_url,
+                    (
+                        str((probe_rows.get(dom) or {}).get("feed_url") or "")
+                        if str((probe_rows.get(dom) or {}).get("status") or "") == "candidate"
+                        else ""
+                    )
+                    or dom,
+                    DISCOVERY_PROBE_TIMEOUT,
+                ): (dom, m_topics, reason)
+                for _sc, dom, m_topics, reason in batch
+            }
+            for fut in as_completed(fut_map):
+                dom, m_topics, reason = fut_map[fut]
+                try:
+                    probe_outcomes.append((dom, m_topics, reason, fut.result(), None))
+                except Exception as exc:
+                    probe_outcomes.append((dom, m_topics, reason, None, exc))
+
+        discovered = 0
+        for dom, m_topics, reason, recs, err in probe_outcomes:
+            if err is not None:
+                prev_pr = probe_rows.get(dom) or {}
+                err_cnt = int(prev_pr.get("error_count") or 0) + 1
+                retry_ts = now_ts + min(7 * 86400.0, 1800.0 * (2 ** min(err_cnt, 4)))
+                with self.runtime.store_lock:
+                    self.runtime.store.db.execute(
+                        """
+                        INSERT OR REPLACE INTO satz_news_domain_probes
+                        (domain, status, feed_url, trigger_reason, probed_at, retry_after, error_count)
+                        VALUES (?, 'error', '', ?, ?, ?, ?)
+                        """,
+                        (dom, reason, now_ts, retry_ts, err_cnt),
+                    )
+                    self.runtime.store.db.commit()
+                continue
+            if not recs:
+                with self.runtime.store_lock:
+                    self.runtime.store.db.execute(
+                        """
+                        INSERT OR REPLACE INTO satz_news_domain_probes
+                        (domain, status, feed_url, trigger_reason, probed_at, retry_after, error_count)
+                        VALUES (?, 'none', '', ?, ?, ?, 0)
+                        """,
+                        (dom, reason, now_ts, now_ts + _PROBE_NONE_TTL_SECS),
+                    )
+                    self.runtime.store.db.commit()
+                continue
+            best = recs[0]
+            try:
+                saved = self.add_or_toggle_feed(
+                    {
+                        "feed_url": str(best["feed_url"]),
+                        "domain": dom,
+                        "title": str(best.get("title") or dom),
+                        "language": str(best.get("language") or "en"),
+                        "topic_tags": m_topics[:8],
+                        "source_origin": "dynamic",
+                        "autodiscover": False,
+                        "user_explicit": False,
+                    }
+                )
+                if saved.get("ok"):
+                    discovered += 1
+                    enabled_domains.append(dom)
+            except Exception:
+                pass
+
+        self._set_meta_float("news_last_interest_probe_at", now_ts)
+        if enabled_domains and trigger_refresh and not getattr(self.runtime, "_news_sync_disabled", False):
+            if getattr(self.runtime, "news_wake_event", None) is not None:
+                self.runtime.news_wake_event.set()
+        return {
+            "feeds_enabled": len(enabled_domains),
+            "probed": len(probe_outcomes),
+            "discovered": discovered,
+            "domains": enabled_domains,
+        }
+
+    def prune_old_news_articles(self, max_age_days: int = 30) -> dict[str, int]:
+        """
+        Prunes unpinned news articles older than `max_age_days` while keeping
+        followed-story updates, Brain-synced cluster articles, FTS5, and embeddings consistent.
+        """
+        cutoff = time.time() - max(1, int(max_age_days or 30)) * 86400.0
+        pruned_articles = 0
+        pruned_clusters = 0
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            rows = db.execute(
+                """
+                SELECT a.article_id
+                FROM satz_news_articles a
+                WHERE COALESCE(NULLIF(a.published_at, 0.0), a.fetched_at, 0.0) > 0.0
+                  AND COALESCE(NULLIF(a.published_at, 0.0), a.fetched_at, 0.0) < ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM satz_news_followed_story_updates fsu
+                      WHERE fsu.article_id = a.article_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM satz_news_clusters c
+                      WHERE c.cluster_id = a.cluster_id
+                        AND COALESCE(c.brain_slug, '') != ''
+                  )
+                """,
+                (cutoff,),
+            ).fetchall()
+            stale_ids = [str(r["article_id"]) for r in rows if r["article_id"]]
+            for start in range(0, len(stale_ids), 400):
+                chunk = stale_ids[start : start + 400]
+                ph = ",".join("?" for _ in chunk)
+                for tbl in ("satz_news_fts", "satz_news_embeddings", "satz_news_translations"):
+                    db.execute(f"DELETE FROM {tbl} WHERE article_id IN ({ph})", chunk)
+                cur = db.execute(f"DELETE FROM satz_news_articles WHERE article_id IN ({ph})", chunk)
+                pruned_articles += int(cur.rowcount or 0)
+            if stale_ids:
+                c_cur = db.execute(
+                    """
+                    DELETE FROM satz_news_clusters
+                    WHERE COALESCE(brain_slug, '') = ''
+                      AND updated_at < ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM satz_news_articles a WHERE a.cluster_id = satz_news_clusters.cluster_id
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM satz_news_followed_stories fs
+                          WHERE fs.seed_cluster_id = satz_news_clusters.cluster_id
+                      )
+                    """,
+                    (cutoff,),
+                )
+                pruned_clusters = int(c_cur.rowcount or 0)
+                db.commit()
+        return {"articles_pruned": pruned_articles, "clusters_pruned": pruned_clusters}
+
+    def _upsert_domain_probe(
+        self,
+        dom: str,
+        *,
+        status: str,
+        feed_url: str = "",
+        trigger_reason: str = "passive_tab",
+        probed_at: float | None = None,
+        retry_after: float = 0.0,
+        error_count: int = 0,
+    ) -> None:
+        ts = float(probed_at if probed_at is not None else time.time())
+        with self.runtime.store_lock:
+            self.runtime.store.db.execute(
+                """
+                INSERT OR REPLACE INTO satz_news_domain_probes
+                (domain, status, feed_url, trigger_reason, probed_at, retry_after, error_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (dom, status, feed_url, trigger_reason, ts, retry_after, error_count),
+            )
+            self.runtime.store.db.commit()
+
+    def _validate_and_enable_feed_links(
+        self,
+        dom: str,
+        feed_urls: list[str],
+        *,
+        trigger_reason: str = "passive_tab",
+        match_topics: list[str] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        best: dict[str, Any] | None = None
+        had_error = False
+        for cand in feed_urls[:3]:
+            if not _is_safe_http_url(cand):
+                continue
+            try:
+                recs = self.discover_rss_feeds_for_url(cand, timeout=DISCOVERY_PROBE_TIMEOUT)
+            except Exception:
+                had_error = True
+                continue
+            for rec in recs or []:
+                if float(rec.get("system") or 5.0) >= DISCOVERY_MIN_SYSTEM_TRUST and rec.get("feed_url"):
+                    best = rec
+                    break
+            if best is not None:
+                break
+
+        if best is None:
+            if had_error:
+                self._upsert_domain_probe(
+                    dom,
+                    status="error",
+                    trigger_reason=trigger_reason,
+                    probed_at=ts,
+                    retry_after=ts + 1800.0,
+                    error_count=1,
+                )
+            else:
+                self._upsert_domain_probe(
+                    dom,
+                    status="none",
+                    trigger_reason=trigger_reason,
+                    probed_at=ts,
+                    retry_after=ts + _PROBE_NONE_TTL_SECS,
+                    error_count=0,
+                )
+            return {"ok": True, "added": 0, "domain": dom}
+
+        with self.runtime.store_lock:
+            existing_rows = self.runtime.store.db.execute(
+                "SELECT enabled, COALESCE(user_override, '') AS user_override, sync_status FROM satz_news_feeds WHERE domain = ?",
+                (dom,),
+            ).fetchall()
+        if any(self._is_feed_user_paused(dict(r)) for r in existing_rows):
+            return {"ok": True, "added": 0, "domain": dom, "skipped": "user_paused"}
+
+        best_url = str(best.get("feed_url") or "")
+        self._upsert_domain_probe(
+            dom,
+            status="found",
+            feed_url=best_url,
+            trigger_reason=trigger_reason,
+            probed_at=ts,
+            retry_after=ts + _PROBE_NONE_TTL_SECS,
+            error_count=0,
+        )
+        saved = self.add_or_toggle_feed(
+            {
+                "action": "upsert",
+                "feed_url": best_url,
+                "domain": dom,
+                "title": str(best.get("title") or dom),
+                "language": str(best.get("language") or "en"),
+                "topic_tags": list(match_topics or [])[:8],
+                "source_origin": "dynamic",
+                "autodiscover": False,
+                "user_explicit": False,
+            }
+        )
+        if saved.get("ok") and getattr(self.runtime, "news_wake_event", None) is not None and not getattr(
+            self.runtime, "_news_sync_disabled", False
+        ):
+            self.runtime.news_wake_event.set()
+        return {"ok": True, "added": 1 if saved.get("ok") else 0, "feed_url": best_url, "domain": dom}
+
+    def capture_feed_links_from_page(
+        self,
+        url: str,
+        html: str,
+        *,
+        dwell_seconds: float = 0.0,
+        background_validate: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Extracts RSS/Atom `<link rel="alternate">` hints from captured tab HTML without blocking `/ingest`.
+        Validates eligible domains cleanly on a background worker or caches candidates for interest probing.
+        """
+        from satz_search import _word_boundary_match
+        from src.planck3.web import domain_of
+
+        if getattr(self.runtime, "pause_learning", False):
+            return {"ok": False, "skipped": "learning_paused", "added": 0}
+        if not html or not url or not _is_safe_http_url(url):
+            return {"ok": True, "candidates": 0, "added": 0}
+        head_slice = html[:DISCOVERY_HTML_MAX_BYTES]
+        if "alternate" not in head_slice.lower():
+            return {"ok": True, "candidates": 0, "added": 0}
+
+        links = [u for u in _extract_feed_links(head_slice, url) if _is_safe_http_url(u)][:3]
+        if not links:
+            return {"ok": True, "candidates": 0, "added": 0}
+
+        dom = domain_of(url).lower().removeprefix("www.")
+        if not dom or dom in _DISCOVERY_BLOCKED_DOMAINS or any(dom.endswith(f".{bd}") for bd in _DISCOVERY_BLOCKED_DOMAINS):
+            return {"ok": True, "candidates": len(links), "skipped": "blocked_domain", "added": 0}
+
+        now_ts = time.time()
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            feed_rows = db.execute(
+                "SELECT enabled, COALESCE(user_override, '') AS user_override, sync_status FROM satz_news_feeds WHERE domain = ?",
+                (dom,),
+            ).fetchall()
+            if any(self._is_feed_user_paused(dict(fr)) for fr in feed_rows):
+                return {"ok": True, "candidates": len(links), "skipped": "user_paused", "added": 0}
+            if any(bool(fr["enabled"]) for fr in feed_rows):
+                return {"ok": True, "candidates": len(links), "skipped": "already_enabled", "added": 0}
+            try:
+                tomb = db.execute(
+                    "SELECT 1 FROM satz_sync_tombstones WHERE table_name = 'satz_news_feeds' AND row_key = ?",
+                    (dom,),
+                ).fetchone()
+                if tomb is not None:
+                    return {"ok": True, "candidates": len(links), "skipped": "tombstoned", "added": 0}
+            except Exception:
+                pass
+            probe_row = db.execute(
+                "SELECT status, feed_url, retry_after FROM satz_news_domain_probes WHERE domain = ?",
+                (dom,),
+            ).fetchone()
+            vrow = db.execute(
+                "SELECT visits, dwell_seconds FROM satz_domain_visits WHERE domain = ?",
+                (dom,),
+            ).fetchone()
+
+        if probe_row is not None:
+            p_status = str(probe_row["status"] or "")
+            if p_status in ("found", "none", "error") and float(probe_row["retry_after"] or 0.0) > now_ts:
+                return {"ok": True, "candidates": len(links), "skipped": "cached_probe", "added": 0}
+
+        reg = self.runtime.store.registry
+        dom_cat = str((getattr(reg, "domains", None) or {}).get(dom) or "")
+        trust_sys = float(self._trust_for_domain(dom, use_personal=False).get("system") or 5.0)
+        visits = int(vrow["visits"] or 1) if vrow is not None else 1
+        dwell = max(float(vrow["dwell_seconds"] or 0.0) if vrow is not None else 0.0, float(dwell_seconds or 0.0))
+        eligible = self._is_domain_feed_eligible(dom, dom_cat, visits=visits, dwell_seconds=dwell, sys_score=trust_sys)
+
+        interest_topics, _ = self._collect_user_interest_topics()
+        context_raw = f"{dom} {urllib.parse.urlsplit(url).path}"
+        context_low = context_raw.lower()
+        match_topics: list[str] = []
+        for t_name, t_kws in interest_topics[:16]:
+            terms = self._topic_terms_for_discovery(" ".join([t_name, *(t_kws or [])]))
+            if any(_word_boundary_match(context_raw, context_low, term) for term in terms):
+                if t_name not in match_topics:
+                    match_topics.append(t_name)
+
+        if not eligible:
+            if probe_row is None or str(probe_row["feed_url"] or "") != links[0]:
+                self._upsert_domain_probe(
+                    dom,
+                    status="candidate",
+                    feed_url=links[0],
+                    trigger_reason="passive_tab",
+                    probed_at=now_ts,
+                    retry_after=0.0,
+                    error_count=0,
+                )
+            return {"ok": True, "candidates": len(links), "queued_candidate": links[0], "added": 0}
+
+        if not background_validate:
+            return self._validate_and_enable_feed_links(
+                dom, links, trigger_reason="passive_tab", match_topics=match_topics, now_ts=now_ts
+            )
+
+        self._upsert_domain_probe(
+            dom,
+            status="candidate",
+            feed_url=links[0],
+            trigger_reason="passive_tab",
+            probed_at=now_ts,
+            retry_after=0.0,
+            error_count=0,
+        )
+        online = getattr(getattr(getattr(self.runtime, "web", None), "cache", None), "online", True)
+        if getattr(self.runtime, "_news_sync_disabled", False) or not online:
+            return {"ok": True, "candidates": len(links), "queued_candidate": links[0], "added": 0}
+
+        with self._passive_probe_lock:
+            if dom in self._passive_probe_inflight:
+                return {"ok": True, "candidates": len(links), "validating_async": True, "domain": dom}
+            self._passive_probe_inflight.add(dom)
+
+        def _bg_validate() -> None:
+            try:
+                self._validate_and_enable_feed_links(
+                    dom, links, trigger_reason="passive_tab", match_topics=match_topics
+                )
+            except Exception:
+                pass
+            finally:
+                with self._passive_probe_lock:
+                    self._passive_probe_inflight.discard(dom)
+
+        threading.Thread(target=_bg_validate, daemon=True, name="satz-passive-feed").start()
+        return {"ok": True, "candidates": len(links), "validating_async": True, "domain": dom}
+
+    def bulk_manage_feeds(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Batch-enables, pauses, or captures interest-matched RSS feeds across filtered Sources rows."""
+        action = str(data.get("action") or "").strip().lower()
+        if action == "capture_interests":
+            return {
+                "ok": True,
+                **self.sync_interest_driven_sources(
+                    max_curated=int(data.get("max_curated") or 12),
+                    max_probes=int(data.get("max_probes") or 8),
+                    discover_live=bool(data.get("discover_live", True)),
+                    trigger_refresh=bool(data.get("refresh", True)),
+                    min_probe_interval_secs=0.0,
+                    force=True,
+                ),
+            }
+
+        if action not in ("enable_filtered", "pause_filtered"):
+            raise ValueError(f"Unsupported bulk feed action: {action}")
+        target_enabled = 1 if action == "enable_filtered" else 0
+        override_val = "enabled" if target_enabled else "paused"
+        src_res = self.list_sources(
+            query=str(data.get("query") or ""),
+            category=str(data.get("category") or ""),
+            band_filter=str(data.get("band") or ""),
+            conflicted_only=bool(data.get("conflicted_only")),
+            with_rss_only=bool(data.get("with_rss_only")),
+        )
+        eligible_only = bool(data.get("eligible_only"))
+        feed_ids: list[str] = []
+        for s in src_res.get("sources") or []:
+            if eligible_only and not s.get("feed_eligible") and not s.get("feeds"):
+                continue
+            for f in s.get("feeds") or []:
+                fid = str(f.get("feed_id") or "").strip()
+                if fid:
+                    feed_ids.append(fid)
+        updated = 0
+        if feed_ids:
+            with self.runtime.store_lock:
+                for start in range(0, len(feed_ids), 200):
+                    chunk = feed_ids[start : start + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = self.runtime.store.db.execute(
+                        f"""
+                        UPDATE satz_news_feeds
+                        SET enabled = ?,
+                            sync_status = ?,
+                            user_override = ?
+                        WHERE feed_id IN ({ph})
+                        """,
+                        (target_enabled, "pending" if target_enabled else "paused", override_val, *chunk),
+                    )
+                    updated += int(cur.rowcount or 0)
+                self.runtime.store.db.commit()
+        if target_enabled and updated > 0 and getattr(self.runtime, "news_wake_event", None) is not None:
+            self.runtime.news_wake_event.set()
+        return {"ok": True, "action": action, "updated": updated, "enabled": bool(target_enabled)}
 
     def manage_topic(self, data: dict[str, Any]) -> dict[str, Any]:
         action = str(data.get("action") or "add").strip().lower()

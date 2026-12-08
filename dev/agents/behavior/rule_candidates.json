@@ -28,5 +28,11 @@
     "ts": "2026-11-30T10:43:23Z",
     "source": "pre_tool_deny",
     "rule": "Blocked security/privacy leak (unanonymized_email) when writing dev/agents/evals/mail_news_search_eval_cases.json:11 (***@example.com). Anonymize PII/user paths and scrub keys before writing."
+  },
+  {
+    "sig": "46500cc3052c",
+    "ts": "2026-12-08T06:02:45Z",
+    "source": "user_instruction",
+    "rule": "Bug: videos don't stop whe I close the tab they are playing in"
   }
 ]

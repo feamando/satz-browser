@@ -145,6 +145,7 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
         chat_specs = {t["name"] for t in chat_h._active_tools_spec(allow_web_tools=True)}
         self.assertNotIn("settings_prepare_create_profile", chat_specs)
         self.assertNotIn("settings_configure_google_oauth", chat_specs)
+        self.assertNotIn("news_settings_capture_interest_sources", chat_specs)
 
         blocked = chat_h._dispatch_tool_call("settings_prepare_create_profile", {"profile_name": "pwned"})
         self.assertFalse(blocked["ok"])
@@ -729,6 +730,7 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
         self.assertIn("news_settings_get_summary", ns_names)
         self.assertIn("news_settings_suggest_topics", ns_names)
         self.assertIn("news_settings_suggest_sources", ns_names)
+        self.assertIn("news_settings_capture_interest_sources", ns_names)
         self.assertIn("news_settings_set_source_trust", ns_names)
         self.assertNotIn("settings_add_provider", ns_names)
         self.assertIn(
@@ -840,6 +842,42 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
             )[0]["kind"],
             "news_source_trust_card",
         )
+
+        # 6b. Capture interest sources tool & batch fallback rules
+        cap_res = h._dispatch_tool_call(
+            "news_settings_capture_interest_sources",
+            {"action": "capture_interests", "discover_live": False, "refresh": False},
+        )
+        self.assertTrue(cap_res["ok"])
+        self.assertEqual(h.ui_cards[-1]["kind"], "news_settings_status_card")
+        self.assertEqual(
+            maybe_fallback_news_settings_cards(
+                self.rt, self._make_harness(origin="news_settings"), user_msg="Auto-capture feeds from my interests"
+            )[0]["kind"],
+            "news_settings_status_card",
+        )
+        self.assertEqual(
+            maybe_fallback_news_settings_cards(
+                self.rt, self._make_harness(origin="news_settings"), user_msg="Pause all independent feeds"
+            )[0]["kind"],
+            "news_settings_status_card",
+        )
+        with self.rt.store_lock:
+            ind_paused = self.rt.store.db.execute(
+                "SELECT COUNT(*) FROM satz_news_feeds WHERE domain = 'dw.com' AND user_override = 'paused'"
+            ).fetchone()[0]
+        self.assertEqual(int(ind_paused), 1)
+        self.assertEqual(
+            maybe_fallback_news_settings_cards(
+                self.rt, self._make_harness(origin="news_settings"), user_msg="Enable all independent feeds"
+            )[0]["kind"],
+            "news_settings_status_card",
+        )
+        with self.rt.store_lock:
+            ind_enabled = self.rt.store.db.execute(
+                "SELECT COUNT(*) FROM satz_news_feeds WHERE domain = 'dw.com' AND enabled = 1 AND user_override = 'enabled'"
+            ).fetchone()[0]
+        self.assertEqual(int(ind_enabled), 1)
         def _failing_503_ns(req, timeout=30.0):
             raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
 

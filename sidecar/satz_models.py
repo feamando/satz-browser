@@ -3656,6 +3656,15 @@ class SatzSidecarRuntime:
                 or "Enable JavaScript and cookies to continue" in text[:400]
             )
         )
+        if not self.pause_learning and not is_bot_block and html and getattr(self, "news", None) is not None:
+            try:
+                self.news.capture_feed_links_from_page(
+                    url,
+                    html,
+                    dwell_seconds=float(dwell_seconds or 0.0),
+                )
+            except Exception:
+                pass
         if not self.pause_learning and text and len(text) >= 20 and not is_bot_block:
             self.ingest_queue.put(
                 {
@@ -14701,6 +14710,12 @@ def make_sidecar_server(
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
+            if self.path == "/news/feeds/bulk":
+                try:
+                    return self._json(runtime.news.bulk_manage_feeds(data))
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
             if self.path == "/news/topics":
                 try:
                     return self._json(runtime.news.manage_topic(data))
@@ -14709,10 +14724,13 @@ def make_sidecar_server(
 
             if self.path == "/news/topics/match_feeds":
                 try:
-                    res = runtime.news.enable_beat_feeds_for_topics(
-                        None,
-                        respect_user_disabled=True,
+                    res = runtime.news.sync_interest_driven_sources(
+                        max_curated=int(data.get("max_curated") or 12),
+                        max_probes=int(data.get("max_probes") or 6),
+                        discover_live=bool(data.get("discover_live", True)),
                         trigger_refresh=bool(data.get("refresh", True)),
+                        min_probe_interval_secs=0.0,
+                        force=True,
                     )
                     return self._json({"ok": True, **res})
                 except Exception as e:

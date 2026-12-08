@@ -4070,10 +4070,48 @@ html, body, #app {
   justify-content: flex-start;
   padding-top: var(--sp-1);
 }
+.chat-ref-emails-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  align-self: flex-start;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel);
+  color: var(--muted);
+  font: 500 var(--fs-micro)/1 var(--font-mono);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.chat-ref-emails-toggle .ct {
+  letter-spacing: 0;
+  color: var(--faint);
+}
+.chat-ref-emails-toggle:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.chat-ref-emails-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.chat-ref-emails-chevron {
+  display: inline-flex;
+  color: var(--muted);
+  transition: transform var(--dur-fast) var(--ease);
+}
+.chat-ref-emails.closed .chat-ref-emails-chevron {
+  transform: rotate(-90deg);
+}
 @media (prefers-reduced-motion: reduce) {
   .mail-acc-btn,
   .mail-acc-chev,
-  .mail-acc-panel {
+  .mail-acc-panel,
+  .chat-ref-emails-toggle,
+  .chat-ref-emails-chevron {
     transition: none;
   }
 }

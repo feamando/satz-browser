@@ -946,6 +946,107 @@ class TestSatzNewsEngine(unittest.TestCase):
             self.assertTrue(done_p["ok"])
             self.assertEqual(done_p["model"], "template")
 
+    def test_prune_old_news_articles_keeps_followed_and_brain_linked(self) -> None:
+        now = time.time()
+        old_ts = now - 40 * 86400.0
+        fresh_ts = now - 2 * 86400.0
+
+        a_stale = self.rt.news.upsert_article(
+            {
+                "url": "https://www.bbc.com/news/old-unpinned-article",
+                "domain": "bbc.com",
+                "title": "Archived routine brief from forty days ago",
+                "snippet": "Old snippet.",
+                "body_text": "Old unpinned article body.",
+                "published_at": old_ts,
+            },
+            language="en",
+        )
+        a_followed = self.rt.news.upsert_article(
+            {
+                "url": "https://www.dw.com/en/old-followed-article",
+                "domain": "dw.com",
+                "title": "Followed investigation milestone",
+                "snippet": "Followed snippet.",
+                "body_text": "Must stay for followed story timeline.",
+                "published_at": old_ts,
+            },
+            language="en",
+        )
+        a_brain = self.rt.news.upsert_article(
+            {
+                "url": "https://www.reuters.com/world/old-brain-article",
+                "domain": "reuters.com",
+                "title": "Brain-archived policy milestone",
+                "snippet": "Synced to brain.",
+                "body_text": "Must stay while linked cluster is in Brain.",
+                "published_at": old_ts,
+            },
+            language="en",
+        )
+        a_fresh = self.rt.news.upsert_article(
+            {
+                "url": "https://www.bbc.com/news/fresh-recent-article",
+                "domain": "bbc.com",
+                "title": "Fresh article from two days ago",
+                "snippet": "Recent update.",
+                "body_text": "Stays in rolling 30-day window.",
+                "published_at": fresh_ts,
+            },
+            language="en",
+        )
+        self.rt.news.backfill_news_search_indexes(batch_limit=50, fts_limit=50)
+        with self.rt.store_lock:
+            db = self.rt.store.db
+            db.execute(
+                """
+                INSERT INTO satz_news_translations (article_id, target_lang, source_lang, title_tr, updated_at)
+                VALUES (?, 'de', 'en', 'Alter Artikel', ?)
+                """,
+                (a_stale, old_ts),
+            )
+            db.execute(
+                """
+                INSERT INTO satz_news_followed_story_updates
+                (story_id, article_id, url, domain, family, title, snippet, language, image_url, published_at, added_at, trust_system, trust_effective)
+                VALUES ('story-1', ?, 'https://www.dw.com/en/old-followed-article', 'dw.com', 'dw.com', 'Followed', '', 'en', '', ?, ?, 8.0, 8.0)
+                """,
+                (a_followed, old_ts, old_ts),
+            )
+            db.execute(
+                """
+                INSERT INTO satz_news_clusters
+                (cluster_id, headline, summary_md, confidence10, band, independent_families, story_rank, first_seen_at, updated_at, brain_slug)
+                VALUES ('cl-brain-1', 'Brain Cluster', 'Summary', 8.0, 'high', 1, 1.0, ?, ?, 'brain/cluster-1')
+                """,
+                (old_ts, old_ts),
+            )
+            db.execute("UPDATE satz_news_articles SET cluster_id = 'cl-brain-1' WHERE article_id = ?", (a_brain,))
+            db.commit()
+
+        pruned = self.rt.news.prune_old_news_articles(max_age_days=30)
+        self.assertEqual(pruned["articles_pruned"], 1)
+
+        with self.rt.store_lock:
+            db = self.rt.store.db
+            rem_ids = {r[0] for r in db.execute("SELECT article_id FROM satz_news_articles").fetchall()}
+            fts_stale = db.execute("SELECT COUNT(*) FROM satz_news_fts WHERE article_id = ?", (a_stale,)).fetchone()[0]
+            emb_stale = db.execute("SELECT COUNT(*) FROM satz_news_embeddings WHERE article_id = ?", (a_stale,)).fetchone()[0]
+            tr_stale = db.execute("SELECT COUNT(*) FROM satz_news_translations WHERE article_id = ?", (a_stale,)).fetchone()[0]
+        self.assertNotIn(a_stale, rem_ids)
+        self.assertIn(a_followed, rem_ids)
+        self.assertIn(a_brain, rem_ids)
+        self.assertIn(a_fresh, rem_ids)
+        self.assertEqual(int(fts_stale), 0)
+        self.assertEqual(int(emb_stale), 0)
+        self.assertEqual(int(tr_stale), 0)
+
+        with mock.patch.object(self.rt.news, "_fetch_feed_http", side_effect=AssertionError("No feeds due")), mock.patch.object(
+            self.rt.web, "search", return_value=[]
+        ):
+            ref = self.rt.news.refresh_news_feeds(force=False, include_topic_search=False, translate_recent=False, process_to_brain=False)
+        self.assertIn("articles_pruned", ref)
+
 
 if __name__ == "__main__":
     unittest.main()

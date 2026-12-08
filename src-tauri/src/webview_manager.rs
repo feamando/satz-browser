@@ -144,6 +144,7 @@ pub struct WebviewManagerState {
     pub fullscreen_tab: Mutex<Option<(String, bool)>>,
     pub tab_conversations: Mutex<HashMap<String, String>>,
     pub audible_tabs: Mutex<HashMap<String, String>>,
+    pub closing_tabs: Mutex<HashSet<String>>,
     #[cfg(target_os = "macos")]
     pub audible_frames: Mutex<HashMap<String, HashSet<String>>>,
 }
@@ -163,6 +164,7 @@ impl Default for WebviewManagerState {
             fullscreen_tab: Mutex::new(None),
             tab_conversations: Mutex::new(HashMap::new()),
             audible_tabs: Mutex::new(HashMap::new()),
+            closing_tabs: Mutex::new(HashSet::new()),
             #[cfg(target_os = "macos")]
             audible_frames: Mutex::new(HashMap::new()),
         }
@@ -297,6 +299,18 @@ impl WebviewManagerState {
     #[cfg(target_os = "macos")]
     pub fn clear_macos_audio_frames(&self, tab_id: &str) {
         self.audible_frames.lock().unwrap().remove(tab_id);
+    }
+
+    pub fn mark_tab_closing(&self, tab_id: &str) {
+        self.closing_tabs.lock().unwrap().insert(tab_id.to_string());
+    }
+
+    pub fn clear_tab_closing(&self, tab_id: &str) {
+        self.closing_tabs.lock().unwrap().remove(tab_id);
+    }
+
+    pub fn is_tab_closing(&self, tab_id: &str) -> bool {
+        self.closing_tabs.lock().unwrap().contains(tab_id)
     }
 }
 
@@ -518,7 +532,106 @@ pub fn resync_fullscreen_webview_bounds(app: &AppHandle) {
     let _ = fs_wv.show();
 }
 
-pub fn close_tab_webview(app: &AppHandle, state: &WebviewManagerState, tab_id: &str) {
+const TAB_MEDIA_TEARDOWN_JS: &str = r#"(() => {
+  try { if (typeof window.__satzStopMedia === 'function') window.__satzStopMedia(); } catch (_) {}
+  try {
+    if (document.pictureInPictureElement && typeof document.exitPictureInPicture === 'function') {
+      document.exitPictureInPicture().catch(() => {});
+    }
+  } catch (_) {}
+  try {
+    const stopEl = (el) => {
+      try { el.muted = true; el.volume = 0; el.autoplay = false; } catch (_) {}
+      try { el.pause(); } catch (_) {}
+      try {
+        if (el.srcObject && typeof el.srcObject.getTracks === 'function') {
+          for (const tr of el.srcObject.getTracks()) { try { tr.stop(); } catch (_) {} }
+        }
+        el.srcObject = null;
+      } catch (_) {}
+      try { el.removeAttribute('src'); el.src = ''; el.load(); } catch (_) {}
+    };
+    document.querySelectorAll('audio, video').forEach(stopEl);
+    document.querySelectorAll('iframe').forEach((f) => {
+      try {
+        if (f.contentWindow) f.contentWindow.postMessage('{"event":"command","func":"pauseVideo","args":""}', '*');
+        if (f.contentDocument) f.contentDocument.querySelectorAll('audio, video').forEach(stopEl);
+      } catch (_) {}
+      try { f.src = 'about:blank'; } catch (_) {}
+    });
+  } catch (_) {}
+})();"#;
+
+pub fn should_skip_webview_load_event(url: &str, is_closing: bool) -> bool {
+    is_closing || url.trim().eq_ignore_ascii_case("about:blank")
+}
+
+/// Halts all HTML5/WebRTC/PiP/WebAudio playback and unloads the remote document on native
+/// WebView backends before `close()` drops it (essential on macOS where `wry` retains `WKWebView`).
+fn teardown_tab_webview_native(wv: &tauri::Webview) {
+    let _ = wv.eval(TAB_MEDIA_TEARDOWN_JS);
+    let _ = wv.with_webview(move |platform_wv| unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_foundation::{NSObjectProtocol, NSString};
+            use objc2_web_kit::WKWebView;
+
+            let wk_ptr = platform_wv.inner() as *const WKWebView;
+            if wk_ptr.is_null() {
+                return;
+            }
+            let wk: &WKWebView = &*wk_ptr;
+            wk.stopLoading();
+            if wk.respondsToSelector(objc2::sel!(closeAllMediaPresentationsWithCompletionHandler:)) {
+                wk.closeAllMediaPresentationsWithCompletionHandler(None);
+            } else if wk.respondsToSelector(objc2::sel!(closeAllMediaPresentations)) {
+                #[allow(deprecated)]
+                wk.closeAllMediaPresentations();
+            }
+            if wk.respondsToSelector(objc2::sel!(setAllMediaPlaybackSuspended:completionHandler:)) {
+                wk.setAllMediaPlaybackSuspended_completionHandler(true, None);
+            } else if wk.respondsToSelector(objc2::sel!(pauseAllMediaPlaybackWithCompletionHandler:)) {
+                wk.pauseAllMediaPlaybackWithCompletionHandler(None);
+            }
+            let ucc = wk.configuration().userContentController();
+            ucc.removeScriptMessageHandlerForName(&NSString::from_str("satzAudio"));
+            wk.loadHTMLString_baseURL(&NSString::from_str(""), None);
+        }
+        #[cfg(windows)]
+        {
+            use webview2_com::ExecuteScriptCompletedHandler;
+            use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_8};
+            use windows::core::{Interface, PCWSTR};
+
+            let controller = platform_wv.controller();
+            if let Ok(core_wv) = controller.CoreWebView2() {
+                let core_wv: ICoreWebView2 = core_wv;
+                let mut js: Vec<u16> = TAB_MEDIA_TEARDOWN_JS.encode_utf16().collect();
+                js.push(0);
+                let noop_cb = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                let _ = core_wv.ExecuteScript(PCWSTR(js.as_ptr()), &noop_cb);
+                let _ = core_wv.Stop();
+                if let Ok(core_wv8) = core_wv.cast::<ICoreWebView2_8>() {
+                    let _ = core_wv8.SetIsMuted(true);
+                }
+                let empty_html: [u16; 1] = [0];
+                let _ = core_wv.NavigateToString(PCWSTR(empty_html.as_ptr()));
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = platform_wv;
+        }
+    });
+}
+
+fn cleanup_tab_webview_runtime(
+    app: &AppHandle,
+    state: &WebviewManagerState,
+    tab_id: &str,
+    remove_visible: bool,
+) {
+    state.mark_tab_closing(tab_id);
     if let Some(prev_fs) = state.end_tab_fullscreen(tab_id) {
         if let Some(window) = app.get_window("main") {
             restore_window_fullscreen_and_emit(app, &window, tab_id, prev_fs);
@@ -526,6 +639,7 @@ pub fn close_tab_webview(app: &AppHandle, state: &WebviewManagerState, tab_id: &
     }
     let label = tab_webview_label(tab_id);
     if let Some(wv) = app.get_webview(&label) {
+        teardown_tab_webview_native(&wv);
         let _ = wv.close();
     }
     #[cfg(target_os = "macos")]
@@ -536,16 +650,22 @@ pub fn close_tab_webview(app: &AppHandle, state: &WebviewManagerState, tab_id: &
     state.tab_conversations.lock().unwrap().remove(tab_id);
     state.tab_urls.lock().unwrap().remove(tab_id);
     state.last_shown.lock().unwrap().remove(tab_id);
-    state.visible_tabs.lock().unwrap().remove(tab_id);
-    state.capture_cache.lock().unwrap().remove(tab_id);
-    state.last_captures.lock().unwrap().remove(tab_id);
-    state.recent_bg_open_ms.lock().unwrap().remove(tab_id);
-    state.recent_new_window.lock().unwrap().remove(tab_id);
-    state
-        .navigator_tabs
-        .lock()
-        .unwrap()
-        .retain(|_, v| v != tab_id);
+    if remove_visible {
+        state.visible_tabs.lock().unwrap().remove(tab_id);
+        state.capture_cache.lock().unwrap().remove(tab_id);
+        state.last_captures.lock().unwrap().remove(tab_id);
+        state.recent_bg_open_ms.lock().unwrap().remove(tab_id);
+        state.recent_new_window.lock().unwrap().remove(tab_id);
+        state
+            .navigator_tabs
+            .lock()
+            .unwrap()
+            .retain(|_, v| v != tab_id);
+    }
+}
+
+pub fn close_tab_webview(app: &AppHandle, state: &WebviewManagerState, tab_id: &str) {
+    cleanup_tab_webview_runtime(app, state, tab_id, true);
 }
 
 pub fn select_lru_eviction_candidates(
@@ -597,18 +717,7 @@ fn enforce_lru_cap(
     );
 
     for candidate_tid in to_evict {
-        let label = tab_webview_label(&candidate_tid);
-        if let Some(wv) = app.get_webview(&label) {
-            let _ = wv.close();
-        }
-        #[cfg(target_os = "macos")]
-        state.clear_macos_audio_frames(&candidate_tid);
-        if let Some(snapshot) = state.update_audible_tab(&candidate_tid, None, false) {
-            let _ = app.emit("tab-audio-changed", snapshot);
-        }
-        state.tab_conversations.lock().unwrap().remove(&candidate_tid);
-        state.tab_urls.lock().unwrap().remove(&candidate_tid);
-        state.last_shown.lock().unwrap().remove(&candidate_tid);
+        cleanup_tab_webview_runtime(app, state, &candidate_tid, false);
     }
 }
 
@@ -699,6 +808,9 @@ pub fn sync_tab_webviews_impl(
         }
 
         if let Some(existing_wv) = app.get_webview(&label) {
+            if state.is_tab_closing(&spec.tab_id) {
+                continue;
+            }
             let _ = existing_wv.set_bounds(Rect {
                 position: LogicalPosition::new(bx, by).into(),
                 size: LogicalSize::new(bw, bh).into(),
@@ -707,6 +819,15 @@ pub fn sync_tab_webviews_impl(
             // whose in-flight redirects or OAuth steps may be ahead of frontend state.
             let _ = existing_wv.show();
         } else {
+            let db_is_open = app
+                .try_state::<DbState>()
+                .and_then(|db| db.get_tab(&spec.tab_id).ok().flatten())
+                .map(|t| t.is_open)
+                .unwrap_or(true);
+            if !db_is_open {
+                continue;
+            }
+            state.clear_tab_closing(&spec.tab_id);
             enforce_lru_cap(app, state, &target_ids);
 
             {
@@ -850,9 +971,30 @@ fn child_tab_bg_open_script() -> &'static str {
         postState(false);
       }
     });
-    window.setInterval(() => {
+    const stopTimer = window.setInterval(() => {
       if (lastPlaying) checkAudio();
     }, 1500);
+    window.__satzStopMedia = () => {
+      try { window.clearInterval(stopTimer); } catch (_) {}
+      try {
+        for (const el of Array.from(detachedMedia)) {
+          try { el.muted = true; el.volume = 0; el.autoplay = false; } catch (_) {}
+          try { el.pause(); } catch (_) {}
+          try {
+            if (el.srcObject && typeof el.srcObject.getTracks === 'function') {
+              for (const tr of el.srcObject.getTracks()) { try { tr.stop(); } catch (_) {} }
+            }
+            el.srcObject = null;
+          } catch (_) {}
+          try { el.removeAttribute('src'); el.src = ''; el.load(); } catch (_) {}
+        }
+        detachedMedia.clear();
+      } catch (_) {}
+      if (lastPlaying) {
+        lastPlaying = false;
+        postState(false);
+      }
+    };
   }
 })();"#
     }
@@ -998,6 +1140,13 @@ objc2::define_class!(
                 if let Ok(ns_str) = body.downcast::<objc2_foundation::NSString>() {
                     if let Ok(raw) = std::ffi::CStr::from_ptr(ns_str.UTF8String()).to_str() {
                         let ivars = this.ivars();
+                        if ivars
+                            .app
+                            .try_state::<WebviewManagerState>()
+                            .is_some_and(|st| st.is_tab_closing(&ivars.tab_id))
+                        {
+                            return;
+                        }
                         let playing = if let Some(fid) = raw.strip_prefix("1|") {
                             ivars
                                 .app
@@ -1028,7 +1177,6 @@ impl SatzAudioScriptHandler {
         tab_id: String,
         mtm: objc2_foundation::MainThreadMarker,
     ) -> objc2::rc::Retained<Self> {
-        use objc2::MainThreadOnly;
         let alloc = mtm
             .alloc::<SatzAudioScriptHandler>()
             .set_ivars(SatzAudioScriptHandlerIvars { app, tab_id });
@@ -1149,6 +1297,12 @@ fn build_child_tab_webview_builder(
         })
         .on_page_load(move |wv, payload| {
             let url_str = payload.url().to_string();
+            let is_closing = app_load
+                .try_state::<WebviewManagerState>()
+                .is_some_and(|st| st.is_tab_closing(&tid_load));
+            if should_skip_webview_load_event(&url_str, is_closing) {
+                return;
+            }
             let ev_type = match payload.event() {
                 PageLoadEvent::Started => "load_started",
                 PageLoadEvent::Finished => "load_finished",
@@ -1219,6 +1373,13 @@ fn build_child_tab_webview_builder(
         })
         .on_document_title_changed(move |wv, title| {
             let current_url = wv.url().ok().map(|u| u.to_string());
+            let cur_u = current_url.clone().unwrap_or_default();
+            let is_closing = app_title
+                .try_state::<WebviewManagerState>()
+                .is_some_and(|st| st.is_tab_closing(&tid_title));
+            if should_skip_webview_load_event(&cur_u, is_closing) {
+                return;
+            }
             if let Some(db) = app_title.try_state::<DbState>() {
                 let _ = db.record_tab_navigation_or_title(
                     &tid_title,
@@ -1226,7 +1387,6 @@ fn build_child_tab_webview_builder(
                     Some(&title),
                 );
             }
-            let cur_u = current_url.clone().unwrap_or_default();
             if !cur_u.starts_with("satzmail://") {
                 trigger_dom_capture_and_ingest(
                     app_title.clone(),
@@ -4807,5 +4967,32 @@ mod tests {
         assert!(js.contains("window.top !== window.self"));
         assert!(!js.contains(".click("), "shop capture script must be strictly read-only");
         assert!(!js.contains(".submit("), "shop capture script must never submit forms");
+    }
+
+    #[test]
+    fn test_closing_tabs_and_load_skip_guard() {
+        let st = WebviewManagerState::default();
+        assert!(!st.is_tab_closing("tab-1"));
+        st.mark_tab_closing("tab-1");
+        assert!(st.is_tab_closing("tab-1"));
+        assert!(should_skip_webview_load_event("https://example.com/watch", true));
+        assert!(should_skip_webview_load_event("about:blank", false));
+        assert!(should_skip_webview_load_event("about:blank", true));
+        assert!(!should_skip_webview_load_event("https://example.com/watch", false));
+        st.clear_tab_closing("tab-1");
+        assert!(!st.is_tab_closing("tab-1"));
+    }
+
+    #[test]
+    fn test_tab_media_teardown_script_covers_media_and_streams() {
+        assert!(TAB_MEDIA_TEARDOWN_JS.contains("__satzStopMedia"));
+        assert!(TAB_MEDIA_TEARDOWN_JS.contains("audio, video"));
+        assert!(TAB_MEDIA_TEARDOWN_JS.contains("srcObject"));
+        assert!(TAB_MEDIA_TEARDOWN_JS.contains("getTracks"));
+        assert!(TAB_MEDIA_TEARDOWN_JS.contains("exitPictureInPicture"));
+        let bg = child_tab_bg_open_script();
+        #[cfg(target_os = "macos")]
+        assert!(bg.contains("__satzStopMedia"));
+        let _ = bg;
     }
 }

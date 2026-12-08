@@ -1,0 +1,76 @@
+{
+  "version": "0.6.1",
+  "captured_at": "2026-12-07T13:54:53Z",
+  "git": {
+    "branch": "main",
+    "short_sha": "ce31402"
+  },
+  "manifests": {
+    "package_json": "0.6.1",
+    "tauri_conf": "0.6.1",
+    "cargo_toml": "0.6.1"
+  },
+  "requirements_runtime_sha256_16": "dffc2094d1fa675c",
+  "shipped_planck_files": [
+    {
+      "path": "sidecar/models/planck/planck13/manifest.json",
+      "bytes": 248
+    },
+    {
+      "path": "sidecar/models/planck/planck13/model.pt.part000",
+      "bytes": 71303168
+    },
+    {
+      "path": "sidecar/models/planck/planck13/model.pt.part001",
+      "bytes": 66543030
+    },
+    {
+      "path": "sidecar/models/planck/tokenizer.model",
+      "bytes": 709375
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/manifest.json",
+      "bytes": 248
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/model.pt.part000",
+      "bytes": 71303168
+    },
+    {
+      "path": "sidecar/models/planck/xreader_planck/model.pt.part001",
+      "bytes": 67586090
+    }
+  ],
+  "release_binaries": [],
+  "dev_brain_monitor": {
+    "ok": false,
+    "db_path": "dev/brain/brain_index.sqlite",
+    "encoder": "planck",
+    "last_reindex_ts": "2026-12-07T13:44:32Z",
+    "disk_files": 164,
+    "nodes": 164,
+    "fts_nodes": 164,
+    "embeddings": 164,
+    "edges": 365,
+    "orphan_nodes": 17,
+    "stale_count": 1,
+    "stale_files": [
+      "dev/versions/CHANGELOG.md"
+    ],
+    "extra_files": [],
+    "broken_edge_count": 0,
+    "broken_links": [],
+    "registry_and_brain_md_ok": true,
+    "latest_eval": {
+      "run_id": "eval-1795771787",
+      "ran_at": "2026-11-27T09:29:47Z",
+      "encoder": "planck",
+      "hit_at_1": 0.8824,
+      "recall_at_3": 0.9412,
+      "recall_at_5": 1.0,
+      "mrr": 0.9235,
+      "term_accuracy": 1.0,
+      "passed": 1
+    }
+  }
+}

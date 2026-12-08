@@ -2,6 +2,10 @@
 
 Auto-updated by `python scripts/dev_brain.py snapshot`.
 
+## `v0.6.1` (`ce31402`, captured `2026-12-07T13:54:53Z`)
+- Snapshot: [v0.6.1_ce31402.json](snapshots/v0.6.1_ce31402.json)
+- Release binaries recorded: none
+
 ## `v0.6.0` (`c778b0e`, captured `2026-12-07T10:45:25Z`)
 - Snapshot: [v0.6.0_c778b0e.json](snapshots/v0.6.0_c778b0e.json)
 - `src-tauri/target/release/satz-browser.exe` — `16.35 MB` (`17142272` B, sha256 `56a898383468d068...`, mtime `2026-12-07T10:34:57Z`)

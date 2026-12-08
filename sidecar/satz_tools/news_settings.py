@@ -1724,3 +1724,84 @@ def news_settings_compare_perspectives(
         },
         "ui_cards": [card],
     }
+
+
+@satz_tool(
+    name="news_settings_capture_interest_sources",
+    domain="news_settings",
+    mode="staged_write",
+    mcp_safe=False,
+    description=(
+        "Capture, enable, or pause RSS news feeds based on the user's tracked topics, browsing interests, "
+        "or a category/query filter. `capture_interests` enables curated beat feeds and probes visited/registry domains; "
+        "`enable_filtered` / `pause_filtered` batch-toggles feeds matching `query` or `category`."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["capture_interests", "enable_filtered", "pause_filtered"],
+                "description": "Batch action to run on interest-matched or filtered feeds.",
+            },
+            "query": {"type": "string", "description": "Optional domain/keyword filter for batch enable or pause."},
+            "category": {"type": "string", "description": "Optional Trust Registry category (e.g. science, independent)."},
+            "eligible_only": {"type": "boolean", "description": "Only toggle feeds for eligible domains when filtering."},
+            "discover_live": {"type": "boolean", "description": "Run live RSS probes during capture_interests (default true)."},
+            "refresh": {"type": "boolean", "description": "Trigger background feed refresh after enabling feeds (default true)."},
+        },
+        "required": [],
+    },
+)
+def news_settings_capture_interest_sources(
+    runtime: Any,
+    session: Any = None,
+    action: str = "capture_interests",
+    query: str = "",
+    category: str = "",
+    eligible_only: bool = False,
+    discover_live: bool = True,
+    refresh: bool = True,
+) -> dict[str, Any]:
+    act = str(action or "capture_interests").strip().lower()
+    if act not in ("capture_interests", "enable_filtered", "pause_filtered"):
+        act = "capture_interests"
+    if getattr(runtime, "news", None) is None or not hasattr(runtime.news, "bulk_manage_feeds"):
+        return {"model_payload": {"ok": False, "error": "Satz News engine unavailable."}}
+
+    res = runtime.news.bulk_manage_feeds(
+        {
+            "action": act,
+            "query": str(query or "").strip(),
+            "category": str(category or "").strip(),
+            "eligible_only": bool(eligible_only),
+            "discover_live": bool(discover_live),
+            "refresh": bool(refresh),
+        }
+    )
+    if act == "capture_interests":
+        enabled_n = int(res.get("feeds_enabled") or 0)
+        probed_n = int(res.get("probed") or 0)
+        note = f"Matched interests: {enabled_n} feed(s) enabled · {probed_n} domain(s) probed"
+        title = "Captured interest-based news sources"
+    elif act == "enable_filtered":
+        updated_n = int(res.get("updated") or 0)
+        note = f"Batch enabled {updated_n} filtered feed(s)"
+        title = "Enabled filtered news sources"
+    else:
+        updated_n = int(res.get("updated") or 0)
+        note = f"Batch paused {updated_n} filtered feed(s)"
+        title = "Paused filtered news sources"
+
+    card = build_news_settings_status_card(runtime, title=title, note=note)
+    payload = {
+        "ok": bool(res.get("ok", True)),
+        "action": act,
+        "feeds_enabled": int(res.get("feeds_enabled") or res.get("updated") or 0),
+        "updated": int(res.get("updated") or res.get("feeds_enabled") or 0),
+        "probed": int(res.get("probed") or 0),
+        "discovered": int(res.get("discovered") or 0),
+        "domains": list(res.get("domains") or [])[:15],
+        "ui_card_emitted": "news_settings_status_card",
+    }
+    return {"model_payload": payload, "ui_cards": [card]}

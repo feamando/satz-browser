@@ -16,7 +16,8 @@ try {
     export { buildMailIframeSrcdoc, renderEmailAccordionHtml } from ${JSON.stringify(path.join(ROOT, "src/mail.ts"))};
     export { renderNewsStoryCardHtml } from ${JSON.stringify(path.join(ROOT, "src/news.ts"))};
     export { renderMessageBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
-    export { state } from ${JSON.stringify(path.join(ROOT, "src/state.ts"))};
+    export { renderBigBarHtml } from ${JSON.stringify(path.join(ROOT, "src/start.ts"))};
+    export { isEffectiveWebEnabledForConv, state } from ${JSON.stringify(path.join(ROOT, "src/state.ts"))};
     export { EN_CATALOG } from ${JSON.stringify(path.join(ROOT, "src/i18n/catalog.ts"))};
   `;
   const bundleOut = path.join(tmpDir, "bundle.mjs");
@@ -39,6 +40,8 @@ try {
     renderEmailAccordionHtml,
     renderNewsStoryCardHtml,
     renderMessageBlock,
+    renderBigBarHtml,
+    isEffectiveWebEnabledForConv,
     state,
     EN_CATALOG,
   } = mod;
@@ -384,7 +387,110 @@ try {
   assert.ok(!newsChatHtml.includes("preview-grid"), "News chat must never emit preview-grid");
   assert.ok(!newsChatHtml.includes("og.invalid/finding.jpg"), "News chat must never emit OG findings");
 
-  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards cap=6, escaping, tokens/dashes)");
+  // 7. v0.6.1: Web search defaults to enabled on the Start/Overlay search block, while Mail/Drives/Notes stay opt-in
+  assert.equal(state.webSearchEnabled, true, "state.webSearchEnabled must default to true");
+  const startBarHtml = renderBigBarHtml("start", [], 0);
+  assert.match(startBarHtml, /id="start-web-toggle"[^>]*class="chip on"/, "Start web toggle must be on by default");
+  assert.match(startBarHtml, /id="start-web-toggle"[^>]*aria-pressed="true"/, "Start web toggle aria-pressed must be true");
+  const overlayBarHtml = renderBigBarHtml("overlay", [], 0);
+  assert.match(overlayBarHtml, /id="overlay-web-toggle"[^>]*class="chip on"/, "Overlay web toggle must be on by default");
+  assert.equal(isEffectiveWebEnabledForConv("conv-chat", "chat"), true, "General chat inherits default Web=true");
+  assert.equal(isEffectiveWebEnabledForConv("conv-mail", "mail"), false, "Mail chat must not silently inherit Web=true");
+  state.privateOriginWebEnabled["conv-mail"] = true;
+  assert.equal(isEffectiveWebEnabledForConv("conv-mail", "mail"), true, "Explicit Web opt-in in Mail must work");
+  state.privateOriginWebEnabled = {};
+
+  // 8. v0.6.1: Referenced emails (e.g. 20 items) must be collapsed by default so the assistant answer stays visible
+  const twentyItems = Array.from({ length: 20 }, (_, i) => makeMailItem(200 + i));
+  const checkCollapsedRefs = (msgId, resultShape) => {
+    delete state.expandedRefEmailLists[msgId];
+    const collapsedHtml = renderMessageBlock(
+      msgId,
+      "assistant",
+      "Here is the direct answer referencing 20 emails [1].",
+      "planck (reader)",
+      JSON.stringify(twentyItems.map((it) => it.source_id)),
+      [],
+      [],
+      [],
+      0,
+      0,
+      [],
+      [],
+      twentyItems,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      resultShape
+    );
+    assert.ok(collapsedHtml.includes("Here is the direct answer referencing 20 emails"), "Response body must render");
+    assert.ok(collapsedHtml.includes(`data-toggle-ref-emails="${msgId}"`), "Must render collapsible toggle button");
+    assert.match(
+      collapsedHtml,
+      new RegExp(`data-toggle-ref-emails="${msgId}"[^>]*aria-expanded="false"`),
+      "Referenced emails toggle must start collapsed (aria-expanded=false)"
+    );
+    assert.equal(
+      (collapsedHtml.match(/class="mail-acc-item\b/g) || []).length,
+      0,
+      "Collapsed referenced emails must render 0 email rows until expanded"
+    );
+    assert.equal(
+      (collapsedHtml.match(/<iframe class="email-frame"/g) || []).length,
+      0,
+      "Collapsed referenced emails must render 0 email iframes"
+    );
+
+    state.expandedRefEmailLists[msgId] = true;
+    const expandedHtml = renderMessageBlock(
+      msgId,
+      "assistant",
+      "Here is the direct answer referencing 20 emails [1].",
+      "planck (reader)",
+      JSON.stringify(twentyItems.map((it) => it.source_id)),
+      [],
+      [],
+      [],
+      0,
+      0,
+      [],
+      [],
+      twentyItems,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      resultShape
+    );
+    assert.match(
+      expandedHtml,
+      new RegExp(`data-toggle-ref-emails="${msgId}"[^>]*aria-expanded="true"`),
+      "Expanded referenced emails toggle must set aria-expanded=true"
+    );
+    assert.equal(
+      (expandedHtml.match(/class="mail-acc-item\b/g) || []).length,
+      20,
+      "Expanded referenced emails must render all 20 email rows"
+    );
+    assert.equal(
+      (expandedHtml.match(/<iframe class="email-frame"/g) || []).length,
+      0,
+      "Expanded referenced emails must start each individual email collapsed (0 iframes)"
+    );
+    delete state.expandedRefEmailLists[msgId];
+  };
+
+  checkCollapsedRefs("msg-ref-20-shape", {
+    kind: "mail_messages",
+    items: twentyItems,
+    window_days: 30,
+  });
+  checkCollapsedRefs("msg-ref-20-fallback", undefined);
+
+  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards cap=6, escaping, tokens/dashes, default web toggle, collapsed refs)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

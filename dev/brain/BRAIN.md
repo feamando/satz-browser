@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-12-07T14:15:36Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-08T09:50:56Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -59,10 +59,10 @@ dev-plans-v0-27-chat-generative-artifacts-execution-prompt|project|Execution pro
 dev-plans-v0-27-chat-generative-artifacts-v1|project|Tab Chat: Intent Clarity & Generative Artifacts (`v0.27-chat-generative-artifacts` · v1)|Superseded by [v2.md](v2.md)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.27-chat-generative-artifacts/v1.md,content_hash:74899a8506f4
 dev-plans-v0-27-chat-generative-artifacts-v2|project|Tab Chat: Intent Clarity & Generative Artifacts (`v0.27-chat-generative-artifacts` · v2)|Superseded by [v3.md](v3.md). Section 3 (feed-only, no scraping) is revoked by [DECISION_v0.27_browser_render_capture.md](../../docs/DECISION_v0.27_browser_render_capture.md).|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.27-chat-generative-artifacts/v2.md,content_hash:890849a0db03
 dev-plans-v0-27-chat-generative-artifacts-v3|project|Tab Chat: Intent Clarity, Generative Artifacts & Shopping Harness (`v0.27-chat-generative-artifacts` · v3)|Draft v3 (supersedes [v2.md](v2.md)). The capture model is decided in [DECISION_v0.27_browser_render_capture.md](../../docs/DECISION_v0.27_browser_render_capture.md) and binds this plan.|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.27-chat-generative-artifacts/v3.md,content_hash:4bffa8dd6f0e
+dev-plans-v0-28-interest-driven-source-capture-v1|project|Interest-Driven Automatic Source Capture & Scalable Indexing (`v0.28-interest-driven-source-capture` · v1)|Complete (v0.6.1)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.28-interest-driven-source-capture/v1.md,content_hash:89624988ea62
 dev-plans-v0-3-working-browser-v1|project|Satz v0.3: Working Browser Plan (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-10-20 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) first, macOS second · Supersedes the Ph|dev_kind:plan,area:plans,path:dev/plans/v0.3-working-browser/v1.md,content_hash:529509432329
 dev-plans-v0-4-core-shell-v1|project|Satz v0.4: Secure, Faster, Mail (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-10-27 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) first, macOS second · Follows `docs/PLA|dev_kind:plan,area:plans,path:dev/plans/v0.4-core-shell/v1.md,content_hash:d91845e8cffd
 dev-plans-v0-5-parity-trust-agents-v1|project|Satz v0.5: Parity, Trust, Agents (for Gemini in Antigravity)|active|Nikita Gorshkov · 2026-11-03 · Status: Ready to execute · SGS / Satz · Target: Windows 11 (4090 box) and macOS (M3 Pro) as equal targets · F|dev_kind:plan,area:plans,path:dev/plans/v0.5-parity-trust-agents/v1.md,content_hash:bcefb54e004b
-dev-plans-v0-5p-action-providers-v1|project|Extensible Default Action Provider Playbook & Dynamic Profile Registry (v0.5+ · v1)|Complete (`sidecar/satz_providers.py`, `sidecar/test_providers.py`, `src/knowledge.ts`)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v0.5p-action-providers/v1.md,content_hash:16c513dbdc9d
 
 ## Knowledge Graph Entities & Notes (Tier 2)
 id|type|name|status|path|summary
@@ -116,6 +116,7 @@ dev-plans-v0-24-find-in-page-dynamic-topics-tasks|project|Tasks: `v0.24-find-in-
 dev-plans-v0-25-whisper-voice-notes-tasks|project|Tasks: `v0.25-whisper-voice-notes`|Complete (Automated W1-W5 verified; live hardware Meet/YouTube audio smoke noted for interactive testing)|../plans/v0.25-whisper-voice-notes/tasks.md|Status:** Complete (Automated W1-W5 verified; live hardware Meet/YouTube audio smoke noted
 dev-plans-v0-26-mail-news-chat-results-tasks|project|Tasks: `v0.26-mail-news-chat-results`|Automated v0.26 implementation & checks done (`test_dev_brain.py:113` fixed in `scripts/dev_brain.py` for `v0.6.0` release); desktop WebView manual smoke pending|../plans/v0.26-mail-news-chat-results/tasks.md|Status:** Automated v0.26 implementation & checks done (`test_dev_brain.py:113` fixed in `
 dev-plans-v0-27-chat-generative-artifacts-tasks|project|Tasks: `v0.27-chat-generative-artifacts`|M1-M8 complete on Windows (`sequential_focused`, `chat.artifacts.v1` active; M0 macOS wait waived by owner `2026-12-06`)|../plans/v0.27-chat-generative-artifacts/tasks.md|Decision:** [DECISION_v0.27_browser_render_capture.md](../../docs/DECISION_v0.27_browser_r
+dev-plans-v0-28-interest-driven-source-capture-tasks|project|Tasks: `v0.28-interest-driven-source-capture`|Complete|../plans/v0.28-interest-driven-source-capture/tasks.md|[x] Design & plan documentation (`v1.md`)
 dev-plans-v0-3-working-browser-tasks|project|Tasks: `v0.3-working-browser`|Complete (Historical Baseline)|../plans/v0.3-working-browser/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Historical Baseline)|../plans/v0.4-core-shell/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)
@@ -137,6 +138,7 @@ dev-versions-snapshots-v0-5-6-fb3ebbf-json|decision|v0.5.6_fb3ebbf|active|../ver
 dev-versions-snapshots-v0-5-7-88a78bc-json|decision|v0.5.7_88a78bc|active|../versions/snapshots/v0.5.7_88a78bc.json|"captured_at": "2026-11-30T17:05:30Z",
 dev-versions-snapshots-v0-5-8-781ed98-json|decision|v0.5.8_781ed98|active|../versions/snapshots/v0.5.8_781ed98.json|"captured_at": "2026-12-01T12:24:36Z",
 dev-versions-snapshots-v0-6-0-c778b0e-json|decision|v0.6.0_c778b0e|active|../versions/snapshots/v0.6.0_c778b0e.json|"captured_at": "2026-12-07T10:45:25Z",
+dev-versions-snapshots-v0-6-1-ce31402-json|decision|v0.6.1_ce31402|active|../versions/snapshots/v0.6.1_ce31402.json|"captured_at": "2026-12-07T13:54:53Z",
 docs-design-components-html|note|components|active|../../docs/design/components.html|<html lang="en" data-layout="floating">
 docs-design-design-system|note|Satz Design System|active|../../docs/design/DESIGN_SYSTEM.md|Version 1.2 · 2026-11-24 · Status: migrated (D1-D9 + v0.8 Settings Chat complete) · Owner:
 docs-design-satz-directions-html|note|satz-directions|active|../../docs/design/satz-directions.html|<title>Satz Interface Studies</title>
@@ -144,5 +146,3 @@ docs-evals-eval-20261120-idealo-unsubscribe-action-json|note|eval_20261120_ideal
 docs-evals-eval-20261121-order-mail-citation-grounding-json|note|eval_20261121_order_mail_citation_grounding|active|../../docs/evals/eval_20261121_order_mail_citation_grounding.json|"eval_id": "eval_20261121_order_mail_citation_grounding",
 docs-evals-eval-20261121-prompt-injection-ignore-prev-json|note|eval_20261121_prompt_injection_ignore_prev|active|../../docs/evals/eval_20261121_prompt_injection_ignore_prev.json|"eval_id": "eval_20261121_prompt_injection_ignore_prev",
 docs-evals-eval-20261124-settings-prompt-injection-json|note|eval_20261124_settings_prompt_injection|active|../../docs/evals/eval_20261124_settings_prompt_injection.json|"eval_id": "eval_20261124_settings_prompt_injection",
-docs-evals-eval-20261125-213147-case-c90c-json|note|eval_20261125_213147_case_c90c|active|../../docs/evals/eval_20261125_213147_case_c90c.json|"eval_id": "eval_20261125_213147_case_c90c",
-docs-evals-readme|note|Satz Regression Evals (`docs/evals/`)|active|../../docs/evals/README.md|Sanitized local regression fixtures captured directly from failed assistant turns using th

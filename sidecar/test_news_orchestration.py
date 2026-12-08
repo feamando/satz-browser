@@ -980,6 +980,230 @@ class TestNewsOrchestration(unittest.TestCase):
         self.assertTrue(all_active & {"wired.com", "arstechnica.com", "reactormag.com"}, all_active)
         self.assertIn("feeds_enabled", batch_res)
 
+    def test_v028_interest_driven_capture_unpause_and_stratified_scale(self) -> None:
+        now = time.time()
+
+        # 1) Starter general news feeds (meduza.io, kyivindependent.com, etc.) start active;
+        # untouched default_enabled=false feed (arxiv.org) is NOT marked user_paused and auto-enables on matching topic.
+        srcs_init = {s["domain"]: s for s in self.rt.news.list_sources(with_rss_only=True)["sources"]}
+        self.assertTrue(any(f["enabled"] for f in srcs_init["meduza.io"]["feeds"]))
+        self.assertTrue(any(f["enabled"] for f in srcs_init["kyivindependent.com"]["feeds"]))
+        arxiv_feed = srcs_init["arxiv.org"]["feeds"][0]
+        self.assertFalse(arxiv_feed["enabled"])
+        self.assertFalse(arxiv_feed["user_paused"])
+
+        # Explicit user pause sets user_override='paused' and stays protected across re-seeding/matching.
+        meduza_fid = srcs_init["meduza.io"]["feeds"][0]["feed_id"]
+        self.rt.news.add_or_toggle_feed({"action": "toggle", "feed_id": meduza_fid, "enabled": False})
+        with self.rt.store_lock:
+            self.rt.store.db.execute("DELETE FROM satz_meta WHERE key = 'news_starter_unpaused_v2'")
+            self.rt.store.db.commit()
+        self.rt.news.seed_starter_feeds(self.rt.store.db)
+        srcs_after_mig = {s["domain"]: s for s in self.rt.news.list_sources(with_rss_only=True)["sources"]}
+        meduza_after = srcs_after_mig["meduza.io"]["feeds"][0]
+        self.assertFalse(meduza_after["enabled"])
+        self.assertTrue(meduza_after["user_paused"])
+        self.assertEqual(meduza_after["user_override"], "paused")
+
+        # Track an AI / research topic -> untouched arxiv.org becomes enabled automatically.
+        self.rt.news.manage_topic({"action": "add", "name": "AI research", "keywords": ["machine learning", "llm"], "recluster": False})
+        srcs_ai = {s["domain"]: s for s in self.rt.news.list_sources(with_rss_only=True)["sources"]}
+        self.assertTrue(srcs_ai["arxiv.org"]["feeds"][0]["enabled"])
+
+        # 2) Interest-driven trickle probing discovers RSS on matching science/visited registry domains,
+        # skips reference/non-feed domains, and negative-caches domains returning no feed.
+        with self.rt.store_lock:
+            self.rt.store.db.execute(
+                "INSERT OR REPLACE INTO satz_domain_visits (domain, visits, dwell_seconds, last_visited) VALUES ('scienceblog.example.org', 4, 180.0, ?)",
+                (now,),
+            )
+            self.rt.store.db.commit()
+        self.rt.news.manage_topic(
+            {"action": "add", "name": "biomedicine", "keywords": ["science", "biology", "medicine"], "recluster": False}
+        )
+
+        probed_domains: list[str] = []
+
+        def fake_probe(dom_or_url: str, timeout: float = 4.0):
+            dom = str(dom_or_url).lower().removeprefix("www.").split("/", 1)[0]
+            probed_domains.append(dom)
+            if dom in ("nature.com", "bmj.com", "scienceblog.example.org"):
+                return [{"feed_url": f"https://{dom}/rss.xml", "title": f"{dom} Feed", "language": "en", "domain": dom}]
+            return []
+
+        with mock.patch.object(self.rt.news, "discover_rss_feeds_for_url", side_effect=fake_probe):
+            res_cap1 = self.rt.news.sync_interest_driven_sources(
+                max_curated=8,
+                max_probes=12,
+                discover_live=True,
+                trigger_refresh=False,
+                min_probe_interval_secs=0.0,
+                force=True,
+            )
+        self.assertGreaterEqual(res_cap1["discovered"], 2)
+        self.assertTrue(set(probed_domains) & {"nature.com", "bmj.com", "scienceblog.example.org"})
+        self.assertNotIn("en.wikipedia.org", probed_domains)
+        self.assertNotIn("reddit.com", probed_domains)
+        self.assertNotIn("alchetron.com", probed_domains)
+
+        # Immediate second pass must skip domains already found or cached as 'none'.
+        probed_second: list[str] = []
+
+        def fake_probe_2(dom_or_url: str, timeout: float = 4.0):
+            probed_second.append(str(dom_or_url))
+            return []
+
+        with mock.patch.object(self.rt.news, "discover_rss_feeds_for_url", side_effect=fake_probe_2):
+            self.rt.news.sync_interest_driven_sources(
+                max_curated=8,
+                max_probes=12,
+                discover_live=True,
+                trigger_refresh=False,
+                min_probe_interval_secs=0.0,
+                force=True,
+            )
+        for prev_dom in probed_domains:
+            self.assertNotIn(prev_dom, probed_second)
+
+        # 3) Bulk pause/enable filtered feeds respects user_override cleanly.
+        b_pause = self.rt.news.bulk_manage_feeds({"action": "pause_filtered", "query": "scienceblog.example.org"})
+        self.assertEqual(b_pause["updated"], 1)
+        b_enable = self.rt.news.bulk_manage_feeds({"action": "enable_filtered", "query": "scienceblog.example.org"})
+        self.assertEqual(b_enable["updated"], 1)
+
+        # 4) Stratified clustering retains older/slower domains when > 500 articles exist in the 7-day window.
+        with self.rt.store_lock:
+            self.rt.store.db.executescript(
+                "DELETE FROM satz_news_clusters; DELETE FROM satz_news_articles; DELETE FROM satz_news_fts; DELETE FROM satz_news_embeddings;"
+            )
+            for i in range(520):
+                dom = f"fast{i % 4}.example.com"
+                self.rt.store.db.execute(
+                    """
+                    INSERT INTO satz_news_articles
+                    (article_id, url, domain, family, title, snippet, published_at, fetched_at, trust_system, trust_effective)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 8.0, 8.0)
+                    """,
+                    (
+                        f"art-fast-{i}",
+                        f"https://{dom}/item-{i}",
+                        dom,
+                        dom,
+                        f"Fast wire dispatch batch {i} market bulletin",
+                        f"Snippet {i}",
+                        now - 60 - i,
+                        now,
+                    ),
+                )
+            for j in range(10):
+                s_dom = f"slowjournal{j}.example.org"
+                self.rt.store.db.execute(
+                    """
+                    INSERT INTO satz_news_articles
+                    (article_id, url, domain, family, title, snippet, published_at, fetched_at, trust_system, trust_effective)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 9.5, 9.5)
+                    """,
+                    (
+                        f"art-slow-{j}",
+                        f"https://{s_dom}/paper-{j}",
+                        s_dom,
+                        s_dom,
+                        f"Unique breakthrough study {j} photonics enzyme",
+                        f"Research abstract {j}",
+                        now - 7200 - j * 60,
+                        now,
+                    ),
+                )
+            self.rt.store.db.commit()
+
+        self.rt.news.recluster_and_rank()
+        with self.rt.store_lock:
+            clustered_slow = self.rt.store.db.execute(
+                "SELECT COUNT(*) FROM satz_news_articles WHERE domain LIKE 'slowjournal%.example.org' AND cluster_id IS NOT NULL"
+            ).fetchone()[0]
+        self.assertEqual(int(clustered_slow), 10, "Stratified clustering must include slow journals beyond 500 recent wire rows")
+
+    def test_passive_tab_link_capture_queues_and_validates_feeds(self) -> None:
+        self.rt.passwords.create_profile("Passive Feed User", "123456")
+        html = (
+            "<html><head>"
+            '<link rel="alternate" type="application/rss+xml" title="Hobby Feed" href="/rss.xml">'
+            "</head><body><p>Long form article about clean grid storage and batteries.</p></body></html>"
+        )
+        # Blocked domains and paused learning must never record or probe feeds
+        self.rt.pause_learning = True
+        self.rt.news.capture_feed_links_from_page("https://hobbygrid.example.org/post-1", html, background_validate=False)
+        self.rt.pause_learning = False
+        self.rt.news.capture_feed_links_from_page("https://youtube.com/watch?v=1", html, background_validate=False)
+
+        with self.rt.store_lock:
+            cnt_blocked = self.rt.store.db.execute("SELECT COUNT(*) FROM satz_news_domain_probes").fetchone()[0]
+        self.assertEqual(int(cnt_blocked), 0)
+
+        # First quick visit records candidate without blocking HTTP inside ingest_page
+        self.rt.ingest_page(
+            conversation_id="conv-passive-test",
+            source_id="src-passive-test",
+            url="https://hobbygrid.example.org/post-1",
+            title="Clean Grid Post",
+            html=html,
+            dwell_seconds=5.0,
+            visible_text="Long form article about clean grid storage and batteries across regions.",
+        )
+        with self.rt.store_lock:
+            prow = self.rt.store.db.execute(
+                "SELECT status, feed_url, trigger_reason FROM satz_news_domain_probes WHERE domain = 'hobbygrid.example.org'"
+            ).fetchone()
+        self.assertIsNotNone(prow)
+        self.assertEqual(prow["status"], "candidate")
+        self.assertEqual(prow["feed_url"], "https://hobbygrid.example.org/rss.xml")
+        self.assertEqual(prow["trigger_reason"], "passive_tab")
+
+        # Repeated visit / dwell >= 30s validates the extracted <link> feed and enables it cleanly
+        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Hobby Grid Journal</title><language>en</language>
+<item><title>Grid Batteries</title><link>https://hobbygrid.example.org/a1</link><description>Battery storage report.</description></item>
+</channel></rss>"""
+
+        def _fake_fetch(url: str, timeout: float = 4.0, max_bytes: int = 300_000):
+            return {"status": 200, "url": url, "text": rss_xml, "content_type": "application/rss+xml"}
+
+        self.rt.news.manage_topic({"action": "add", "name": "Grid Storage", "keywords": "hobbygrid, grid", "watch": False})
+        with mock.patch.object(self.rt.news, "_discovery_fetch", side_effect=_fake_fetch):
+            res = self.rt.news.capture_feed_links_from_page(
+                "https://hobbygrid.example.org/grid-post-2",
+                html,
+                dwell_seconds=45.0,
+                background_validate=False,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["added"], 1)
+
+        with self.rt.store_lock:
+            frow = self.rt.store.db.execute(
+                "SELECT feed_url, enabled, user_override, source_origin FROM satz_news_feeds WHERE domain = 'hobbygrid.example.org'"
+            ).fetchone()
+            prow2 = self.rt.store.db.execute(
+                "SELECT status, feed_url FROM satz_news_domain_probes WHERE domain = 'hobbygrid.example.org'"
+            ).fetchone()
+        self.assertIsNotNone(frow)
+        self.assertEqual(frow["feed_url"], "https://hobbygrid.example.org/rss.xml")
+        self.assertEqual(int(frow["enabled"]), 1)
+        self.assertEqual(frow["source_origin"], "dynamic")
+        self.assertEqual(prow2["status"], "found")
+
+        # Explicit user pause must never be overridden by subsequent visits
+        self.rt.news.add_or_toggle_feed(
+            {"action": "toggle", "feed_id": self.rt.store.db.execute("SELECT feed_id FROM satz_news_feeds WHERE domain = 'hobbygrid.example.org'").fetchone()[0], "enabled": False}
+        )
+        skipped = self.rt.news.capture_feed_links_from_page(
+            "https://hobbygrid.example.org/post-3",
+            html,
+            dwell_seconds=60.0,
+            background_validate=False,
+        )
+        self.assertEqual(skipped.get("skipped"), "user_paused")
+
 
 if __name__ == "__main__":
     unittest.main()

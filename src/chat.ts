@@ -38,6 +38,7 @@ import {
   IS_MAC,
   isChatArtifactsEnabled,
   isConvStreaming,
+  isEffectiveWebEnabledForConv,
   MOD_LABEL,
   normalizePreviewUrlKey,
   state,
@@ -1221,12 +1222,16 @@ export function renderChatPanel(
               ? tCount("chat.ph_tabs", activeTabSources.length)
               : t("chat.ph_default");
 
+  const chatWebEnabled = isEffectiveWebEnabledForConv(
+    convId,
+    detail.conversation.origin
+  );
   const readableTabSources = activeTabSources.filter((s) => s.textChars > 0);
   const allOpenTabsEmpty =
     activeTabSources.length > 0 && readableTabSources.length === 0;
 
   const emptyContextBannerHtml =
-    allOpenTabsEmpty && !state.webSearchEnabled && !isStreamingHere
+    allOpenTabsEmpty && !chatWebEnabled && !isStreamingHere
       ? `
         <div class="composer-ctx-warn">
           <span>${escapeHtml(t("chat.ctx_empty_warn"))}</span>
@@ -1605,7 +1610,8 @@ export function renderChatPanel(
               <button
                 id="chat-web-toggle"
                 type="button"
-                class="chip ${state.webSearchEnabled ? "on" : ""}"
+                class="chip ${chatWebEnabled ? "on" : ""}"
+                aria-pressed="${chatWebEnabled ? "true" : "false"}"
                 title="${escapeHtml(t("chat.web_toggle_title"))}"
               >
                 ${icon("globe", "ico-sm")}
@@ -3475,6 +3481,39 @@ function collectChatEmailAccordionItems(
   return items;
 }
 
+/** Renders a compact collapsible Referenced emails section collapsed by default so answers remain visible. */
+function renderReferencedEmailsSectionHtml(
+  msgId: string,
+  items: EmailAccordionItem[]
+): string {
+  if (items.length === 0) return "";
+  const isOpen = Boolean(state.expandedRefEmailLists[msgId]);
+  const accordionHtml = isOpen
+    ? renderEmailAccordionHtml(items, {
+        initiallyExpanded: 0,
+        namespace: msgId,
+        includeOpenTabBtn: true,
+        openTabLabel: t("mail.open_in_mail"),
+        showMoreButton: false,
+      })
+    : "";
+  return `
+    <div class="chat-section-block chat-ref-emails ${isOpen ? "open" : "closed"}">
+      <button
+        type="button"
+        class="chat-ref-emails-toggle"
+        data-toggle-ref-emails="${escapeHtml(msgId)}"
+        aria-expanded="${isOpen ? "true" : "false"}"
+      >
+        <span class="chat-ref-emails-label">${escapeHtml(t("chat.referenced_emails"))}</span>
+        <span class="ct">${items.length}</span>
+        <span class="chat-ref-emails-chevron">${icon("chev", "ico-sm")}</span>
+      </button>
+      ${accordionHtml}
+    </div>
+  `;
+}
+
 function renderChatMailResultHtml(
   msgId: string,
   emailCards: ChatEmailCard[] | undefined,
@@ -3501,18 +3540,7 @@ function renderChatMailResultHtml(
         </div>
       `;
     }
-    return `
-      <div class="chat-section-block">
-        <div class="label">${escapeHtml(t("chat.referenced_emails"))} <span class="ct">${items.length}</span></div>
-        ${renderEmailAccordionHtml(items, {
-          initiallyExpanded: 5,
-          namespace: msgId,
-          includeOpenTabBtn: true,
-          openTabLabel: t("mail.open_in_mail"),
-          showMoreButton: true,
-        })}
-      </div>
-    `;
+    return renderReferencedEmailsSectionHtml(msgId, items);
   }
 
   if (resultShape?.kind === "mail_summary") {
@@ -3689,20 +3717,7 @@ function renderChatMailResultHtml(
 
   if (msgId === "mail-triage-overview") return "";
   const cards = collectChatEmailAccordionItems(emailCards, sourceIds);
-  if (cards.length === 0) return "";
-
-  return `
-    <div class="chat-section-block">
-      <div class="label">${escapeHtml(t("chat.referenced_emails"))} <span class="ct">${cards.length}</span></div>
-      ${renderEmailAccordionHtml(cards, {
-        initiallyExpanded: 5,
-        namespace: msgId,
-        includeOpenTabBtn: true,
-        openTabLabel: t("mail.open_in_mail"),
-        showMoreButton: true,
-      })}
-    </div>
-  `;
+  return renderReferencedEmailsSectionHtml(msgId, cards);
 }
 
 function renderTaskCardBlock(task: AgentTaskCard): string {
@@ -4384,6 +4399,16 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
     });
   });
 
+  container.querySelectorAll("[data-toggle-ref-emails]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const msgId = (btn as HTMLElement).getAttribute("data-toggle-ref-emails") ?? "";
+      if (!msgId) return;
+      state.expandedRefEmailLists[msgId] = !state.expandedRefEmailLists[msgId];
+      renderChatPanel(container, actions);
+    });
+  });
+
   container.querySelectorAll("[data-mail-focus-mid]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -4391,6 +4416,7 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       const msgId = el.getAttribute("data-mail-focus-msg") ?? "";
       const mid = el.getAttribute("data-mail-focus-mid") ?? "";
       if (!msgId || !mid) return;
+      state.expandedRefEmailLists[msgId] = true;
       state.expandedChatEmails[`${msgId}:${mid}`] = true;
       renderChatPanel(container, actions);
       const targetRow = container.querySelector(

@@ -3567,6 +3567,35 @@ export async function sidecarManageNewsFeed(
   }
 }
 
+export async function sidecarBulkManageNewsFeeds(payload: {
+  action: "capture_interests" | "enable_filtered" | "pause_filtered";
+  query?: string;
+  category?: string;
+  band?: string;
+  conflicted_only?: boolean;
+  with_rss_only?: boolean;
+  eligible_only?: boolean;
+  refresh?: boolean;
+}): Promise<{
+  ok: boolean;
+  updated?: number;
+  feeds_enabled?: number;
+  probed?: number;
+  discovered?: number;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/news/feeds/bulk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
 export async function sidecarFetchNewsTopics(): Promise<{
   ok: boolean;
   topics: NewsTopicItem[];

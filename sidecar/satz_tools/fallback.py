@@ -730,6 +730,48 @@ def maybe_fallback_news_settings_cards(
             REGISTRY.dispatch("news_settings_suggest_sources", {"query": page_dom}, runtime=runtime, session=session)
             return list(getattr(session, "ui_cards", []) or [])
 
+    # 0d. v0.28: explicit interest-driven feed capture or batch enable/pause across categories/queries
+    if re.search(
+        r"\b(?:auto[- ]?capture|capture\s+(?:matching\s+|interest[- ]?driven\s+)?(?:feeds?|sources?)|match\s+(?:my\s+)?(?:interests?|topics?)\s+(?:to\s+)?(?:feeds?|sources?)|sync\s+(?:matching|interest[- ]?driven)\s+(?:feeds?|sources?))\b",
+        low,
+    ):
+        REGISTRY.dispatch(
+            "news_settings_capture_interest_sources",
+            {"action": "capture_interests", "discover_live": True, "refresh": True},
+            runtime=runtime,
+            session=session,
+        )
+        return list(getattr(session, "ui_cards", []) or [])
+
+    m_batch = re.search(
+        r"\b(?P<verb>enable|resume|unpause|pause|disable|mute)\s+all(?:\s+(?P<filter>[a-z0-9_.\- ]{2,40}?))?\s+(?:feeds?|sources?|outlets?|rss)\b",
+        low,
+    )
+    if m_batch:
+        verb = m_batch.group("verb")
+        flt = re.sub(r"^(?:the|matching|eligible|available)\s+", "", (m_batch.group("filter") or "").strip()).strip()
+        known_cats = {
+            "independent",
+            "science",
+            "health_reference",
+            "encyclopedia",
+            "news_eu",
+            "news_us_uk",
+            "tech",
+            "official",
+            "wire",
+        }
+        cat = flt if flt in known_cats else ""
+        qry = "" if cat else flt
+        act = "pause_filtered" if verb in ("pause", "disable", "mute") else "enable_filtered"
+        REGISTRY.dispatch(
+            "news_settings_capture_interest_sources",
+            {"action": act, "category": cat, "query": qry},
+            runtime=runtime,
+            session=session,
+        )
+        return list(getattr(session, "ui_cards", []) or [])
+
     # 1. Trust adjustment / inspection on a domain (e.g. "trust bbc.com 9", "set trust on rt.com to 2", "reset trust tagesschau")
     m_trust = re.search(
         r"\b(?:trust|score|weight)\b.*?\b([a-z0-9.-]+\.[a-z]{2,}|tagesschau|spiegel|euronews|meduza|lemonde|reuters|bbc|guardian|dw|npr|arxiv)\b(?:\s*(?:to|at|=|:)?\s*(\d+(?:\.\d+)?))?",

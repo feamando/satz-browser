@@ -224,12 +224,23 @@ fn toggle_pin_conversation(
 
 #[tauri::command]
 fn archive_conversation(
+    app: AppHandle,
     db: State<'_, DbState>,
+    wv_state: State<'_, WebviewManagerState>,
     conversation_id: String,
     archived: bool,
 ) -> Result<Conversation, String> {
-    db.archive_conversation(&conversation_id, archived)
-        .map_err(|e| e.to_string())
+    let conv = db
+        .archive_conversation(&conversation_id, archived)
+        .map_err(|e| e.to_string())?;
+    if archived && conv.status == "archived" {
+        if let Ok(detail) = db.get_conversation(&conversation_id) {
+            for tab in detail.tabs {
+                close_tab_webview(&app, &wv_state, &tab.id);
+            }
+        }
+    }
+    Ok(conv)
 }
 
 #[tauri::command]
@@ -305,8 +316,9 @@ async fn close_tab(
     wv_state: State<'_, WebviewManagerState>,
     tab_id: String,
 ) -> Result<(), String> {
-    close_tab_webview(&app, &wv_state, &tab_id);
+    wv_state.mark_tab_closing(&tab_id);
     db.close_tab(&tab_id).map_err(|e| e.to_string())?;
+    close_tab_webview(&app, &wv_state, &tab_id);
     Ok(())
 }
 

@@ -2,6 +2,15 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.6.1] - 2026-12-07
+### Added
+- **Interest-Driven News Source Capture & Scalable Indexing (`v0.28`):** Added `user_override` tracking and `satz_news_domain_probes` negative-cache table (`sidecar/satz_news.py`), category/domain beat taxonomy (`sidecar/config/news_registry_overlay.json`), `sync_interest_driven_sources()` trickle-probing feed-eligible registry domains and frequently visited sites matching the user's tracked topics and local interest signals, non-blocking passive `<link rel="alternate">` feed capture in `ingest_page()`, 30-day article/FTS/embedding retention pruning (`prune_old_news_articles()`), tiered polling cadence + batch cap, expanded FTS5/Planck13 index backfill, stratified `recluster_and_rank()` (`<= 12` per domain, `LIMIT 2000` with inverted token lookup), `/news/feeds/bulk`, Sources bulk controls (`src/news.ts`), and `news_settings_capture_interest_sources` chat tool (`sidecar/satz_tools/news_settings.py`, `sidecar/satz_tools/fallback.py`).
+### Changed
+- Enable Web search by default on the Start and Command search block (keeping Mail, Drives, and Notes opt-in) and collapse referenced email lists in chat by default so assistant responses remain visible.
+- Un-pause untouched core starter news feeds (`meduza.io`, `kyivindependent.com`, `lemonde.fr`, `spiegel.de`, `npr.org`, `abc.net.au`, `cbc.ca`) and display `Available` instead of `Paused` for feeds not explicitly paused by the user.
+### Fixed
+- Stop audio/video playback immediately when closing or archiving tabs across macOS `WKWebView` and Windows `WebView2` (`src-tauri/src/webview_manager.rs`, `src-tauri/src/lib.rs`, `src/main.ts`): halt JS/DOM/stream/PiP playback, suspend `WKWebView` media, detach `satzAudio`, unload to `about:blank` (counteracting `wry`'s `retain()` on `Drop`), close tab webviews when archiving conversations, and guard against layout-sync resurrection races.
+
 ## [0.6.0] - 2026-12-07
 ### Added
 - **Local Whisper Voice Interaction & Pinned Brain Notes (`v0.25`):** Native cross-platform Rust audio capture (`src-tauri/src/audio_capture.rs` with WASAPI Process Loopback on Windows, CoreAudio Process Tap dynamic probe on macOS, `cpal` mic capture, and RAM-only 16 kHz PCM streaming), RAM-only `TranscriptionSession` + `WhisperRuntime` (`faster-whisper>=1.1.0` primary with `transformers` fallback and on-demand Hugging Face Whisper downloads in `sidecar/satz_whisper.py` & `sidecar/satz_local_models.py`), Markdown/YAML + FTS5 + Planck13 `NotesManager` (`sidecar/satz_notes.py`), pinned `conv-notes` Notes workspace (`src/notes.ts`, `src/audio.ts`), `[Rec]`/`[Mic]` chrome controls + `Mod+Shift+Space`, and Read/Act-isolated `search_notes`/`read_note`/`save_note` harness tools (`sidecar/test_whisper_notes.py`).

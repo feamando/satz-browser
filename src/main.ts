@@ -301,6 +301,8 @@ import {
   getUiThemePref,
   hasAnyActiveStream,
   isConvStreaming,
+  isEffectiveWebEnabledForConv,
+  isPrivateChatOrigin,
   markTabOpening,
   MAX_AGENT_WIDTH_PX,
   MAX_RAIL_WIDTH_PX,
@@ -649,7 +651,13 @@ function recordHarnessOutcomeSignal(
     source_count: opts.sourceCount ?? 0,
     chars_cut: opts.charsCut ?? 0,
     outcome_signal: outcomeSignal,
-    web_enabled: Boolean(opts.webEnabled ?? state.webSearchEnabled),
+    web_enabled: Boolean(
+      opts.webEnabled ??
+        isEffectiveWebEnabledForConv(
+          state.activeDetail?.conversation.id,
+          state.activeDetail?.conversation.origin
+        )
+    ),
     mail_enabled: Boolean(opts.mailEnabled ?? state.mailContextEnabled),
     target_model: opts.targetModel ?? "",
     ...(eff ? { effort_level: eff } : {}),
@@ -2469,6 +2477,7 @@ function resetToNewConversation(): void {
   state.showBrainView = false;
   state.compareMode = false;
   state.commandBarOpen = false;
+  state.webSearchEnabled = true;
   syncConfiguredChatModel(null, true);
   renderAllRegions();
   void refreshDigest();
@@ -7248,16 +7257,25 @@ function getChatActions() {
       });
     },
     onToggleWeb: () => {
-      state.webSearchEnabled = !state.webSearchEnabled;
-      const convId = state.activeDetail?.conversation.id ?? "";
+      const conv = state.activeDetail?.conversation;
+      const convId = conv?.id ?? "";
+      const convOrigin = conv?.origin;
+      if (convId && isPrivateChatOrigin(convOrigin)) {
+        state.privateOriginWebEnabled[convId] = !Boolean(
+          state.privateOriginWebEnabled[convId]
+        );
+      } else {
+        state.webSearchEnabled = !state.webSearchEnabled;
+      }
+      const webNow = isEffectiveWebEnabledForConv(convId, convOrigin);
       const ctx = getLastTurnTelemetryContext(convId);
-      if (state.webSearchEnabled && ctx.prompt) {
+      if (webNow && ctx.prompt) {
         recordHarnessOutcomeSignal("manual_context_override", {
           prompt: ctx.prompt,
           modelId: ctx.model,
           sourceCount: ctx.sourceCount,
           charsCut: ctx.charsCut,
-          webEnabled: state.webSearchEnabled,
+          webEnabled: webNow,
           mailEnabled: state.mailContextEnabled,
         });
       }
@@ -7524,7 +7542,10 @@ function getChatActions() {
           sources: attachedSources,
           prior_messages: priorMsgs,
           model_id: msg.model ?? state.selectedModel,
-          web_enabled: state.webSearchEnabled,
+          web_enabled: isEffectiveWebEnabledForConv(
+            cid,
+            state.activeDetail?.conversation.origin
+          ),
           mail_enabled: state.mailContextEnabled,
           tools_used: msg.tools_used,
           citation_check: msg.citation_check as unknown as Array<Record<string, unknown>>,
@@ -9133,7 +9154,19 @@ async function handleCreateNewTab(): Promise<void> {
 
 async function handleCloseTab(tabId: string): Promise<void> {
   if (!state.activeDetail) return;
+  const targetTab = state.activeDetail.tabs.find((t) => t.id === tabId);
+  if (targetTab) {
+    targetTab.is_open = false;
+  }
+  state.compareTabIds = state.compareTabIds.filter((id) => id !== tabId);
+  if (state.activeTabId === tabId) {
+    const remaining = state.activeDetail.tabs.filter((t) => t.is_open);
+    state.activeTabId = remaining.length > 0 ? remaining[0].id : "chat";
+    syncDefaultAgentRailForActiveView();
+  }
+  scheduleWebviewLayoutSync();
   await apiCloseTab(tabId);
+  if (!state.activeDetail) return;
   state.activeDetail = await apiGetConversation(
     state.activeDetail.conversation.id
   );
@@ -9159,6 +9192,13 @@ async function archiveActiveConversation(): Promise<void> {
   ) {
     return;
   }
+  for (const tab of state.activeDetail?.tabs ?? []) {
+    tab.is_open = false;
+  }
+  state.compareMode = false;
+  state.compareTabIds = [];
+  state.activeTabId = "chat";
+  scheduleWebviewLayoutSync();
   await apiArchiveConversation(conv.id, true);
   await refreshLists();
   resetToNewConversation();
@@ -9761,7 +9801,9 @@ async function handleSendChatMessage(
   const routeOverride = sendOpts?.routeOverride;
   const baseModel: LocalModelId =
     routeOverride?.model ?? state.selectedModel;
-  const baseWeb = Boolean(routeOverride?.auto_web ?? state.webSearchEnabled);
+  const baseWeb = Boolean(
+    routeOverride?.auto_web ?? isEffectiveWebEnabledForConv(convId, convOrigin)
+  );
   const baseMail = Boolean(
     convOrigin === "mail" || routeOverride?.auto_mail || state.mailContextEnabled
   );
@@ -9801,7 +9843,9 @@ async function handleSendChatMessage(
     isBareUrlOpen ||
     (Boolean(explicitNav || sendOpts?.preopenedTabId) && chosenModel === "planck3 (web)")
       ? false
-      : (learnedDecision?.web_enabled ?? baseWeb);
+      : isPrivateChatOrigin(convOrigin)
+        ? baseWeb
+        : (learnedDecision?.web_enabled ?? baseWeb);
   const useMailContext = isSettingsConv
     ? false
     : (learnedDecision?.mail_enabled ?? baseMail);

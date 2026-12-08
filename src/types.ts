@@ -524,6 +524,10 @@ export interface NewsSourceFeedItem {
   sync_status?: string;
   synced?: boolean;
   error_count: number;
+  user_override?: string;
+  user_paused?: boolean;
+  source_origin?: string;
+  topic_tags?: string[];
 }
 
 export interface NewsSourceEntry {
@@ -540,6 +544,8 @@ export interface NewsSourceEntry {
   scored: boolean;
   conflict: boolean;
   visits: number;
+  feed_eligible?: boolean;
+  probe_status?: string;
   feeds: NewsSourceFeedItem[];
 }
 

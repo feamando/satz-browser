@@ -1,5 +1,72 @@
 {
-  "_note": "Local Satz News overlay extending ../sgs/config/planck3/source_registry.json without modifying ../sgs. Adds wire syndication family collapse patterns and curated RSS/Atom starter feeds.",
+  "_note": "Local Satz News overlay extending ../sgs/config/planck3/source_registry.json without modifying ../sgs. Adds wire syndication family collapse patterns, curated starter feeds, and category/domain interest taxonomy.",
+  "feed_eligible_categories": [
+    "independent",
+    "news_eu",
+    "news_us_uk",
+    "news_other",
+    "public_broadcaster",
+    "science",
+    "health_reference",
+    "us_agency",
+    "intergov",
+    "primary_official"
+  ],
+  "category_beats": {
+    "independent": ["world", "europe", "ukraine", "russia", "germany", "news", "politics", "investigations"],
+    "news_eu": ["europe", "european", "eu", "france", "germany", "spain", "netherlands", "politics", "economy", "news"],
+    "news_us_uk": ["world", "us", "uk", "politics", "economy", "news", "business"],
+    "news_other": ["world", "asia", "japan", "india", "canada", "international", "news"],
+    "public_broadcaster": ["world", "europe", "news", "nordic", "canada", "australia", "netherlands", "sweden", "finland"],
+    "science": ["science", "research", "biology", "biotech", "genetics", "physics", "climate", "medicine", "health", "ai", "technology"],
+    "health_reference": ["health", "medicine", "medical", "clinical", "healthcare", "public health"],
+    "us_agency": ["science", "health", "medicine", "climate", "weather", "space", "nasa", "fda", "nih", "cdc"],
+    "intergov": ["health", "global", "climate", "economy", "finance", "imf", "who", "un", "policy"],
+    "primary_official": ["sports", "parliament", "norway", "football", "soccer", "olympics", "formula1", "motorsport"]
+  },
+  "domain_beats": {
+    "meduza.io": ["russia", "ukraine", "eastern europe", "europe", "independent"],
+    "kyivindependent.com": ["ukraine", "europe", "defense", "geopolitics", "independent"],
+    "novayagazeta.eu": ["russia", "europe", "human rights", "independent"],
+    "dw.com": ["germany", "europe", "eu", "world", "economy"],
+    "tagesschau.de": ["germany", "europe", "eu", "politics"],
+    "ard.de": ["germany", "europe", "news"],
+    "zdf.de": ["germany", "europe", "news"],
+    "lemonde.fr": ["france", "europe", "eu", "politics", "culture"],
+    "spiegel.de": ["germany", "europe", "eu", "investigations", "tech"],
+    "elpais.com": ["spain", "europe", "latin america", "politics"],
+    "wielerflits.nl": ["cycling", "sports", "netherlands", "tour de france"],
+    "euronews.com": ["europe", "eu", "economy", "energy", "policy", "world"],
+    "bbc.com": ["world", "uk", "europe", "science", "technology"],
+    "bbc.co.uk": ["uk", "world", "science", "health"],
+    "theguardian.com": ["world", "uk", "europe", "climate", "environment", "tech"],
+    "npr.org": ["us", "world", "science", "culture", "policy"],
+    "abc.net.au": ["australia", "asia", "world", "climate"],
+    "cbc.ca": ["canada", "north america", "world"],
+    "nos.nl": ["netherlands", "dutch", "europe", "news"],
+    "yle.fi": ["finland", "nordic", "europe", "tech"],
+    "svt.se": ["sweden", "nordic", "europe"],
+    "asahi.com": ["japan", "tokyo", "asia", "economy"],
+    "nature.com": ["science", "research", "biology", "physics", "ai", "climate", "medicine"],
+    "science.org": ["science", "research", "physics", "biology", "space", "climate"],
+    "thelancet.com": ["medicine", "health", "public health", "science", "biotech"],
+    "nejm.org": ["medicine", "clinical", "health", "science"],
+    "bmj.com": ["medicine", "health", "healthcare", "clinical", "science"],
+    "cell.com": ["biology", "biotech", "genetics", "neuroscience", "science"],
+    "pnas.org": ["science", "research", "biology", "physics", "climate"],
+    "plos.org": ["science", "open science", "biology", "medicine"],
+    "arxiv.org": ["ai", "machine learning", "llm", "computer science", "physics", "math", "science"],
+    "nhs.uk": ["health", "medicine", "healthcare", "uk"],
+    "mayoclinic.org": ["health", "medicine", "clinical"],
+    "nih.gov": ["health", "medicine", "biotech", "medical", "science"],
+    "cdc.gov": ["health", "public health", "medicine", "epidemiology"],
+    "noaa.gov": ["climate", "weather", "ocean", "environment", "science"],
+    "nasa.gov": ["space", "astronomy", "science", "rockets", "climate"],
+    "who.int": ["health", "global health", "medicine", "public health"],
+    "imf.org": ["economy", "finance", "inflation", "macroeconomics", "markets"],
+    "stortinget.no": ["norway", "parliament", "policy", "nordic"],
+    "formula1.com": ["formula 1", "f1", "motorsport", "racing", "sports"]
+  },
   "wire_markers": {
     "ap": {
       "family": "wire:ap",
@@ -53,7 +120,8 @@
       "title": "Meduza (English)",
       "category": "independent",
       "language": "en",
-      "default_enabled": false
+      "default_enabled": true,
+      "beats": ["russia", "ukraine", "europe", "independent", "politics"]
     },
     {
       "feed_id": "feed-kyivindep-en",
@@ -62,7 +130,8 @@
       "title": "Kyiv Independent",
       "category": "independent",
       "language": "en",
-      "default_enabled": false
+      "default_enabled": true,
+      "beats": ["ukraine", "europe", "defense", "geopolitics", "politics"]
     },
     {
       "feed_id": "feed-lemonde-fr",
@@ -71,7 +140,8 @@
       "title": "Le Monde",
       "category": "news_eu",
       "language": "fr",
-      "default_enabled": false
+      "default_enabled": true,
+      "beats": ["france", "europe", "eu", "politics", "culture"]
     },
     {
       "feed_id": "feed-spiegel-de",
@@ -80,7 +150,8 @@
       "title": "Der Spiegel",
       "category": "news_eu",
       "language": "de",
-      "default_enabled": false
+      "default_enabled": true,
+      "beats": ["germany", "europe", "eu", "politics", "tech"]
     },
     {
       "feed_id": "feed-euronews-en",
@@ -89,7 +160,8 @@
       "title": "Euronews",
       "category": "news_eu",
       "language": "en",
-      "default_enabled": true
+      "default_enabled": true,
+      "beats": ["europe", "eu", "economy", "energy", "world"]
     },
     {
       "feed_id": "feed-bbc-world",
@@ -98,7 +170,8 @@
       "title": "BBC World News",
       "category": "news_us_uk",
       "language": "en",
-      "default_enabled": true
+      "default_enabled": true,
+      "beats": ["world", "uk", "europe", "science", "technology"]
     },
     {
       "feed_id": "feed-guardian-world",
@@ -107,7 +180,8 @@
       "title": "The Guardian World",
       "category": "news_us_uk",
       "language": "en",
-      "default_enabled": true
+      "default_enabled": true,
+      "beats": ["world", "uk", "europe", "climate", "environment"]
     },
     {
       "feed_id": "feed-npr-news",
@@ -116,7 +190,8 @@
       "title": "NPR News",
       "category": "news_us_uk",
       "language": "en",
-      "default_enabled": false
+      "default_enabled": true,
+      "beats": ["us", "world", "science", "culture", "policy"]
     },
     {
       "feed_id": "feed-abc-au",
@@ -125,7 +200,8 @@
       "title": "ABC Australia Top Stories",
       "category": "public_broadcaster",
       "language": "en",
-      "default_enabled": false
+      "default_enabled": true,
+      "beats": ["australia", "asia", "world", "climate"]
     },
     {
       "feed_id": "feed-cbc-ca",
@@ -134,7 +210,8 @@
       "title": "CBC World",
       "category": "public_broadcaster",
       "language": "en",
-      "default_enabled": false
+      "default_enabled": true,
+      "beats": ["canada", "north america", "world"]
     },
     {
       "feed_id": "feed-arxiv-ai",
@@ -143,7 +220,8 @@
       "title": "arXiv cs.AI",
       "category": "science",
       "language": "en",
-      "default_enabled": false
+      "default_enabled": false,
+      "beats": ["ai", "machine learning", "llm", "computer science", "science", "research", "technology"]
     }
   ]
 }

@@ -602,6 +602,8 @@ export interface AppState {
   messageEmailCards: Record<string, ChatEmailCard[]>;
   messageResultShape: Record<string, ChatResultShape>;
   expandedChatEmails: Record<string, boolean>;
+  expandedRefEmailLists: Record<string, boolean>;
+  privateOriginWebEnabled: Record<string, boolean>;
   expandedMailQuotes: Record<string, boolean>;
   expandedSummaryHiddenPromos: Record<string, boolean>;
   expandedSummaryWhy: Record<string, boolean>;
@@ -700,6 +702,7 @@ export interface AppState {
   newsSourcesFilterBand: string;
   newsSourcesConflictedOnly: boolean;
   newsSourcesRssOnly: boolean;
+  newsSourcesEligibleOnly: boolean;
   newsTopics: NewsTopicItem[];
   newsPendingTopicKeys: Record<string, boolean>;
   newsPendingFeedKeys: Record<string, boolean>;
@@ -822,7 +825,7 @@ export const state: AppState = {
   renamingConvId: null,
   selectedModel: "planck3 (web)",
   userOverrodeModelInSession: false,
-  webSearchEnabled: false,
+  webSearchEnabled: true,
   mailContextEnabled: false,
   drivesContextEnabled: false,
   streamsByConv: {},
@@ -955,6 +958,8 @@ export const state: AppState = {
   messageEmailCards: {},
   messageResultShape: {},
   expandedChatEmails: {},
+  expandedRefEmailLists: {},
+  privateOriginWebEnabled: {},
   expandedMailQuotes: {},
   expandedSummaryHiddenPromos: {},
   expandedSummaryWhy: {},
@@ -1020,6 +1025,7 @@ export const state: AppState = {
   newsSourcesFilterBand: "",
   newsSourcesConflictedOnly: false,
   newsSourcesRssOnly: false,
+  newsSourcesEligibleOnly: false,
   newsTopics: [],
   newsPendingTopicKeys: {},
   newsPendingFeedKeys: {},
@@ -2593,4 +2599,27 @@ export function getTabOpeningElapsedMs(tabId: string): number | null {
     return null;
   }
   return Math.max(0, now - entry.startedAt);
+}
+
+/**
+ * Returns true for dedicated private workspace chat origins where Start's
+ * global default Web search toggle should remain opt-in per conversation.
+ */
+export function isPrivateChatOrigin(origin?: string | null): boolean {
+  return origin === "mail" || origin === "drives" || origin === "notes";
+}
+
+/**
+ * Resolves the effective Web search toggle state for a conversation composer
+ * and send path without letting Start's Web default leak into Mail/Drives/Notes.
+ */
+export function isEffectiveWebEnabledForConv(
+  convId?: string | null,
+  origin?: string | null
+): boolean {
+  if (origin === "settings" || origin === "news_settings") return false;
+  if (isPrivateChatOrigin(origin)) {
+    return Boolean(convId && state.privateOriginWebEnabled[convId]);
+  }
+  return state.webSearchEnabled;
 }

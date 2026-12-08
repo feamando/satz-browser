@@ -329,7 +329,7 @@ function renderCommandModelSelectorHtml(mode: "start" | "overlay"): string {
   `;
 }
 
-function renderBigBarHtml(
+export function renderBigBarHtml(
   mode: "start" | "overlay",
   routes: CommandBarRoute[],
   selectedIdx: number
