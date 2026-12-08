@@ -11,6 +11,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -169,7 +170,7 @@ def stage_python_runtime(
 ) -> Path:
     py_root = out_dir / "python-runtime"
     req_hash = hashlib.sha256(REQ_FILE.read_bytes()).hexdigest()[:16]
-    stamp_val = f"{sys.platform}-{platform.machine().lower()}-{'cuda' if cuda else 'cpu'}-{req_hash}"
+    stamp_val = f"standalone-v2-{sys.platform}-{platform.machine().lower()}-{'cuda' if cuda else 'cpu'}-{req_hash}"
     stamp_file = py_root / ".satz_runtime_stamp"
 
     staged_py = _staged_python_exe(py_root)
@@ -183,16 +184,27 @@ def stage_python_runtime(
         return py_root
 
     uv = _find_uv()
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT", "UV_PROJECT_ENVIRONMENT")
+    }
     print("[stage] ensuring relocatable Python 3.12 via uv...", flush=True)
-    subprocess.run([uv, "python", "install", "3.12", "--managed-python"], check=True)
+    subprocess.run([uv, "python", "install", "3.12", "--managed-python"], env=clean_env, check=True)
     find_proc = subprocess.run(
-        [uv, "python", "find", "3.12", "--managed-python"],
+        [uv, "python", "find", "3.12", "--managed-python", "--no-project"],
+        cwd=tempfile.gettempdir(),
+        env=clean_env,
         capture_output=True,
         text=True,
         check=True,
     )
     src_py = Path(find_proc.stdout.strip())
+    if src_py.is_symlink():
+        src_py = src_py.resolve()
     src_root = src_py.parent if sys.platform == "win32" else src_py.parent.parent
+    if (src_root / "pyvenv.cfg").is_file():
+        raise RuntimeError(f"Refusing to stage virtualenv instead of standalone Python: {src_root}")
     if not src_root.is_dir():
         raise RuntimeError(f"Managed Python root does not exist: {src_root}")
 

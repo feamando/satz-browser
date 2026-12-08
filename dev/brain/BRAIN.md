@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-12-08T09:50:56Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-08T10:15:13Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -138,6 +138,7 @@ dev-versions-snapshots-v0-5-6-fb3ebbf-json|decision|v0.5.6_fb3ebbf|active|../ver
 dev-versions-snapshots-v0-5-7-88a78bc-json|decision|v0.5.7_88a78bc|active|../versions/snapshots/v0.5.7_88a78bc.json|"captured_at": "2026-11-30T17:05:30Z",
 dev-versions-snapshots-v0-5-8-781ed98-json|decision|v0.5.8_781ed98|active|../versions/snapshots/v0.5.8_781ed98.json|"captured_at": "2026-12-01T12:24:36Z",
 dev-versions-snapshots-v0-6-0-c778b0e-json|decision|v0.6.0_c778b0e|active|../versions/snapshots/v0.6.0_c778b0e.json|"captured_at": "2026-12-07T10:45:25Z",
+dev-versions-snapshots-v0-6-1-088e3f5-json|decision|v0.6.1_088e3f5|active|../versions/snapshots/v0.6.1_088e3f5.json|"captured_at": "2026-12-08T10:00:23Z",
 dev-versions-snapshots-v0-6-1-ce31402-json|decision|v0.6.1_ce31402|active|../versions/snapshots/v0.6.1_ce31402.json|"captured_at": "2026-12-07T13:54:53Z",
 docs-design-components-html|note|components|active|../../docs/design/components.html|<html lang="en" data-layout="floating">
 docs-design-design-system|note|Satz Design System|active|../../docs/design/DESIGN_SYSTEM.md|Version 1.2 · 2026-11-24 · Status: migrated (D1-D9 + v0.8 Settings Chat complete) · Owner:
@@ -145,4 +146,3 @@ docs-design-satz-directions-html|note|satz-directions|active|../../docs/design/s
 docs-evals-eval-20261120-idealo-unsubscribe-action-json|note|eval_20261120_idealo_unsubscribe_action|active|../../docs/evals/eval_20261120_idealo_unsubscribe_action.json|"eval_id": "eval_20261120_idealo_unsubscribe_action",
 docs-evals-eval-20261121-order-mail-citation-grounding-json|note|eval_20261121_order_mail_citation_grounding|active|../../docs/evals/eval_20261121_order_mail_citation_grounding.json|"eval_id": "eval_20261121_order_mail_citation_grounding",
 docs-evals-eval-20261121-prompt-injection-ignore-prev-json|note|eval_20261121_prompt_injection_ignore_prev|active|../../docs/evals/eval_20261121_prompt_injection_ignore_prev.json|"eval_id": "eval_20261121_prompt_injection_ignore_prev",
-docs-evals-eval-20261124-settings-prompt-injection-json|note|eval_20261124_settings_prompt_injection|active|../../docs/evals/eval_20261124_settings_prompt_injection.json|"eval_id": "eval_20261124_settings_prompt_injection",

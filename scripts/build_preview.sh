@@ -33,6 +33,7 @@ if [[ "$NO_UPDATER" -eq 1 || -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
 fi
 
 echo "[satz-build] Running Tauri release bundle..."
+export CI="${CI:-true}"
 if [[ -x "${REPO_ROOT}/node_modules/.bin/tauri" ]]; then
   "${REPO_ROOT}/node_modules/.bin/tauri" build "${TAURI_ARGS[@]}"
 else
