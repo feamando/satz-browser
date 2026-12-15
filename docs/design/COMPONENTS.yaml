@@ -407,6 +407,7 @@ components:
   classes:
   - .group-label
   - .nav-item
+  - .nav-item.sub
   - .dot-ic
   - .sec-block
   - .sec-head-row

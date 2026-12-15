@@ -644,7 +644,7 @@ html[data-theme="dark"] .v2-reg {
 .v2-reg .cite-pop b { display: block; margin-bottom: 2px; }
 .v2-reg .cite-pop span { color: var(--v2-muted); }
 
-.v2-reg .composer { width: 100%; max-width: 620px; padding: 12px; border-radius: 18px; }
+.v2-reg .composer { width: 100%; max-width: 780px; padding: 12px; border-radius: 18px; }
 .v2-reg .composer-text { min-height: 28px; font-size: 14px; color: var(--v2-faint); }
 .v2-reg .composer-foot { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .v2-reg .composer-foot .hint { margin-left: auto; font: 400 10.5px/1 var(--font-mono); color: var(--v2-faint); }

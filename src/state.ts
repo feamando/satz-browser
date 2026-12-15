@@ -481,7 +481,7 @@ export interface AppState {
   brainSearchResults: BrainSearchResponse | null;
   highlightedBrainSlug: string | null;
   railFilter: string;
-  railConvFilter: "all" | "unread" | "pinned";
+  railConvFilter: "all" | "alerts" | "pinned";
   openMenuConvId: string | null;
   renamingConvId: string | null;
   selectedModel: LocalModelId;

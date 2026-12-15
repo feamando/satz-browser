@@ -46,6 +46,9 @@ function syncChromeContainer(): void {
     topEl.classList.contains("hidden") && stripEl.classList.contains("hidden");
   chrome.classList.add("chrome", "glass");
   chrome.classList.toggle("hidden", bothHidden);
+  if (state.activeDetail) {
+    scheduleWebviewLayoutSync();
+  }
 }
 
 export function renderTopBar(actions: TopBarActions): void {
@@ -902,10 +905,14 @@ export async function syncWebviewsNow(): Promise<void> {
   const tabStripRect = document
     .getElementById("region-tab-strip")
     ?.getBoundingClientRect();
-  const chromeRect = document.getElementById("region-chrome")?.getBoundingClientRect();
+  const chromeEl = document.getElementById("region-chrome");
+  const chromeRect =
+    chromeEl && !chromeEl.classList.contains("hidden")
+      ? chromeEl.getBoundingClientRect()
+      : undefined;
   const minStripBottom = Math.max(
-    tabStripRect ? Math.ceil(tabStripRect.bottom) : 34,
-    chromeRect ? Math.ceil(chromeRect.bottom) : 0
+    tabStripRect && tabStripRect.height > 0 ? Math.ceil(tabStripRect.bottom) + 4 : 34,
+    chromeRect && chromeRect.height > 0 ? Math.ceil(chromeRect.bottom) + 4 : 0
   );
 
   const measureSlotBounds = (tabId: string, url: string, slot: HTMLElement): TabBoundsSpec => {

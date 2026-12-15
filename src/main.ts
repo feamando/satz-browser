@@ -377,6 +377,7 @@ import {
 const SETTINGS_EXPLICIT_TAB_REF_RE = /\b(this\s+(?:tab|page|site|article)|open\s+tabs?)\b/i;
 
 let resizeObserver: ResizeObserver | null = null;
+let chromeResizeObserver: ResizeObserver | null = null;
 let streamingTimerId: number | null = null;
 let sidecarPollTimerId: number | null = null;
 let sidecarPollInFlight = false;
@@ -2475,7 +2476,7 @@ async function handleOpenDigestUrl(
   await startDirectBrowsing(url);
 }
 
-function resetToNewConversation(): void {
+function resetToNewConversation(clearInput = false): void {
   stopTaskPolling();
   state.activeDetail = null;
   state.showKnowledgeView = false;
@@ -2483,9 +2484,18 @@ function resetToNewConversation(): void {
   state.compareMode = false;
   state.commandBarOpen = false;
   state.webSearchEnabled = true;
+  if (clearInput) {
+    state.commandBarInput = "";
+  }
   syncConfiguredChatModel(null, true);
   renderAllRegions();
   void refreshDigest();
+  if (clearInput) {
+    window.requestAnimationFrame(() => {
+      const startInput = document.getElementById("start-main-input") as HTMLInputElement | null;
+      startInput?.focus();
+    });
+  }
 }
 
 const AUTO_UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -2842,10 +2852,10 @@ async function initApp(): Promise<void> {
 
   bindKeyboardShortcuts({
     onOpenHome: () => {
-      resetToNewConversation();
+      resetToNewConversation(false);
     },
     onNewConversation: () => {
-      resetToNewConversation();
+      resetToNewConversation(true);
     },
     onFilterConversations: () => {
       handleToggleCommandBar();
@@ -3259,6 +3269,15 @@ async function initApp(): Promise<void> {
   resizeObserver = new ResizeObserver(() => {
     scheduleWebviewLayoutSync();
   });
+
+  chromeResizeObserver?.disconnect();
+  chromeResizeObserver = new ResizeObserver(() => {
+    scheduleWebviewLayoutSync();
+  });
+  const chromeEl = document.getElementById("region-chrome");
+  const viewportEl = document.getElementById("region-viewport");
+  if (chromeEl) chromeResizeObserver.observe(chromeEl);
+  if (viewportEl) chromeResizeObserver.observe(viewportEl);
 
   await listen<TabPageEvent>("tab-page-event", (event) => {
     void handleTabPageEvent(event.payload);
@@ -4460,7 +4479,7 @@ async function handleToggleBrainView(): Promise<void> {
 function renderRailRegion(): void {
   renderRail({
     onOpenHome: () => {
-      resetToNewConversation();
+      resetToNewConversation(false);
     },
     onSelectConversation: (id) => {
       void selectConversation(id);
@@ -4471,7 +4490,7 @@ function renderRailRegion(): void {
       void selectConversation(convId);
     },
     onNewConversation: () => {
-      resetToNewConversation();
+      resetToNewConversation(true);
     },
     onTogglePin: async (id) => {
       await apiPinConversation(id);

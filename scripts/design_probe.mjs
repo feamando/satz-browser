@@ -1117,6 +1117,44 @@ async function run() {
 
               const vw = document.documentElement.clientWidth;
               const sw = document.documentElement.scrollWidth;
+              const stageEl = document.getElementById("region-viewport");
+              const stageBgImg = stageEl ? getComputedStyle(stageEl).backgroundImage : "";
+              const hasDotGrid = stageBgImg.includes("radial-gradient");
+
+              const webToggle = document.getElementById("chat-web-toggle");
+              const webBeforePressed = webToggle?.getAttribute("aria-pressed") || "";
+              const webBeforeBg = webToggle ? getComputedStyle(webToggle).backgroundColor : "";
+              const webBeforeShadow = webToggle ? getComputedStyle(webToggle).boxShadow : "";
+              webToggle?.click();
+              const webAfterEl = document.getElementById("chat-web-toggle");
+              const webAfterPressed = webAfterEl?.getAttribute("aria-pressed") || "";
+              const webAfterBg = webAfterEl ? getComputedStyle(webAfterEl).backgroundColor : "";
+              const webAfterShadow = webAfterEl ? getComputedStyle(webAfterEl).boxShadow : "";
+              webAfterEl?.click();
+              const webToggledOk =
+                webBeforePressed !== "" &&
+                webBeforePressed !== webAfterPressed &&
+                (webBeforeBg !== webAfterBg || webBeforeShadow !== webAfterShadow);
+
+              const openChev = document.querySelector('#region-rail [data-acc="conversations"].is-open .chev');
+              const chevTf = openChev ? getComputedStyle(openChev).transform : "";
+              const chevPointsDown = chevTf === "none" || chevTf === "matrix(1, 0, 0, 1, 0, 0)";
+              const mailSubrowCount = document.querySelectorAll('#region-rail .nav-item.sub[data-mail-rail-acct]').length;
+              const mailRowHasUnreadBadge = Boolean(document.querySelector('#region-rail [data-mail-rail-all="1"] .ct'));
+              const mailSubrowsOk = !mailRowHasUnreadBadge || mailSubrowCount >= 1;
+              const noLegacySidebarDupes =
+                !document.getElementById("rail-home-btn") &&
+                !document.getElementById("rail-work-chat-btn") &&
+                document.querySelectorAll('[data-rail-theme]').length === 0 &&
+                document.querySelectorAll('[data-rail-conv-filter="unread"]').length === 0;
+              const footActionsEl = document.querySelector("#region-rail .side-foot .foot-actions");
+              const profBtnEl = document.getElementById("rail-profile-btn");
+              const footAlignedSingleRow =
+                footActionsEl && profBtnEl
+                  ? Math.abs(footActionsEl.getBoundingClientRect().top - profBtnEl.getBoundingClientRect().top) < 12 &&
+                    (profBtnEl.textContent || "").trim().length <= 2
+                  : false;
+
               const chatOverflow = [];
               for (const el of document.querySelectorAll("#region-shell *, .main *, .thread *")) {
                 const st = getComputedStyle(el);
@@ -1129,7 +1167,7 @@ async function run() {
                 }
               }
               return {
-                ok: chromeRows === 2 && hasLanes && hasWebTab && hasAddrTier2 && hasRec && hasUserBubble && Boolean(asstEl) && threadMaxWidth === "620px" && hasDockComposer && tileCount >= 2 && tilePrice && !discBefore && discAfter && srcRows >= 2 && moreOpen && sw <= vw && chatOverflow.length === 0,
+                ok: chromeRows === 2 && hasLanes && hasWebTab && hasAddrTier2 && hasRec && hasUserBubble && Boolean(asstEl) && threadMaxWidth === "780px" && hasDockComposer && tileCount >= 2 && tilePrice && !discBefore && discAfter && srcRows >= 2 && moreOpen && hasDotGrid && webToggledOk && (vw < 1000 || (chevPointsDown && mailSubrowsOk && noLegacySidebarDupes && footAlignedSingleRow)) && sw <= vw && chatOverflow.length === 0,
                 chromeRows,
                 hasLanes,
                 hasWebTab,
@@ -1144,6 +1182,13 @@ async function run() {
                 discToggled: !discBefore && discAfter,
                 srcRows,
                 moreOpen,
+                hasDotGrid,
+                webToggledOk,
+                chevPointsDown,
+                mailSubrowCount,
+                mailSubrowsOk,
+                noLegacySidebarDupes,
+                footAlignedSingleRow,
                 overflowX: Math.max(0, sw - vw),
                 chatOverflow,
               };
@@ -1152,6 +1197,7 @@ async function run() {
           metrics.chatCheck = chatRes.result.value;
 
           if (opts.screenshots) {
+            await new Promise((r) => setTimeout(r, 340));
             const chatShot = `chat_${vp.name}_${theme}.png`;
             const shot = await client.send("Page.captureScreenshot", { format: "png" });
             fs.writeFileSync(path.join(opts.screenshots, chatShot), Buffer.from(shot.data, "base64"));
@@ -1439,8 +1485,20 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   const screens = [];
 
   // 02 Home
-  await clickSel("#rail-home-btn");
-  screens.push(await auditScreen("02_home", "Home", ".home"));
+  await clickSel("#rail-brand-home-btn");
+  const s02 = await auditScreen("02_home", "Home", ".home");
+  if (vp.width >= 1000) {
+    const homeWidthCheck = await evalJs(`(() => {
+      const cmd = document.querySelector(".home > .cmd");
+      const cols = document.querySelector(".home > .home-cols");
+      const cmdW = cmd ? Math.round(cmd.getBoundingClientRect().width) : 0;
+      const colsW = cols ? Math.round(cols.getBoundingClientRect().width) : 0;
+      return { ok: cmdW > 0 && colsW > 0 && Math.abs(cmdW - colsW) <= 2 && cmdW <= 782, cmdW, colsW };
+    })()`);
+    s02.homeWidthCheck = homeWidthCheck;
+    if (!homeWidthCheck.ok) s02.ok = false;
+  }
+  screens.push(s02);
 
   // 04 Sidebar groups (rail) + profile menu
   await clickSel("#rail-profile-btn");

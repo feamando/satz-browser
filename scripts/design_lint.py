@@ -94,6 +94,9 @@ RE_FUNC_COLOR = re.compile(r"\b(?:rgb|rgba|hsl|hsla|oklch|oklab|lab|lch)\s*\(", 
 RE_GRADIENT = re.compile(
     r"\b(?:repeating-)?(?:linear|radial|conic)-gradient\s*\(", re.I
 )
+RE_DOT_GRID_GRADIENT = re.compile(
+    r"^\s*radial-gradient\(\s*var\(--dot\)\s+[^,]+,\s*transparent\s+[^)]+\)\s*$", re.I
+)
 RE_RAW_TIMING = re.compile(r"(?<![a-zA-Z0-9_.-])(?:\d*\.\d+|\d+)m?s\b")
 RE_VAR_REF = re.compile(r"var\(\s*(--[a-zA-Z0-9_-]+)")
 RE_VAR_DECL = re.compile(r"(--[a-zA-Z0-9_-]+)\s*:")
@@ -459,7 +462,9 @@ def lint_components_css(
                     )
 
             # 6. css-gradient
-            if not is_wordmark:
+            if not is_wordmark and not (
+                prop_l == "background-image" and RE_DOT_GRID_GRADIENT.match(val)
+            ):
                 for gm in RE_GRADIENT.finditer(val):
                     add(
                         "css-gradient",

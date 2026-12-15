@@ -6,7 +6,7 @@ description: >-
 
 # Synthesized Workflow: `auto-web-search-be-enabled-by`
 
-- **Captured:** 2026-12-15T13:09:36Z
+- **Captured:** 2026-12-15T17:14:48Z
 - **Evidence Count:** 3 prompt(s) across 1 session(s)
 - **Status:** Proposal (Pending Review)
 

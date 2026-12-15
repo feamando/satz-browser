@@ -124,7 +124,7 @@
   --icon: 16px;
   --icon-sm: 14px;
   --shell-gap: 8px; /* floating layout gutter */
-  --measure: 620px;
+  --measure: 780px;
 
   /* ---------- Motion ---------- */
   --dur-1: 180ms;

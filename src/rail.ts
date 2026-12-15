@@ -7,14 +7,11 @@ import {
   extractDomain,
   formatRelativeTime,
   getResolvedTheme,
-  getUiThemePref,
   isConvStreaming,
   MOD_LABEL,
   setRailAccordionPref,
-  setUiThemePref,
   state,
   type RailAccordionKey,
-  type UiThemePref,
 } from "./state";
 import { renderStatusLine } from "./status";
 import { scheduleWebviewLayoutSync } from "./tabs";
@@ -104,12 +101,6 @@ export function renderRail(actions: RailActions): void {
 
   const activeId = state.activeDetail?.conversation.id ?? null;
   const activeOrigin = state.conversations.find((x) => x.id === activeId)?.origin;
-  const isHomeActive =
-    !activeId && !state.showKnowledgeView && !state.showBrainView;
-  const isChatWorkActive =
-    !state.showKnowledgeView &&
-    !state.showBrainView &&
-    (isHomeActive || activeOrigin === "chat");
 
   const acc = state.railAccordion;
   const profile = state.knowledge.profile;
@@ -151,14 +142,23 @@ export function renderRail(actions: RailActions): void {
     const isNews = c.origin === "news";
     const isDrives = c.origin === "drives";
     const isNotes = c.origin === "notes";
-    const rowActive =
+    const isMailActive =
+      isMail &&
       !state.showKnowledgeView &&
       !state.showBrainView &&
-      (c.id === activeId ||
-        (isNews &&
-          (activeOrigin === "news_settings" || activeOrigin === "news_perspectives")));
+      c.id === activeId &&
+      state.mailActiveAccountId === null;
+    const rowActive = isMail
+      ? isMailActive
+      : !state.showKnowledgeView &&
+        !state.showBrainView &&
+        (c.id === activeId ||
+          (isNews &&
+            (activeOrigin === "news_settings" || activeOrigin === "news_perspectives")));
     const rowTitle = isMail
-      ? t("common.mail")
+      ? state.mailAccounts.length > 1
+        ? t("rail.all_mail")
+        : t("common.mail")
       : isNews
         ? t("common.news")
         : isDrives
@@ -188,9 +188,37 @@ export function renderRail(actions: RailActions): void {
         : ctNum > 0
           ? `<span class="ct">${ctNum}</span>`
           : "";
+    const mailSubrowsHtml =
+      isMail && state.mailAccounts.length > 0
+        ? state.mailAccounts
+            .map((acct) => {
+              const acctActive =
+                !state.showKnowledgeView &&
+                !state.showBrainView &&
+                c.id === activeId &&
+                state.mailActiveAccountId === acct.id;
+              const acctUnread = acct.inbox_unread ?? 0;
+              const acctName = acct.email || acct.label;
+              const acctCount = acctUnread > 0 ? acctUnread : acct.message_count ?? 0;
+              return `
+                <div
+                  class="nav-item sub ${acctActive ? "active on" : ""}"
+                  role="button"
+                  tabindex="0"
+                  data-mail-rail-conv="${escapeHtml(c.id)}"
+                  data-mail-rail-acct="${escapeHtml(acct.id)}"
+                  title="${escapeHtml(t("rail.messages_count_title", { name: acctName, count: acct.message_count ?? 0 }))}"
+                >
+                  <span class="lbl">${escapeHtml(acctName)}</span>
+                  ${acctCount > 0 ? `<span class="ct">${acctCount}</span>` : ""}
+                </div>
+              `;
+            })
+            .join("")
+        : "";
     return `
       <div
-        class="nav-item ${rowActive ?"active on" : ""}"
+        class="nav-item ${rowActive ? "active on" : ""}"
         role="button"
         tabindex="0"
         data-conv-id="${escapeHtml(c.id)}"
@@ -201,6 +229,7 @@ export function renderRail(actions: RailActions): void {
         <span class="lbl">${escapeHtml(rowTitle)}</span>
         ${badgeHtml}
       </div>
+      ${mailSubrowsHtml}
     `;
   };
 
@@ -238,22 +267,22 @@ export function renderRail(actions: RailActions): void {
           })
           .join("");
 
+  const isAlertConv = (c: Conversation): boolean =>
+    state.watchBadgeConvIds.includes(c.id) ||
+    Boolean(state.sidecar.watch_badges?.includes(c.id)) ||
+    state.audibleConvIds.includes(c.id) ||
+    isConvStreaming(c.id);
+
   const userAllConvs = [...userPinned, ...recent];
-  const convFilter = state.railConvFilter;
+  const hasAlertConvs = userAllConvs.some(isAlertConv);
+  const convFilter =
+    state.railConvFilter === "alerts" && !hasAlertConvs ? "all" : state.railConvFilter;
   const filteredUserConvs = userAllConvs.filter((c) => {
     if (convFilter === "pinned") return Boolean(c.pinned);
-    if (convFilter === "unread") {
-      return (
-        state.watchBadgeConvIds.includes(c.id) ||
-        Boolean(state.sidecar.watch_badges?.includes(c.id)) ||
-        state.audibleConvIds.includes(c.id) ||
-        isConvStreaming(c.id)
-      );
-    }
+    if (convFilter === "alerts") return isAlertConv(c);
     return true;
   });
 
-  const themePref = getUiThemePref();
   container.innerHTML = `
     <div class="side-top">
         <div class="brand">
@@ -262,15 +291,6 @@ export function renderRail(actions: RailActions): void {
           </button>
         </div>
         <div class="side-actions">
-          <button
-            id="rail-home-btn"
-            class="ibtn ibtn--s ${isHomeActive ?"active on" : ""}"
-            type="button"
-            title="${escapeHtml(t("rail.home_title", { mod: MOD_LABEL }))}"
-            aria-label="${escapeHtml(t("rail.home"))}"
-          >
-            ${icon("home", "ico-sm")}
-          </button>
           <button
             id="rail-new-conv-btn"
             class="btn btn--secondary btn--s"
@@ -285,21 +305,11 @@ export function renderRail(actions: RailActions): void {
 
       <div class="rail-scroll">
         <div class="group-label">${escapeHtml(t("rail.work_group"))}</div>
-        <div
-          id="rail-work-chat-btn"
-          class="nav-item ${isChatWorkActive ?"active on" : ""}"
-          role="button"
-          tabindex="0"
-          title="${escapeHtml(t("common.chat"))}"
-        >
-          <span class="dot-ic">${icon("chat", "ico-sm")}</span>
-          <span class="lbl">${escapeHtml(t("common.chat"))}</span>
-        </div>
         ${systemPinned.map((c) => renderV2WorkNavRow(c)).join("")}
 
-        <section class="sec-block disc ${acc.conversations ?"is-open" : ""}" data-acc="conversations">
+        <section class="sec-block disc ${acc.conversations ? "is-open" : ""}" data-acc="conversations">
           <div class="sec-head-row">
-            <button class="disc-trigger" type="button" data-acc-toggle="conversations" data-onboard-anchor="conversations" aria-expanded="${acc.conversations ? "true" : "false"}">
+            <button class="disc-trigger" type="button" data-acc-toggle="conversations" data-onboard-anchor="conversations" aria-expanded="${acc.conversations ? "true" : "false"}" title="${escapeHtml(t("rail.your_conversations_title"))}">
               <span class="sec-label">${escapeHtml(t("rail.your_conversations"))}</span>
               <span class="sec-count">${filteredUserConvs.length}</span>
               <span class="chev" aria-hidden="true">${icon("chev", "ico-sm")}</span>
@@ -309,9 +319,13 @@ export function renderRail(actions: RailActions): void {
             <div class="disc-inner">
               <div class="disc-list">
                 <div class="seg seg-sm" role="group" aria-label="${escapeHtml(t("rail.your_conversations"))}">
-                  <button type="button" data-rail-conv-filter="all" aria-pressed="${convFilter === "all" ? "true" : "false"}">${escapeHtml(t("rail.filter_all"))}</button>
-                  <button type="button" data-rail-conv-filter="unread" aria-pressed="${convFilter === "unread" ? "true" : "false"}">${escapeHtml(t("rail.filter_unread"))}</button>
-                  <button type="button" data-rail-conv-filter="pinned" aria-pressed="${convFilter === "pinned" ? "true" : "false"}">${escapeHtml(t("rail.filter_pinned"))}</button>
+                  <button type="button" data-rail-conv-filter="all" aria-pressed="${convFilter === "all" ? "true" : "false"}" title="${escapeHtml(t("rail.filter_all_title"))}">${escapeHtml(t("rail.filter_all"))}</button>
+                  ${
+                    hasAlertConvs || convFilter === "alerts"
+                      ? `<button type="button" data-rail-conv-filter="alerts" aria-pressed="${convFilter === "alerts" ? "true" : "false"}" title="${escapeHtml(t("rail.filter_alerts_title"))}">${escapeHtml(t("rail.filter_alerts"))}</button>`
+                      : ""
+                  }
+                  <button type="button" data-rail-conv-filter="pinned" aria-pressed="${convFilter === "pinned" ? "true" : "false"}" title="${escapeHtml(t("rail.filter_pinned_title"))}">${escapeHtml(t("rail.filter_pinned"))}</button>
                 </div>
                 ${
                   filteredUserConvs.length === 0
@@ -420,11 +434,6 @@ export function renderRail(actions: RailActions): void {
       }
 
       <div class="side-foot">
-        <div class="seg seg-sm" role="group" aria-label="${escapeHtml(t("settings.theme"))}">
-          <button type="button" data-rail-theme="system" aria-pressed="${themePref === "system" ? "true" : "false"}">${escapeHtml(t("settings.theme_system"))}</button>
-          <button type="button" data-rail-theme="light" aria-pressed="${themePref === "light" ? "true" : "false"}">${escapeHtml(t("settings.theme_light"))}</button>
-          <button type="button" data-rail-theme="dark" aria-pressed="${themePref === "dark" ? "true" : "false"}">${escapeHtml(t("settings.theme_dark"))}</button>
-        </div>
         <div class="foot-actions">
           <button
             id="rail-open-brain-btn"
@@ -479,13 +488,13 @@ export function renderRail(actions: RailActions): void {
         </div>
         <button
           id="rail-profile-btn"
-          class="prof ${state.profileUnlocking ?"unlocking" : ""}"
+          class="prof ${state.profileUnlocking ? "unlocking" : ""}"
           type="button"
+          aria-label="${escapeHtml(state.profileUnlocking ? (state.profileUnlockLabel || t("profile.unlocking_progress")) : t("rail.profile_title", { name: profileName }))}"
           title="${escapeHtml(state.profileUnlocking ? (state.profileUnlockLabel || t("profile.unlocking_progress")) : t("rail.profile_title", { name: profileName }))}"
           aria-expanded="${state.profileMenuOpen ? "true" : "false"}"
         >
           ${state.profileUnlocking ? `<span class="satz-spinner" aria-hidden="true"></span>` : `<span class="avatar">${escapeHtml(avatarInitial)}</span>`}
-          <span class="truncate">${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : profileName)}</span>
         </button>
       </div>
     `;
@@ -688,34 +697,13 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     btn.addEventListener("click", () => {
       const f = (btn as HTMLElement).getAttribute("data-rail-conv-filter") as
         | "all"
-        | "unread"
+        | "alerts"
         | "pinned"
         | null;
       if (!f) return;
       state.railConvFilter = f;
       renderRail(actions);
     });
-  });
-
-  container.querySelectorAll("[data-rail-theme]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const pref = (btn as HTMLElement).getAttribute("data-rail-theme") as UiThemePref | null;
-      if (!pref) return;
-      setUiThemePref(pref);
-      actions.onChangeAppearance?.();
-    });
-  });
-
-  const workChatBtn = container.querySelector("#rail-work-chat-btn");
-  workChatBtn?.addEventListener("click", () => {
-    (actions.onOpenHome ?? actions.onNewConversation)();
-  });
-  workChatBtn?.addEventListener("keydown", (e) => {
-    const ke = e as KeyboardEvent;
-    if (ke.key === "Enter" || ke.key === " ") {
-      ke.preventDefault();
-      (actions.onOpenHome ?? actions.onNewConversation)();
-    }
   });
 
   container.querySelectorAll("[data-acc-toggle]").forEach((btn) => {
@@ -733,12 +721,6 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
 
   container
     .querySelector("#rail-brand-home-btn")
-    ?.addEventListener("click", () => {
-      (actions.onOpenHome ?? actions.onNewConversation)();
-    });
-
-  container
-    .querySelector("#rail-home-btn")
     ?.addEventListener("click", () => {
       (actions.onOpenHome ?? actions.onNewConversation)();
     });

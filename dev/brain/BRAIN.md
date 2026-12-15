@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-12-15T13:11:39Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-15T17:16:50Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -122,7 +122,7 @@ dev-plans-v0-28-interest-driven-source-capture-tasks|project|Tasks: `v0.28-inter
 dev-plans-v0-3-working-browser-tasks|project|Tasks: `v0.3-working-browser`|Complete (Historical Baseline)|../plans/v0.3-working-browser/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-30-news-consolidation-quality-tasks|project|Tasks: `v0.30-news-consolidation-quality`|Completed|../plans/v0.30-news-consolidation-quality/tasks.md|[x] Quantitative evaluation & plan (`v1.md`)
 dev-plans-v0-31-design-system-v2-tasks|project|Tasks: `v0.31-design-system-v2`|Complete for `v0.7.0` release (macOS Chromium CDP 23/23 screens at `1200x800` & `390x844` Light/Dark, `design_lint.py` 0 baseline/violations, `validate_components_registry.py`, and full `release_gate.py` verified; Windows `WebView2` hardware verification deferred to January while CI builds & tests Windows on `v0.7.0` tag).|../plans/v0.31-design-system-v2/tasks.md|Status:** Complete for `v0.7.0` release (macOS Chromium CDP 23/23 screens at `1200x800` & 
-dev-plans-v0-32-notes-system-tasks|project|Tasks: `v0.32-notes-system`|Draft. P0 (design and open questions) is the next gate. Nothing is built yet.|../plans/v0.32-notes-system/tasks.md|Status:** Draft. P0 (design and open questions) is the next gate. Nothing is built yet.
+dev-plans-v0-32-notes-system-tasks|project|Tasks: `v0.32-notes-system`|Draft, reviewed. P0 (design and open questions) is the next gate. Nothing is built yet.|../plans/v0.32-notes-system/tasks.md|Status:** Draft, reviewed. P0 (design and open questions) is the next gate. Nothing is bui
 dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Historical Baseline)|../plans/v0.4-core-shell/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5p-action-providers-tasks|project|Tasks: `v0.5p-action-providers`|Complete (Historical Baseline)|../plans/v0.5p-action-providers/tasks.md|Status:** Complete (Historical Baseline)

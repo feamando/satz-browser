@@ -74,6 +74,53 @@ pub fn compute_fullscreen_webview_bounds(
 fn window_titlebar_inset(window: &tauri::Window) -> f64 {
     #[cfg(target_os = "macos")]
     {
+        if window.is_fullscreen().unwrap_or(false) {
+            return 0.0;
+        }
+        // Read the live NSWindow vs contentView frame difference instead of `window.inner_size()`,
+        // because wry replaces `contentView` with `WryWebViewParent` while `tao::inner_size()`
+        // keeps reading its detached initial NSView and drifts after vertical resizes.
+        let read_live_nswindow_diff = |ns_win_addr: usize| -> Option<f64> {
+            use objc2::runtime::AnyObject;
+            use objc2_foundation::NSRect;
+            if ns_win_addr == 0 {
+                return None;
+            }
+            unsafe {
+                let ns_win: &AnyObject = &*(ns_win_addr as *const AnyObject);
+                let win_frame: NSRect = objc2::msg_send![ns_win, frame];
+                let cv: *mut AnyObject = objc2::msg_send![ns_win, contentView];
+                if cv.is_null() {
+                    return None;
+                }
+                let cv_frame: NSRect = objc2::msg_send![&*cv, frame];
+                let diff = win_frame.size.height - cv_frame.size.height;
+                if diff >= 0.0 && diff <= 80.0 {
+                    return Some(diff);
+                }
+            }
+            None
+        };
+        if let Ok(ns_win_ptr) = window.ns_window() {
+            let ns_win_addr = ns_win_ptr as usize;
+            if objc2_foundation::MainThreadMarker::new().is_some() {
+                if let Some(diff) = read_live_nswindow_diff(ns_win_addr) {
+                    return diff;
+                }
+            } else {
+                let (tx, rx) = std::sync::mpsc::channel();
+                if window
+                    .run_on_main_thread(move || {
+                        let _ = tx.send(read_live_nswindow_diff(ns_win_addr));
+                    })
+                    .is_ok()
+                {
+                    if let Ok(Some(diff)) = rx.recv_timeout(Duration::from_millis(40)) {
+                        return diff;
+                    }
+                }
+            }
+        }
         let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
         if let (Ok(outer), Ok(inner)) = (window.outer_size(), window.inner_size()) {
             if outer.height > inner.height {
@@ -2532,8 +2579,8 @@ pub fn navigate_and_capture_tab_impl(
         let inset = window_titlebar_inset(&window);
         if let Ok(child_wv) = window.add_child(
             builder,
-            LogicalPosition::new(220.0, 70.0 + inset),
-            LogicalSize::new(940.0, 760.0),
+            LogicalPosition::new(220.0, 108.0 + inset),
+            LogicalSize::new(940.0, 720.0),
         ) {
             #[cfg(windows)]
             attach_child_webview_accelerators(app.clone(), &child_wv, tab_id.to_string());
@@ -4381,9 +4428,9 @@ pub fn navigate_and_run_shop_capture_impl(
             let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
             let lw = (inner.width as f64 / scale).max(640.0);
             let lh = (inner.height as f64 / scale).max(480.0);
-            (220.0, 70.0 + inset, (lw - 240.0).max(480.0), (lh - 90.0 - inset).max(360.0))
+            (220.0, 108.0 + inset, (lw - 240.0).max(480.0), (lh - 128.0 - inset).max(360.0))
         } else {
-            (220.0, 70.0 + inset, 940.0, 760.0)
+            (220.0, 108.0 + inset, 940.0, 720.0)
         };
         if let Ok(child_wv) = window.add_child(
             builder,
