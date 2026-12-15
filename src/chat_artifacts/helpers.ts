@@ -52,7 +52,7 @@ export function renderArtifactStateHeaderHtml<T = Record<string, unknown>>(art: 
       : "";
 
   return `
-    ${titleHtml || badgeTxt ? `<div class="card-h">${titleHtml}${badgeTxt ? `<span class="${badgeCls} end">${escapeHtml(badgeTxt)}</span>` : ""}</div>` : ""}
+    ${titleHtml || badgeTxt ? `<div class="card-h art-head">${titleHtml}${badgeTxt ? `<span class="${badgeCls} end">${escapeHtml(badgeTxt)}</span>` : ""}</div>` : ""}
     ${subHtml}
     ${warnHtml}
     ${errHtml}

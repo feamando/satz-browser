@@ -1,0 +1,1337 @@
+version: 1
+# Canonical Design System Component Registry for Satz Browser.
+# Validate coverage and rules with: python3 scripts/validate_components_registry.py
+
+components:
+- id: atom.wordmark
+  layer: atom
+  classes:
+  - .mark-tile
+  - .mark
+  prototype: docs/design/v2/atoms-v1.html#a-logo
+  owner: design-system
+  status: v2-done
+  states:
+  - name: light
+    label: Light (default 36 px)
+  - name: dark
+    label: Dark surface (36 px)
+  - name: small
+    label: Small (24 px)
+- id: atom.button
+  layer: atom
+  classes:
+  - .btn
+  - .btn--primary
+  - .btn--secondary
+  - .btn--ghost
+  - .btn--danger
+  - .btn--s
+  - .btn--l
+  - .is-hover
+  - .is-focus
+  - .is-press
+  - .is-loading
+  - .dl
+  - .danger
+  - .active
+  - .on
+  prototype: docs/design/v2/atoms-v1.html#a-btn
+  owner: design-system
+  status: v2-done
+  states:
+  - name: primary-default
+    variant: primary
+    label: Primary / Default
+  - name: primary-hover
+    variant: primary
+    label: Primary / Hover
+  - name: primary-focus
+    variant: primary
+    label: Primary / Focus
+  - name: primary-press
+    variant: primary
+    label: Primary / Pressed
+  - name: primary-disabled
+    variant: primary
+    label: Primary / Disabled
+  - name: primary-loading
+    variant: primary
+    label: Primary / Loading
+  - name: secondary-default
+    variant: secondary
+    label: Secondary / Default
+  - name: secondary-hover
+    variant: secondary
+    label: Secondary / Hover
+  - name: secondary-focus
+    variant: secondary
+    label: Secondary / Focus
+  - name: secondary-press
+    variant: secondary
+    label: Secondary / Pressed
+  - name: secondary-disabled
+    variant: secondary
+    label: Secondary / Disabled
+  - name: secondary-loading
+    variant: secondary
+    label: Secondary / Loading
+  - name: ghost-default
+    variant: ghost
+    label: Ghost / Default
+  - name: ghost-hover
+    variant: ghost
+    label: Ghost / Hover
+  - name: ghost-focus
+    variant: ghost
+    label: Ghost / Focus
+  - name: ghost-press
+    variant: ghost
+    label: Ghost / Pressed
+  - name: ghost-disabled
+    variant: ghost
+    label: Ghost / Disabled
+  - name: ghost-loading
+    variant: ghost
+    label: Ghost / Loading
+  - name: danger-default
+    variant: danger
+    label: Danger / Default
+  - name: danger-hover
+    variant: danger
+    label: Danger / Hover
+  - name: danger-focus
+    variant: danger
+    label: Danger / Focus
+  - name: danger-press
+    variant: danger
+    label: Danger / Pressed
+  - name: danger-disabled
+    variant: danger
+    label: Danger / Disabled
+  - name: danger-loading
+    variant: danger
+    label: Danger / Loading
+  - name: size-s
+    label: Size s (24 px)
+  - name: size-m
+    label: Size m (28 px, default)
+  - name: size-l
+    label: Size l (32 px)
+- id: atom.icon_button
+  layer: atom
+  classes:
+  - .ibtn
+  - .ibtn--primary
+  - .ibtn--s
+  - .ibtn--l
+  prototype: docs/design/v2/atoms-v1.html#a-btn
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Default (28 px)
+  - name: size-s
+    label: Size s (22 px)
+  - name: size-l
+    label: Size l (32 px)
+  - name: primary
+    label: Primary (28 px)
+  - name: primary-l
+    label: Primary size l (32 px)
+  - name: disabled
+    label: Disabled
+- id: atom.chip
+  layer: atom
+  classes:
+  - .chip
+  prototype: docs/design/v2/atoms-v1.html#a-chip
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Unselected
+  - name: selected
+    label: Selected (thumb)
+  - name: hover
+    label: Hover
+  - name: disabled
+    label: Disabled
+  - name: with-count
+    label: With count badge
+- id: atom.segment
+  layer: atom
+  classes:
+  - .seg
+  - .seg-ind
+  - .seg-sm
+  prototype: docs/design/v2/atoms-v1.html#a-chip
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Default with sliding thumb
+  - name: with-counts
+    label: With counts
+  - name: compact
+    label: Compact (seg-sm)
+- id: atom.count
+  layer: atom
+  classes:
+  - .count
+  - .count--accent
+  prototype: docs/design/v2/atoms-v1.html#a-chip
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Neutral count
+  - name: accent
+    label: Accent new count
+- id: atom.kbd
+  layer: atom
+  classes:
+  - .kbd
+  prototype: docs/design/v2/atoms-v1.html#a-chip
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Keycap (Ctrl K, Enter)
+- id: atom.field
+  layer: atom
+  classes:
+  - .field
+  - .val
+  - .meta
+  - .hint
+  - .is-focus
+  - .is-error
+  - .is-disabled
+  prototype: docs/design/v2/atoms-v1.html#a-field
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Default (32 px)
+  - name: focus
+    label: Focus ring
+  - name: error
+    label: Error edge + hint
+  - name: disabled
+    label: Disabled
+  - name: address
+    label: Address field with lock + meta
+- id: atom.switch
+  layer: atom
+  classes:
+  - .switch
+  prototype: docs/design/v2/atoms-v1.html#a-field
+  owner: design-system
+  status: v2-done
+  states:
+  - name: 'off'
+    label: 'Off'
+  - name: 'on'
+    label: 'On'
+  - name: disabled
+    label: Disabled
+- id: atom.status
+  layer: atom
+  classes:
+  - .status
+  - .status--good
+  - .status--warn
+  - .status--danger
+  - .status--live
+  prototype: docs/design/v2/atoms-v1.html#a-status
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Neutral (Local model)
+  - name: good
+    label: Good (Captured)
+  - name: warn
+    label: Warn (Timed out)
+  - name: danger
+    label: Danger (Failed)
+  - name: live
+    label: Live (Streaming)
+- id: atom.badge
+  layer: atom
+  classes:
+  - .badge
+  - .accent
+  - .bad
+  - .soft
+  - .good
+  - .ok
+  - .warn
+  - .live
+  prototype: docs/design/v2/atoms-v1.html#a-status
+  owner: design-system
+  status: v2-done
+  states:
+  - name: accent
+    label: Accent (.badge.accent audit gap)
+  - name: bad
+    label: Bad (.badge.bad audit gap)
+  - name: soft
+    label: Soft
+  - name: good
+    label: Good
+  - name: warn
+    label: Warn
+  - name: danger
+    label: Danger
+- id: atom.flag
+  layer: atom
+  classes:
+  - .flag
+  - .flag--danger
+  - .flagged
+  prototype: docs/design/v2/atoms-v1.html#a-status
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Not verified
+  - name: danger
+    label: Conflict (danger)
+- id: atom.dot
+  layer: atom
+  classes:
+  - .dot
+  - .dot--accent
+  - .dot--good
+  - .dot--danger
+  prototype: docs/design/v2/atoms-v1.html#a-status
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Neutral
+  - name: accent
+    label: Accent
+  - name: good
+    label: Good
+  - name: danger
+    label: Danger
+- id: atom.cite
+  layer: atom
+  classes:
+  - .cite
+  prototype: docs/design/v2/atoms-v1.html#a-status
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Inline citation index
+  - name: double-digit
+    label: Two-digit citation
+- id: atom.avatar
+  layer: atom
+  classes:
+  - .avatar
+  - .avatar--l
+  - .lg
+  prototype: docs/design/v2/atoms-v1.html#a-status
+  owner: design-system
+  status: v2-done
+  states:
+  - name: medium
+    label: Medium (24 px)
+  - name: large
+    label: Large (32 px)
+- id: atom.link
+  layer: atom
+  classes:
+  - .link
+  prototype: docs/design/v2/atoms-v1.html#a-status
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Default underline link
+- id: atom.icon
+  layer: atom
+  classes:
+  - .ico
+  - .ico-16
+  - .ico-sm
+  - .ico-xs
+  prototype: docs/design/v2/atoms-v1.html#a-icons
+  owner: design-system
+  status: v2-done
+  states:
+  - name: sprite-16
+    label: 18-symbol stroke icon set (16x16)
+- id: molecule.browser_toolbar
+  layer: molecule
+  classes:
+  - .chrome
+  - .chrome-row
+  - .addr
+  - .suffix
+  - .lanes
+  - .webtab
+  - .ttl
+  - .rec
+  prototype: docs/design/v2/molecules-v1.html#m1
+  owner: tabs
+  status: v2-done
+  states:
+  - name: full-bar
+    label: Two-row glass chrome (nav + addr + lanes + webtab + rec)
+- id: molecule.sidebar_row
+  layer: molecule
+  classes:
+  - .conv-row
+  - .lbl
+  - .row-slot
+  - .row-meta
+  - .row-acts
+  prototype: docs/design/v2/molecules-v1.html#m2
+  owner: rail
+  status: v2-done
+  states:
+  - name: default
+    label: Default (meta visible in slot)
+  - name: hover
+    label: Hover (actions swap into slot)
+  - name: active
+    label: Active (selected thumb)
+- id: molecule.sidebar_section
+  layer: molecule
+  classes:
+  - .group-label
+  - .nav-item
+  - .dot-ic
+  - .sec-block
+  - .sec-head-row
+  - .sec-label
+  - .sec-count
+  - .sm
+  prototype: docs/design/v2/molecules-v1.html#m3
+  owner: rail
+  status: v2-done
+  states:
+  - name: work-and-section
+    label: Work nav group + collapsible Conversations section
+- id: molecule.message_actions
+  layer: molecule
+  classes:
+  - .asst-head
+  - .msg-actions
+  - .act
+  - .act-icon
+  - .more-wrap
+  - .menu
+  - .menu-item
+  - .menu-sep
+  prototype: docs/design/v2/molecules-v1.html#m4
+  owner: chat
+  status: v2-done
+  states:
+  - name: quick-and-more-open
+    label: Quick actions + More popover open
+- id: molecule.disclosure
+  layer: molecule
+  classes:
+  - .disc
+  - .disc-head
+  - .disc-trigger
+  - .disc-title
+  - .disc-body
+  - .disc-inner
+  - .disc-list
+  - .chev
+  - .sub
+  - .src-row
+  - .st
+  - .u
+  - .n
+  - .is-open
+  - .closed
+  - .settings-manual-acc
+  - .news-manual-acc
+  prototype: docs/design/v2/molecules-v1.html#m5
+  owner: chat
+  status: v2-done
+  states:
+  - name: closed
+    label: Closed disclosure
+  - name: open
+    label: Open disclosure with source rows
+- id: molecule.cite_popover
+  layer: molecule
+  classes:
+  - .cite-pop
+  prototype: docs/design/v2/molecules-v1.html#m6
+  owner: chat
+  status: v2-done
+  states:
+  - name: open
+    label: Inline citation with glass hover popover
+- id: molecule.composer
+  layer: molecule
+  classes:
+  - .composer
+  - .composer-text
+  - .composer-foot
+  - .is-on
+  - .send
+  prototype: docs/design/v2/molecules-v1.html#m7
+  owner: chat
+  status: v2-done
+  states:
+  - name: active-context
+    label: Composer field + footer controls + primary Send
+- id: molecule.product_tile
+  layer: molecule
+  classes:
+  - .tile
+  - .tile-img
+  - .tile-body
+  - .price
+  prototype: docs/design/v2/molecules-v1.html#m8
+  owner: chat-artifacts
+  status: v2-done
+  states:
+  - name: resting
+    label: Resting tile with whole-card action
+- id: molecule.banner
+  layer: molecule
+  classes:
+  - .banner
+  prototype: docs/design/v2/molecules-v1.html#m8
+  owner: chat
+  status: v2-done
+  states:
+  - name: partial-result
+    label: Partial result warning banner with Retry
+- id: molecule.option_group
+  layer: molecule
+  classes:
+  - .chips
+  prototype: docs/design/v2/molecules-v1.html#m8
+  owner: chat-artifacts
+  status: v2-done
+  states:
+  - name: single-choice
+    label: Clarify single-choice option group
+- id: organism.workspace_shell
+  layer: organism
+  classes:
+  - .app
+  - .side
+  - .side-top
+  - .side-actions
+  - .side-foot
+  - .main
+  - .stage
+  - .dock
+  - .dock-inner
+  - .thread
+  - .msg
+  - .user
+  - .asst
+  - .asst-body
+  - .bubble
+  - .clarify
+  - .grid-products
+  - .artifact
+  - .art-head
+  - .cmp
+  - .tbl-scroll
+  - .codeblock
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: shell
+  status: v2-done
+- id: organism.command_bar
+  layer: organism
+  classes:
+  - .cmd
+  - .cmd-field
+  - .cmd-foot
+  - .cmd-results
+  prototype: docs/design/v2/organisms-v1.html#cmd-h
+  owner: start
+  status: v2-done
+- id: organism.motion_showcase
+  layer: organism
+  classes:
+  - .stream-box
+  - .stream-live
+  - .enter-stack
+  prototype: docs/design/v2/organisms-v1.html#motion-h
+  owner: design-system
+  status: v2-done
+- id: atom.inputs
+  layer: atom
+  classes:
+  - .input
+  - .select
+  - .textarea
+  - .pin
+  - .input-wrap
+  - .slider-row
+  - .slider
+  - .slider-val
+  prototype: docs/design/v2/atoms-v1.html#a-field
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Input, select, textarea, slider
+- id: atom.typography_labels
+  layer: atom
+  classes:
+  - .ds
+  - .hidden
+  - .truncate
+  - .muted
+  - .faint
+  - .mono
+  - .display
+  - .label
+  - .ct
+  - .end
+  - .sep
+  - .mt-1
+  - .mt-2
+  - .mb-2
+  - .pointer
+  - .w-210
+  prototype: docs/design/v2/atoms-v1.html#a-type
+  owner: design-system
+  status: v2-done
+  states:
+  - name: default
+    label: Typography helpers and section labels
+- id: organism.shell
+  layer: organism
+  classes:
+  - .shell
+  - .resizing-panels
+  - .agent-folded
+  - .shell-resizer
+  - .dragging
+  - .shell-resizer-rail
+  - .shell-resizer-agent
+  - .agent
+  - .main-body
+  - .resizer
+  - .toolbar
+  - .agent-rail
+  - .viewport-primary
+  - .empty
+  - .workspace-body
+  - .chat-view
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: shell
+  status: v2-done
+- id: organism.sidebar
+  layer: organism
+  classes:
+  - .brand
+  - .brand-btn
+  - .ver
+  - .row
+  - .t
+  - .foot
+  - .prof
+  - .rail-filter-wrap
+  - .rail-scroll
+  - .row-wrap
+  - .row-title
+  - .conv-audio-ico
+  - .tab-audio-ico
+  - .row-rename-input
+  - .rail-bm-action
+  - .bookmark-dragging
+  - .bookmark-drop-before
+  - .bookmark-drop-after
+  - .prof-menu
+  - .rail-kv
+  - .row-menu-pop
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: rail
+  status: v2-done
+- id: organism.topbar_tabs
+  layer: organism
+  classes:
+  - .top
+  - .host
+  - .top-actions
+  - .top-nav
+  - .address-input
+  - .addr-trigger
+  - .addr-static
+  - .addr-static-box
+  - .codes-pop-anchor
+  - .codes-pop-menu
+  - .tabs
+  - .tab
+  - .close
+  - .compare-pick
+  - .tab-pinned
+  - .selected-compare
+  - .tab-opening
+  - .tabs-sep
+  prototype: docs/design/v2/molecules-v1.html#m1
+  owner: tabs
+  status: v2-done
+- id: molecule.telemetry_popover
+  layer: molecule
+  classes:
+  - .glass
+  - .telemetry-pop
+  - .telemetry-pop-fixed
+  - .telemetry-pop-head
+  - .telemetry-pop-foot
+  - .foot-actions
+  - .kv
+  - .meter
+  - .err-log-pop
+  - .err-log-pop-head
+  - .err-log-pop-actions
+  - .log-list
+  - .time
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: status
+  status: v2-done
+  states:
+  - name: open
+    label: Telemetry & error log popovers
+- id: organism.composer_and_command
+  layer: organism
+  classes:
+  - .stop
+  - .sugg
+  - .composer-ctx
+  - .composer-ctx-warn
+  - .composer-pill-close
+  - .model-chip-anchor
+  - .model-menu-pop
+  - .model-menu-note
+  - .stop-sq
+  - .cmd-backdrop
+  - .cmd-bigbar
+  - .cmd-sep
+  - .cmd-foryou-head
+  - .cmd-foryou-list
+  - .compact
+  - .drag-over
+  - .composer-images
+  - .composer-img-item
+  - .composer-img-thumb
+  - .composer-img-notice
+  - .has-images
+  prototype: docs/design/v2/organisms-v1.html#cmd-h
+  owner: chat
+  status: v2-done
+- id: screen.home
+  layer: screen
+  classes:
+  - .home
+  - .home-hello
+  - .home-date
+  - .home-greet
+  - .home-cols
+  - .digest
+  - .digest-src
+  - .digest-body
+  - .digest-thumb
+  - .digest-thumbs
+  - .start-unlock-card
+  - .home-section-head
+  - .digest-snippet
+  - .home-empty
+  - .profile-modal
+  - .satz-spinner
+  - .unlock-loading-row
+  - .glass-load-backdrop
+  - .glass-load-panel
+  - .glass-load-title
+  - .glass-load-status
+  - .glass-load-steps
+  - .glass-load-step
+  - .glass-step-mark
+  - .glass-step-dot
+  - .glass-step-label
+  - .glass-step-detail
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: start
+  status: v2-done
+- id: organism.chat_thread
+  layer: organism
+  classes:
+  - .msg-you
+  - .msg-bot
+  - .msg-meta
+  - .msg-text
+  - .inline-page-link
+  - .mail-body
+  - .msg-sources
+  - .stream
+  - .stream-now
+  - .stream-step
+  - .findings
+  - .finding
+  - .preview-grid
+  - .video-grid
+  - .attach-img
+  - .attach-embed
+  - .attach-email
+  - .draft
+  - .gate
+  - .acts
+  - .ag-h
+  - .spark-tile
+  - .ag-title
+  - .ag-body
+  - .strip
+  - .vt
+  - .ag-chat
+  - .chat-panel-root
+  - .chat-stage
+  - .thread-scroll
+  - .chat-empty
+  - .msg-meta-acts
+  - .msg-cite-row
+  - .chat-audit
+  - .chat-audit-row
+  - .chat-section-block
+  - .chat-video-card
+  - .chat-inline-email
+  - .msg-you-text
+  - .msg-you-images
+  - .msg-you-img-btn
+  - .msg-you-img
+  - .img-preview-modal
+  - .img-preview-stage
+  - .img-preview-full
+  - .chat-ref-emails-toggle
+  - .chat-ref-emails-chevron
+  - .chat-ref-emails
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: chat
+  status: v2-done
+- id: screen.sources_and_knowledge
+  layer: screen
+  classes:
+  - .card
+  - .inset
+  - .card-h
+  - .section
+  - .form-row
+  - .source-row
+  - .source-row-top
+  - .trust
+  - .source-row-meta
+  - .favicon
+  - .favicon-fallback
+  - .table-wrap
+  - .table
+  - .num
+  - .view-h
+  - .sources-list
+  - .sources-subhead
+  - .kb-page
+  - .kb-page-inner
+  - .kb-acc-card
+  - .kb-head-actions
+  - .kb-form-field
+  - .kb-kv-row
+  - .settings-card-note
+  - .settings-card-keys
+  - .settings-card-actions
+  - .settings-card-file-btn
+  - .kb-app-lang-block
+  - .kb-app-lang-meta
+  - .kb-app-lang-actions
+  - .kb-app-lang-progress
+  - .kb-app-lang-editor
+  - .settings-thread
+  - .kb-embedded
+  - .kb-embedded-toolbar
+  - .modal-backdrop
+  - .toast-host
+  - .toast
+  - .leaving
+  - .sr-only-file-input
+  - .sr-only-copy
+  - .profile-upload-block
+  - .profile-upload-meta
+  - .lm-progress-track
+  - .lm-progress-fill
+  - .lm-chip-row
+  - .lm-subcard
+  - .lm-inline-meta
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: knowledge
+  status: v2-done
+- id: screen.compare
+  layer: screen
+  classes:
+  - .compare-grid
+  - .panes-2
+  - .panes-3
+  - .panes-4
+  - .compare-tile
+  - .tile-h
+  - .webview-slot
+  - .compare-view
+  - .tile-addr
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: tabs
+  status: v2-done
+- id: screen.mail_and_contacts
+  layer: screen
+  classes:
+  - .acct-bar
+  - .mail-split
+  - .mail-list
+  - .mail-row
+  - .h
+  - .s
+  - .p
+  - .read
+  - .mail-read
+  - .mail-subject
+  - .mail-from
+  - .when
+  - .extract
+  - .email-frame
+  - .mail-view
+  - .mail-view-split
+  - .mail-toolbar
+  - .mail-search-wrap
+  - .mail-toolbar-meta
+  - .mail-empty
+  - .mail-avatar
+  - .mail-from-meta
+  - .mail-read-actions
+  - .mail-move-wrap
+  - .mail-move-select
+  - .mail-atts-row
+  - .mail-att-group
+  - .mail-cards-stack
+  - .mail-card-rows
+  - .mail-email-tab
+  - .mail-email-slot
+  - .eval-excerpt
+  - .mail-chip-row
+  - .compose-view
+  - .compose-textarea
+  - .compose-textarea-inline
+  - .compose-backdrop
+  - .compose-modal
+  - .compose-editor
+  - .compose-ai-row
+  - .compose-ai-model
+  - .compose-ai-prompt
+  - .compose-fields-card
+  - .chat-inline-compose
+  - .compose-chip-field
+  - .compose-chip-field-label
+  - .compose-chip-list
+  - .compose-chip
+  - .bounced
+  - .compose-chip-label
+  - .compose-chip-x
+  - .compose-chip-input
+  - .compose-suggest-menu
+  - .compose-suggest-item
+  - .compose-suggest-main
+  - .compose-suggest-name-row
+  - .compose-suggest-name
+  - .compose-suggest-email
+  - .compose-suggest-meta
+  - .contacts-shell
+  - .contacts-toolbar
+  - .contacts-tabs
+  - .contacts-toolbar-actions
+  - .contacts-split
+  - .contacts-list
+  - .contacts-row
+  - .contacts-row-meta
+  - .contacts-detail
+  - .contacts-form-grid
+  - .contacts-field
+  - .contacts-email-rows
+  - .contacts-email-row
+  - .contacts-cleanup-group
+  - .contacts-cleanup-item
+  - .find-bar
+  - .find-bar-inner
+  - .find-input
+  - .find-count
+  - .miss
+  - .find-case
+  - .mail-acc-list
+  - .mail-acc-item
+  - .mail-acc-btn
+  - .mail-acc-row-top
+  - .mail-acc-sender
+  - .mail-acc-reason
+  - .mail-acc-meta-end
+  - .mail-acc-date
+  - .mail-acc-chev
+  - .mail-acc-subj
+  - .mail-acc-snip
+  - .mail-acc-panel
+  - .mail-acc-panel-inner
+  - .mail-acc-body
+  - .mail-acc-quote-wrap
+  - .mail-acc-quote
+  - .mail-acc-more-row
+  - .mail-sum-card
+  - .mail-sum-head
+  - .mail-sum-head-meta
+  - .mail-sum-head-acts
+  - .mail-sum-hidden-list
+  - .mail-sum-hidden-row
+  - .mail-sum-hidden-subj
+  - .mail-sum-hidden-sender
+  - .mail-sum-topics
+  - .mail-sum-topic
+  - .mail-sum-topic-h
+  - .mail-sum-topic-title
+  - .mail-sum-topic-body
+  - .mail-sum-chips
+  - .mail-sum-chip
+  - .mail-sum-footer
+  - .chat-mail-summary
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: mail
+  status: v2-done
+- id: screen.news
+  layer: screen
+  classes:
+  - .story
+  - .story-thumb
+  - .story-c
+  - .story-meta
+  - .conf
+  - .story-title
+  - .story-match
+  - .story-foot
+  - .pills
+  - .low
+  - .reader
+  - .news-brand-lockup
+  - .news-brand-sub
+  - .news-view
+  - .news-head-actions
+  - .news-story-list
+  - .no-thumb
+  - .story-more-anchor
+  - .story-more-menu
+  - .expanded
+  - .news-card-list
+  - .persp-list
+  - .reader-body
+  - .persp-card
+  - .persp-bullets
+  - .persp-pills
+  - .reader-card
+  - .news-src-checks
+  - .news-src-rss-row
+  - .news-onboard-banner
+  - .ns-card-stats
+  - .ns-chip-list
+  - .ns-list
+  - .ns-row
+  - .ns-row-main
+  - .ns-row-title
+  - .ns-row-dom
+  - .ns-row-meta
+  - .ns-section-label
+  - .ns-matched-topics
+  - .ns-matched-label
+  - .ns-topic-tag
+  - .ns-row-acts
+  - .ns-trust-grid
+  - .ns-trust-readout
+  - .ns-trust-slider
+  - .ns-add-feed-form
+  - .persp-shell
+  - .persp-topics-bar
+  - .persp-chips-row
+  - .persp-chips-label
+  - .persp-thread-scroll
+  - .persp-composer
+  - .persp-input-row
+  - .tracked-story-card
+  - .tracked-story-head
+  - .tracked-overview
+  - .tracked-overview-body
+  - .tracked-timeline
+  - .tracked-update-row
+  - .is-new
+  - .tracked-update-meta
+  - .tracked-update-title
+  - .tracked-update-snip
+  - .tracked-update-acts
+  - .news-filter-bar
+  - .news-chat-stories
+  - .chat-news-stories
+  - .news-chat-more-row
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: news
+  status: v2-done
+- id: screen.drives
+  layer: screen
+  classes:
+  - .drives-view
+  - .drives-bar
+  - .drives-nav-btns
+  - .drives-crumbs
+  - .drives-crumb-btn
+  - .current
+  - .drives-crumb-sep
+  - .drives-top-actions
+  - .drives-create-anchor
+  - .drives-create-menu
+  - .drives-create-group
+  - .drives-filter-bar
+  - .drives-filter-group
+  - .drives-owner-select
+  - .drives-accounts-panel
+  - .drives-acct-card
+  - .drives-acct-head
+  - .drives-acct-title
+  - .drives-acct-form
+  - .drives-acct-row
+  - .drives-privacy-strip
+  - .drives-scroll
+  - .drives-table
+  - .drives-row
+  - .drives-name-cell
+  - .drives-item-icon
+  - .is-folder
+  - .drives-name-stack
+  - .drives-item-name
+  - .drives-item-sub
+  - .drives-empty
+  - .drives-empty-loading
+  - .drives-loading-bar
+  - .is-idle
+  - .drives-loading-banner
+  - .drives-locked-wrap
+  - .drives-locked-card
+  - .inline-profile-gate
+  - .inline-profile-card
+  - .inline-profile-create-block
+  - .inline-unlock-badge
+  - .unlocking
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: drives
+  status: v2-done
+- id: molecule.page_previews
+  layer: molecule
+  classes:
+  - .preview-card
+  - .preview-card-media
+  - .preview-card-thumb
+  - .preview-card-body
+  - .preview-card-head
+  - .preview-card-idx
+  - .preview-card-dom
+  - .preview-card-trust
+  - .preview-card-title
+  - .preview-card-snippet
+  - .preview-card-url
+  - .link-preview-popover
+  - .link-preview-media
+  - .link-preview-thumb
+  - .link-preview-body
+  - .link-preview-head
+  - .link-preview-dom
+  - .link-preview-badge
+  - .link-preview-title
+  - .link-preview-snippet
+  - .link-preview-foot
+  - .link-preview-url
+  prototype: docs/design/v2/molecules-v1.html#m6
+  owner: chat
+  status: v2-done
+  states:
+  - name: default
+    label: Source preview cards & attachments
+- id: screen.onboarding_and_feedback
+  layer: screen
+  classes:
+  - .onboard-modal
+  - .onboard-mode-tabs
+  - .onboard-pane
+  - .onboard-actions-row
+  - .onboard-disclosure
+  - .onboard-dl-list
+  - .onboard-footer
+  - .onboard-anchor-active
+  - .onboard-tour-popover
+  - .onboard-tour-arrow
+  - .rtl
+  - .onboard-tour-head
+  - .onboard-tour-body
+  - .onboard-tour-foot
+  - .onboard-tour-nav
+  - .kb-tel-toggle
+  - .kb-update-toggles
+  - .kb-tel-endpoint
+  - .kb-tel-meta-row
+  - .feedback-modal
+  - .feedback-to-pill
+  - .feedback-type-row
+  - .feedback-subj-preview
+  - .feedback-desc-textarea
+  - .feedback-options-col
+  - .feedback-tel-details
+  - .feedback-tel-pre
+  - .feedback-footer
+  - .feedback-footer-primary
+  - .feedback-from-select
+  - .feedback-mail-hint
+  - .feedback-confirm-box
+  - .feedback-external-panel
+  - .feedback-ext-actions
+  - .feedback-full-preview
+  - .feedback-eval-box
+  - .feedback-eval-head
+  - .feedback-eval-dates
+  - .feedback-eval-date-field
+  - .feedback-eval-presets
+  - .feedback-eval-warn
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: onboarding
+  status: v2-done
+- id: screen.voice_and_notes
+  layer: screen
+  classes:
+  - .rec-anchor
+  - .rec-trigger
+  - .rec-suggested
+  - .rec-popover
+  - .rec-live-pill
+  - .paused
+  - .rec-live-badge
+  - .rec-live-timer
+  - .rec-rms-track
+  - .rec-rms-fill
+  - .rec-ctrl-btn
+  - .composer-end-btns
+  - .mic-btn
+  - .whisper-modal
+  - .whisper-dl-box
+  - .whisper-dl-meta
+  - .whisper-progress-track
+  - .whisper-progress-fill
+  - .notes-shell
+  - .notes-toolbar
+  - .notes-filter-group
+  - .notes-search-wrap
+  - .notes-search-input
+  - .notes-toolbar-btns
+  - .notes-split
+  - .notes-list-pane
+  - .notes-list-card
+  - .notes-card-top
+  - .notes-card-title
+  - .notes-pin-mark
+  - .notes-card-meta
+  - .notes-card-date
+  - .notes-card-snip
+  - .notes-detail-pane
+  - .notes-detail-empty
+  - .notes-detail-empty-title
+  - .notes-detail-head
+  - .notes-title-wrap
+  - .notes-title-input
+  - .notes-detail-actions
+  - .notes-detail-meta
+  - .notes-save-status
+  - .notes-md-path
+  - .notes-detail-scroll
+  - .notes-section
+  - .notes-sec-head
+  - .notes-body-editor
+  - .notes-summary-editor
+  - .notes-actions-list
+  - .notes-action-row
+  - .done
+  - .notes-action-add-row
+  - .notes-transcript-list
+  - .note-seg-row
+  - .note-seg-ts
+  - .note-seg-spk
+  - .you
+  - .meeting
+  - .note-seg-txt
+  - .notes-empty-pad
+  - .notes-empty-sec
+  prototype: docs/design/v2/organisms-v1.html#stage-h
+  owner: notes
+  status: v2-done
+- id: molecule.chat_artifacts
+  layer: molecule
+  classes:
+  - .clarify-card-qs
+  - .clarify-q-block
+  - .clarify-q-prompt
+  - .clarify-chips
+  - .clarify-actions
+  - .ca-stack
+  - .ca-card
+  - .ca-title
+  - .ca-sub
+  - .ca-answer-summary
+  - .ca-source-strip
+  - .ca-source-row
+  - .ca-source-head
+  - .ca-source-dom
+  - .ca-source-btns
+  - .ca-source-title
+  - .ca-source-rel
+  - .ca-table-wrap
+  - .ca-cmp-table
+  - .ca-cmp-col-sub
+  - .ca-cmp-meta
+  - .ca-cmp-reason
+  - .ca-cmp-unknown
+  - .ca-cmp-sources
+  - .ca-shop-toolbar
+  - .ca-shop-bar-right
+  - .ca-shop-grid
+  - .ca-shop-tile
+  - .ca-shop-media
+  - .ca-shop-img
+  - .ca-img-placeholder
+  - .ca-shop-body
+  - .ca-shop-title
+  - .ca-shop-price-row
+  - .ca-shop-price
+  - .ca-shop-orig
+  - .ca-shop-meta-row
+  - .ca-shop-tile-foot
+  - .ca-shop-open-btn
+  - .ca-shop-sources
+  - .ca-shop-src-row
+  - .ca-shop-src-dom
+  - .ca-shop-src-acts
+  - .ca-shop-empty
+  - .ca-place-list
+  - .ca-place-item
+  - .ca-place-head
+  - .ca-place-badges
+  - .ca-place-addr
+  - .ca-place-actions
+  prototype: docs/design/v2/molecules-v1.html#m8
+  owner: chat-artifacts
+  status: v2-done
+  states:
+  - name: default
+    label: Structured product, compare, place & clarify artifacts

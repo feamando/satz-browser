@@ -40,7 +40,7 @@ from satz_brain import (
 _SIDECAR_DIR = Path(__file__).resolve().parent
 DEFAULT_OVERLAY_PATH = _SIDECAR_DIR / "config" / "news_registry_overlay.json"
 
-HALF_LIFE_HOURS = 18.0
+HALF_LIFE_HOURS = 36.0
 EXPLORE_MIN_SHARE = 0.25
 HIGH_EXPLORE_THRESHOLD = 8.0
 DEFAULT_FETCH_TIMEOUT = 6.0
@@ -55,6 +55,156 @@ STOP_TITLE_WORDS = {
     "live", "how", "why", "who", "are", "was", "were", "has", "had", "not",
     "but", "you", "your", "their", "more", "than", "over", "under", "first",
 }
+
+_TOPIC_KEYWORD_BOILERPLATE = frozenset({
+    "to follow", "to track", "follow", "following", "track", "tracking", "monitor",
+    "following news", "track following news", "interested", "interested in", "updates",
+    "update", "general", "topic", "topics", "news", "culture", "society", "stuff",
+    "things", "around", "also", "some", "good", "new",
+})
+_AMBIGUOUS_TOPIC_TOKENS = frozenset({
+    "culture", "books", "book", "series", "games", "game", "film", "films",
+    "movie", "movies", "video", "videos", "news", "travel", "story", "stories", "social",
+})
+_GENERIC_UNMATCHED_TOPIC_TOKENS = frozenset({
+    "culture", "news", "society", "updates", "update", "world", "global", "general", "follow", "track",
+    "books", "book", "series", "movies", "movie", "shows", "show", "films", "film", "stories", "story",
+    "novels", "foundation", "models", "model", "supply", "chains", "chain", "policy", "market", "markets",
+})
+_URL_SLUG_STOP = frozenset({
+    "http", "https", "www", "html", "htm", "php", "aspx", "amp", "article", "articles",
+    "story", "stories", "news", "world", "culture", "livres", "politik", "wirtschaft",
+    "panorama", "sport", "gaming", "movies", "film", "tv", "entertainment", "video",
+    "videos", "post", "posts", "index", "en", "de", "fr", "us", "uk", "archive",
+})
+_LOW_SIGNAL_CLICKBAIT_RE = re.compile(
+    r"(?:^\s*latest\s+news\s+bulletin\s*\||"
+    r"^\s*all\s+\d+\s+episodes?\s+of\b|"
+    r"\b\d+[- ]episode\b.*\b(?:s-tier|masterclass|binge)\b|"
+    r"^\s*(?:\d+\s+(?:best|worst|most|top|things|reasons|shows|movies|games|episodes|predictions|ways|mistakes|facts)|should\s+you\s+|how\s+to\s+)|"
+    r"\b(?:promo\s+codes?|coupon\s+codes?|coupons?\s+and\s+(?:promo|deals)|discount\s+codes?)\b|"
+    r"\bhave\s+nothing\s+on\b|\bbinge[- ]?watch\b|\bprove[ds]?\s+every\s+hater\s+wrong\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_low_signal_news_item(title: str, url: str = "") -> bool:
+    txt = str(title or "").strip()
+    if not txt:
+        return False
+    return bool(_LOW_SIGNAL_CLICKBAIT_RE.search(txt))
+
+
+def _extract_url_slug_text(url: str) -> str:
+    """Extracts human-readable slug words from article URLs so FTS indexes opaque-title articles (e.g. neuromancer)."""
+    try:
+        path = urllib.parse.urlsplit((url or "").strip()).path
+    except Exception:
+        return ""
+    raw_words = re.findall(r"[A-Za-z0-9]{2,}", urllib.parse.unquote(path).replace("-", " ").replace("_", " "))
+    kept = [
+        w.lower()
+        for w in raw_words
+        if not w.isdigit()
+        and w.lower() not in _URL_SLUG_STOP
+        and not (len(w) >= 8 and all(ch in "0123456789abcdefABCDEF" for ch in w))
+    ]
+    return " ".join(kept[:18])
+
+
+def _sanitize_topic_keywords(topic_name: str, raw_keywords: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Strips onboarding chat boilerplate ('to follow', 'track following news ...', standalone generic nouns) from topic keywords."""
+    is_pure_scifi = bool(
+        re.search(r"sci[\-\s]?fi|scifi|cyberpunk", str(topic_name or ""), re.IGNORECASE)
+        and not re.search(r"\bgam(?:e|es|ing)\b", str(topic_name or ""), re.IGNORECASE)
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_keywords or ():
+        s = re.sub(r"\s+", " ", str(raw or "").strip(" .,;:!?\t\r\n")).lower()
+        s = re.sub(
+            r"^(?:to\s+follow|to\s+track|track\s+following(?:\s+news)?|following(?:\s+news)?|track|follow)\b[\s:,-]*",
+            "",
+            s,
+        ).strip()
+        if is_pure_scifi and s in {"games", "gaming", "rpg", "rpgs", "4x games", "video games"}:
+            continue
+        if len(s) < 2 or s in _TOPIC_KEYWORD_BOILERPLATE or s in _GENERIC_UNMATCHED_TOPIC_TOKENS:
+            continue
+        if s not in seen:
+            seen.add(s)
+            out.append(s[:60])
+    # Fallback cleanly from the non-generic topic title words if stripping removed everything.
+    if not out and topic_name:
+        for tok in re.findall(r"[a-z0-9][a-z0-9'\-]*", topic_name.lower()):
+            if len(tok) >= 2 and tok not in _TOPIC_KEYWORD_BOILERPLATE and tok not in _GENERIC_UNMATCHED_TOPIC_TOKENS:
+                if tok not in seen:
+                    seen.add(tok)
+                    out.append(tok)
+    return out[:12]
+
+
+def _topic_matches_hay(
+    topic_name: str,
+    keywords: list[str] | tuple[str, ...],
+    hay_raw: str,
+    *,
+    topic_tags: list[str] | tuple[str, ...] | None = None,
+    domain_beats: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """
+    Matches a tracked topic against article/cluster text on word boundaries while guarding generic
+    umbrella nouns ('games', 'books', 'series', 'movies', 'culture') against unrelated matches.
+    """
+    from satz_search import _word_boundary_match
+
+    t_low = str(topic_name or "").strip().lower()
+    tags_l = [str(t or "").strip().lower() for t in (topic_tags or ()) if str(t or "").strip()]
+    if t_low and any(t_low == tg for tg in tags_l):
+        return True
+
+    low = (hay_raw or "").lower()
+    if not low.strip():
+        return False
+
+    clean_kws = _sanitize_topic_keywords(t_low, keywords)
+    name_words = [
+        w
+        for w in re.findall(r"[a-z0-9][a-z0-9'\-]*", t_low)
+        if len(w) >= 2 and w not in _GENERIC_UNMATCHED_TOPIC_TOKENS and w not in _TOPIC_KEYWORD_BOILERPLATE
+    ]
+    terms = list(dict.fromkeys([t_low, *clean_kws, *name_words]))
+    terms = [t for t in terms if len(t) >= 2 and t not in _GENERIC_UNMATCHED_TOPIC_TOKENS and t not in _TOPIC_KEYWORD_BOILERPLATE]
+
+    # Enrich specialized gaming/sci-fi detection cleanly across headlines that say "The Game Awards" or "science fiction".
+    beat_l = {str(b).strip().lower() for b in (domain_beats or ())}
+    if any(k in terms for k in ("gaming", "video games", "games", "rpg", "rpgs", "4x games")):
+        for extra in ("game awards", "the game awards", "video game", "video games", "goty", "playstation", "xbox", "nintendo", "steam"):
+            if extra not in terms:
+                terms.append(extra)
+    if any(k in terms for k in ("sci-fi", "scifi", "cyberpunk", "blade runner", "dune")):
+        for extra in ("science fiction", "neuromancer", "speculative fiction"):
+            if extra not in terms:
+                terms.append(extra)
+
+    specific_hits = 0
+    ambiguous_hits = 0
+    for kw in terms:
+        if not _word_boundary_match(hay_raw, low, kw):
+            continue
+        if kw in _AMBIGUOUS_TOPIC_TOKENS:
+            ambiguous_hits += 1
+        else:
+            specific_hits += 1
+
+    if specific_hits >= 1:
+        return True
+    if ambiguous_hits >= 1:
+        if beat_l and any(k in beat_l for k in terms):
+            return True
+        if ambiguous_hits >= 2:
+            return True
+    return False
 
 
 def _complete_role_fast(
@@ -238,6 +388,10 @@ def faithful_news(
         "updated", "missing", "brief", "summary", "headline", "headlines", "confidence", "band",
         "key", "several", "today", "top", "recent", "major", "meanwhile", "according",
         "highlights", "reports", "reporting", "coverage", "story", "stories",
+        "culture", "books", "entertainment", "technology", "war", "gaming",
+        "politics", "science", "sports", "economy", "business", "health",
+        "world", "europe", "links", "overview", "analysis", "trailers",
+        "games", "series", "movies", "sci-fi",
         "eur", "usd", "gbp", "chf", "eu", "uk", "us", "un", "nato", "ai", "ev", "gdp",
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
         "january", "february", "march", "april", "may", "june", "july", "august",
@@ -268,7 +422,23 @@ def faithful_news(
         if grp & hay_words:
             hay_words |= grp
     long_hay = [hw for hw in hay_words if len(hw) >= 5]
-    for sent in re.split(r"(?<=[.!?\n])\s+", body):
+    # Exempt standalone markdown section headers (e.g. "### Culture & Books", "**Top Developments**", "**Entertainment:**") that LLMs add around cited bullets.
+    raw_hdr_re = re.compile(
+        r"^\s*(?:#{1,4}\s+[^.!?\n]{1,64}|(?:\*\*|__)[^*\n]{2,56}(?:\*\*|__):?|[A-Za-z&/\- ]{2,44}:)\s*$"
+    )
+    hdr_norms = {
+        re.sub(r"\s+", " ", re.sub(r"[#*_`]+", " ", ln)).strip().rstrip(":").lower()
+        for ln in t.splitlines()
+        if raw_hdr_re.match(ln)
+    }
+    check_lines = [
+        ln
+        for ln in body.splitlines()
+        if not re.match(r"^\s*(?:#{1,4}\s+[^.!?]{1,64}|[A-Za-z&/\- ]{2,44}:)\s*$", ln)
+        and re.sub(r"\s+", " ", re.sub(r"[#*_`]+", " ", ln)).strip().rstrip(":").lower() not in hdr_norms
+    ]
+    scan_text = "\n".join(check_lines)
+    for sent in re.split(r"(?<=[.!?\n])\s+", scan_text):
         for ent, _off in _entities(sent):
             for w in norm_text(ent).split():
                 if not w or w in hay_words or w in STOPWORDS or w in extra_allowed:
@@ -292,7 +462,8 @@ _BRIEFING_NEWS_RE = re.compile(
     r"today'?s\s+(?:\w+\s+){0,3}(?:stories|news|headlines)|"
     r"compare\s+perspectives|perspectives\s+on|latest\s+(?:\w+\s+){0,2}(?:news|headlines|developments)|"
     r"news\s+(?:digest|briefing|summary|roundup)|summarize\s+(?:\w+\s+){0,2}news|"
-    r"what'?s\s+happening|what\s+happened\s+(?:today|this\s+week)"
+    r"what'?s\s+(?:happening|going\s+on)|what\s+happened\s+(?:today|this\s+week)|"
+    r"going\s+on\s+(?:with|in)|catch\s+me\s+up|fill\s+me\s+in"
     r")\b",
     re.IGNORECASE,
 )
@@ -307,7 +478,7 @@ _BRIEFING_GENERIC_MODS = {
 
 _TOPIC_QUALIFIER_RE = re.compile(
     r"\b(?:top|corroborated|today'?s|latest|current|recent)?\s*(?:\w+\s+){0,3}"
-    r"(?:stories|news|headlines|developments|perspectives|digest|briefing|summary|roundup)\s+"
+    r"(?:stories|news|headlines|developments|perspectives|digest|briefing|summary|roundup|happening|happened|going\s+on)\s+"
     r"(?:about|on|for|regarding|concerning|around|in)\s+(.+)$",
     re.IGNORECASE,
 )
@@ -365,8 +536,10 @@ def _expand_news_topic_tokens(tokens: set[str]) -> set[str]:
         "global": {"world", "international"},
         "energy": {"grid", "power", "electricity", "renewables", "gas"},
         "grid": {"energy", "power", "electricity"},
-        "sci-fi": {"scifi", "science"},
-        "scifi": {"sci-fi", "science"},
+        "sci-fi": {"scifi", "cyberpunk", "dystopian"},
+        "scifi": {"sci-fi", "cyberpunk", "dystopian"},
+        "gaming": {"videogames", "rpg", "game awards", "gamer"},
+        "games": {"gaming", "videogames", "game awards"},
     }
     out = set(tokens)
     for t in list(tokens):
@@ -379,9 +552,11 @@ def _plan_news_search_query(raw_q: str) -> str:
     q = str(raw_q or "").strip()
     q = re.sub(
         r"^(?:what\s+(?:are|is)\s+(?:today'?s|the|current)?\s*|"
+        r"what'?s\s+(?:happening|going\s+on)\s+(?:in|with|about|on|regarding)?\s*|"
+        r"catch\s+me\s+up\s+(?:on|with)?\s*|"
         r"compare\s+perspectives\s+(?:on|about)\s+|"
         r"summarize\s+(?:the\s+)?|tell\s+me\s+(?:about\s+)?|"
-        r"(?:show|find|get)\s+(?:me\s+)?)",
+        r"(?:show|find|get|give)\s+(?:me\s+)?(?:my\s+)?)",
         "",
         q,
         flags=re.IGNORECASE,
@@ -392,10 +567,11 @@ def _plan_news_search_query(raw_q: str) -> str:
         q,
         flags=re.IGNORECASE,
     ).strip()
+    q = re.sub(r"\bwith\s+links?\b", " ", q, flags=re.IGNORECASE)
     q = re.sub(r"\b(?:top|corroborated|current|stories|story|headlines|today'?s)\b", " ", q, flags=re.IGNORECASE)
     q = re.sub(r"\beuropean\b", "Europe European", q, flags=re.IGNORECASE)
     q = re.sub(r"\s+", " ", q).strip(" ?.!")
-    if not q or q.lower() == "news":
+    if not q or q.lower() in ("news", "my news", "news today"):
         return "breaking world news today"
     if "news" not in q.lower():
         q = f"{q} news"
@@ -423,6 +599,8 @@ def _select_balanced_briefing_items(
     *,
     limit: int = 12,
     explicit_politics_q: bool = False,
+    multi_pass_topics: bool = False,
+    strict_text_match: bool = False,
     score_fn: Any = None,
     fam_fn: Any = None,
     tags_fn: Any = None,
@@ -445,21 +623,17 @@ def _select_balanced_briefing_items(
         return []
 
     def _item_matches_topic(item: dict[str, Any], t_name: str, t_kws: list[str]) -> bool:
-        t_low = t_name.strip().lower()
-        tags_l = get_tags(item)
-        if t_low and any(t_low == tg or t_low in tg or tg in t_low for tg in tags_l):
-            return True
-        hay_l = f"{' '.join(tags_l)} {get_text(item)}".lower()
-        terms = [t_low, *(str(k).strip().lower() for k in (t_kws or []))]
-        for kw in terms:
-            if not kw:
-                continue
-            if len(kw) <= 3:
-                if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", hay_l):
-                    return True
-            elif kw in hay_l:
-                return True
-        return False
+        title_txt = str(item.get("title") or item.get("headline") or "")
+        if _is_low_signal_news_item(title_txt):
+            return False
+        hay_l = f"{get_text(item)} {_extract_url_slug_text(str(item.get('url') or ''))}".strip()
+        return _topic_matches_hay(
+            t_name,
+            t_kws,
+            hay_l,
+            topic_tags=None if strict_text_match else get_tags(item),
+            domain_beats=item.get("_domain_beats"),
+        )
 
     chosen: list[dict[str, Any]] = []
     chosen_ids: set[int] = set()
@@ -482,17 +656,25 @@ def _select_balanced_briefing_items(
         if fam:
             fam_counts[fam] = fam_counts.get(fam, 0) + 1
 
-    # Phase 1: Guarantee at least 1 strong card/article per active tracked topic (respecting family diversity)
+    # Phase 1: Guarantee at least 1 strong card/article per active tracked topic (respecting family diversity);
+    # when `multi_pass_topics` is True (topic-scoped briefings like "sci-fi and games"), round-robin up to `limit`.
     if active_topics:
-        topic_cap = max(2, min(limit - 1, len(active_topics)))
-        for t_name, t_kws in active_topics:
-            if len(chosen) >= topic_cap or len(chosen) >= limit:
-                break
-            for idx_c, item in enumerate(ranked):
-                if not _can_take(idx_c, item, fam_cap=1):
-                    continue
-                if _item_matches_topic(item, t_name, t_kws):
-                    _take(idx_c, item)
+        topic_cap = limit if multi_pass_topics else max(2, min(limit - 1, len(active_topics)))
+        fam_passes = (1, max_per_fam) if multi_pass_topics else (1,)
+        for f_cap in fam_passes:
+            while len(chosen) < topic_cap and len(chosen) < limit:
+                made_progress = False
+                for t_name, t_kws in active_topics:
+                    if len(chosen) >= topic_cap or len(chosen) >= limit:
+                        break
+                    for idx_c, item in enumerate(ranked):
+                        if not _can_take(idx_c, item, fam_cap=f_cap):
+                            continue
+                        if _item_matches_topic(item, t_name, t_kws):
+                            _take(idx_c, item)
+                            made_progress = True
+                            break
+                if not made_progress or not multi_pass_topics:
                     break
 
     # Check if pool has non-political content so politics-heavy wires don't saturate all remaining slots
@@ -635,19 +817,21 @@ _MAX_CLUSTER_PER_DOMAIN = 12
 
 # Beat seed directory: reputable outlets with live-verified RSS/Atom URLs (verified 2026-11-30), matched on word boundaries.
 _NEWS_BEAT_SEEDS: list[dict[str, Any]] = [
-    {"domain": "pcgamer.com", "title": "PC Gamer", "feed_url": "https://www.pcgamer.com/rss/", "language": "en", "beats": ["gaming", "games", "rpg", "rpgs", "strategy", "4x", "pc"]},
-    {"domain": "rockpapershotgun.com", "title": "Rock Paper Shotgun", "feed_url": "https://www.rockpapershotgun.com/feed", "language": "en", "beats": ["gaming", "games", "rpg", "rpgs", "strategy", "4x", "indie"]},
-    {"domain": "eurogamer.net", "title": "Eurogamer", "feed_url": "https://www.eurogamer.net/feed", "language": "en", "beats": ["gaming", "games", "rpg", "rpgs", "consoles"]},
-    {"domain": "polygon.com", "title": "Polygon", "feed_url": "https://www.polygon.com/rss/index.xml", "language": "en", "beats": ["gaming", "games", "rpg", "movies", "film", "anime"]},
-    {"domain": "gamesindustry.biz", "title": "GamesIndustry.biz", "feed_url": "https://www.gamesindustry.biz/feed", "language": "en", "beats": ["gaming", "games", "industry", "studios", "funding"]},
-    {"domain": "techcrunch.com", "title": "TechCrunch", "feed_url": "https://techcrunch.com/feed/", "language": "en", "beats": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "tech", "technology", "ai"]},
-    {"domain": "sifted.eu", "title": "Sifted", "feed_url": "https://sifted.eu/feed", "language": "en", "beats": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "europe", "tech"]},
+    {"domain": "pcgamer.com", "title": "PC Gamer", "feed_url": "https://www.pcgamer.com/rss/", "language": "en", "priority": 2, "beats": ["gaming", "games", "rpg", "rpgs", "strategy", "4x", "pc", "game awards", "trailer"]},
+    {"domain": "eurogamer.net", "title": "Eurogamer", "feed_url": "https://www.eurogamer.net/feed", "language": "en", "priority": 2, "beats": ["gaming", "games", "rpg", "rpgs", "consoles", "game awards", "trailer"]},
+    {"domain": "polygon.com", "title": "Polygon", "feed_url": "https://www.polygon.com/rss/index.xml", "language": "en", "priority": 2, "beats": ["gaming", "games", "rpg", "movies", "film", "anime", "game awards", "trailer"]},
+    {"domain": "rockpapershotgun.com", "title": "Rock Paper Shotgun", "feed_url": "https://www.rockpapershotgun.com/feed", "language": "en", "priority": 2, "beats": ["gaming", "games", "rpg", "rpgs", "strategy", "4x", "indie", "pc"]},
+    {"domain": "gamesindustry.biz", "title": "GamesIndustry.biz", "feed_url": "https://www.gamesindustry.biz/feed", "language": "en", "priority": 1, "beats": ["gaming", "games", "industry", "studios", "funding", "game awards"]},
+    {"domain": "techcrunch.com", "title": "TechCrunch", "feed_url": "https://techcrunch.com/feed/", "language": "en", "priority": 1, "beats": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "tech", "technology", "ai"]},
+    {"domain": "sifted.eu", "title": "Sifted", "feed_url": "https://sifted.eu/feed", "language": "en", "priority": 1, "beats": ["startups", "startup", "scaleups", "scaleup", "funding", "venture", "europe", "tech"]},
     {"domain": "siliconrepublic.com", "title": "Silicon Republic", "feed_url": "https://www.siliconrepublic.com/feed", "language": "en", "beats": ["startups", "scaleups", "funding", "tech", "technology", "science"]},
-    {"domain": "arstechnica.com", "title": "Ars Technica", "feed_url": "https://feeds.arstechnica.com/arstechnica/index", "language": "en", "beats": ["tech", "technology", "ai", "science", "space", "gaming", "scifi", "sci-fi", "cyberpunk"]},
-    {"domain": "theverge.com", "title": "The Verge", "feed_url": "https://www.theverge.com/rss/index.xml", "language": "en", "beats": ["tech", "technology", "ai", "gadgets", "movies", "film", "gaming"]},
-    {"domain": "technologyreview.com", "title": "MIT Technology Review", "feed_url": "https://www.technologyreview.com/feed/", "language": "en", "beats": ["ai", "tech", "technology", "science", "biotech", "climate"]},
-    {"domain": "wired.com", "title": "WIRED", "feed_url": "https://www.wired.com/feed/rss", "language": "en", "beats": ["tech", "technology", "ai", "cyberpunk", "culture", "science", "security"]},
-    {"domain": "reactormag.com", "title": "Reactor", "feed_url": "https://reactormag.com/feed/", "language": "en", "beats": ["scifi", "sci-fi", "science", "fiction", "cyberpunk", "fantasy", "books", "movies"]},
+    {"domain": "arstechnica.com", "title": "Ars Technica", "feed_url": "https://feeds.arstechnica.com/arstechnica/index", "language": "en", "priority": 2, "beats": ["tech", "technology", "ai", "science", "space", "gaming", "scifi", "sci-fi", "cyberpunk"]},
+    {"domain": "theverge.com", "title": "The Verge", "feed_url": "https://www.theverge.com/rss/index.xml", "language": "en", "priority": 2, "beats": ["tech", "technology", "ai", "gadgets", "movies", "film", "gaming", "scifi", "sci-fi", "trailer"]},
+    {"domain": "technologyreview.com", "title": "MIT Technology Review", "feed_url": "https://www.technologyreview.com/feed/", "language": "en", "priority": 2, "beats": ["ai", "tech", "technology", "science", "biotech", "climate"]},
+    {"domain": "wired.com", "title": "WIRED", "feed_url": "https://www.wired.com/feed/rss", "language": "en", "priority": 2, "beats": ["tech", "technology", "ai", "cyberpunk", "culture", "science", "security"]},
+    {"domain": "reactormag.com", "title": "Reactor", "feed_url": "https://reactormag.com/feed/", "language": "en", "priority": 2, "beats": ["scifi", "sci-fi", "science", "fiction", "cyberpunk", "fantasy", "books", "movies", "trailer"]},
+    {"domain": "slashfilm.com", "title": "/Film", "feed_url": "https://www.slashfilm.com/feed/", "language": "en", "priority": 1, "beats": ["movies", "movie", "film", "films", "cinema", "scifi", "sci-fi", "cyberpunk", "trailer"]},
+    {"domain": "indiewire.com", "title": "IndieWire", "feed_url": "https://www.indiewire.com/feed/", "language": "en", "priority": 1, "beats": ["movies", "movie", "film", "films", "cinema", "tv", "series", "trailer"]},
     {"domain": "japantimes.co.jp", "title": "The Japan Times", "feed_url": "https://www.japantimes.co.jp/feed/", "language": "en", "beats": ["japan", "japanese", "tokyo", "asia", "culture"]},
     {"domain": "nippon.com", "title": "Nippon.com", "feed_url": "https://www.nippon.com/en/feed/", "language": "en", "beats": ["japan", "japanese", "culture", "history", "society"]},
     {"domain": "tofugu.com", "title": "Tofugu", "feed_url": "https://www.tofugu.com/feed", "language": "en", "beats": ["japan", "japanese", "culture", "language", "history"]},
@@ -656,9 +840,7 @@ _NEWS_BEAT_SEEDS: list[dict[str, Any]] = [
     {"domain": "smithsonianmag.com", "title": "Smithsonian Magazine", "feed_url": "https://www.smithsonianmag.com/rss/latest_articles/", "language": "en", "beats": ["history", "historical", "archaeology", "science", "culture", "ancient"]},
     {"domain": "historyextra.com", "title": "HistoryExtra", "feed_url": "https://www.historyextra.com/feed", "language": "en", "beats": ["history", "historical", "medieval", "ancient", "archaeology"]},
     {"domain": "aeon.co", "title": "Aeon", "feed_url": "https://aeon.co/feed.rss", "language": "en", "beats": ["history", "philosophy", "culture", "science", "ideas"]},
-    {"domain": "indiewire.com", "title": "IndieWire", "feed_url": "https://www.indiewire.com/feed/", "language": "en", "beats": ["movies", "movie", "film", "films", "cinema", "tv"]},
-    {"domain": "slashfilm.com", "title": "/Film", "feed_url": "https://www.slashfilm.com/feed/", "language": "en", "beats": ["movies", "movie", "film", "films", "cinema", "scifi", "sci-fi"]},
-    {"domain": "screenrant.com", "title": "Screen Rant", "feed_url": "https://screenrant.com/feed/", "language": "en", "beats": ["movies", "movie", "film", "cinema", "tv", "scifi", "sci-fi", "gaming"]},
+    {"domain": "screenrant.com", "title": "Screen Rant", "feed_url": "https://screenrant.com/feed/", "language": "en", "priority": -1, "beats": ["movies", "movie", "film", "cinema", "tv", "scifi", "sci-fi", "gaming"]},
     {"domain": "space.com", "title": "Space.com", "feed_url": "https://www.space.com/feeds/all", "language": "en", "beats": ["space", "astronomy", "science", "nasa"]},
     {"domain": "nasa.gov", "title": "NASA News Releases", "feed_url": "https://www.nasa.gov/news-release/feed/", "language": "en", "beats": ["space", "nasa", "science", "astronomy"]},
     {"domain": "livescience.com", "title": "Live Science", "feed_url": "https://www.livescience.com/feeds.xml", "language": "en", "beats": ["science", "history", "archaeology", "space", "health"]},
@@ -2102,7 +2284,7 @@ class SatzNewsEngine:
                 rows.extend(
                     db_conn.execute(
                         f"""
-                        SELECT a.article_id, a.title, a.snippet, a.body_text, a.translated_text, a.domain,
+                        SELECT a.article_id, a.url, a.title, a.snippet, a.body_text, a.translated_text, a.domain,
                                COALESCE(nt.title_tr, '') AS title_tr,
                                COALESCE(nt.snippet_tr, '') AS snippet_tr,
                                COALESCE(nt.body_tr, '') AS body_tr,
@@ -2119,7 +2301,7 @@ class SatzNewsEngine:
             lim = max(1, int(max_rows or 2000))
             rows = db_conn.execute(
                 """
-                SELECT a.article_id, a.title, a.snippet, a.body_text, a.translated_text, a.domain,
+                SELECT a.article_id, a.url, a.title, a.snippet, a.body_text, a.translated_text, a.domain,
                        COALESCE(nt.title_tr, '') AS title_tr,
                        COALESCE(nt.snippet_tr, '') AS snippet_tr,
                        COALESCE(nt.body_tr, '') AS body_tr,
@@ -2145,7 +2327,13 @@ class SatzNewsEngine:
                 topic_tags = ""
             b_orig = str(r["body_text"] or "")
             b_tr = str(r["body_tr"] or r["translated_text"] or "")
-            eff_body = f"{b_orig}\n{b_tr}".strip()[:24000] if (b_tr and b_tr != b_orig) else b_orig[:24000]
+            slug_txt = _extract_url_slug_text(str(r["url"] or ""))
+            title_snip_low = f"{r['title'] or ''} {r['snippet'] or ''} {b_orig[:600]}".lower()
+            extra_slug = " ".join(w for w in slug_txt.split() if w not in title_snip_low)
+            eff_body = f"{b_orig}\n{b_tr}".strip() if (b_tr and b_tr != b_orig) else b_orig
+            if extra_slug:
+                eff_body = f"{eff_body}\n{extra_slug}".strip()
+            eff_body = eff_body[:24000]
             db_conn.execute("DELETE FROM satz_news_fts WHERE article_id = ?", (aid,))
             db_conn.execute(
                 """
@@ -2208,16 +2396,28 @@ class SatzNewsEngine:
         from satz_brain import _SHARED_ENCODER_LOCK
         from satz_search import encode_texts_normalized, encode_vec_i8
 
+        need_slug_fts_rebuild = article_ids is None and not self._get_meta_float("news_url_slug_fts_v1")
         t_target = self._primary_translation_target()
         lim = max(1, min(600, int(batch_limit or 150)))
         fts_synced = 0
         with self.runtime.store_lock:
             db = self.runtime.store.db
-            fts_synced = self._sync_news_fts_rows_conn(db, article_ids=article_ids, target_lang=t_target, max_rows=max(lim, fts_limit))
+            if need_slug_fts_rebuild:
+                has_urls = int(db.execute("SELECT COUNT(*) FROM satz_news_articles WHERE COALESCE(url, '') != ''").fetchone()[0] or 0)
+                if has_urls > 0:
+                    db.execute("DELETE FROM satz_news_fts")
+            fts_synced = self._sync_news_fts_rows_conn(
+                db,
+                article_ids=article_ids,
+                target_lang=t_target,
+                max_rows=max(lim, fts_limit, 4000 if need_slug_fts_rebuild else 0),
+            )
             if article_ids is None:
                 db.execute("DELETE FROM satz_news_fts WHERE article_id NOT IN (SELECT article_id FROM satz_news_articles)")
-            if fts_synced > 0:
+            if fts_synced > 0 or need_slug_fts_rebuild:
                 db.commit()
+        if need_slug_fts_rebuild:
+            self._set_meta_float("news_url_slug_fts_v1", time.time())
 
         enc, tag = self._get_news_encoder_and_tag()
         if enc is None or not tag:
@@ -2932,11 +3132,15 @@ class SatzNewsEngine:
             if not nm or nm.lower() in seen_terms:
                 continue
             seen_terms.add(nm.lower())
-            kws = json.loads(tr["keywords_json"] or "[]")
+            try:
+                raw_kws = json.loads(tr["keywords_json"] or "[]")
+            except Exception:
+                raw_kws = []
+            clean_kws = _sanitize_topic_keywords(nm, raw_kws if isinstance(raw_kws, list) else [])
             signals.append(
                 {
                     "term": nm,
-                    "keywords": [nm.lower(), *(str(k).lower() for k in kws)],
+                    "keywords": list(dict.fromkeys([nm.lower(), *clean_kws])),
                     "source": f"topic:{nm}",
                     "weight": 2.0,
                 }
@@ -2946,7 +3150,8 @@ class SatzNewsEngine:
         if not self.runtime.brain.locked:
             for ent in self.runtime.brain.list_entities()[:40]:
                 etype = str(ent.get("type") or "").lower()
-                if etype in ("person", "account", "promotion"):
+                # Never treat auto-synced world-news "story" entities as personal interest tags (prevents self-reinforcing disaster/politics loops).
+                if etype in ("person", "account", "promotion", "story"):
                     continue
                 nm = str(ent.get("name") or "").strip()
                 clean_nm = self.runtime.brain.scrub_pii_for_external_query(nm)
@@ -3160,15 +3365,130 @@ class SatzNewsEngine:
                 return True
         return False
 
+    def _cleanup_polluted_topic_metadata(self) -> None:
+        """One-time cleanup of polluted onboarding topic keywords, feed tags, and stale pre-fix cluster tags."""
+        if self._get_meta_float("news_clean_topic_kws_v2"):
+            return
+        beat_by_dom: dict[str, set[str]] = {}
+        for seed in self._iter_curated_beat_feeds():
+            sdom = str(seed.get("domain") or "").lower().removeprefix("www.")
+            if sdom:
+                beat_by_dom.setdefault(sdom, set()).update(
+                    str(b).strip().lower() for b in (seed.get("beats") or []) if str(b).strip()
+                )
+        with self.runtime.store_lock:
+            db = self.runtime.store.db
+            cleaned_topics: list[tuple[str, list[str]]] = []
+            for tr in db.execute("SELECT topic_id, name, keywords_json, suppressed FROM satz_news_topics ORDER BY created_at DESC").fetchall():
+                try:
+                    raw_kws = json.loads(str(tr["keywords_json"] or "[]"))
+                except Exception:
+                    raw_kws = []
+                if not isinstance(raw_kws, list):
+                    raw_kws = []
+                cleaned = _sanitize_topic_keywords(str(tr["name"] or ""), raw_kws)
+                if cleaned != [str(x) for x in raw_kws]:
+                    db.execute(
+                        "UPDATE satz_news_topics SET keywords_json = ? WHERE topic_id = ?",
+                        (json.dumps(cleaned, ensure_ascii=False), tr["topic_id"]),
+                    )
+                if not tr["suppressed"] and str(tr["name"] or "").strip():
+                    cleaned_topics.append((str(tr["name"]).strip(), cleaned))
+            valid_names = {nm.lower() for nm, _kws in cleaned_topics}
+            for fr in db.execute("SELECT feed_id, domain, category, topic_tags_json FROM satz_news_feeds WHERE COALESCE(topic_tags_json, '[]') != '[]'").fetchall():
+                try:
+                    ftags = json.loads(str(fr["topic_tags_json"] or "[]"))
+                except Exception:
+                    ftags = []
+                if not isinstance(ftags, list):
+                    continue
+                kept = [
+                    str(tg).strip()
+                    for tg in ftags
+                    if str(tg).strip()
+                    and (str(tg).strip().lower() in valid_names or len(str(tg).strip()) <= 36)
+                    and not _is_low_signal_news_item(str(tg))
+                ]
+                if kept != [str(x) for x in ftags]:
+                    db.execute(
+                        "UPDATE satz_news_feeds SET topic_tags_json = ? WHERE feed_id = ?",
+                        (json.dumps(kept[:12], ensure_ascii=False), fr["feed_id"]),
+                    )
+                fdom = str(fr["domain"] or "").lower().removeprefix("www.")
+                if fdom:
+                    bset = beat_by_dom.setdefault(fdom, set())
+                    bset.update(self._domain_beat_terms(fdom, str(fr["category"] or "")))
+                    bset.update(tg.lower() for tg in kept if len(tg) <= 40)
+
+            # Scrub stale false-positive topic tags on historical clusters outside the 7d recluster window
+            for cr in db.execute(
+                "SELECT cluster_id, topic_tags_json FROM satz_news_clusters WHERE COALESCE(topic_tags_json, '[]') != '[]'"
+            ).fetchall():
+                cl_arts = db.execute(
+                    "SELECT domain, url, title, snippet, body_text FROM satz_news_articles WHERE cluster_id = ?",
+                    (cr["cluster_id"],),
+                ).fetchall()
+                if not cl_arts:
+                    continue
+                cl_text = " ".join(
+                    f"{a['title'] or ''} {a['snippet'] or ''} {a['body_text'] or ''} {_extract_url_slug_text(str(a['url'] or ''))}"
+                    for a in cl_arts
+                )
+                cl_beats: set[str] = set()
+                for a in cl_arts:
+                    adom = str(a["domain"] or "").lower().removeprefix("www.")
+                    cl_beats.update(beat_by_dom.get(adom) or self._domain_beat_terms(adom))
+                new_tags = [
+                    t_nm
+                    for t_nm, t_kws in cleaned_topics
+                    if _topic_matches_hay(t_nm, t_kws, cl_text, domain_beats=cl_beats)
+                ]
+                new_tags_json = json.dumps(new_tags, ensure_ascii=False)
+                if new_tags_json != str(cr["topic_tags_json"] or "[]"):
+                    db.execute(
+                        "UPDATE satz_news_clusters SET topic_tags_json = ? WHERE cluster_id = ?",
+                        (new_tags_json, cr["cluster_id"]),
+                    )
+            db.commit()
+        self._set_meta_float("news_clean_topic_kws_v1", time.time())
+        self._set_meta_float("news_clean_topic_kws_v2", time.time())
+
     # ── M28: Story Clustering, Confidence Scoring & "For You" Matching ──────
     def recluster_and_rank(self) -> int:
         from src.planck3.qtype import PENALTY
         from src.planck3.registry import BAND_LABEL, band
 
+        try:
+            self._cleanup_polluted_topic_metadata()
+        except Exception:
+            pass
+
         now_ts = time.time()
         cutoff = now_ts - 7 * 86400.0
         t_target = self._primary_translation_target()
+        feed_beats_by_domain: dict[str, set[str]] = {}
+        for seed in self._iter_curated_beat_feeds():
+            sdom = str(seed.get("domain") or "").lower().removeprefix("www.")
+            if sdom:
+                feed_beats_by_domain.setdefault(sdom, set()).update(
+                    str(b).strip().lower() for b in (seed.get("beats") or []) if str(b).strip()
+                )
         with self.runtime.store_lock:
+            for fr in self.runtime.store.db.execute(
+                "SELECT domain, category, topic_tags_json FROM satz_news_feeds WHERE enabled = 1"
+            ).fetchall():
+                fdom = str(fr["domain"] or "").lower().removeprefix("www.")
+                if not fdom:
+                    continue
+                bset = feed_beats_by_domain.setdefault(fdom, set())
+                bset.update(self._domain_beat_terms(fdom, str(fr["category"] or "")))
+                try:
+                    for tg in json.loads(str(fr["topic_tags_json"] or "[]")):
+                        s_tg = str(tg or "").strip().lower()
+                        if s_tg and len(s_tg) <= 40:
+                            bset.add(s_tg)
+                except Exception:
+                    pass
             art_rows = self.runtime.store.db.execute(
                 """
                 WITH ranked AS (
@@ -3307,11 +3627,15 @@ class SatzNewsEngine:
                 conf10 = round(max(0.0, min(10.0, top_trust + agree_bonus - PENALTY["news"])), 1)
                 band_code = band(conf10)
 
-                # Local Brain / Mail relevance matching (uses both original & translated headlines/snippets)
+                # Local Brain / Mail relevance matching (uses both original & translated headlines/snippets + URL slug tokens)
                 cluster_hay = " ".join(
-                    f"{a['title']} {a.get('title_tr') or ''} {a['snippet'][:240]} {str(a.get('snippet_tr') or '')[:240]}"
+                    f"{a['title']} {a.get('title_tr') or ''} {a['snippet'][:240]} {str(a.get('snippet_tr') or '')[:240]} {_extract_url_slug_text(a['url'])}"
                     for a in arts[:4]
                 )
+                cluster_beats: set[str] = set()
+                for a in arts[:4]:
+                    ad = str(a["domain"] or "").lower().removeprefix("www.")
+                    cluster_beats.update(feed_beats_by_domain.get(ad) or self._domain_beat_terms(ad))
                 lead_vecs = [art_vecs[a["article_id"]] for a in arts[:3] if a["article_id"] in art_vecs]
                 sem_best_term = ""
                 if lead_vecs and topic_vecs:
@@ -3326,15 +3650,26 @@ class SatzNewsEngine:
                 match_reasons: list[str] = []
                 brain_boost = 0.0
                 matched_tags: list[str] = []
+                is_low_sig_cl = _is_low_signal_news_item(lead["title"], lead["url"])
                 for sig in signals:
                     kws = sig["keywords"]
-                    hit = self._signal_lexical_hit(kws, cluster_hay)
-                    if not hit and sem_best_term and sig["term"] == sem_best_term:
+                    is_topic_sig = str(sig.get("source") or "").startswith("topic:")
+                    if is_topic_sig:
+                        hit = _topic_matches_hay(
+                            sig["term"],
+                            kws,
+                            cluster_hay,
+                            domain_beats=cluster_beats,
+                        )
+                    else:
+                        hit = self._signal_lexical_hit(kws, cluster_hay)
+                    if not hit and not is_low_sig_cl and sem_best_term and sig["term"] == sem_best_term:
                         hit = True
                     if hit:
                         match_reasons.append(sig["source"])
                         matched_tags.append(sig["term"])
-                        brain_boost += 0.25 * float(sig["weight"])
+                        boost_coef = 0.35 if is_topic_sig else 0.25
+                        brain_boost += boost_coef * float(sig["weight"])
                         if len(match_reasons) >= 3:
                             break
                 if not match_reasons and fams_sorted[0]["trust_record"]["system"] >= HIGH_EXPLORE_THRESHOLD:
@@ -3343,7 +3678,8 @@ class SatzNewsEngine:
                 avg_top3 = sum(f["trust_effective"] for f in fams_sorted[:3]) / max(1, min(3, indep_count))
                 age_hours = max(0.0, (now_ts - max(a["published_at"] for a in arts)) / 3600.0)
                 decay = math.exp(-math.log(2.0) * age_hours / HALF_LIFE_HOURS)
-                story_rank = (0.6 * avg_top3 + 0.4 * min(10.0, 2.0 * indep_count)) * decay * (1.0 + min(0.6, brain_boost))
+                low_sig_mult = 0.45 if is_low_sig_cl else 1.0
+                story_rank = (0.6 * avg_top3 + 0.4 * min(10.0, 2.0 * indep_count)) * decay * (1.0 + min(0.75, brain_boost)) * low_sig_mult
 
                 bullets = []
                 for idx_f, f in enumerate(fams_sorted[:3], 1):
@@ -3906,7 +4242,8 @@ class SatzNewsEngine:
                 tags_str = " ".join(str(t).strip() for t in tags_raw if str(t).strip()) if isinstance(tags_raw, list) else ""
             except Exception:
                 tags_str = ""
-            b_all = f"{row.get('body_text') or ''} {row.get('body_tr') or ''} {row.get('translated_text') or ''}".strip()
+            slug_txt = _extract_url_slug_text(str(row.get("url") or ""))
+            b_all = f"{row.get('body_text') or ''} {row.get('body_tr') or ''} {row.get('translated_text') or ''} {slug_txt}".strip()
             doc_fields = {
                 "title": str(row.get("title") or ""),
                 "title_tr": str(row.get("title_tr") or ""),
@@ -3925,6 +4262,15 @@ class SatzNewsEngine:
             age_h = max(0.0, (now_ts - pub_ts) / 3600.0) if pub_ts > 0 else 48.0
             rec_boost = 0.07 * math.exp(-age_h / 36.0)
             hdr_boost = 0.22 if (lex_info["header_hits"] > 0 and (lex_info["rare_hits"] > 0 or lex_info["acronym_hits"] > 0)) else (0.10 if lex_info["header_hits"] > 0 else 0.0)
+            slug_rare_boost = 0.0
+            if slug_txt:
+                slug_low = slug_txt.lower()
+                for t_raw in clean_rare[:4]:
+                    t_low = t_raw.lower()
+                    if len(t_low) >= 5 and re.search(rf"\b{re.escape(t_low)}", slug_low):
+                        if int(df_map.get(t_low, total_docs)) <= max(5, total_docs // 100):
+                            slug_rare_boost = 0.20
+                            break
 
             scored_pre.append(
                 {
@@ -3941,7 +4287,7 @@ class SatzNewsEngine:
                     "_ladder": ladder_val,
                     "sem_rank": sem_rank,
                     "sem_score": sem_score,
-                    "extra_boost": round(hdr_boost + rec_boost, 4),
+                    "extra_boost": round(hdr_boost + rec_boost + slug_rare_boost, 4),
                     "penalty": 0.0,
                 }
             )
@@ -5131,6 +5477,26 @@ class SatzNewsEngine:
         else:
             yield {"delta": fb_answer}
 
+        persp_ms = int((time.perf_counter() - t0) * 1000)
+        if hasattr(self.runtime, "record_eval_exchange"):
+            self.runtime.record_eval_exchange(
+                user_request=topic_label,
+                model_response=answer_text,
+                model_id=used_writer,
+                origin="news_perspectives",
+                exchange_kind="news_perspectives",
+                conversation_id=str(data.get("cluster_id") or topic_label),
+                messages_meta={
+                    "band": b_code,
+                    "confidence10": conf10,
+                    "blind_spots": blind_spots[:6],
+                },
+                sources_meta=[
+                    {"url": a.get("url", ""), "title": a.get("title", ""), "domain": a.get("domain", "")}
+                    for a in fam_articles[:10]
+                ],
+                latency_ms=float(persp_ms),
+            )
         is_cloud_m = self.runtime._parse_cloud_model_id(used_writer) is not None
         answer_meta = {
             "pipeline": "perspectives_stream",
@@ -5343,60 +5709,168 @@ class SatzNewsEngine:
         t_target = self._primary_translation_target()
         local_candidates: list[dict[str, Any]] = []
         briefing_topics: list[tuple[str, list[str]]] = []
+        briefing_focus_topics: list[tuple[str, list[str]]] = []
+        scoped_briefing_topics: list[tuple[str, list[str]]] = []
+        use_topic_digest_order = False
         briefing_explicit_politics = bool(_NEWS_POLITICS_QUERY_RE.search(scrubbed_q))
         if is_briefing:
+            cutoff_72h = time.time() - 72.0 * 3600.0
+            cutoff_7d = time.time() - 7.0 * 86400.0
+            briefing_beats_by_domain: dict[str, set[str]] = {}
+            for seed in self._iter_curated_beat_feeds():
+                sdom = str(seed.get("domain") or "").lower().removeprefix("www.")
+                if sdom:
+                    briefing_beats_by_domain.setdefault(sdom, set()).update(
+                        str(b).strip().lower() for b in (seed.get("beats") or []) if str(b).strip()
+                    )
             with self.runtime.store_lock:
                 t_rows = self.runtime.store.db.execute(
                     "SELECT name, keywords_json FROM satz_news_topics WHERE suppressed = 0 ORDER BY created_at DESC"
                 ).fetchall()
-                local_rows = self.runtime.store.db.execute(
-                    """
-                    SELECT ar.article_id, ar.url, ar.domain, ar.family, ar.title, ar.snippet, ar.body_text,
-                           ar.image_url, ar.published_at, ar.trust_effective, ar.language,
-                           COALESCE(nt.title_tr, '') AS title_tr,
-                           COALESCE(nt.snippet_tr, '') AS snippet_tr,
-                           COALESCE(nt.body_tr, '') AS body_tr,
-                           COALESCE(c.topic_tags_json, '[]') AS topic_tags_json,
-                           COALESCE(c.story_rank, 0.0) AS story_rank
-                    FROM satz_news_articles ar
-                    LEFT JOIN satz_news_translations nt
-                      ON nt.article_id = ar.article_id AND nt.target_lang = ?
-                    LEFT JOIN satz_news_clusters c
-                      ON c.cluster_id = ar.cluster_id
-                    ORDER BY ar.published_at DESC, ar.trust_effective DESC
-                    LIMIT 120
-                    """,
-                    (t_target,),
-                ).fetchall()
+                for fr in self.runtime.store.db.execute(
+                    "SELECT domain, category, topic_tags_json FROM satz_news_feeds WHERE enabled = 1"
+                ).fetchall():
+                    fdom = str(fr["domain"] or "").lower().removeprefix("www.")
+                    if fdom:
+                        bset = briefing_beats_by_domain.setdefault(fdom, set())
+                        bset.update(self._domain_beat_terms(fdom, str(fr["category"] or "")))
+                        try:
+                            for tg in json.loads(str(fr["topic_tags_json"] or "[]")):
+                                if str(tg or "").strip() and len(str(tg).strip()) <= 40:
+                                    bset.add(str(tg).strip().lower())
+                        except Exception:
+                            pass
+                strat_sql = """
+                    WITH pooled AS (
+                        SELECT ar.article_id, ar.url, ar.domain, ar.family, ar.title, ar.snippet, ar.body_text,
+                               ar.image_url, ar.published_at, ar.trust_effective, ar.language,
+                               COALESCE(nt.title_tr, '') AS title_tr,
+                               COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                               COALESCE(nt.body_tr, '') AS body_tr,
+                               COALESCE(c.topic_tags_json, '[]') AS topic_tags_json,
+                               COALESCE(c.story_rank, 0.0) AS story_rank,
+                               COALESCE(c.independent_families, 1) AS independent_families,
+                               ROW_NUMBER() OVER (PARTITION BY ar.domain ORDER BY COALESCE(c.story_rank, 0.0) DESC, ar.published_at DESC) AS dom_rn
+                        FROM satz_news_articles ar
+                        LEFT JOIN satz_news_translations nt
+                          ON nt.article_id = ar.article_id AND nt.target_lang = ?
+                        LEFT JOIN satz_news_clusters c
+                          ON c.cluster_id = ar.cluster_id
+                        WHERE (? <= 0 OR ar.published_at <= 0 OR ar.published_at >= ?)
+                    )
+                    SELECT * FROM pooled
+                    WHERE dom_rn <= 4
+                    ORDER BY COALESCE(story_rank, 0.0) DESC, published_at DESC, trust_effective DESC
+                    LIMIT 180
+                """
+                local_rows = self.runtime.store.db.execute(strat_sql, (t_target, cutoff_72h, cutoff_72h)).fetchall()
+                if len(local_rows) < 12:
+                    local_rows = self.runtime.store.db.execute(strat_sql, (t_target, 0.0, 0.0)).fetchall()
             for tr in t_rows:
                 try:
-                    kws = [str(x).strip() for x in json.loads(tr["keywords_json"] or "[]") if str(x).strip()]
+                    raw_kws = json.loads(tr["keywords_json"] or "[]")
                 except Exception:
-                    kws = []
+                    raw_kws = []
+                kws = _sanitize_topic_keywords(str(tr["name"] or ""), raw_kws if isinstance(raw_kws, list) else [])
                 briefing_topics.append((str(tr["name"] or ""), kws))
+
+            if briefing_topics:
+                from satz_search import _word_boundary_match
+                q_low_sc = scrubbed_q.lower()
+                for t_nm, t_kws in briefing_topics:
+                    nm_toks = [
+                        w
+                        for w in re.findall(r"[a-z0-9][a-z0-9'\-]*", t_nm.lower())
+                        if len(w) >= 3 and w not in _GENERIC_UNMATCHED_TOPIC_TOKENS and w not in _TOPIC_KEYWORD_BOILERPLATE
+                    ]
+                    cand_terms = list(dict.fromkeys([t_nm.lower(), *t_kws, *nm_toks]))
+                    if any(_word_boundary_match(scrubbed_q, q_low_sc, term) for term in cand_terms):
+                        scoped_briefing_topics.append((t_nm, t_kws))
+            briefing_focus_topics = scoped_briefing_topics or briefing_topics
+
             now_news = time.time()
             raw_briefing_cands: list[dict[str, Any]] = []
+            seen_brief_aids: set[str] = set()
             for ar in local_rows:
                 d = dict(ar)
+                aid_b = str(d.get("article_id") or "")
+                if aid_b:
+                    seen_brief_aids.add(aid_b)
                 try:
                     d["topic_tags"] = [str(x).strip() for x in json.loads(d.get("topic_tags_json") or "[]") if str(x).strip()]
                 except Exception:
                     d["topic_tags"] = []
+                dom_k = str(d.get("domain") or "").lower().removeprefix("www.")
+                d["_domain_beats"] = briefing_beats_by_domain.get(dom_k) or set(self._domain_beat_terms(dom_k))
                 if not d.get("family"):
                     fam_r, _ = self.resolve_article_family(str(d.get("domain") or ""), str(d.get("snippet") or ""))
                     d["family"] = fam_r
                 d["relevance_score"] = 1.0
                 d["_has_lex_match"] = True
                 raw_briefing_cands.append(d)
+
+            if scoped_briefing_topics:
+                extra_brief_rows: list[Any] = []
+                with self.runtime.store_lock:
+                    extra_brief_rows = self.runtime.store.db.execute(
+                        """
+                        SELECT ar.article_id, ar.url, ar.domain, ar.family, ar.title, ar.snippet, ar.body_text,
+                               ar.image_url, ar.published_at, ar.trust_effective, ar.language,
+                               COALESCE(nt.title_tr, '') AS title_tr,
+                               COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                               COALESCE(nt.body_tr, '') AS body_tr,
+                               COALESCE(c.topic_tags_json, '[]') AS topic_tags_json,
+                               COALESCE(c.story_rank, 0.0) AS story_rank,
+                               COALESCE(c.independent_families, 1) AS independent_families
+                        FROM satz_news_articles ar
+                        LEFT JOIN satz_news_translations nt
+                          ON nt.article_id = ar.article_id AND nt.target_lang = ?
+                        JOIN satz_news_clusters c
+                          ON c.cluster_id = ar.cluster_id
+                        WHERE ar.published_at >= ? AND COALESCE(c.topic_tags_json, '[]') != '[]'
+                        ORDER BY c.independent_families DESC, c.story_rank DESC, ar.published_at DESC
+                        LIMIT 80
+                        """,
+                        (t_target, cutoff_7d),
+                    ).fetchall()
+                h_scoped = self.hybrid_search_articles(scrubbed_q, limit=18, start_ts=cutoff_7d)
+                for ar in [*extra_brief_rows, *list(h_scoped.get("articles") or [])]:
+                    d = dict(ar)
+                    aid_b = str(d.get("article_id") or "")
+                    if not aid_b or aid_b in seen_brief_aids:
+                        continue
+                    seen_brief_aids.add(aid_b)
+                    try:
+                        d["topic_tags"] = [str(x).strip() for x in json.loads(d.get("topic_tags_json") or "[]") if str(x).strip()]
+                    except Exception:
+                        d["topic_tags"] = []
+                    dom_k = str(d.get("domain") or "").lower().removeprefix("www.")
+                    d["_domain_beats"] = briefing_beats_by_domain.get(dom_k) or set(self._domain_beat_terms(dom_k))
+                    if not d.get("family"):
+                        fam_r, _ = self.resolve_article_family(str(d.get("domain") or ""), str(d.get("snippet") or ""))
+                        d["family"] = fam_r
+                    d["relevance_score"] = max(0.8, float(d.get("relevance_score") or 0.8))
+                    d["_has_lex_match"] = True
+                    raw_briefing_cands.append(d)
+
+            focus_tag_set = {nm.lower() for nm, _kws in briefing_focus_topics}
             local_candidates = _select_balanced_briefing_items(
                 raw_briefing_cands,
-                briefing_topics,
+                briefing_focus_topics,
                 limit=14,
                 explicit_politics_q=briefing_explicit_politics,
+                multi_pass_topics=bool(scoped_briefing_topics),
                 score_fn=lambda a: (
-                    round(float(a.get("trust_effective") or 0.0) / 10.0, 2),
+                    not _is_low_signal_news_item(str(a.get("title_tr") or a.get("title") or "")),
+                    round(
+                        0.45 * min(1.0, float(a.get("story_rank") or 0.0) / 10.0)
+                        + 0.35 * (float(a.get("trust_effective") or 0.0) / 10.0)
+                        + 0.20 * min(1.0, float(a.get("independent_families") or 1) / 3.0)
+                        + (0.14 if int(a.get("independent_families") or 1) >= 2 else 0.0)
+                        + (0.16 if any(tg.lower() in focus_tag_set for tg in (a.get("topic_tags") or [])) else (0.10 if a.get("topic_tags") else 0.0)),
+                        3,
+                    ),
                     round(max(0.0, 1.0 - max(0.0, now_news - float(a.get("published_at") or now_news)) / (72.0 * 3600.0)), 2),
-                    float(a.get("story_rank") or 0.0),
                 ),
                 fam_fn=lambda a: str(a.get("family") or a.get("domain") or ""),
                 tags_fn=lambda a: [str(tg).lower() for tg in (a.get("topic_tags") or []) if str(tg).strip()],
@@ -5404,13 +5878,147 @@ class SatzNewsEngine:
             )
         else:
             yield {"status": "searching synced local news index (FTS5 + Planck13)...", "phase": "news_weigh"}
+            search_q_local = re.sub(r"\s+\bnews\b$", "", planned_q, flags=re.IGNORECASE).strip() or scrubbed_q
             h_news = self.hybrid_search_articles(
-                scrubbed_q,
-                limit=12,
+                search_q_local,
+                limit=16,
                 start_ts=temporal["start_ts"],
                 end_ts=temporal["end_ts"],
             )
             local_candidates = list(h_news.get("articles") or [])
+
+            # If the user asks a topic-digest prompt ("what's going on in sci-fi and games"), balance tracked topics cleanly.
+            if _BRIEFING_NEWS_RE.search(scrubbed_q):
+                from satz_search import _word_boundary_match
+                td_topics: list[tuple[str, list[str]]] = []
+                td_beats_by_dom: dict[str, set[str]] = {}
+                for seed in self._iter_curated_beat_feeds():
+                    sdom = str(seed.get("domain") or "").lower().removeprefix("www.")
+                    if sdom:
+                        td_beats_by_dom.setdefault(sdom, set()).update(
+                            str(b).strip().lower() for b in (seed.get("beats") or []) if str(b).strip()
+                        )
+                with self.runtime.store_lock:
+                    t_rows_td = self.runtime.store.db.execute(
+                        "SELECT name, keywords_json FROM satz_news_topics WHERE suppressed = 0 ORDER BY created_at DESC"
+                    ).fetchall()
+                    for fr in self.runtime.store.db.execute(
+                        "SELECT domain, category, topic_tags_json FROM satz_news_feeds WHERE enabled = 1"
+                    ).fetchall():
+                        fdom = str(fr["domain"] or "").lower().removeprefix("www.")
+                        if fdom:
+                            bset = td_beats_by_dom.setdefault(fdom, set())
+                            bset.update(self._domain_beat_terms(fdom, str(fr["category"] or "")))
+                q_low_td = scrubbed_q.lower()
+                for tr in t_rows_td:
+                    nm_td = str(tr["name"] or "").strip()
+                    if not nm_td:
+                        continue
+                    try:
+                        rk = json.loads(tr["keywords_json"] or "[]")
+                    except Exception:
+                        rk = []
+                    kws_td = _sanitize_topic_keywords(nm_td, rk if isinstance(rk, list) else [])
+                    nm_toks = [
+                        w
+                        for w in re.findall(r"[a-z0-9][a-z0-9'\-]*", nm_td.lower())
+                        if len(w) >= 3 and w not in _GENERIC_UNMATCHED_TOPIC_TOKENS and w not in _TOPIC_KEYWORD_BOILERPLATE
+                    ]
+                    if any(_word_boundary_match(scrubbed_q, q_low_td, term) for term in dict.fromkeys([nm_td.lower(), *kws_td, *nm_toks])):
+                        td_topics.append((nm_td, kws_td))
+                if td_topics:
+                    cutoff_td = float(temporal["start_ts"] or (time.time() - 7.0 * 86400.0))
+                    with self.runtime.store_lock:
+                        td_rows = self.runtime.store.db.execute(
+                            """
+                            SELECT ar.article_id, ar.url, ar.domain, ar.family, ar.title, ar.snippet, ar.body_text,
+                                   ar.image_url, ar.published_at, ar.trust_effective, ar.language,
+                                   COALESCE(nt.title_tr, '') AS title_tr,
+                                   COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                                   COALESCE(nt.body_tr, '') AS body_tr,
+                                   COALESCE(c.topic_tags_json, '[]') AS topic_tags_json,
+                                   COALESCE(c.story_rank, 0.0) AS story_rank,
+                                   COALESCE(c.independent_families, 1) AS independent_families
+                            FROM satz_news_articles ar
+                            LEFT JOIN satz_news_translations nt
+                              ON nt.article_id = ar.article_id AND nt.target_lang = ?
+                            JOIN satz_news_clusters c
+                              ON c.cluster_id = ar.cluster_id
+                            WHERE ar.published_at >= ? AND COALESCE(c.topic_tags_json, '[]') != '[]'
+                            ORDER BY c.independent_families DESC, c.story_rank DESC, ar.published_at DESC
+                            LIMIT 180
+                            """,
+                            (t_target, cutoff_td),
+                        ).fetchall()
+                    td_pool: list[dict[str, Any]] = []
+                    seen_td: set[str] = set()
+                    for ar in [*local_candidates, *td_rows]:
+                        d = dict(ar)
+                        aid_d = str(d.get("article_id") or "")
+                        if not aid_d or aid_d in seen_td:
+                            continue
+                        try:
+                            d["topic_tags"] = list(d.get("topic_tags") or json.loads(str(d.get("topic_tags_json") or "[]")))
+                        except Exception:
+                            d["topic_tags"] = []
+                        dom_k = str(d.get("domain") or "").lower().removeprefix("www.")
+                        d["_domain_beats"] = td_beats_by_dom.get(dom_k) or set(self._domain_beat_terms(dom_k))
+                        hay_td = f"{d.get('title_tr') or d.get('title') or ''} {d.get('snippet_tr') or d.get('snippet') or ''} {_extract_url_slug_text(str(d.get('url') or ''))}".strip()
+                        if not any(
+                            _topic_matches_hay(tnm, tkws, hay_td, topic_tags=None, domain_beats=d["_domain_beats"])
+                            for tnm, tkws in td_topics
+                        ):
+                            continue
+                        seen_td.add(aid_d)
+                        if not d.get("family"):
+                            fam_r, _ = self.resolve_article_family(str(d.get("domain") or ""), str(d.get("snippet") or ""))
+                            d["family"] = fam_r
+                        d["relevance_score"] = max(0.8, float(d.get("relevance_score") or 0.8))
+                        d["_has_lex_match"] = True
+                        td_pool.append(d)
+                    if td_pool:
+                        now_td = time.time()
+                        td_tag_set = {nm.lower() for nm, _kws in td_topics}
+                        briefing_focus_topics = td_topics
+                        scoped_briefing_topics = td_topics
+                        use_topic_digest_order = True
+                        local_candidates = _select_balanced_briefing_items(
+                            td_pool,
+                            td_topics,
+                            limit=14,
+                            explicit_politics_q=briefing_explicit_politics,
+                            multi_pass_topics=True,
+                            strict_text_match=True,
+                            score_fn=lambda a: (
+                                not _is_low_signal_news_item(str(a.get("title_tr") or a.get("title") or "")),
+                                round(
+                                    0.35 * min(1.0, float(a.get("story_rank") or 0.0) / 10.0)
+                                    + 0.10 * (float(a.get("trust_effective") or 0.0) / 10.0)
+                                    + 0.25 * min(1.0, float(a.get("independent_families") or 1) / 3.0)
+                                    + (0.16 if int(a.get("independent_families") or 1) >= 2 else 0.0)
+                                    + (
+                                        0.28
+                                        if any(
+                                            _topic_matches_hay(
+                                                tnm,
+                                                tkws,
+                                                f"{a.get('title_tr') or a.get('title') or ''} {_extract_url_slug_text(str(a.get('url') or ''))}",
+                                                topic_tags=None,
+                                                domain_beats=a.get("_domain_beats"),
+                                            )
+                                            for tnm, tkws in td_topics
+                                        )
+                                        else 0.0
+                                    )
+                                    + (0.14 if any(str(tg).lower() in td_tag_set for tg in (a.get("topic_tags") or [])) else 0.0),
+                                    3,
+                                ),
+                                round(max(0.0, 1.0 - max(0.0, now_td - float(a.get("published_at") or now_td)) / (96.0 * 3600.0)), 2),
+                            ),
+                            fam_fn=lambda a: str(a.get("family") or a.get("domain") or ""),
+                            tags_fn=lambda a: [str(tg).lower() for tg in (a.get("topic_tags") or []) if str(tg).strip()],
+                            text_fn=lambda a: f"{a.get('title_tr') or a.get('title') or ''} {a.get('snippet_tr') or a.get('snippet') or ''}",
+                        )
             yield {
                 "status": (
                     f"found {len(local_candidates)} matching synced news article(s)"
@@ -5423,7 +6031,7 @@ class SatzNewsEngine:
         strong_rel_rss = 0
         strong_rel_families: set[str] = set()
         for ar in local_candidates:
-            if len(results) >= (12 if is_briefing else 6):
+            if len(results) >= (12 if (is_briefing or use_topic_digest_order) else 6):
                 break
             u = str(ar.get("url") or "")
             if not u or u in seen_urls:
@@ -5451,6 +6059,9 @@ class SatzNewsEngine:
                     "domain": ar.get("domain") or "",
                     "family": fam_val,
                     "topic_tags": tags_list,
+                    "_domain_beats": ar.get("_domain_beats"),
+                    "story_rank": float(ar.get("story_rank") or 0.0),
+                    "independent_families": int(ar.get("independent_families") or 1),
                     "title": eff_title,
                     "snippet": dated_snip,
                     "image_url": ar.get("image_url") or "",
@@ -5488,10 +6099,21 @@ class SatzNewsEngine:
                 if fam_r:
                     strong_rel_families.add(fam_r)
 
+        missing_core_entity = False
+        if not is_briefing and qa_news:
+            core_toks = [str(t).lower() for t in (qa_news.get("content_tokens") or []) if len(str(t)) >= 4 and str(t).lower() not in STOP_TITLE_WORDS]
+            if len(core_toks) >= 2 and results:
+                top_hay = " ".join(
+                    f"{r.get('title') or ''} {r.get('snippet') or ''}".lower() for r in results[:3]
+                )
+                if sum(1 for tk in core_toks if tk in top_hay) < min(2, len(core_toks)):
+                    missing_core_entity = True
+
         need_live_web = not (
             (is_briefing and len(docs) >= 4 and (has_fresh_sync or not getattr(self.runtime.web.cache, "online", True)))
             or (
                 not is_briefing
+                and not missing_core_entity
                 and (strong_rel_rss + open_strong_rel) >= 2
                 and len(strong_rel_families) >= 2
                 and len(docs) >= 2
@@ -5679,15 +6301,44 @@ class SatzNewsEngine:
                 f"({div['system_value']} at {div['system_confidence']}/10 -> {cons['value']} at {cons['confidence']}/10)"
             )
 
-        if is_briefing:
+        if is_briefing or use_topic_digest_order:
+            focus_list_out = briefing_focus_topics or briefing_topics
+            focus_tag_set_out = {nm.lower() for nm, _kws in focus_list_out}
+            trust_w_out = 0.10 if use_topic_digest_order else 0.35
+            rank_w_out = 0.35 if use_topic_digest_order else 0.45
             ordered_sources = _select_balanced_briefing_items(
                 results,
-                briefing_topics,
+                focus_list_out,
                 limit=6,
                 explicit_politics_q=briefing_explicit_politics,
+                multi_pass_topics=bool(scoped_briefing_topics),
+                strict_text_match=bool(scoped_briefing_topics),
                 score_fn=lambda r: (
                     not _is_section_index_url(str(r.get("url") or "")),
-                    float((r.get("trust_record") or {}).get("effective", 5.0)) / 10.0,
+                    not _is_low_signal_news_item(str(r.get("title") or "")),
+                    round(
+                        rank_w_out * min(1.0, float(r.get("story_rank") or 0.0) / 10.0)
+                        + trust_w_out * (float((r.get("trust_record") or {}).get("effective", 5.0)) / 10.0)
+                        + 0.25 * min(1.0, float(r.get("independent_families") or 1) / 3.0)
+                        + (0.16 if int(r.get("independent_families") or 1) >= 2 else 0.0)
+                        + (
+                            0.28
+                            if use_topic_digest_order
+                            and any(
+                                _topic_matches_hay(
+                                    tnm,
+                                    tkws,
+                                    f"{r.get('title') or ''} {_extract_url_slug_text(str(r.get('url') or ''))}",
+                                    topic_tags=None,
+                                    domain_beats=r.get("_domain_beats"),
+                                )
+                                for tnm, tkws in focus_list_out
+                            )
+                            else 0.0
+                        )
+                        + (0.16 if any(str(tg).lower() in focus_tag_set_out for tg in (r.get("topic_tags") or [])) else (0.10 if r.get("topic_tags") else 0.0)),
+                        3,
+                    ),
                     r.get("capture_mode") in ("dom", "rss", "fetch"),
                 ),
                 fam_fn=lambda r: str(r.get("family") or r.get("domain") or ""),
@@ -6172,6 +6823,33 @@ class SatzNewsEngine:
         )
 
         elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+        if hasattr(self.runtime, "record_eval_exchange"):
+            self.runtime.record_eval_exchange(
+                user_request=raw_q,
+                model_response=answer_text,
+                model_id=used_writer,
+                origin="news",
+                exchange_kind="news_chat",
+                conversation_id="conv-news",
+                messages_meta={
+                    "qtype": qt,
+                    "band": band_code,
+                    "confidence10": conf10,
+                    "models_used": {"planner": planner_m, "reader": reader_m, "analyzer": used_writer},
+                    "writer_fallback": wr_fallback,
+                },
+                sources_meta=[
+                    {"url": s.get("url", ""), "title": s.get("title", ""), "domain": s.get("domain", "")}
+                    for s in sanitized_sources[:12]
+                ],
+                context_snippets=[
+                    {"domain": p.get("domain", ""), "title": p.get("title", ""), "excerpt": str(p.get("text") or "")[:500]}
+                    for p in passages[:6]
+                ],
+                error_code="; ".join(wr_problems[:2]) if wr_fallback and wr_problems else "",
+                status="error" if (wr_fallback and not answer_text) else "ok",
+                latency_ms=float(elapsed_ms),
+            )
         answer_meta = {
             "pipeline": "satz_news",
             "question": raw_q,
@@ -6549,9 +7227,10 @@ class SatzNewsEngine:
                     continue
                 seen_names.add(nm.lower())
                 try:
-                    kws = [str(x).strip() for x in json.loads(str(tr["keywords_json"] or "[]")) if str(x).strip()]
+                    raw_kws = [str(x).strip() for x in json.loads(str(tr["keywords_json"] or "[]")) if str(x).strip()]
                 except Exception:
-                    kws = []
+                    raw_kws = []
+                kws = _sanitize_topic_keywords(nm, raw_kws)
                 topics.append((nm, kws))
 
             visit_rows = [
@@ -6600,8 +7279,8 @@ class SatzNewsEngine:
         self,
         topics: list[tuple[str, list[str]]] | None = None,
         *,
-        max_per_topic: int = 2,
-        max_total: int = 12,
+        max_per_topic: int = 4,
+        max_total: int = 16,
         respect_user_disabled: bool = True,
         trigger_refresh: bool = True,
     ) -> dict[str, Any]:
@@ -6658,7 +7337,8 @@ class SatzNewsEngine:
         for t_name, t_kws in topic_list:
             if len(enabled_domains) >= max_total:
                 break
-            terms = self._topic_terms_for_discovery(" ".join([t_name, *(t_kws or [])]))
+            clean_kws = _sanitize_topic_keywords(t_name, t_kws)
+            terms = self._topic_terms_for_discovery(" ".join([t_name, *clean_kws]))
             if not terms:
                 continue
             scored_seeds: list[tuple[float, dict[str, Any]]] = []
@@ -6671,7 +7351,8 @@ class SatzNewsEngine:
                         sc += 2.0 if pos <= 1 else 1.0
                 if sc > 0:
                     eff = float(self._trust_for_domain(seed["domain"], use_personal=True).get("effective") or 5.0)
-                    scored_seeds.append((sc * 10.0 + eff, seed))
+                    prio = float(seed.get("priority") or 0.0)
+                    scored_seeds.append((sc * 10.0 + eff + prio * 4.0, seed))
                     seen_seed_urls.add(str(seed["feed_url"]))
             for er in existing_rows:
                 furl = str(er["feed_url"])
@@ -6812,7 +7493,7 @@ class SatzNewsEngine:
         interest_topics, visit_rows = self._collect_user_interest_topics()
         curated_res = self.enable_beat_feeds_for_topics(
             interest_topics,
-            max_per_topic=2,
+            max_per_topic=4,
             max_total=max_curated,
             respect_user_disabled=True,
             trigger_refresh=False,
@@ -7470,8 +8151,8 @@ class SatzNewsEngine:
             try:
                 ef = self.enable_beat_feeds_for_topics(
                     [(name, list(kws or []))],
-                    max_per_topic=2,
-                    max_total=4,
+                    max_per_topic=4,
+                    max_total=6,
                     respect_user_disabled=True,
                     trigger_refresh=bool(data.get("recluster", True)),
                 )

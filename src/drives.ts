@@ -1,5 +1,6 @@
 import { icon, type IconName } from "./design-system/icons";
 import { t } from "./i18n";
+import { shouldActivateOnClick } from "./keys";
 import { escapeHtml, formatRelativeTime, state } from "./state";
 import type {
   DriveFileTypeFilter,
@@ -213,7 +214,7 @@ export function renderDrivesView(
         ${sep}
         <button
           type="button"
-          class="drives-crumb-btn ${isLast ? "current" : ""}"
+          class="drives-crumb-btn ${isLast ?"current" : ""}"
           data-drives-crumb="${escapeHtml(c.key)}"
           title="${escapeHtml(label)}"
         >
@@ -406,7 +407,7 @@ export function renderDrivesView(
         <div class="drives-nav-btns">
           <button
             id="drives-back-btn"
-            class="icon-btn"
+            class="ibtn"
             type="button"
             ${canGoBack ? "" : "disabled"}
             title="${escapeHtml(t("drives.back_title"))}"
@@ -416,7 +417,7 @@ export function renderDrivesView(
           </button>
           <button
             id="drives-up-btn"
-            class="icon-btn"
+            class="ibtn"
             type="button"
             ${canGoUp ? "" : "disabled"}
             title="${escapeHtml(t("drives.up_title"))}"
@@ -434,7 +435,7 @@ export function renderDrivesView(
           <div class="drives-create-anchor">
             <button
               id="drives-create-btn"
-              class="btn primary"
+              class="btn btn--primary"
               type="button"
               ${createTargets.length === 0 ? "disabled" : ""}
               title="${escapeHtml(t("drives.create_title"))}"
@@ -460,7 +461,7 @@ export function renderDrivesView(
 
           <button
             id="drives-accounts-toggle-btn"
-            class="btn ${showAccountsPanel ? "on" : ""}"
+            class="btn ${showAccountsPanel ?"on" : ""}"
             type="button"
             title="${escapeHtml(t("drives.accounts_btn"))}"
           >
@@ -481,7 +482,7 @@ export function renderDrivesView(
               (po) => `
             <button
               type="button"
-              class="chip ${state.drivesProviderFilter === po.id ? "on" : ""}"
+              class="chip ${state.drivesProviderFilter === po.id ?"on" : ""}"
               data-drives-provider="${po.id}"
             >
               <span>${escapeHtml(po.label)}</span>
@@ -499,7 +500,7 @@ export function renderDrivesView(
               (to) => `
             <button
               type="button"
-              class="chip ${state.drivesFileTypeFilter === to.id ? "on" : ""}"
+              class="chip ${state.drivesFileTypeFilter === to.id ?"on" : ""}"
               data-drives-filetype="${to.id}"
             >
               <span>${escapeHtml(to.label)}</span>
@@ -529,13 +530,13 @@ export function renderDrivesView(
 
         ${
           hasActiveFilterOrSearch
-            ? `<button id="drives-clear-filters-btn" class="btn-text" type="button">${escapeHtml(t("drives.clear_filters"))}</button>`
+            ? `<button id="drives-clear-filters-btn" class="btn btn--ghost btn--s" type="button">${escapeHtml(t("drives.clear_filters"))}</button>`
             : ""
         }
       </div>
 
       ${loadingBarHtml}
-      <div class="drives-scroll${isViewLoading ? " is-loading" : ""}" aria-busy="${isViewLoading ? "true" : "false"}">
+      <div class="drives-scroll${isViewLoading ?" is-loading" : ""}" aria-busy="${isViewLoading ? "true" : "false"}">
         ${loadingBannerHtml}
         ${statusBannerHtml}
         ${scopeNoteHtml}
@@ -566,7 +567,7 @@ export function renderDriveAccountsPanelHtml(
             ${icon("drive", "ico-sm")}
             <span>${escapeHtml(t("drives.gdrive_title"))}</span>
           </div>
-          <span class="pill ${gConnected ? "accent" : ""}">
+          <span class="badge ${gConnected ?"accent" : "soft"}">
             ${escapeHtml(
               gConnected
                 ? `${gInfo?.email || "Connected"} · ${gInfo?.total_files ?? 0}`
@@ -609,7 +610,7 @@ export function renderDriveAccountsPanelHtml(
                     placeholder="name@company.example"
                     value="${escapeHtml(gInfo?.email || state.googleOAuthStatus?.email || "")}"
                   />
-                  <button id="drives-connect-gdrive-btn" class="btn primary" type="button">
+                  <button id="drives-connect-gdrive-btn" class="btn btn--primary" type="button">
                     ${escapeHtml(t("drives.connect_gdrive"))}
                   </button>
                 </div>
@@ -625,7 +626,7 @@ export function renderDriveAccountsPanelHtml(
             ${icon("drive", "ico-sm")}
             <span>${escapeHtml(t("drives.onedrive_title"))}</span>
           </div>
-          <span class="pill ${odConnected ? "accent" : ""}">
+          <span class="badge ${odConnected ?"accent" : "soft"}">
             ${escapeHtml(
               odConnected
                 ? `${odInfo?.email || "Connected"} · ${odInfo?.total_files ?? 0}`
@@ -670,7 +671,7 @@ export function renderDriveAccountsPanelHtml(
                     `
                 }
                 <div class="drives-acct-row">
-                  <button id="drives-connect-onedrive-btn" class="btn primary" type="button">
+                  <button id="drives-connect-onedrive-btn" class="btn btn--primary" type="button">
                     ${escapeHtml(t("drives.connect_onedrive"))}
                   </button>
                 </div>
@@ -709,7 +710,7 @@ function renderDriveItemRowHtml(
 
   return `
     <tr
-      class="drives-row ${item.is_folder ? "is-folder" : "is-file"}"
+      class="drives-row ${item.is_folder ?"is-folder" : "is-file"}"
       data-drive-item-key="${escapeHtml(item.item_key)}"
       data-drive-is-folder="${item.is_folder ? "1" : "0"}"
       data-drive-nav-key="${escapeHtml(item.navigate_key)}"
@@ -729,7 +730,7 @@ function renderDriveItemRowHtml(
       ${
         showCloudCol
           ? `<td>
-        <span class="pill">${escapeHtml(providerBadgeLabel(item.provider))}</span>
+        <span class="badge soft">${escapeHtml(providerBadgeLabel(item.provider))}</span>
       </td>`
           : ""
       }
@@ -739,7 +740,7 @@ function renderDriveItemRowHtml(
       <td>
         ${
           item.indexed
-            ? `<span class="pill accent" title="${escapeHtml(item.brain_slug)}">${escapeHtml(t("drives.badge_indexed"))}</span>`
+            ? `<span class="badge accent" title="${escapeHtml(item.brain_slug)}">${escapeHtml(t("drives.badge_indexed"))}</span>`
             : item.is_folder
               ? ""
               : `<span class="muted">${escapeHtml(t("drives.badge_meta"))}</span>`
@@ -822,7 +823,7 @@ function bindDrivesEvents(
         actions.onOpenDocumentInTab(url, label, activate);
       }
     };
-    btn.addEventListener("click", () => openCreateTarget(true));
+    btn.addEventListener("click", (e) => openCreateTarget(shouldActivateOnClick(e as MouseEvent)));
     btn.addEventListener("mousedown", (e) => {
       if ((e as MouseEvent).button === 1) e.preventDefault();
     });
@@ -883,11 +884,11 @@ function bindDrivesEvents(
     const url = el.getAttribute("data-drive-url") ?? "";
     const name = el.getAttribute("data-drive-name") ?? "";
 
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (e) => {
       if (isFolder) {
         actions.onNavigateFolder(navKey, true);
       } else if (url) {
-        actions.onOpenDocumentInTab(url, name, true);
+        actions.onOpenDocumentInTab(url, name, shouldActivateOnClick(e as MouseEvent));
       }
     });
 

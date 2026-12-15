@@ -73,13 +73,42 @@ def check_privacy_and_secrets(*, mode: str = "all") -> None:
         )
 
 
+def check_design_system() -> None:
+    import design_lint
+    import validate_components_registry
+
+    violations = design_lint.collect_violations(REPO_ROOT)
+    baseline = design_lint.load_baseline(design_lint.DEFAULT_BASELINE)
+    new_violations, _ = design_lint.filter_new_violations(violations, baseline)
+    if new_violations:
+        preview = "; ".join(f"{v.file}:{v.line}[{v.rule}]" for v in new_violations[:5])
+        raise AssertionError(
+            f"Design lint failed ({len(new_violations)} new violation(s)): {preview}"
+        )
+
+    reg = validate_components_registry.validate_registry(REPO_ROOT)
+    if not reg["ok"]:
+        errs = reg["errors"]
+        preview = "; ".join(str(e) for e in errs[:5])
+        raise AssertionError(
+            f"Component registry validation failed ({len(errs)} error(s)): {preview}"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Satz pre-commit/pre-push validator")
     parser.add_argument("--check-only", action="store_true", help="Validate without modifying brain_index.sqlite")
+    parser.add_argument("--design-only", action="store_true", help="Run fast design lint and component registry checks only")
     args, _ = parser.parse_known_args()
+
+    if args.design_only:
+        check_design_system()
+        print("[pre_commit_dev_sync] design_lint=ok components_registry=ok")
+        return 0
 
     ver = check_version_parity()
     check_ui_and_weight_limits()
+    check_design_system()
     check_privacy_and_secrets(mode="all")
 
     from dev_brain import DevBrain

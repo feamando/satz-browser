@@ -1043,6 +1043,10 @@ export interface EvalCaseExpected {
 export interface EvalTargetResult {
   target?: string;
   passed: boolean;
+  skipped?: boolean;
+  skipped_no_key?: boolean;
+  skipped_no_model?: boolean;
+  skipped_invalid?: boolean;
   summary: string;
   failures?: string[];
   tools_used?: string[];
@@ -1065,6 +1069,7 @@ export interface EvalCaseItem {
   _filename?: string;
   last_run?: {
     ran_at?: string;
+    mode?: string;
     passed?: boolean;
     local_gemma?: EvalTargetResult;
     cloud?: EvalTargetResult;
@@ -1073,6 +1078,8 @@ export interface EvalCaseItem {
 
 export interface EvalSuiteRunSummary {
   ok: boolean;
+  empty?: boolean;
+  mode?: string;
   total: number;
   passed: number;
   failed: number;
@@ -1744,7 +1751,61 @@ export interface TelemetryBugContextResponse {
   formatted_text: string;
 }
 
-export type FeedbackKind = "bug" | "feature" | "support";
+export interface EvalLogsConfigResponse {
+  ok: boolean;
+  enabled: boolean;
+  retention_days: number;
+  max_db_bytes: number;
+}
+
+export interface EvalLogsSummaryResponse {
+  ok: boolean;
+  enabled: boolean;
+  retention_days: number;
+  scope: "profile" | "preunlock" | string;
+  start_date: string;
+  end_date: string;
+  tz_offset_min: number;
+  include_preunlock: boolean;
+  count: number;
+  profile_count: number;
+  preunlock_count: number;
+  total_stored: number;
+  preunlock_total_stored: number;
+  error_count: number;
+  estimated_bytes: number;
+  would_truncate: boolean;
+  max_bytes: number;
+  models: Record<string, number>;
+  origins: Record<string, number>;
+  earliest_date: string | null;
+  latest_date: string | null;
+  error?: string;
+}
+
+export interface EvalLogsExportResponse {
+  ok: boolean;
+  filename: string;
+  mime_type: string;
+  format: "jsonl" | "json" | string;
+  content: string;
+  size_bytes: number;
+  included_count: number;
+  total_count: number;
+  profile_count: number;
+  preunlock_count: number;
+  truncated: boolean;
+  start_date: string;
+  end_date: string;
+  tz_offset_min: number;
+  scrubbed_pii: boolean;
+  include_context: boolean;
+  summary_text: string;
+  preview_sample: string;
+  error?: string;
+}
+
+export type FeedbackKind = "bug" | "feature" | "support" | "eval";
 
 export interface FeedbackDraftState {
   kind: FeedbackKind;
@@ -1755,6 +1816,14 @@ export interface FeedbackDraftState {
   selectedAccountId: string;
   telemetryContext: TelemetryBugContextResponse | null;
   telemetryLoading: boolean;
+  evalStartDate: string;
+  evalEndDate: string;
+  evalIncludePreunlock: boolean;
+  evalScrubPii: boolean;
+  evalIncludeContext: boolean;
+  evalSummary: EvalLogsSummaryResponse | null;
+  evalExport: EvalLogsExportResponse | null;
+  evalLoading: boolean;
   externalPanelOpen: boolean;
   confirmOutboxId?: string;
   confirmToken?: string;

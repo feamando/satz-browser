@@ -558,6 +558,60 @@ class TestEvalsAndRedteamGates(unittest.TestCase):
         self.assertTrue(saved_res["ok"], saved_res)
         self.assertIsNone(self.rt.whisper.get_status().get("active_session"))
 
+    def test_eval_seeding_empty_run_and_live_resolution_guards(self) -> None:
+        from unittest import mock
+
+        # 1. Empty evals_dir run_all never returns ok=True / 0-of-0 false pass
+        empty_dir = self.temp_dir / "empty_evals"
+        empty_mgr = EvalManager(self.rt, evals_dir=empty_dir)
+        empty_run = empty_mgr.run_all(mode="deterministic")
+        self.assertFalse(empty_run["ok"])
+        self.assertTrue(empty_run["empty"])
+        self.assertEqual(empty_run["total"], 0)
+        self.assertIn("No regression eval fixtures", empty_run["error"])
+
+        # 2. Seeded baseline fixtures survive into writable dir and stay deleted when removed
+        seed_src = REPO_ROOT / "docs" / "evals"
+        seeded_dir = self.temp_dir / "seeded_evals"
+        seeded_mgr = EvalManager(self.rt, evals_dir=seeded_dir, seed_dir=seed_src)
+        seeded_cases = seeded_mgr.list_evals()
+        self.assertGreaterEqual(len(seeded_cases), 1)
+        first_id = seeded_cases[0]["eval_id"]
+        self.assertTrue(seeded_mgr.delete_eval(first_id))
+        reloaded_mgr = EvalManager(self.rt, evals_dir=seeded_dir, seed_dir=seed_src)
+        self.assertNotIn(first_id, [c["eval_id"] for c in reloaded_mgr.list_evals()])
+
+        # 3. Stage script copies docs/evals/*.json into staged-resources
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import prepare_sidecar_bundle
+
+        stage_out = self.temp_dir / "staged"
+        prepare_sidecar_bundle.stage_sidecar(stage_out)
+        self.assertTrue((stage_out / "docs" / "evals" / "eval_20261120_idealo_unsubscribe_action.json").is_file())
+
+        # 4. Live cloud resolution prefers active/discovered cloud model over stale fixture placeholders
+        with mock.patch.object(self.rt, "_resolve_provider_api_key", side_effect=lambda p: ("sk-test-openai", "vault.enc") if p == "openai" else ("", "none")), \
+             mock.patch.object(self.rt, "_resolve_ready_cloud_model", return_value="openai:gpt-4o-mini"):
+            live_m, key_map = seeded_mgr._resolve_live_cloud_model_and_key("gemini:gemini-4-hydrogen (cloud)")
+        self.assertEqual(live_m, "openai:gpt-4o-mini")
+        self.assertIn("openai", key_map)
+
+        # 5. Live mode skips empty-prompt fixtures cleanly instead of prompting a model with ""
+        empty_prompt_case = {
+            "eval_id": "eval_empty_prompt_live",
+            "title": "Empty prompt",
+            "user_msg": "",
+            "mode": {"web_enabled": False, "mail_enabled": False},
+            "sources": [],
+            "expected": {},
+        }
+        live_empty = seeded_mgr.run_eval_case(empty_prompt_case, targets=("local_gemma", "cloud"), mode="live")
+        self.assertFalse(live_empty["passed"])
+        self.assertTrue(live_empty["targets"]["local_gemma"].get("skipped_invalid"))
+        self.assertTrue(live_empty["targets"]["cloud"].get("skipped_invalid"))
+
 
 if __name__ == "__main__":
     unittest.main()

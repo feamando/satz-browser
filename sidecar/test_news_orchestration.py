@@ -1204,6 +1204,60 @@ class TestNewsOrchestration(unittest.TestCase):
         )
         self.assertEqual(skipped.get("skipped"), "user_paused")
 
+    def test_stratified_72h_briefing_pool_survives_single_feed_flood(self) -> None:
+        now = time.time()
+        # Simulate a single noisy feed drowning the most recent ~10h (130 articles > old LIMIT 120)
+        for i in range(130):
+            self.rt.news.upsert_article(
+                {
+                    "url": f"https://spammyfeed.example/listicle-{i}",
+                    "domain": "spammyfeed.example",
+                    "title": f"Top 10 Movie Reboots Number {i}",
+                    "snippet": f"Short blurb about item {i}.",
+                    "published_at": now - 60 - i,
+                },
+                language="en",
+            )
+        # Insert real followed-topic stories 20h and 36h old from distinct beat domains
+        ga_url = "https://www.pcgamer.com/game-awards-new-trailers-showcase/"
+        neuro_url = "https://www.polygon.com/neuromancer-apple-tv-trailer-sci-fi/"
+        self.rt.news.upsert_article(
+            {
+                "url": ga_url,
+                "domain": "pcgamer.com",
+                "title": "The Game Awards showcases GTA 6 and upcoming RPG game trailers",
+                "snippet": "Major studios debuted gameplay trailers at The Game Awards.",
+                "published_at": now - 20 * 3600,
+            },
+            language="en",
+        )
+        self.rt.news.upsert_article(
+            {
+                "url": neuro_url,
+                "domain": "polygon.com",
+                "title": "Neuromancer sci-fi series on Apple TV reveals new trailer",
+                "snippet": "First look at William Gibson cyberpunk adaptation Neuromancer.",
+                "published_at": now - 36 * 3600,
+            },
+            language="en",
+        )
+        self.rt.news.manage_topic({"action": "add", "name": "Gaming & RPGs", "keywords": "game awards, trailers, rpg", "watch": False})
+        self.rt.news.manage_topic({"action": "add", "name": "Cyberpunk & Sci-Fi", "keywords": "neuromancer, cyberpunk, sci-fi", "watch": False})
+        self.rt.news.recluster_and_rank()
+        self.rt.update_model_management_config({"role_news_reader": "template", "role_news_analyzer": "template"})
+
+        with mock.patch.object(self.rt.web, "search", return_value=[]):
+            ans = self.rt.news.answer_news_question("What is new in gaming and sci-fi?")
+        self.assertTrue(ans["ok"])
+        src_urls = {str(s.get("url") or "") for s in (ans.get("sources") or [])}
+        self.assertIn(ga_url, src_urls, f"Stratified pool dropped 20h-old Game Awards article: {src_urls}")
+        self.assertIn(neuro_url, src_urls, f"Stratified pool dropped 36h-old Neuromancer article: {src_urls}")
+        self.assertLessEqual(
+            sum(1 for u in src_urls if "spammyfeed.example" in u),
+            2,
+            f"Single domain flood dominated briefing sources: {src_urls}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

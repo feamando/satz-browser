@@ -81,6 +81,7 @@ STATIC_SYSTEM_PROMPT = (
     "- You HAVE full access to the live content of the user's open tabs in SOURCES and full read/write access to the local Satz Brain knowledge base.\n"
     "- NEVER say 'I am a language model and cannot store information' or 'I do not have a personal knowledge base'.\n"
     "- When the user asks about their emails, inbox, account, or open page (e.g. 'give me my latest email'), read the LIVE OPEN BROWSER TAB in SOURCES [1] directly and give the exact sender, subject, time/snippet, or content shown on the page.\n"
+    "- When answering about emails, inbox threads, or multiple messages, present findings as a clean scannable Markdown bullet list (- **Sender or Subject**: key takeaway or action [n], grouped under short bold headings when covering distinct categories) rather than a dense paragraph.\n"
     "- When the user asks to store, save, or remember any information (such as an address on an email, a contact, a person, an account, a project, or a note) into the knowledge base / Brain, confirm clearly what you are storing AND output a <brain_store> JSON block at the very end of your response in this exact format:\n"
     '<brain_store>{"type": "place", "name": "Short Entity Name", "summary": "One-line summary", "attributes": {"address": "...", "email": "..."}, "content": "Full details"}</brain_store>\n'
     "  Valid types: 'place', 'person', 'account', 'organization', 'project', 'note', 'decision'.\n"
@@ -560,6 +561,7 @@ class SatzSidecarRuntime:
         bookmark_interval_minutes: float = 30.0,
         news_interval_minutes: float = 60.0,
         evals_dir: Path | None = None,
+        start_background_workers: bool = True,
     ):
         self.sgs_root = sgs_root.resolve()
         self.legacy_store_path = store_path.resolve()
@@ -657,6 +659,7 @@ class SatzSidecarRuntime:
         self.mail = SatzMailManager(self)
         self.news = SatzNewsEngine(self)
         from satz_drives import SatzDrivesManager
+        from satz_eval_store import EvalExchangeStore
         from satz_evals import EvalManager
         from satz_i18n import SatzI18nManager
         from satz_notes import NotesManager
@@ -667,6 +670,11 @@ class SatzSidecarRuntime:
         from satz_whisper import WhisperRuntime
 
         self.telemetry = SatzTelemetryManager(self.legacy_store_path.parent, app_version=SATZ_SIDECAR_VERSION)
+        self.eval_store = EvalExchangeStore(
+            self.legacy_store_path.parent,
+            passwords=self.passwords,
+            runtime=self,
+        )
         self.drives = SatzDrivesManager(self)
         self.notes = NotesManager(self)
         self.whisper = WhisperRuntime(self)
@@ -720,17 +728,20 @@ class SatzSidecarRuntime:
             "errors": 0,
         }
         self.worker_thread = threading.Thread(target=self._ingest_worker_loop, daemon=True)
-        self.worker_thread.start()
         self.bookmark_thread = threading.Thread(target=self._bookmark_indexer_loop, daemon=True)
-        self.bookmark_thread.start()
         self.news_wake_event = threading.Event()
         self.news_sync_lock = threading.Lock()
         self.news_refresh_interval_secs = max(5.0, float(news_interval_minutes) * 60.0)
         self.news_sync_in_progress = False
-        self._news_sync_disabled = os.environ.get("SATZ_DISABLE_AUTO_NEWS_SYNC", "").strip() == "1"
+        self._news_sync_disabled = (not start_background_workers) or (
+            os.environ.get("SATZ_DISABLE_AUTO_NEWS_SYNC", "").strip() == "1"
+        )
         self.news_thread = threading.Thread(target=self._news_sync_loop, daemon=True)
-        if not self._news_sync_disabled:
-            self.news_thread.start()
+        if start_background_workers:
+            self.worker_thread.start()
+            self.bookmark_thread.start()
+            if not self._news_sync_disabled:
+                self.news_thread.start()
 
     def record_error(self, scope: str, err: Exception | str) -> dict[str, Any]:
         entry = {
@@ -3018,7 +3029,7 @@ class SatzSidecarRuntime:
             return "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text").strip()
 
         if provider_id in ("openai", "mistral"):
-            from satz_web_harness import shared_http_post_json
+            from satz_web_harness import extract_openai_text_content, shared_http_post_json
 
             endpoint = (
                 "https://api.openai.com/v1/chat/completions"
@@ -3062,7 +3073,7 @@ class SatzSidecarRuntime:
             choices = raw.get("choices") or []
             if not choices:
                 raise RuntimeError(f"{provider_id} returned no choices: {raw}")
-            return str(((choices[0].get("message") or {}).get("content")) or "").strip()
+            return extract_openai_text_content((choices[0].get("message") or {}).get("content")).strip()
 
         raise RuntimeError(f"Unsupported cloud provider: {provider_id}")
 
@@ -5394,17 +5405,38 @@ class SatzSidecarRuntime:
                 pass
 
         answer_txt = res.get("answer_text") or chat_answer(turn)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if getattr(self, "telemetry", None) is not None:
             try:
                 self.telemetry.record(
                     "web_answer",
                     "run_answer",
                     ok=bool(answer_txt),
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    duration_ms=elapsed_ms,
                     metrics={"band": str(band_label), "sources": len(sources_out)},
                 )
             except Exception:
                 pass
+        self.record_eval_exchange(
+            user_request=question,
+            model_response=answer_txt,
+            model_id="planck3 (web)",
+            origin="chat",
+            exchange_kind="web_answer",
+            conversation_id=session_id,
+            sources_meta=[
+                {"url": s.get("url", ""), "title": s.get("title", ""), "domain": s.get("domain", "")}
+                for s in sources_out
+            ],
+            context_snippets=[
+                {"domain": s.get("domain", ""), "title": s.get("title", ""), "snippet": s.get("snippet", "")}
+                for s in sources_out
+                if s.get("snippet")
+            ],
+            messages_meta={"band": str(band_str), "confidence10": conf10},
+            status="ok" if answer_txt else "error",
+            latency_ms=elapsed_ms,
+        )
 
         return {
             "answer": answer_txt,
@@ -5511,17 +5543,31 @@ class SatzSidecarRuntime:
             answer_str += f'\n"{context_snip}"'
         answer_str += f"\n\nconfidence: {conf:.1f}/10 ({band_label})"
 
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if getattr(self, "telemetry", None) is not None:
             try:
                 self.telemetry.record(
                     "reader",
                     "run_read",
                     ok=True,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    duration_ms=elapsed_ms,
                     metrics={"model": eff_reader_id, "sources": len(sources), "band": str(band_label)},
                 )
             except Exception:
                 pass
+        self.record_eval_exchange(
+            user_request=question,
+            model_response=answer_str,
+            model_id=eff_reader_id,
+            origin="chat",
+            exchange_kind="reader",
+            sources_meta=[
+                {"id": str(s.get("id") or ""), "url": str(s.get("url") or ""), "title": str(s.get("title") or "")}
+                for s in sources[:12]
+            ],
+            messages_meta={"band": str(band_label), "confidence": conf},
+            latency_ms=elapsed_ms,
+        )
 
         return {
             "answer": answer_str,
@@ -6110,8 +6156,14 @@ class SatzSidecarRuntime:
         if conversation_summary and conversation_summary.strip():
             history_lines.append(f"[Summary of earlier conversation: {conversation_summary.strip()[:600]}]")
         for pm in prior_messages[-6:]:
-            role_lbl = "User" if pm.get("role") == "user" else "Assistant"
+            role_val = pm.get("role")
+            role_lbl = "User" if role_val == "user" else "Assistant"
             content_str = str(pm.get("content") or "").strip()
+            if role_val == "assistant" and (
+                content_str in ("(no response)", "gemma stopped responding after 30 s.", "model stopped responding after 30 s.")
+                or content_str.startswith("[err] ")
+            ):
+                continue
             pm_imgs = pm.get("images")
             img_tag = (
                 f"[Attached {len(pm_imgs)} image(s)] "
@@ -6152,6 +6204,7 @@ class SatzSidecarRuntime:
         Writes a concise rolling summary of the conversation so far (max 600 characters).
         Uses Gemma when loaded, or deterministic turn condensation when offline/unloaded.
         """
+        t0 = time.perf_counter()
         turns = [
             f"{m.get('role', 'user')}: {str(m.get('content') or '').strip()[:300]}"
             for m in messages
@@ -6191,13 +6244,33 @@ class SatzSidecarRuntime:
                 raw_sum = self.gemma_tok.decode(gen_ids, skip_special_tokens=True).strip()
                 clean_sum = raw_sum.replace("\u2014", "-")
                 if clean_sum:
-                    return clean_sum[:600]
+                    out_s = clean_sum[:600]
+                    self.record_eval_exchange(
+                        user_request="\n".join(turns[-6:]),
+                        model_response=out_s,
+                        model_id=str(getattr(self, "_loaded_local_llm_id", "") or "gemma-4-e4b"),
+                        origin="chat",
+                        exchange_kind="summarize",
+                        messages_meta={"turns": len(turns), "has_prev_summary": bool(prev_summary)},
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return out_s
             except Exception as e:
                 self.record_error("gemma_summary", e)
 
         base = f"{prev_summary.strip()} | " if prev_summary.strip() else ""
         condensed = base + " ; ".join(t.replace("\n", " ")[:90] for t in turns[-6:])
-        return condensed[:600]
+        out_fb = condensed[:600]
+        self.record_eval_exchange(
+            user_request="\n".join(turns[-6:]),
+            model_response=out_fb,
+            model_id="deterministic",
+            origin="chat",
+            exchange_kind="summarize",
+            messages_meta={"turns": len(turns), "has_prev_summary": bool(prev_summary)},
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+        return out_fb
 
     def _answer_with_planck_stream(
         self,
@@ -6322,6 +6395,61 @@ class SatzSidecarRuntime:
             "Enable [+ web] to search the web, or add Gemma / a Cloud API key in Settings -> Models."
         )
 
+    def record_eval_exchange(
+        self,
+        *,
+        user_request: str,
+        model_response: str = "",
+        model_id: str = "",
+        provider_id: str = "",
+        effort_level: str = "",
+        origin: str = "chat",
+        exchange_kind: str = "chat",
+        conversation_id: str = "",
+        messages_meta: dict[str, Any] | None = None,
+        tool_calls: list[dict[str, Any]] | None = None,
+        sources_meta: list[dict[str, Any]] | None = None,
+        context_snippets: list[dict[str, Any]] | None = None,
+        status: str = "ok",
+        error_code: str = "",
+        latency_ms: float | None = None,
+    ) -> None:
+        """Best-effort local capture of a user request and model communication for future evals."""
+        store = getattr(self, "eval_store", None)
+        if store is None:
+            return
+        eff_provider = str(provider_id or "").strip()
+        if not eff_provider and model_id:
+            parsed = self._parse_cloud_model_id(model_id)
+            if parsed:
+                eff_provider = parsed[0]
+            elif "planck" in model_id.lower() or "hertz" in model_id.lower():
+                eff_provider = "planck"
+            elif model_id in ("deterministic", "template"):
+                eff_provider = "local"
+            else:
+                eff_provider = "local_llm"
+        try:
+            store.record_exchange(
+                user_request=user_request,
+                model_response=model_response,
+                model_id=model_id,
+                provider_id=eff_provider,
+                effort_level=effort_level,
+                origin=origin,
+                exchange_kind=exchange_kind,
+                conversation_id=conversation_id,
+                messages_meta=messages_meta,
+                tool_calls=tool_calls,
+                sources_meta=sources_meta,
+                context_snippets=context_snippets,
+                status=status,
+                error_code=error_code,
+                latency_ms=latency_ms,
+            )
+        except Exception:
+            pass
+
     def stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -6341,6 +6469,118 @@ class SatzSidecarRuntime:
         min_effort: str = "",
     ):
         """Generator yielding SSE dicts: {'delta': ...} then {'done': True, 'source_ids': [...], 'ms': ...}."""
+        t_wrap = time.perf_counter()
+        raw_user_msg = ""
+        for m in reversed(messages or []):
+            if isinstance(m, dict) and m.get("role") == "user":
+                raw_user_msg = str(m.get("content") or "").strip()
+                break
+        capture_ctx: dict[str, Any] = {}
+        delta_chunks: list[str] = []
+        done_ev: dict[str, Any] = {}
+        err_msg = ""
+        try:
+            for ev in self._stream_chat_impl(
+                messages,
+                sources,
+                web_enabled=web_enabled,
+                conversation_summary=conversation_summary,
+                mail_enabled=mail_enabled,
+                model_id=model_id,
+                conversation_id=conversation_id,
+                images=images,
+                open_tabs=open_tabs,
+                user_overrode_model=user_overrode_model,
+                origin=origin,
+                staged_files=staged_files,
+                drives_enabled=drives_enabled,
+                effort_override=effort_override,
+                min_effort=min_effort,
+                _eval_ctx=capture_ctx,
+            ):
+                if isinstance(ev, dict):
+                    if ev.get("replace_text") is not None:
+                        delta_chunks = [str(ev.get("replace_text") or "")]
+                    elif ev.get("delta"):
+                        delta_chunks.append(str(ev.get("delta") or ""))
+                    if ev.get("done"):
+                        done_ev = ev
+                yield ev
+        except Exception as exc:
+            err_msg = str(exc)
+            raise
+        finally:
+            req_txt = str(capture_ctx.get("user_request") or raw_user_msg or "")
+            if req_txt or delta_chunks or done_ev or err_msg:
+                resp_txt = str(done_ev.get("annotated_text") or "").strip() or "".join(delta_chunks).strip()
+                eff_model = str(done_ev.get("effective_model") or capture_ctx.get("model_id") or model_id or "")
+                r_info = done_ev.get("routing_info") if isinstance(done_ev.get("routing_info"), dict) else {}
+                eff_effort = str(r_info.get("effort_level") or capture_ctx.get("effort_level") or effort_override or "")
+                tool_calls = capture_ctx.get("tool_calls") or [
+                    {"name": str(t)} for t in (done_ev.get("tools_used") or []) if t
+                ]
+                sources_meta = capture_ctx.get("sources_meta") or [
+                    {
+                        "id": str(s.get("id") or ""),
+                        "url": str(s.get("url") or ""),
+                        "title": str(s.get("title") or ""),
+                        "domain": str(s.get("domain") or ""),
+                    }
+                    for s in (sources or [])[:12]
+                    if isinstance(s, dict)
+                ]
+                messages_meta = capture_ctx.get("messages_meta") or {
+                    "history_turns": len(messages or []),
+                    "has_summary": bool(conversation_summary),
+                    "web_enabled": bool(done_ev.get("effective_web", web_enabled)),
+                    "mail_enabled": bool(done_ev.get("effective_mail", mail_enabled)),
+                    "drives_enabled": bool(drives_enabled),
+                    "citations_ok": done_ev.get("citations_ok"),
+                    "citations_flagged": done_ev.get("citations_flagged"),
+                }
+                latency_val = (
+                    float(done_ev["ms"])
+                    if done_ev.get("ms") is not None
+                    else (time.perf_counter() - t_wrap) * 1000.0
+                )
+                err_val = err_msg or str(done_ev.get("error") or "")
+                self.record_eval_exchange(
+                    user_request=req_txt,
+                    model_response=resp_txt,
+                    model_id=eff_model,
+                    effort_level=eff_effort,
+                    origin=str(origin or "chat"),
+                    exchange_kind="chat",
+                    conversation_id=str(conversation_id or ""),
+                    messages_meta=messages_meta,
+                    tool_calls=tool_calls,
+                    sources_meta=sources_meta,
+                    context_snippets=capture_ctx.get("context_snippets"),
+                    status="error" if err_val else "ok",
+                    error_code=err_val,
+                    latency_ms=latency_val,
+                )
+
+    def _stream_chat_impl(
+        self,
+        messages: list[dict[str, Any]],
+        sources: list[dict[str, Any]],
+        web_enabled: bool = False,
+        conversation_summary: str = "",
+        mail_enabled: bool = False,
+        model_id: str = "",
+        conversation_id: str = "",
+        images: list[dict[str, Any]] | None = None,
+        open_tabs: list[dict[str, Any]] | None = None,
+        user_overrode_model: bool = False,
+        origin: str = "chat",
+        staged_files: list[dict[str, Any]] | None = None,
+        drives_enabled: bool = False,
+        effort_override: str = "",
+        min_effort: str = "",
+        _eval_ctx: dict[str, Any] | None = None,
+    ):
+        """Internal SSE generator implementation for `/chat`."""
         from src.planck3.candidates import main_entity
         from src.planck3.web import domain_of
 
@@ -6636,6 +6876,10 @@ class SatzSidecarRuntime:
         model_id = effective_model_id
         web_enabled = effective_web_enabled
         mail_enabled = effective_mail_enabled
+        if _eval_ctx is not None:
+            _eval_ctx["user_request"] = user_msg
+            _eval_ctx["model_id"] = model_id
+            _eval_ctx["effort_level"] = str(route_decision.get("effort_level") or "")
 
         active_images = self._parse_chat_images(raw_current_images)
         prior_cutoff = last_user_idx if last_user_idx >= 0 else max(0, len(messages) - 1)
@@ -7349,6 +7593,11 @@ class SatzSidecarRuntime:
                 for idx, m in enumerate(sum_msgs, 1)
                 if m.get("message_id")
             }
+            msg_by_mid = {
+                str(m["message_id"]): m
+                for m in sum_msgs
+                if m.get("message_id")
+            }
             if sum_shape.get("empty_reason") or not sum_shape.get("topics"):
                 w_days = int(sum_shape.get("window_days") or 7)
                 h_promos = int((sum_shape.get("counts") or {}).get("hidden_promotions") or 0)
@@ -7357,22 +7606,79 @@ class SatzSidecarRuntime:
                     + (f" ({h_promos} promotion{'s' if h_promos != 1 else ''} hidden.)" if h_promos else "")
                 )
             else:
-                sum_lines: list[str] = []
-                for t_item in sum_shape.get("topics") or []:
-                    cites = " ".join(
-                        f"[{idx_by_mid[mid]}]"
-                        for mid in (t_item.get("message_ids") or [])
-                        if mid in idx_by_mid
+                topics_list = list(sum_shape.get("topics") or [])
+                h_promos = int((sum_shape.get("counts") or {}).get("hidden_promotions") or 0)
+                date_lbl = str(sum_shape.get("date_range") or "").strip()
+                header_bits = [f"{len(topics_list)} topic{'s' if len(topics_list) != 1 else ''}"]
+                if date_lbl:
+                    header_bits.append(date_lbl)
+                if h_promos > 0:
+                    header_bits.append(f"{h_promos} promotion{'s' if h_promos != 1 else ''} hidden")
+
+                _URGENT_CUES = {"payment", "delivery", "deadline", "approval", "needs reply", "question", "action needed"}
+
+                def _fmt_sum_bullet(t_item: dict[str, Any]) -> str:
+                    t_title = str(t_item.get("title") or "").strip()
+                    cue_low = str(t_item.get("cue") or "").strip().lower()
+                    t_mids = [str(mid).strip() for mid in (t_item.get("message_ids") or []) if str(mid).strip()]
+                    meta_parts: list[str] = [cue_low] if cue_low and cue_low not in ("info", "recent message") else []
+                    sent_parts: list[str] = []
+                    used_cites: set[str] = set()
+                    for s in (t_item.get("sentences") or []):
+                        stxt = str(s.get("text") or "").strip()
+                        if not stxt:
+                            continue
+                        s_cites_list = [
+                            f"[{idx_by_mid[mid]}]"
+                            for mid in (s.get("message_ids") or [])
+                            if mid in idx_by_mid
+                        ]
+                        for c in s_cites_list:
+                            used_cites.add(c)
+                        s_cites = " ".join(dict.fromkeys(s_cites_list))
+                        sent_parts.append(f"{stxt} {s_cites}".strip() if s_cites else stxt)
+                    fallback_cites = " ".join(
+                        dict.fromkeys(
+                            f"[{idx_by_mid[mid]}]"
+                            for mid in t_mids
+                            if mid in idx_by_mid and f"[{idx_by_mid[mid]}]" not in used_cites
+                        )
                     )
-                    sent_txt = " ".join(
-                        str(s.get("text") or "").strip()
-                        for s in (t_item.get("sentences") or [])
-                        if s.get("text")
-                    )
-                    sum_lines.append(
-                        f"- **{t_item.get('title')}** ({t_item.get('cue')}): {sent_txt} {cites}".strip()
-                    )
-                full_raw = "\n".join(sum_lines)
+                    joined_sents = " ".join(sent_parts).strip()
+                    hay_low = f"{t_title} {joined_sents}".lower()
+                    seen_senders: set[str] = set()
+                    for mid in t_mids:
+                        m_obj = msg_by_mid.get(mid)
+                        if not m_obj:
+                            continue
+                        s_lbl = str(m_obj.get("from_name") or m_obj.get("from_addr") or "").strip()
+                        s_key = s_lbl.lower()
+                        if s_lbl and s_key not in seen_senders and s_key not in hay_low:
+                            seen_senders.add(s_key)
+                            meta_parts.append(s_lbl)
+                    meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                    line = f"- **{t_title}**{meta_str}: {joined_sents}".strip()
+                    if fallback_cites:
+                        line = f"{line} {fallback_cites}"
+                    return line
+
+                urgent_lines = [
+                    _fmt_sum_bullet(t_item)
+                    for t_item in topics_list
+                    if str(t_item.get("cue") or "").strip().lower() in _URGENT_CUES
+                ]
+                update_lines = [
+                    _fmt_sum_bullet(t_item)
+                    for t_item in topics_list
+                    if str(t_item.get("cue") or "").strip().lower() not in _URGENT_CUES
+                ]
+                blocks_out = [f"**Inbox summary ({', '.join(header_bits)}):**"]
+                if urgent_lines and update_lines:
+                    blocks_out.append("**Action needed**\n" + "\n".join(urgent_lines))
+                    blocks_out.append("**Updates & changes**\n" + "\n".join(update_lines))
+                else:
+                    blocks_out.append("\n".join(urgent_lines or update_lines))
+                full_raw = "\n\n".join(blocks_out)
             in_brain_tag = True
             first_delta_ts = first_delta_ts or time.perf_counter()
             yield {"status": "streaming response tokens...", "phase": "streaming"}
@@ -7485,7 +7791,7 @@ class SatzSidecarRuntime:
                     eff_max_rounds = 0
                 elif is_any_settings_origin or qt_eff in ("comparison_research", "coding_technical"):
                     eff_max_rounds = 4
-                elif qt_eff in ("factual_web", "mail_query", "tab_qa"):
+                elif qt_eff in ("factual_web", "mail_query", "tab_qa") or bool(prior) or bool(should_run_web):
                     eff_max_rounds = 2
                 else:
                     eff_max_rounds = 1
@@ -8326,6 +8632,17 @@ class SatzSidecarRuntime:
             for t in getattr(session_harness, "tool_trace", [])
             if t.get("name")
         ]
+        declared_tools_list = list(getattr(session_harness, "last_declared_tools", None) or [])
+        if not declared_tools_list and not mail_summary_handled and not planck_handled:
+            declared_tools_list = [
+                str(fd.get("name") or "")
+                for fd in session_harness._active_tools_spec(
+                    bool(should_run_web),
+                    allow_actor_tools=True,
+                    allow_mail_tools=True,
+                )
+                if fd.get("name")
+            ]
         chars_cut_total = sum(
             max(0, int(st.get("chars_captured") or 0) - int(st.get("chars_sent") or 0))
             for st in source_stats_list
@@ -8364,6 +8681,7 @@ class SatzSidecarRuntime:
             "effective_mail": mail_enabled,
             "routing_info": routing_info_out,
             "tools_used": tools_used_list,
+            "declared_tools": declared_tools_list,
         }
         if result_shape is not None:
             done_payload["result_shape"] = result_shape
@@ -8430,6 +8748,51 @@ class SatzSidecarRuntime:
                 )
             except Exception:
                 pass
+        if _eval_ctx is not None:
+            _eval_ctx["user_request"] = user_msg
+            _eval_ctx["model_id"] = model_id
+            _eval_ctx["effort_level"] = eff_effort_final
+            _eval_ctx["tool_calls"] = [
+                {
+                    "name": str(tr.get("name") or ""),
+                    "args": tr.get("args"),
+                    "ok": tr.get("ok"),
+                }
+                for tr in (getattr(session_harness, "tool_trace", None) or [])[:20]
+                if isinstance(tr, dict)
+            ]
+            _eval_ctx["sources_meta"] = [
+                {
+                    "id": str(hs.get("id") or ""),
+                    "url": str(hs.get("url") or ""),
+                    "title": str(hs.get("title") or ""),
+                    "domain": str(hs.get("domain") or ""),
+                    "kind": str(hs.get("kind") or ""),
+                }
+                for hs in hydrated_sources[:16]
+            ]
+            _eval_ctx["context_snippets"] = [
+                {
+                    "domain": str(hs.get("domain") or ""),
+                    "title": str(hs.get("title") or ""),
+                    "excerpt": str(hs.get("text") or hs.get("snippet") or "")[:900],
+                }
+                for hs in hydrated_sources[:8]
+                if str(hs.get("text") or hs.get("snippet") or "").strip()
+            ]
+            _eval_ctx["messages_meta"] = {
+                "history_turns": len(messages or []),
+                "has_summary": bool(conversation_summary),
+                "web_enabled": bool(web_enabled),
+                "mail_enabled": bool(mail_enabled),
+                "drives_enabled": bool(drives_enabled),
+                "query_type": str(route_decision.get("query_type") or ""),
+                "llm_rounds": llm_rounds_used,
+                "thinking_mode": thinking_mode_used,
+                "citations_ok": int(cite_res.get("citations_ok") or 0),
+                "citations_flagged": flagged_cnt,
+                "brain_sources_count": len(brain_sources),
+            }
         yield done_payload
 
     def get_conversation_source_previews(self, conversation_id: str) -> dict[str, Any]:
@@ -13170,6 +13533,21 @@ def make_sidecar_server(
                         "evals_dir": str(runtime.evals.evals_dir),
                     }
                 )
+            if route_path == "/evals/logs/config":
+                return self._json(runtime.eval_store.get_config())
+            if route_path == "/evals/logs/summary":
+                try:
+                    return self._json(
+                        runtime.eval_store.summarize_range(
+                            start_date=query_params.get("start_date"),
+                            end_date=query_params.get("end_date"),
+                            tz_offset_min=query_params.get("tz_offset_min"),
+                            include_preunlock=str(query_params.get("include_preunlock") or "0") in ("1", "true"),
+                            max_bytes=int(query_params.get("max_bytes") or 1_000_000),
+                        )
+                    )
+                except ValueError as ve:
+                    return self._json({"ok": False, "error": str(ve)}, 400)
             if route_path.startswith("/mail/outbox/"):
                 parts = [p for p in route_path.split("/") if p]
                 if len(parts) == 3 and parts[0] == "mail" and parts[1] == "outbox":
@@ -14689,6 +15067,54 @@ def make_sidecar_server(
                     return self._json({"ok": deleted, "eval_id": eid}, 200 if deleted else 404)
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/evals/logs/config":
+                try:
+                    return self._json(
+                        runtime.eval_store.set_config(
+                            enabled=data.get("enabled") if "enabled" in data else None,
+                            retention_days=int(data["retention_days"]) if data.get("retention_days") is not None else None,
+                            max_db_bytes=int(data["max_db_bytes"]) if data.get("max_db_bytes") is not None else None,
+                        )
+                    )
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/evals/logs/export":
+                try:
+                    return self._json(
+                        runtime.eval_store.export_range(
+                            start_date=data.get("start_date"),
+                            end_date=data.get("end_date"),
+                            tz_offset_min=data.get("tz_offset_min"),
+                            include_preunlock=bool(data.get("include_preunlock", False)),
+                            scrub_pii=bool(data.get("scrub_pii", True)),
+                            include_context=bool(data.get("include_context", False)),
+                            max_bytes=int(data.get("max_bytes") or 1_000_000),
+                            fmt=str(data.get("format") or "jsonl"),
+                        )
+                    )
+                except ValueError as ve:
+                    return self._json({"ok": False, "error": str(ve)}, 400)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 500)
+
+            if self.path == "/evals/logs/clear":
+                try:
+                    return self._json(
+                        runtime.eval_store.clear_logs(
+                            scope=str(data.get("scope") or "active"),
+                            start_date=data.get("start_date"),
+                            end_date=data.get("end_date"),
+                            tz_offset_min=data.get("tz_offset_min"),
+                        )
+                    )
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except ValueError as ve:
+                    return self._json({"ok": False, "error": str(ve)}, 400)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 500)
 
             if self.path == "/news/reweigh":
                 meta = data.get("answer_meta")

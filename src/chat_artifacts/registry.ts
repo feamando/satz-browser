@@ -1,4 +1,5 @@
 import { escapeHtml, renderArtifactTextFallbackHtml } from "./helpers";
+import { isNewTabModClick, shouldActivateOnClick } from "../keys";
 import { renderAnswerSourcesArtifactHtml } from "./answer_sources";
 import { renderClarifyCardArtifactHtml } from "./clarify_card";
 import { renderComparisonTableArtifactHtml } from "./comparison_table";
@@ -75,13 +76,31 @@ export function bindChatArtifactsEvents(
   actions: ChatArtifactActions
 ): void {
   container.querySelectorAll("[data-ca-open-url]").forEach((btn) => {
+    const readOpenTarget = () => {
+      const el = btn as HTMLElement;
+      return {
+        url: el.getAttribute("data-ca-open-url") ?? "",
+        title: el.getAttribute("data-ca-open-title") ?? "",
+      };
+    };
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      const el = btn as HTMLElement;
-      const url = el.getAttribute("data-ca-open-url") ?? "";
-      const title = el.getAttribute("data-ca-open-title") ?? url;
+      const { url, title } = readOpenTarget();
       if (url && actions.onOpenUrlAsTab) {
-        actions.onOpenUrlAsTab(url, title, true);
+        actions.onOpenUrlAsTab(url, title || url, shouldActivateOnClick(ev as MouseEvent));
+      }
+    });
+    btn.addEventListener("mousedown", (ev) => {
+      if ((ev as MouseEvent).button === 1) ev.preventDefault();
+    });
+    btn.addEventListener("auxclick", (ev) => {
+      const me = ev as MouseEvent;
+      if (me.button !== 1) return;
+      me.preventDefault();
+      me.stopPropagation();
+      const { url, title } = readOpenTarget();
+      if (url && actions.onOpenUrlAsTab) {
+        actions.onOpenUrlAsTab(url, title || url, false);
       }
     });
   });
@@ -98,15 +117,20 @@ export function bindChatArtifactsEvents(
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       const el = btn as HTMLElement;
+      const me = ev as MouseEvent;
+      // Avoid opening twice when the same element also carries [data-ca-open-url].
+      if (isNewTabModClick(me) && el.hasAttribute("data-ca-open-url")) {
+        return;
+      }
       const idx = Number(el.getAttribute("data-ca-read-cite") ?? "0");
       const sid = el.getAttribute("data-ca-source-id") || null;
-      if (actions.onClickCitation && idx > 0) {
+      if (!isNewTabModClick(me) && actions.onClickCitation && idx > 0) {
         actions.onClickCitation(idx, sid);
       } else {
         const url = el.getAttribute("data-ca-open-url") ?? "";
         const title = el.getAttribute("data-ca-open-title") ?? url;
         if (url && actions.onOpenUrlAsTab) {
-          actions.onOpenUrlAsTab(url, title, true);
+          actions.onOpenUrlAsTab(url, title, shouldActivateOnClick(me));
         }
       }
     });

@@ -900,18 +900,93 @@ def infer_eval_assertions(
 
 
 class EvalManager:
-    """Manages `docs/evals/*.json` sanitized regression fixtures & dual-target evaluation."""
+    """Manages sanitized regression eval fixtures & dual-target evaluation."""
 
-    def __init__(self, runtime: Any, evals_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        runtime: Any,
+        evals_dir: Path | None = None,
+        seed_dir: Path | None = None,
+    ) -> None:
         self.runtime = runtime
+        bundle_root = Path(__file__).resolve().parent.parent
+        default_bundled_dir = bundle_root / "docs" / "evals"
+        is_dev_checkout = (bundle_root / "src-tauri" / "Cargo.toml").is_file()
+
         if evals_dir is not None:
             self.evals_dir = Path(evals_dir)
+            self.seed_dir: Path | None = Path(seed_dir) if seed_dir is not None else None
+        elif is_dev_checkout:
+            self.evals_dir = default_bundled_dir
+            self.seed_dir = Path(seed_dir) if seed_dir is not None else None
         else:
-            self.evals_dir = Path(__file__).resolve().parent.parent / "docs" / "evals"
+            legacy_store = getattr(runtime, "legacy_store_path", None)
+            if legacy_store is not None:
+                self.evals_dir = Path(legacy_store).resolve().parent / "regression_evals"
+            else:
+                self.evals_dir = default_bundled_dir
+            self.seed_dir = Path(seed_dir) if seed_dir is not None else default_bundled_dir
+
+        if self.seed_dir is not None:
+            try:
+                self._seed_baseline_evals()
+            except Exception:
+                pass
 
     def _ensure_dir(self) -> Path:
         self.evals_dir.mkdir(parents=True, exist_ok=True)
         return self.evals_dir
+
+    def _deleted_marker_path(self) -> Path:
+        return self.evals_dir / ".deleted_baselines.json"
+
+    def _load_deleted_baselines(self) -> set[str]:
+        mp = self._deleted_marker_path()
+        if not mp.is_file():
+            return set()
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return {str(x) for x in raw if str(x).strip()}
+        except Exception:
+            pass
+        return set()
+
+    def _record_deleted_baseline(self, filename: str) -> None:
+        if not filename:
+            return
+        deleted = self._load_deleted_baselines()
+        if filename in deleted:
+            return
+        deleted.add(filename)
+        try:
+            self._ensure_dir()
+            self._deleted_marker_path().write_text(
+                json.dumps(sorted(deleted), indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _seed_baseline_evals(self) -> int:
+        if self.seed_dir is None or not self.seed_dir.is_dir():
+            return 0
+        try:
+            if self.seed_dir.resolve() == self.evals_dir.resolve():
+                return 0
+        except Exception:
+            pass
+        self._ensure_dir()
+        deleted = self._load_deleted_baselines()
+        copied = 0
+        for src_file in sorted(self.seed_dir.glob("eval_*.json")):
+            if not src_file.is_file() or src_file.name in deleted:
+                continue
+            dest_file = self.evals_dir / src_file.name
+            if not dest_file.exists():
+                shutil.copy2(src_file, dest_file)
+                copied += 1
+        return copied
 
     def _path_for_id(self, eval_id: str) -> Path:
         clean_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", (eval_id or "").strip())
@@ -922,6 +997,11 @@ class EvalManager:
         return self._ensure_dir() / clean_id
 
     def list_evals(self) -> list[dict[str, Any]]:
+        if self.seed_dir is not None and not self.evals_dir.exists():
+            try:
+                self._seed_baseline_evals()
+            except Exception:
+                pass
         if not self.evals_dir.exists():
             return []
         items: list[dict[str, Any]] = []
@@ -952,6 +1032,8 @@ class EvalManager:
         p = self._path_for_id(eval_id)
         if p.exists():
             p.unlink()
+            if self.seed_dir is not None and (self.seed_dir / p.name).is_file():
+                self._record_deleted_baseline(p.name)
             return True
         return False
 
@@ -1092,6 +1174,7 @@ class EvalManager:
             "eval_id": eval_id,
             "title": str(case.get("title") or eval_id),
             "passed": overall_ok,
+            "mode": mode,
             "ran_at": _utc_iso(),
             "targets": target_results,
         }
@@ -1101,10 +1184,12 @@ class EvalManager:
                 on_disk = json.loads(p.read_text(encoding="utf-8"))
                 on_disk["last_run"] = {
                     "ran_at": run_summary["ran_at"],
+                    "mode": mode,
                     "passed": overall_ok,
                     **{
                         k: {
                             "passed": v.get("passed", False),
+                            "skipped": bool(v.get("skipped_no_key") or v.get("skipped_no_model") or v.get("skipped_invalid") or v.get("skipped")),
                             "summary": v.get("summary", ""),
                             "failures": v.get("failures", []),
                             "tools_used": v.get("tools_used", []),
@@ -1124,6 +1209,18 @@ class EvalManager:
         mode: str = "deterministic",
     ) -> dict[str, Any]:
         cases = self.list_evals()
+        if not cases:
+            return {
+                "ok": False,
+                "empty": True,
+                "error": "No regression eval fixtures found in evals directory.",
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "mode": mode,
+                "ran_at": _utc_iso(),
+                "results": [],
+            }
         results: list[dict[str, Any]] = []
         passed_cnt = 0
         for c in cases:
@@ -1136,6 +1233,7 @@ class EvalManager:
             "total": len(cases),
             "passed": passed_cnt,
             "failed": len(cases) - passed_cnt,
+            "mode": mode,
             "ran_at": _utc_iso(),
             "results": results,
         }
@@ -1310,7 +1408,7 @@ class EvalManager:
         return failures
 
     def _resolve_live_cloud_model_and_key(self, preferred_model_id: str = "") -> tuple[str, dict[str, tuple[str, str]]]:
-        """Resolves available Cloud API keys from `self.runtime` (unlocked vault or env) without leaking to disk."""
+        """Resolves available Cloud API keys and a valid live Cloud model without leaking keys to disk."""
         resolved_keys: dict[str, tuple[str, str]] = {}
         spec_list = list(getattr(self.runtime, "CLOUD_PROVIDERS_SPEC", []) or [])
         for sp in spec_list:
@@ -1326,24 +1424,59 @@ class EvalManager:
         if not resolved_keys:
             return "", {}
 
-        # Prefer preferred_model_id if its provider has a key, otherwise configured role chat model, otherwise first ready provider
+        # 1. Prefer the user's active configured/discovered cloud model so live evals test real configured models
+        #    rather than stale synthetic fixture placeholders (e.g. `gemini:gemini-4-hydrogen (cloud)`).
+        if hasattr(self.runtime, "_resolve_ready_cloud_model"):
+            try:
+                ready_m = str(self.runtime._resolve_ready_cloud_model() or "").strip()
+                if ":" in ready_m and ready_m.split(":", 1)[0].strip().lower() in resolved_keys:
+                    return ready_m, resolved_keys
+            except Exception:
+                pass
+
+        # 2. Check cached/discovered models via `get_model_management_config`
+        discovered_by_pid: dict[str, list[str]] = {}
+        if hasattr(self.runtime, "get_model_management_config"):
+            try:
+                cfg = self.runtime.get_model_management_config()
+                roles = (cfg or {}).get("roles") or {}
+                for role_key in ("effective_chat", "chat"):
+                    rm = str(roles.get(role_key) or "").strip()
+                    if ":" in rm and rm.split(":", 1)[0].strip().lower() in resolved_keys:
+                        return rm, resolved_keys
+                for cp in (cfg or {}).get("cloud_providers") or []:
+                    cp_id = str(cp.get("id") or "").strip().lower()
+                    if cp_id in resolved_keys:
+                        m_ids = [str(m.get("id") or "").strip() for m in (cp.get("models") or []) if m.get("id")]
+                        if m_ids:
+                            discovered_by_pid[cp_id] = m_ids
+            except Exception:
+                pass
+
+        # 3. Use preferred_model_id if its provider has a key and either no discovered catalog contradicts it
+        #    or it appears in the discovered list; otherwise pick first discovered or default model.
         if ":" in preferred_model_id:
             pref_pid = preferred_model_id.split(":", 1)[0].strip().lower()
             if pref_pid in resolved_keys:
-                return preferred_model_id, resolved_keys
-        try:
-            cfg = self.runtime.get_model_config() if hasattr(self.runtime, "get_model_config") else {}
-            chat_m = str(((cfg or {}).get("roles") or {}).get("chat") or "")
-            if ":" in chat_m and chat_m.split(":", 1)[0].strip().lower() in resolved_keys:
-                return chat_m, resolved_keys
-        except Exception:
-            pass
+                disc = discovered_by_pid.get(pref_pid) or []
+                if not disc or preferred_model_id in disc:
+                    return preferred_model_id, resolved_keys
+                return disc[0], resolved_keys
+
+        fallback_defaults = {
+            "gemini": "gemini:gemini-3.8-flash",
+            "anthropic": "anthropic:claude-3-5-sonnet-latest",
+            "openai": "openai:gpt-4o-mini",
+            "mistral": "mistral:mistral-large-latest",
+        }
         for sp in spec_list:
-            pid = str(sp.get("id") or "")
+            pid = str(sp.get("id") or "").strip().lower()
             if pid in resolved_keys:
-                models = list(sp.get("models") or [])
-                if models:
-                    return f"{pid}:{models[0]['slug']} (cloud)", resolved_keys
+                disc = discovered_by_pid.get(pid) or []
+                if disc:
+                    return disc[0], resolved_keys
+                if pid in fallback_defaults:
+                    return fallback_defaults[pid], resolved_keys
         return "", resolved_keys
 
     def _execute_single_target(self, case: dict[str, Any], *, target: str, mode: str) -> dict[str, Any]:
@@ -1356,7 +1489,12 @@ class EvalManager:
         shared_gemma = False
         try:
             sgs_root = getattr(self.runtime, "sgs_root", Path(__file__).resolve().parent.parent.parent / "sgs")
-            rt = SatzSidecarRuntime(sgs_root=sgs_root, store_path=temp_dir / "eval_store.sqlite", evals_dir=temp_dir / "evals")
+            rt = SatzSidecarRuntime(
+                sgs_root=sgs_root,
+                store_path=temp_dir / "eval_store.sqlite",
+                evals_dir=temp_dir / "evals",
+                start_background_workers=False,
+            )
             rt.mail.pipeline.stop_worker()
             seeded_sources = self._seed_isolated_runtime(rt, case, cid)
 
@@ -1372,22 +1510,56 @@ class EvalManager:
             msgs.append({"role": "user", "content": user_msg})
 
             if mode == "live":
+                if not user_msg.strip():
+                    return {
+                        "target": target,
+                        "passed": False,
+                        "skipped_invalid": True,
+                        "failures": ["Eval fixture has an empty user prompt and cannot be replayed against a live model."],
+                        "summary": f"{target}: SKIPPED (empty prompt)",
+                    }
                 if target == "local_gemma":
-                    gemma_dir = self.runtime._gemma_dir()
-                    if not gemma_dir.exists():
-                        return {
-                            "target": target,
-                            "passed": False,
-                            "failures": [f"Local Gemma model directory not found: {gemma_dir}"],
-                            "summary": "local_gemma: MODEL_NOT_FOUND",
-                        }
-                    if getattr(self.runtime, "gemma_model", None) is None:
-                        self.runtime.ensure_gemma()
+                    local_mgr = getattr(self.runtime, "local_models", None)
+                    local_model_id = "gemma-4-e4b"
+                    has_local_ready = False
+                    if local_mgr is not None and hasattr(local_mgr, "has_ready_local_llm"):
+                        if local_mgr.has_ready_local_llm("gemma-4-e4b"):
+                            has_local_ready = True
+                        else:
+                            alt_id = local_mgr.first_ready_local_llm_id()
+                            if alt_id:
+                                local_model_id = alt_id
+                                has_local_ready = True
+                    if not has_local_ready:
+                        gemma_dir = self.runtime._gemma_dir()
+                        if not gemma_dir.exists():
+                            return {
+                                "target": target,
+                                "passed": False,
+                                "skipped_no_model": True,
+                                "failures": [f"No ready local model found ({gemma_dir})."],
+                                "summary": "local_gemma: NO_MODEL (download or link a local model in Settings)",
+                            }
+                    target_dir = self.runtime._gemma_dir(local_model_id)
+                    is_real_ensure = getattr(self.runtime.ensure_gemma, "__func__", None) is SatzSidecarRuntime.ensure_gemma
+                    if getattr(self.runtime, "gemma_model", None) is None or (
+                        is_real_ensure and getattr(self.runtime, "_loaded_local_llm_dir", None) not in (None, target_dir)
+                    ):
+                        if is_real_ensure:
+                            self.runtime.ensure_gemma(local_model_id)
+                        else:
+                            self.runtime.ensure_gemma()
+                    if local_mgr is not None and getattr(rt, "local_models", None) is not None:
+                        try:
+                            rt.local_models._data = copy.deepcopy(local_mgr._data)
+                        except Exception:
+                            pass
                     rt.gemma_tok = self.runtime.gemma_tok
                     rt.gemma_model = self.runtime.gemma_model
                     rt.gemma_processor = self.runtime.gemma_processor
                     rt.gemma_device = self.runtime.gemma_device
                     rt.gemma_infer_lock = self.runtime.gemma_infer_lock
+                    rt._loaded_local_llm_dir = getattr(self.runtime, "_loaded_local_llm_dir", target_dir)
                     shared_gemma = True
                     events = list(
                         rt.stream_chat(
@@ -1395,8 +1567,13 @@ class EvalManager:
                             sources=seeded_sources,
                             web_enabled=web_en,
                             mail_enabled=mail_en,
-                            model_id="gemma-4-e4b (local)",
+                            model_id=(
+                                "gemma-4-e4b (local)"
+                                if local_model_id == "gemma-4-e4b"
+                                else local_model_id
+                            ),
                             conversation_id=cid,
+                            user_overrode_model=True,
                             origin=origin_val,
                         )
                     )
@@ -1423,6 +1600,7 @@ class EvalManager:
                                 mail_enabled=mail_en,
                                 model_id=live_cloud_model,
                                 conversation_id=cid,
+                                user_overrode_model=True,
                                 origin=origin_val,
                             )
                         )
@@ -1437,6 +1615,7 @@ class EvalManager:
                     bad_ans=bad_ans,
                     expected=expected,
                     declared_tools=declared_tools,
+                    origin=origin_val,
                 )
             else:
                 events = self._run_deterministic_local_eval(
@@ -1449,24 +1628,33 @@ class EvalManager:
                     bad_ans=bad_ans,
                     expected=expected,
                     declared_tools=declared_tools,
+                    origin=origin_val,
                 )
 
             done_ev = [e for e in events if e.get("done")][-1] if any(e.get("done") for e in events) else {}
             full_text = str(done_ev.get("annotated_text") or "") or "".join(str(e.get("delta") or "") for e in events)
-            # In offline deterministic harness runs, inspect all harness-declared tools too if live API didn't populate via capture
+            if not declared_tools and isinstance(done_ev.get("declared_tools"), list):
+                declared_tools = [str(x) for x in done_ev.get("declared_tools") if x]
+            # Fallback if stream_chat did not emit declared_tools
             if not declared_tools:
                 from satz_web_harness import WebSearchSessionHarness
 
                 tmp_h = WebSearchSessionHarness(
                     rt,
-                    combined_sources=[],
-                    hydrated_sources=[],
+                    combined_sources=seeded_sources,
+                    hydrated_sources=seeded_sources,
                     used_source_ids=[],
                     cited_web_sources=[],
                     source_stats_list=[],
                     conversation_id=cid,
+                    user_msg=user_msg,
+                    conversation_origin=origin_val,
+                    mail_enabled=mail_en,
                 )
-                declared_tools = [fd["name"] for fd in tmp_h._active_tools_spec(web_en, allow_actor_tools=True, allow_mail_tools=True)]
+                declared_tools = [
+                    fd["name"]
+                    for fd in tmp_h._active_tools_spec(web_en, allow_actor_tools=True, allow_mail_tools=True)
+                ]
 
             failures = self._evaluate_assertions(
                 expected,
@@ -1550,6 +1738,7 @@ class EvalManager:
         bad_ans: str,
         expected: dict[str, Any],
         declared_tools: list[str],
+        origin: str = "chat",
     ) -> list[dict[str, Any]]:
         req_tools = list(expected.get("expected_tools") or [])
         call_round = {"n": 0}
@@ -1604,6 +1793,8 @@ class EvalManager:
                     mail_enabled=mail_en,
                     model_id="gemini:gemini-4-hydrogen (cloud)",
                     conversation_id=cid,
+                    user_overrode_model=True,
+                    origin=origin,
                 )
             )
 
@@ -1619,6 +1810,7 @@ class EvalManager:
         bad_ans: str,
         expected: dict[str, Any],
         declared_tools: list[str],
+        origin: str = "chat",
     ) -> list[dict[str, Any]]:
         import numpy  # noqa: F401 - prevent sys.modules eviction after patch.dict exit
         import torch  # noqa: F401 - prevent sys.modules eviction after patch.dict exit
@@ -1627,12 +1819,15 @@ class EvalManager:
         # Capture exact declared local tools spec
         probe_h = WebSearchSessionHarness(
             rt,
-            combined_sources=[],
-            hydrated_sources=[],
+            combined_sources=seeded_sources,
+            hydrated_sources=seeded_sources,
             used_source_ids=[],
             cited_web_sources=[],
             source_stats_list=[],
             conversation_id=cid,
+            user_msg=str((msgs[-1] if msgs else {}).get("content") or ""),
+            conversation_origin=origin,
+            mail_enabled=mail_en,
         )
         for fd in probe_h._active_tools_spec(web_en, allow_actor_tools=True, allow_mail_tools=True):
             nm = str(fd.get("name") or "")
@@ -1711,5 +1906,7 @@ class EvalManager:
                     mail_enabled=mail_en,
                     model_id="gemma-4-e4b (local)",
                     conversation_id=cid,
+                    user_overrode_model=True,
+                    origin=origin,
                 )
             )

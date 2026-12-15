@@ -24,6 +24,16 @@ export function isModKey(e: KeyboardEvent | MouseEvent): boolean {
   return IS_MAC ? e.metaKey : e.ctrlKey;
 }
 
+/** True when left-click carries Cmd (macOS) or Ctrl without Alt (new-tab modifier). */
+export function isNewTabModClick(e: MouseEvent): boolean {
+  return (e.metaKey || e.ctrlKey) && !e.altKey;
+}
+
+/** Foreground activation on link click: false for background Cmd/Ctrl+Click, true on normal click or Shift+Cmd/Ctrl+Click. */
+export function shouldActivateOnClick(e: MouseEvent): boolean {
+  return !isNewTabModClick(e) || e.shiftKey;
+}
+
 export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
   window.addEventListener("keydown", (e: KeyboardEvent) => {
     const mod = isModKey(e);

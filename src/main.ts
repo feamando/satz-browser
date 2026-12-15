@@ -82,11 +82,14 @@ import {
   sidecarFetchConversationPreviews,
   sidecarFetchDigest,
   sidecarFetchDoctor,
+  sidecarFetchEvalLogsSummary,
   sidecarFetchGoogleOAuthStatus,
   sidecarFetchHealth,
   sidecarFetchKnowledge,
   sidecarFetchRoutingPolicy,
   sidecarFetchTelemetrySummary,
+  sidecarClearEvalLogs,
+  sidecarSetEvalLogsConfig,
   sidecarSetTelemetryConfig,
   sidecarSyncTelemetry,
   sidecarGetI18nBundle,
@@ -209,7 +212,7 @@ import {
 } from "./chat";
 import { pushDrivesNavHistory, renderDrivesView } from "./drives";
 import { refreshNotesWorkspace, renderNotesView } from "./notes";
-import { bindKeyboardShortcuts } from "./keys";
+import { bindKeyboardShortcuts, shouldActivateOnClick } from "./keys";
 import { closeFindBar, findStep, isFindBarOpen, openFindBar, syncFindBarAfterRender } from "./find_bar";
 import {
   exportCatalogManifest,
@@ -333,6 +336,8 @@ import {
 } from "./tabs";
 import {
   flushPendingClientTelemetry,
+  getLocalDateString,
+  getLocalTzOffsetMinutes,
   initClientTelemetryListeners,
   pushClientUiError,
   recordClientTelemetry,
@@ -1360,7 +1365,7 @@ function openExportSaveModal(opts: {
           <div class="card-h">
             ${icon("folder", "ico-sm")}
             <b>${escapeHtml(t("export.modal_title"))}</b>
-            <button id="export-modal-close-btn" type="button" class="btn-text end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
+            <button id="export-modal-close-btn" type="button" class="btn btn--ghost btn--s end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
           </div>
           <div class="section">
             <div class="muted">${escapeHtml(t("export.modal_hint"))}</div>
@@ -1370,7 +1375,7 @@ function openExportSaveModal(opts: {
             </div>
             ${modalError ? `<div class="banner danger">${escapeHtml(modalError)}</div>` : ""}
             <div class="form-row">
-              <button id="export-modal-downloads-btn" type="button" class="btn primary" ${dis}>
+              <button id="export-modal-downloads-btn" type="button" class="btn btn--primary" ${dis}>
                 ${busy ? `<span class="satz-spinner" aria-hidden="true"></span>` : ""}
                 <span>${escapeHtml(busy ? t("export.saving_short") : t("export.save_downloads_btn"))}</span>
               </button>
@@ -1379,7 +1384,7 @@ function openExportSaveModal(opts: {
                   ? `<button id="export-modal-picker-btn" type="button" class="btn" ${dis}>${escapeHtml(t("export.choose_location_btn"))}</button>`
                   : ""
               }
-              <button id="export-modal-cancel-btn" type="button" class="btn-text end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
+              <button id="export-modal-cancel-btn" type="button" class="btn btn--ghost btn--s end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
             </div>
           </div>
         </div>
@@ -2988,9 +2993,11 @@ async function initApp(): Promise<void> {
         return;
       }
       if (state.telemetryOpen || state.profileMenuOpen) {
+        const hadTelemetry = state.telemetryOpen;
         state.telemetryOpen = false;
         state.profileMenuOpen = false;
         renderRailRegion();
+        if (hadTelemetry) scheduleWebviewLayoutSync();
         return;
       }
       if (state.composerModelMenuOpen) {
@@ -3012,9 +3019,16 @@ async function initApp(): Promise<void> {
         }
         return;
       }
+      if (state.openMsgMoreId !== null) {
+        state.openMsgMoreId = null;
+        document.querySelectorAll(".more-wrap .menu.is-open").forEach((m) => m.classList.remove("is-open"));
+        document.querySelectorAll("[data-toggle-msg-more]").forEach((b) => b.setAttribute("aria-expanded", "false"));
+        return;
+      }
       if (state.showErrorLog) {
         state.showErrorLog = false;
         renderStatusLine();
+        scheduleWebviewLayoutSync();
         return;
       }
       if (state.showBrainView) {
@@ -3056,6 +3070,7 @@ async function initApp(): Promise<void> {
     ) {
       state.telemetryOpen = false;
       railChanged = true;
+      scheduleWebviewLayoutSync();
     }
     if (
       state.profileMenuOpen &&
@@ -3072,6 +3087,7 @@ async function initApp(): Promise<void> {
     ) {
       state.showErrorLog = false;
       renderStatusLine();
+      scheduleWebviewLayoutSync();
     }
     if (
       state.openCodesPopoverTabId !== null &&
@@ -3113,6 +3129,14 @@ async function initApp(): Promise<void> {
       if (state.activeTabId.startsWith("news-lane:")) {
         renderViewportRegion();
       }
+    }
+    if (
+      state.openMsgMoreId !== null &&
+      !target.closest(".more-wrap")
+    ) {
+      state.openMsgMoreId = null;
+      document.querySelectorAll(".more-wrap .menu.is-open").forEach((m) => m.classList.remove("is-open"));
+      document.querySelectorAll("[data-toggle-msg-more]").forEach((b) => b.setAttribute("aria-expanded", "false"));
     }
     if (
       state.commandModelMenuOpen !== null &&
@@ -3682,16 +3706,8 @@ function mountAgentPanel(
   agent.innerHTML = `
     <div class="ag-h">
       <span class="label">${escapeHtml(title)}</span>
-      <button
-        id="agent-fold-btn"
-        class="icon-btn"
-        type="button"
-        title="${escapeHtml(t("main.fold_agent_title", { mod: MOD_LABEL }))}"
-      >
-        ${icon("panel")}
-      </button>
     </div>
-    <div class="ag-body ${isChatBody ? "ag-chat" : ""}" id="${escapeHtml(bodyId)}"></div>
+    <div class="ag-body ${isChatBody ?"ag-chat" : ""}" id="${escapeHtml(bodyId)}"></div>
   `;
   agent.querySelector("#agent-fold-btn")?.addEventListener("click", () => {
     toggleAgentRail();
@@ -3855,12 +3871,14 @@ function mountShellSkeleton(): void {
   const railResizeLabel = t("main.resize_rail_title");
   const agentResizeLabel = t("main.resize_agent_title");
   app.innerHTML = `
-    <div class="shell agent-folded" id="region-shell">
+    <div class="shell agent-folded app" id="region-shell">
       <aside class="side" id="region-rail"></aside>
       <main class="main">
-        <header class="top hidden" id="region-top"></header>
-        <div class="tabs hidden" id="region-tab-strip"></div>
-        <div class="workspace-body" id="region-viewport"></div>
+        <div id="region-chrome">
+          <header class="top hidden" id="region-top"></header>
+          <div class="tabs hidden" id="region-tab-strip"></div>
+        </div>
+        <div class="workspace-body stage" id="region-viewport"></div>
         <div id="region-toast" class="toast-host" aria-live="polite" aria-atomic="true"></div>
       </main>
       <aside class="agent" id="region-agent"></aside>
@@ -4372,14 +4390,14 @@ function renderFeedbackModalRegion(): void {
     onOpenWebmailTab: async (url, title) => {
       await startDirectBrowsing(url, title);
     },
-    onSaveReportTxt: async (filename, content) => {
+    onSaveReportTxt: async (filename, content, opts) => {
       const bytes = new TextEncoder().encode(content);
       const b64 = encodeBytesToBase64(bytes);
       const outcome = await saveExportedFileToDisk({
         filename,
-        filterName: "Satz Feedback Report",
-        extension: "txt",
-        mimeType: "text/plain",
+        filterName: opts?.filterName || "Satz Feedback Report",
+        extension: opts?.extension || "txt",
+        mimeType: opts?.mimeType || "text/plain",
         contentB64: b64,
         bytes,
       });
@@ -4535,6 +4553,14 @@ function renderRailRegion(): void {
     },
     onInstallAppUpdate: () => {
       void runAppUpdateInstall();
+    },
+    onChangeAppearance: () => {
+      applyUiPreferences();
+      syncLocalAppPrefsToSidecar();
+      renderRailRegion();
+      renderViewportRegion();
+      scheduleWebviewLayoutSync();
+      renderStatusLine();
     },
     onLockProfile: async () => {
       state.revealedPasswords = {};
@@ -4981,16 +5007,30 @@ function selectMailAccountFilter(accountId: string | null): void {
 }
 
 async function refreshTelemetrySummaryState(): Promise<void> {
-  const tel = await sidecarFetchTelemetrySummary();
+  const today = getLocalDateString();
+  const tzOffsetMin = getLocalTzOffsetMinutes();
+  const [tel, evalSum] = await Promise.all([
+    sidecarFetchTelemetrySummary(),
+    sidecarFetchEvalLogsSummary({
+      startDate: today,
+      endDate: today,
+      tzOffsetMin,
+    }),
+  ]);
   if (tel && tel.ok) {
     state.telemetrySummary = tel;
     state.telemetryEnabledDraft = Boolean(tel.instance?.hosted_sync_enabled);
     state.telemetryEndpointDraft = tel.instance?.hosted_endpoint ?? "";
   }
+  if (evalSum && evalSum.ok) {
+    state.evalLogsSummary = evalSum;
+  }
 }
 
 async function loadSettingsPanelData(forceModelSync = false): Promise<void> {
-  const [kb, docRoles, mCfg, gStatus, dStatus, pol, provReg, trCfg, telSum] = await Promise.all([
+  const today = getLocalDateString();
+  const tzOffsetMin = getLocalTzOffsetMinutes();
+  const [kb, docRoles, mCfg, gStatus, dStatus, pol, provReg, trCfg, telSum, evalSum] = await Promise.all([
     sidecarFetchKnowledge(),
     sidecarFetchDoctor(),
     sidecarGetModelConfig(),
@@ -5000,6 +5040,11 @@ async function loadSettingsPanelData(forceModelSync = false): Promise<void> {
     sidecarGetProviders(),
     sidecarGetTranslationConfig(),
     sidecarFetchTelemetrySummary(),
+    sidecarFetchEvalLogsSummary({
+      startDate: today,
+      endDate: today,
+      tzOffsetMin,
+    }),
   ]);
   if (kb) state.knowledge = kb;
   state.doctorRoles = docRoles;
@@ -5018,6 +5063,9 @@ async function loadSettingsPanelData(forceModelSync = false): Promise<void> {
     if (!state.telemetryEndpointDraft) {
       state.telemetryEndpointDraft = telSum.instance?.hosted_endpoint ?? "";
     }
+  }
+  if (evalSum && evalSum.ok) {
+    state.evalLogsSummary = evalSum;
   }
   if (kb?.profile && !kb.profile.unlocked) {
     state.providerRegistry = null;
@@ -5608,31 +5656,53 @@ function renderBrainViewBlock(viewport: HTMLElement): void {
       },
       onRunEvalSuite: async (evalId, mode = "deterministic") => {
         if (state.evalRunning) return;
+        if (!evalId && (state.knowledge.evals?.length ?? 0) === 0) {
+          state.evalSuiteRun = null;
+          state.evalStatusMsg = t("main.eval_no_fixtures");
+          renderViewportRegion();
+          return;
+        }
+        const modeLabel = mode === "live" ? t("main.eval_mode_live") : t("main.eval_mode_mocked");
         state.evalRunning = true;
         state.evalStatusMsg = evalId
-          ? t("main.eval_running_one", { id: evalId, mode })
-          : t("main.eval_running_suite", { mode });
+          ? t("main.eval_running_one", { id: evalId, mode: modeLabel })
+          : t("main.eval_running_suite", { mode: modeLabel });
         renderViewportRegion();
         try {
           const res = await sidecarRunEvals(evalId ? { eval_id: evalId, mode } : { mode });
-          if (evalId && res.results?.length === 1 && state.evalSuiteRun) {
+          if (evalId && res.results?.length === 1) {
             const updated = res.results[0];
-            const prev = state.evalSuiteRun.results.filter((r) => r.eval_id !== updated.eval_id);
+            const prev = (state.evalSuiteRun?.results ?? []).filter((r) => r.eval_id !== updated.eval_id);
             const merged = [updated, ...prev];
             state.evalSuiteRun = {
               ok: merged.every((r) => r.passed),
               total: merged.length,
               passed: merged.filter((r) => r.passed).length,
               failed: merged.filter((r) => !r.passed).length,
+              mode,
               ran_at: res.ran_at,
               results: merged,
             };
+            state.evalStatusMsg = res.error
+              ? t("main.eval_run_failed", { error: res.error })
+              : t("main.eval_single_done", {
+                  mode: modeLabel,
+                  id: updated.title || evalId,
+                  status: updated.passed ? "PASS" : "FAIL",
+                });
+          } else if (res.empty || res.total === 0) {
+            state.evalSuiteRun = null;
+            state.evalStatusMsg = res.error
+              ? t("main.eval_run_failed", { error: res.error })
+              : t("main.eval_no_fixtures");
           } else {
             state.evalSuiteRun = res;
+            state.evalStatusMsg = res.error
+              ? t("main.eval_run_failed", { error: res.error })
+              : mode === "live"
+                ? t("main.eval_live_done", { passed: res.passed, total: res.total })
+                : t("main.eval_suite_done", { passed: res.passed, total: res.total });
           }
-          state.evalStatusMsg = res.error
-            ? t("main.eval_run_failed", { error: res.error })
-            : t("main.eval_suite_done", { passed: res.passed, total: res.total });
           const kb = await sidecarFetchKnowledge();
           if (kb) state.knowledge = kb;
         } finally {
@@ -5648,6 +5718,9 @@ function renderBrainViewBlock(viewport: HTMLElement): void {
           if (kb) state.knowledge = kb;
           renderViewportRegion();
         }
+      },
+      onOpenEvalLogsExport: () => {
+        openFeedbackDialog({ kind: "eval" });
       },
       onRunSkill: async (slug) => {
         let cid = state.activeDetail?.conversation.id ?? "";
@@ -6348,6 +6421,48 @@ function getKnowledgeActions(): KnowledgeActions {
       onOpenFeedbackModal: () => {
         openFeedbackDialog();
       },
+      onOpenEvalLogsExport: () => {
+        openFeedbackDialog({ kind: "eval" });
+      },
+      onToggleEvalCapture: async (enabled: boolean) => {
+        if (state.telemetryBusy) return;
+        state.telemetryBusy = true;
+        renderAllRegions();
+        try {
+          const res = await sidecarSetEvalLogsConfig({ enabled });
+          await refreshTelemetrySummaryState();
+          if (!res.ok) {
+            state.telemetryStatusMsg = `${t("common.error_prefix")} ${res.error ?? "failed"}`;
+            showAppToast(state.telemetryStatusMsg, "danger");
+            return;
+          }
+          state.telemetryStatusMsg = t("settings.eval_config_saved");
+          showAppToast(state.telemetryStatusMsg);
+        } finally {
+          state.telemetryBusy = false;
+          renderAllRegions();
+        }
+      },
+      onClearEvalLogs: async () => {
+        if (state.telemetryBusy) return;
+        state.telemetryBusy = true;
+        renderAllRegions();
+        try {
+          const isUnlocked = Boolean(state.knowledge.profile?.unlocked);
+          const res = await sidecarClearEvalLogs({ scope: isUnlocked ? "both" : "preunlock" });
+          await refreshTelemetrySummaryState();
+          if (!res.ok) {
+            state.telemetryStatusMsg = `${t("common.error_prefix")} ${res.error ?? "failed"}`;
+            showAppToast(state.telemetryStatusMsg, "danger");
+            return;
+          }
+          state.telemetryStatusMsg = tCount("settings.eval_cleared_n", res.deleted ?? 0);
+          showAppToast(state.telemetryStatusMsg);
+        } finally {
+          state.telemetryBusy = false;
+          renderAllRegions();
+        }
+      },
       onSelectUiLanguage: async (lang: string) => {
         await handleSelectUiLanguage(lang);
       },
@@ -6607,8 +6722,8 @@ function renderViewportRegionInner(): void {
       onOpenComposeTab: (seed) => {
         void openComposeTab(seed);
       },
-      onOpenSiteUrl: (url, title) => {
-        void openUrlInMailClientTab(url, title, true);
+      onOpenSiteUrl: (url, title, activate = true) => {
+        void openUrlInMailClientTab(url, title, activate);
       },
       onSelectMailAccount: (accountId) => {
         selectMailAccountFilter(accountId);
@@ -6786,8 +6901,8 @@ function renderViewportRegionInner(): void {
         onJumpToSource: (src) => {
           void handleCitationClick(1, src.id);
         },
-        onOpenSourceInNewTab: (url, title) => {
-          void handleOpenUrlAsTab(url, title, false);
+        onOpenSourceInNewTab: (url, title, activate = false) => {
+          void handleOpenUrlAsTab(url, title, activate);
         },
         onRecaptureTab: () => {
           void handleRecaptureAllTabs();
@@ -6915,8 +7030,8 @@ function renderSiteTabViewport(viewport: HTMLElement): void {
     }
 
     bindMailIframeInteractions(viewport, {
-      onOpenUrl: (url, title) => {
-        void openUrlInMailClientTab(url, title, true);
+      onOpenUrl: (url, title, activate = true) => {
+        void openUrlInMailClientTab(url, title, activate);
       },
       onOpenMailto: (seed) => {
         void openComposeTab(seed);
@@ -6990,9 +7105,9 @@ function renderCompareViewport(viewport: HTMLElement): void {
             (tab) => `
           <div class="compare-tile">
             <div class="tile-h">
-              <button class="icon-btn tile-nav-btn" type="button" data-nav-btn="back" data-tab="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.back"))}">${icon("back", "ico-sm")}</button>
-              <button class="icon-btn tile-nav-btn" type="button" data-nav-btn="forward" data-tab="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.forward"))}">${icon("fwd", "ico-sm")}</button>
-              <button class="icon-btn tile-nav-btn" type="button" data-nav-btn="reload" data-tab="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.reload"))}">${icon("reload", "ico-sm")}</button>
+              <button class="ibtn ibtn--s" type="button" data-nav-btn="back" data-tab="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.back"))}">${icon("back", "ico-sm")}</button>
+              <button class="ibtn ibtn--s" type="button" data-nav-btn="forward" data-tab="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.forward"))}">${icon("fwd", "ico-sm")}</button>
+              <button class="ibtn ibtn--s" type="button" data-nav-btn="reload" data-tab="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.reload"))}">${icon("reload", "ico-sm")}</button>
               <input
                 id="address-input-${escapeHtml(tab.id)}"
                 class="address-input tile-addr"
@@ -10931,14 +11046,25 @@ function bindEmailTabHeaderEvents(
 
   viewport.querySelectorAll("[data-open-site-url]").forEach((btn) => {
     if ((btn as HTMLElement).closest(".mail-acc-panel")) return;
-    btn.addEventListener("click", (e) => {
+    const openSite = (e: Event, activate: boolean) => {
       e.stopPropagation();
       const el = btn as HTMLElement;
       const url = el.getAttribute("data-open-site-url");
       const title = el.getAttribute("data-open-site-title") || "";
       if (url) {
-        void openUrlInMailClientTab(url, title, true);
+        void openUrlInMailClientTab(url, title, activate);
       }
+    };
+    btn.addEventListener("click", (e) => {
+      openSite(e, shouldActivateOnClick(e as MouseEvent));
+    });
+    btn.addEventListener("mousedown", (e) => {
+      if ((e as MouseEvent).button === 1) e.preventDefault();
+    });
+    btn.addEventListener("auxclick", (e) => {
+      if ((e as MouseEvent).button !== 1) return;
+      e.preventDefault();
+      openSite(e, false);
     });
   });
 }

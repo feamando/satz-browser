@@ -197,6 +197,17 @@ export function getClientBreadcrumbs(): ClientBreadcrumb[] {
   return [...CLIENT_BREADCRUMBS];
 }
 
+export function getLocalDateString(date: Date = new Date()): string {
+  const yr = date.getFullYear();
+  const mo = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${yr}-${mo}-${day}`;
+}
+
+export function getLocalTzOffsetMinutes(): number {
+  return new Date().getTimezoneOffset();
+}
+
 export function resolveFeedbackRecipient(ctx?: TelemetryBugContextResponse | null): string {
   const fromCtx = (ctx?.feedback_email ?? "").trim();
   return fromCtx || SATZ_FEEDBACK_EMAIL;
@@ -208,10 +219,12 @@ export function buildFeedbackEmailSubject(kind: FeedbackKind, rawSubject: string
       ? "[Satz Bug]"
       : kind === "feature"
         ? "[Satz Feature]"
-        : "[Satz Support]";
+        : kind === "eval"
+          ? "[Satz Evals]"
+          : "[Satz Support]";
   const cleaned = rawSubject
     .trim()
-    .replace(/^\[Satz\s+(?:Bug|Feature|Support)\]\s*/i, "");
+    .replace(/^\[Satz\s+(?:Bug|Feature|Support|Evals)\]\s*/i, "");
   if (cleaned) {
     return `${prefix} ${cleaned}`;
   }
@@ -220,7 +233,9 @@ export function buildFeedbackEmailSubject(kind: FeedbackKind, rawSubject: string
       ? "Bug report"
       : kind === "feature"
         ? "Feature request"
-        : "Support request";
+        : kind === "eval"
+          ? "Model eval logs"
+          : "Support request";
   return `${prefix} ${fallbackTitle}`;
 }
 
@@ -307,8 +322,42 @@ export function assembleTelemetryPreviewText(
 
 export function assembleFeedbackEmailBody(
   draft: FeedbackDraftState,
-  opts?: { activeTabDomain?: string }
+  opts?: { activeTabDomain?: string; includeInlineEvalContent?: boolean }
 ): string {
+  if (draft.kind === "eval") {
+    const appVer = state.appUpdateStatus.currentVersion || "0.6.1";
+    const note = draft.description.trim();
+    const parts: string[] = [];
+    if (note) {
+      parts.push(note);
+      parts.push("");
+    }
+    if (draft.evalExport?.summary_text) {
+      parts.push(draft.evalExport.summary_text);
+    } else if (draft.evalSummary) {
+      const s = draft.evalSummary;
+      parts.push("=== Satz Eval Log Export (Plaintext) ===");
+      parts.push(`Date range (local): ${s.start_date} to ${s.end_date} (tz_offset_min=${s.tz_offset_min})`);
+      parts.push(`Exchanges: ${s.count} (~${Math.max(1, Math.round(s.estimated_bytes / 1024))} KB)`);
+    } else {
+      parts.push(`Date range (local): ${draft.evalStartDate || getLocalDateString()} to ${draft.evalEndDate || getLocalDateString()}`);
+    }
+    parts.push(`App Version: ${appVer} | Sidecar: ${state.sidecar.version || "unknown"}`);
+    if (
+      opts?.includeInlineEvalContent &&
+      draft.evalExport?.content &&
+      draft.evalExport.content.length <= 16000
+    ) {
+      parts.push("");
+      parts.push(`--- ${draft.evalExport.filename} ---`);
+      parts.push(draft.evalExport.content.trimEnd());
+    } else if (draft.evalExport?.filename && opts?.includeInlineEvalContent) {
+      parts.push("");
+      parts.push(`(Use "Save .jsonl" to attach ${draft.evalExport.filename} to this email.)`);
+    }
+    return parts.join("\n");
+  }
+
   const desc = draft.description.trim() || "(no description provided)";
   const parts: string[] = [desc];
   const activeDom = (opts?.activeTabDomain ?? "").trim();
@@ -317,7 +366,7 @@ export function assembleFeedbackEmailBody(
     parts.push("");
     parts.push(assembleTelemetryPreviewText(draft, { activeTabDomain: activeDom }));
   } else {
-    const appVer = state.appUpdateStatus.currentVersion || "0.5.3";
+    const appVer = state.appUpdateStatus.currentVersion || "0.6.1";
     const metaParts = [
       `Satz v${appVer}`,
       `Locale: ${getUiLocale()}`,

@@ -140,6 +140,42 @@ def _shared_http_json(
     return resp.json()
 
 
+def extract_openai_text_content(content: Any) -> str:
+    """Extract plain assistant text from OpenAI/Mistral strings or typed block lists (skipping thinking blocks)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                btype = str(item.get("type") or "").strip().lower()
+                if btype in ("thinking", "reasoning", "thought", "analysis"):
+                    continue
+                if btype in ("text", "output_text", "input_text", ""):
+                    txt = item.get("text")
+                    if isinstance(txt, str):
+                        parts.append(txt)
+                    elif isinstance(txt, dict) and isinstance(txt.get("value"), str):
+                        parts.append(txt["value"])
+                    elif isinstance(item.get("content"), str):
+                        parts.append(str(item["content"]))
+        return "".join(parts)
+    if isinstance(content, dict):
+        btype = str(content.get("type") or "").strip().lower()
+        if btype in ("thinking", "reasoning", "thought", "analysis"):
+            return ""
+        txt = content.get("text")
+        if isinstance(txt, str):
+            return txt
+        if isinstance(txt, dict) and isinstance(txt.get("value"), str):
+            return txt["value"]
+    return str(content)
+
+
 def shared_http_post_json(
     url: str,
     payload: dict[str, Any],
@@ -1031,7 +1067,8 @@ _META_PREFIX_RE = re.compile(
 )
 
 _ANAPHORA_ONLY_RE = re.compile(
-    r"^(?:that|this|it|them|those|these|the\s+same|that\s+topic|the\s+above)"
+    r"^(?:that|this|it|them|those|these|the\s+same|that\s+topic|the\s+above|"
+    r"(?:please\s+)?(?:try\s+again|retry(?:\s+that|\s+it)?|go\s+again|one\s+more\s+time|again))"
     r"(?:\s+(?:then|now|again|please|for\s+me))*[?.!]*$",
     re.IGNORECASE,
 )
@@ -1744,7 +1781,8 @@ def build_cloud_web_system_addendum(
         )
     if not active_tools or "search_mail" in active_names or "read_mail_message" in active_names or "search_contacts" in active_names:
         local_lines.append(
-            "- **Mail & Contacts**: Call `search_contacts(query)` to look up a person's email/nickname/company before drafting; call `search_mail(query, lane, sender, days)` and `read_mail_message(message_id)` when pre-loaded sources do not include older emails/invoices/messages or full bodies."
+            "- **Mail & Contacts**: Call `search_contacts(query)` to look up a person's email/nickname/company before drafting; call `search_mail(query, lane, sender, days)` and `read_mail_message(message_id)` when pre-loaded sources do not include older emails/invoices/messages or full bodies. "
+            "Structure email answers (especially inbox recaps, action items, or multi-email lookups) as concise scannable Markdown bullet lists (- **Sender or Subject**: key takeaway or next step [n]) grouped under short bold headings when covering multiple categories rather than dense paragraphs."
         )
     if not active_tools or "search_brain" in active_names or "get_brain_entity" in active_names:
         local_lines.append(
@@ -1866,6 +1904,7 @@ class WebSearchSessionHarness:
         self.llm_rounds = 0
         self.tool_exec_ms = 0
         self.first_token_ts = 0.0
+        self.last_declared_tools: list[str] = []
 
     def _emit_status(self, msg: str, phase: str = "web_search") -> None:
         if self.status_cb:
@@ -4768,7 +4807,9 @@ class WebSearchSessionHarness:
         stream_payload = {**payload, "stream": True}
         client = get_shared_http_client()
         text_parts: list[str] = []
+        refusal_parts: list[str] = []
         tc_by_idx: dict[int, dict[str, Any]] = {}
+        last_finish_reason = ""
 
         with client.stream(
             "POST",
@@ -4784,8 +4825,11 @@ class WebSearchSessionHarness:
             if "json" in ctype and "event-stream" not in ctype:
                 raw_obj = json.loads(resp.read().decode("utf-8", errors="replace"))
                 msg0 = ((raw_obj.get("choices") or [{}])[0].get("message") or {})
-                if not msg0.get("tool_calls") and msg0.get("content"):
-                    self._emit_delta(str(msg0["content"]))
+                raw_txt = extract_openai_text_content(msg0.get("content"))
+                if isinstance(msg0.get("content"), (list, dict)):
+                    msg0["content"] = raw_txt
+                if not msg0.get("tool_calls") and raw_txt:
+                    self._emit_delta(raw_txt)
                 return raw_obj
 
             for line in resp.iter_lines():
@@ -4801,16 +4845,33 @@ class WebSearchSessionHarness:
                     ev = json.loads(raw_json)
                 except Exception:
                     continue
+                if isinstance(ev, dict) and (ev.get("error") or ev.get("object") == "error") and not ev.get("choices"):
+                    err_obj = ev.get("error")
+                    err_msg = (
+                        str(err_obj.get("message") or err_obj)
+                        if isinstance(err_obj, dict)
+                        else str(err_obj or ev.get("message") or ev)
+                    )
+                    raise RuntimeError(f"Stream API error: {err_msg[:320]}")
                 choices = ev.get("choices") or []
                 if not choices:
                     continue
-                delta = choices[0].get("delta") or {}
+                c0 = choices[0] if isinstance(choices[0], dict) else {}
+                fr = str(c0.get("finish_reason") or "").strip()
+                if fr:
+                    last_finish_reason = fr
+                delta = c0.get("delta") or c0.get("message") or {}
                 if delta.get("content"):
-                    txt = str(delta["content"])
-                    text_parts.append(txt)
-                    self._emit_delta(txt)
-                for tc_d in delta.get("tool_calls") or []:
-                    idx = int(tc_d.get("index") or 0)
+                    txt = extract_openai_text_content(delta["content"])
+                    if txt:
+                        text_parts.append(txt)
+                        self._emit_delta(txt)
+                if delta.get("refusal"):
+                    refusal_parts.append(str(delta.get("refusal") or ""))
+                for pos, tc_d in enumerate(delta.get("tool_calls") or []):
+                    if not isinstance(tc_d, dict):
+                        continue
+                    idx = int(tc_d["index"]) if tc_d.get("index") is not None else pos
                     slot = tc_by_idx.setdefault(
                         idx,
                         {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
@@ -4822,14 +4883,23 @@ class WebSearchSessionHarness:
                     fn_d = tc_d.get("function") or {}
                     if fn_d.get("name"):
                         slot["function"]["name"] += str(fn_d["name"])
-                    if fn_d.get("arguments"):
-                        slot["function"]["arguments"] += str(fn_d["arguments"])
+                    if fn_d.get("arguments") is not None:
+                        raw_args = fn_d["arguments"]
+                        if isinstance(raw_args, dict):
+                            slot["function"]["arguments"] = json.dumps(raw_args, ensure_ascii=False)
+                        else:
+                            slot["function"]["arguments"] += str(raw_args)
 
         merged_tcs = [tc_by_idx[k] for k in sorted(tc_by_idx.keys())]
         msg_out: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
         if merged_tcs:
             msg_out["tool_calls"] = merged_tcs
-        return {"choices": [{"message": msg_out}]}
+        choice_out: dict[str, Any] = {"message": msg_out}
+        if last_finish_reason:
+            choice_out["finish_reason"] = last_finish_reason
+        if refusal_parts:
+            choice_out["refusal"] = "".join(refusal_parts).strip()
+        return {"choices": [choice_out]}
 
     @staticmethod
     def _normalize_cloud_images(images: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -4915,6 +4985,7 @@ class WebSearchSessionHarness:
             return decl
 
         active_spec = [] if disable_tools else self._active_tools_spec(allow_web_tools, allow_actor_tools)
+        self.last_declared_tools = [str(t.get("name") or "") for t in active_spec if t.get("name")]
         gemini_tools = (
             [{"functionDeclarations": [_build_gemini_decl(t) for t in active_spec]}]
             if active_spec
@@ -5191,7 +5262,36 @@ class WebSearchSessionHarness:
             ]
             if not text_pieces:
                 text_pieces = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
-            return "".join(text_pieces).strip()
+            out_txt = "".join(text_pieces).strip()
+            if out_txt:
+                return out_txt
+            if (
+                self.conversation_origin not in ("settings", "news_settings")
+                and not getattr(self, "ui_cards", None)
+                and not getattr(self, "prepared_tasks", None)
+                and not getattr(self, "chat_artifacts", None)
+            ):
+                # Force a clean tool-free synthesis turn if the model hit final round with empty text or extra functionCall
+                synth_contents = [
+                    {"role": "user", "parts": [{"text": self._build_synthesis_prompt_text(user_prompt)}]}
+                ]
+                synth_raw = _post_gemini(
+                    active_slug,
+                    synth_contents,
+                    False,
+                    is_followup_round=True,
+                    round_effort="medium",
+                )
+                synth_parts = ((synth_raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                synth_txt = "".join(
+                    str(p.get("text") or "")
+                    for p in synth_parts
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                ).strip()
+                if synth_txt:
+                    return synth_txt
+                raise RuntimeError(f"Gemini ({active_slug}) returned an empty response.")
+            return ""
 
         return ""
 
@@ -5213,6 +5313,7 @@ class WebSearchSessionHarness:
         norm_images = self._normalize_cloud_images(images)
         req_timeout = 60.0 if norm_images else CLOUD_HTTP_TIMEOUT_S
         active_spec = [] if disable_tools else self._active_tools_spec(allow_web_tools, allow_actor_tools)
+        self.last_declared_tools = [str(t.get("name") or "") for t in active_spec if t.get("name")]
         anth_tools = [
             {
                 "name": t["name"],
@@ -5371,9 +5472,61 @@ class WebSearchSessionHarness:
                 self._emit_status(f"synthesizing answer from {len(self.hydrated_sources)} source(s)...", "generating")
                 continue
 
-            return "".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+            out_txt = "".join(
+                str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+            ).strip()
+            if out_txt:
+                return out_txt
+            if (
+                self.conversation_origin not in ("settings", "news_settings")
+                and not getattr(self, "ui_cards", None)
+                and not getattr(self, "prepared_tasks", None)
+                and not getattr(self, "chat_artifacts", None)
+            ):
+                synth_payload: dict[str, Any] = {
+                    "model": slug,
+                    "max_tokens": max(eff_max_anth, 2048),
+                    "temperature": eff_temp_normal,
+                    "system": sys_text,
+                    "messages": [{"role": "user", "content": self._build_synthesis_prompt_text(user_prompt)}],
+                }
+                synth_raw = _post_anth(synth_payload, use_sse)
+                synth_blocks = synth_raw.get("content") or []
+                synth_txt = "".join(
+                    str(b.get("text") or "") for b in synth_blocks if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
+                if synth_txt:
+                    return synth_txt
+                raise RuntimeError(f"Anthropic ({slug}) returned an empty response.")
+            return ""
 
         return ""
+
+    def _build_synthesis_prompt_text(
+        self,
+        user_prompt: str,
+        tool_notes: list[str] | None = None,
+    ) -> str:
+        """Builds a tool-free synthesis prompt preserving gathered sources and tool results."""
+        sections: list[str] = [str(user_prompt or "").strip()]
+        if tool_notes:
+            sections.append("RETRIEVED TOOL RESULTS:\n" + "\n\n".join(tool_notes))
+        elif self.hydrated_sources:
+            src_lines = []
+            for idx, hs in enumerate(self.hydrated_sources[:6], 1):
+                if not isinstance(hs, dict):
+                    continue
+                txt = str(hs.get("text") or hs.get("snippet") or "").strip()[:900]
+                if txt:
+                    src_lines.append(
+                        f"[{idx}] {hs.get('domain') or ''} ({hs.get('title') or ''}) - {hs.get('url') or ''}\n{txt}"
+                    )
+            if src_lines:
+                sections.append("RETRIEVED SOURCES:\n" + "\n\n".join(src_lines))
+        sections.append(
+            "Provide a clear, direct, plain-text answer now using the conversation history and retrieved context above. Do not call any tools."
+        )
+        return "\n\n".join(s for s in sections if s)
 
     def _run_openai_compat_with_tools(
         self,
@@ -5399,6 +5552,7 @@ class WebSearchSessionHarness:
             else "https://api.mistral.ai/v1/chat/completions"
         )
         active_spec = [] if disable_tools else self._active_tools_spec(allow_web_tools, allow_actor_tools)
+        self.last_declared_tools = [str(t.get("name") or "") for t in active_spec if t.get("name")]
         oa_tools = [{"type": "function", "function": t} for t in active_spec]
         if norm_images:
             oa_user_content: Any = [{"type": "text", "text": user_prompt}] + [
@@ -5426,6 +5580,8 @@ class WebSearchSessionHarness:
         )
         low_slug = (slug or "").lower()
         is_oa_reasoning = provider_id == "openai" and low_slug.startswith(("o1", "o3", "o4", "gpt-5"))
+
+        collected_tool_notes: list[str] = []
 
         for _round in range(1 if disable_tools else eff_max_rounds + 1):
             is_final_forced = disable_tools or (_round >= eff_max_rounds)
@@ -5458,13 +5614,20 @@ class WebSearchSessionHarness:
             if use_tools_now:
                 payload["tools"] = oa_tools
                 payload["tool_choice"] = "auto"
+            elif is_final_forced and tools_enabled_here and collected_tool_notes:
+                # Keep tool schemas aligned with `role: "tool"` history on OpenAI/Mistral while disabling new calls
+                payload["tools"] = oa_tools
+                payload["tool_choice"] = "none"
 
             use_sse = self.delta_cb is not None and not _using_patched_urlopen()
-            try:
+
+            def _send_oa_req(cur_payload: dict[str, Any]) -> dict[str, Any]:
                 if use_sse:
-                    raw = self._stream_openai_compat_sse(endpoint, payload, headers, timeout=req_timeout)
-                else:
-                    raw = self._json_post(endpoint, payload, headers, timeout=req_timeout)
+                    return self._stream_openai_compat_sse(endpoint, cur_payload, headers, timeout=req_timeout)
+                return self._json_post(endpoint, cur_payload, headers, timeout=req_timeout)
+
+            try:
+                raw = _send_oa_req(payload)
             except urllib.error.HTTPError as he:
                 err_body = ""
                 try:
@@ -5475,40 +5638,43 @@ class WebSearchSessionHarness:
                     self._mark_openai_no_reasoning_effort(slug)
                     payload.pop("reasoning_effort", None)
                     try:
-                        if use_sse:
-                            raw = self._stream_openai_compat_sse(endpoint, payload, headers, timeout=req_timeout)
-                        else:
-                            raw = self._json_post(endpoint, payload, headers, timeout=req_timeout)
+                        raw = _send_oa_req(payload)
                     except urllib.error.HTTPError as he_re:
                         he = he_re
                         try:
                             err_body = he_re.read().decode("utf-8", errors="replace")[:320]
                         except Exception:
                             pass
-                        if he.code == 400 and "tools" in payload:
+                        if he.code == 400 and ("tools" in payload or "tool_choice" in payload):
                             tools_enabled_here = False
                             payload.pop("tools", None)
                             payload.pop("tool_choice", None)
-                            fallback_block = self._fallback_presearch_note(user_prompt)
-                            if fallback_block:
-                                oa_msgs.append({"role": "user", "content": fallback_block})
-                            if use_sse:
-                                raw = self._stream_openai_compat_sse(endpoint, payload, headers, timeout=req_timeout)
+                            if collected_tool_notes:
+                                payload["messages"] = [
+                                    {"role": "system", "content": sys_text},
+                                    {"role": "user", "content": self._build_synthesis_prompt_text(user_prompt, collected_tool_notes)},
+                                ]
                             else:
-                                raw = self._json_post(endpoint, payload, headers, timeout=req_timeout)
+                                fallback_block = self._fallback_presearch_note(user_prompt)
+                                if fallback_block:
+                                    oa_msgs.append({"role": "user", "content": fallback_block})
+                            raw = _send_oa_req(payload)
                         else:
                             raise RuntimeError(f"{provider_id} API error ({he.code}): {err_body or he}") from he_re
-                elif he.code == 400 and "tools" in payload:
+                elif he.code == 400 and ("tools" in payload or "tool_choice" in payload):
                     tools_enabled_here = False
                     payload.pop("tools", None)
                     payload.pop("tool_choice", None)
-                    fallback_block = self._fallback_presearch_note(user_prompt)
-                    if fallback_block:
-                        oa_msgs.append({"role": "user", "content": fallback_block})
-                    if use_sse:
-                        raw = self._stream_openai_compat_sse(endpoint, payload, headers, timeout=req_timeout)
+                    if collected_tool_notes:
+                        payload["messages"] = [
+                            {"role": "system", "content": sys_text},
+                            {"role": "user", "content": self._build_synthesis_prompt_text(user_prompt, collected_tool_notes)},
+                        ]
                     else:
-                        raw = self._json_post(endpoint, payload, headers, timeout=req_timeout)
+                        fallback_block = self._fallback_presearch_note(user_prompt)
+                        if fallback_block:
+                            oa_msgs.append({"role": "user", "content": fallback_block})
+                    raw = _send_oa_req(payload)
                 else:
                     raise RuntimeError(f"{provider_id} API error ({he.code}): {err_body or he}") from he
             except Exception as exc:
@@ -5526,7 +5692,8 @@ class WebSearchSessionHarness:
             choices = raw.get("choices") or []
             if not choices:
                 raise RuntimeError(f"{provider_id} returned no choices: {raw}")
-            msg = choices[0].get("message") or {}
+            c0 = choices[0] if isinstance(choices[0], dict) else {}
+            msg = c0.get("message") or {}
             t_calls = msg.get("tool_calls") or []
             if t_calls and not is_final_forced:
                 oa_msgs.append(
@@ -5540,27 +5707,68 @@ class WebSearchSessionHarness:
                 for tc in t_calls:
                     fn = tc.get("function") or {}
                     fname = str(fn.get("name") or "")
-                    try:
-                        fargs = json.loads(fn.get("arguments") or "{}")
-                        if not isinstance(fargs, dict):
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, dict):
+                        fargs = raw_args
+                    else:
+                        try:
+                            fargs = json.loads(raw_args or "{}")
+                            if not isinstance(fargs, dict):
+                                fargs = {}
+                        except Exception:
                             fargs = {}
-                    except Exception:
-                        fargs = {}
                     call_pairs.append((fname, fargs))
                 call_results = self._dispatch_tool_calls_parallel(call_pairs)
                 for tc, (fname, _), res in zip(t_calls, call_pairs, call_results):
+                    res_json = json.dumps(res, ensure_ascii=False)
+                    collected_tool_notes.append(f"[{fname}] {res_json[:1400]}")
                     oa_msgs.append(
                         {
                             "role": "tool",
                             "tool_call_id": str(tc.get("id") or ""),
                             "name": fname,
-                            "content": json.dumps(res, ensure_ascii=False),
+                            "content": res_json,
                         }
                     )
                 self._emit_status(f"synthesizing answer from {len(self.hydrated_sources)} source(s)...", "generating")
                 continue
 
-            return str(msg.get("content") or "").strip()
+            out_txt = extract_openai_text_content(msg.get("content")).strip()
+            if out_txt:
+                return out_txt
+            if (
+                self.conversation_origin not in ("settings", "news_settings")
+                and not getattr(self, "ui_cards", None)
+                and not getattr(self, "prepared_tasks", None)
+                and not getattr(self, "chat_artifacts", None)
+            ):
+                # Retry once cleanly without tools/tool_calls (handles forced final tool calls, thinking budget exhaustion,
+                # or providers emitting empty content on tool history).
+                synth_payload: dict[str, Any] = {
+                    "model": slug,
+                    "messages": [
+                        {"role": "system", "content": sys_text},
+                        {"role": "user", "content": self._build_synthesis_prompt_text(user_prompt, collected_tool_notes)},
+                    ],
+                    "max_tokens": max(eff_max, 2048),
+                }
+                if not low_slug.startswith(("o1", "o3", "o4")):
+                    synth_payload["temperature"] = float(temperature) if temperature is not None else 0.2
+                synth_raw = _send_oa_req(synth_payload)
+                synth_c0 = (synth_raw.get("choices") or [{}])[0]
+                synth_msg = (synth_c0.get("message") or {}) if isinstance(synth_c0, dict) else {}
+                synth_txt = extract_openai_text_content(synth_msg.get("content")).strip()
+                if synth_txt:
+                    return synth_txt
+                reason = (
+                    (synth_c0.get("refusal") if isinstance(synth_c0, dict) else None)
+                    or c0.get("refusal")
+                    or (synth_c0.get("finish_reason") if isinstance(synth_c0, dict) else None)
+                    or c0.get("finish_reason")
+                    or "empty content"
+                )
+                raise RuntimeError(f"{provider_id} ({slug}) returned an empty response ({reason}).")
+            return ""
 
         return ""
 
@@ -5799,6 +6007,7 @@ def stream_local_gemma_chat(
         allow_actor_tools=allow_actor_tools,
         allow_mail_tools=allow_mail_tools,
     )
+    harness.last_declared_tools = [str(t.get("name") or "") for t in active_spec if t.get("name")]
     local_chat_msgs = [dict(m) for m in chat_msgs]
     if active_spec and local_chat_msgs and local_chat_msgs[0].get("role") == "system":
         prov_mgr = getattr(harness.runtime, "providers", None)

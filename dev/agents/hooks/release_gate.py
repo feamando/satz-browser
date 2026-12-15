@@ -86,6 +86,8 @@ def main() -> int:
 
     _run(["npm", "run", "build"], "Frontend tsc + Vite build")
     _run(["node", "scripts/i18n_extract.mjs", "--check"], "i18n catalog & AST check")
+    _run([sys.executable, "scripts/design_lint.py"], "Design system lint")
+    _run([sys.executable, "scripts/validate_components_registry.py"], "Component registry validation")
     _run(["node", "scripts/shop_capture_check.mjs"], "Shop capture JS fixture check")
     _run(["node", "scripts/chat_artifacts_check.mjs"], "Chat artifacts JS fixture check")
     _run(["node", "scripts/chat_results_check.mjs"], "Chat results JS fixture check")
@@ -107,6 +109,7 @@ def main() -> int:
                 "sidecar.test_web_harness",
                 "sidecar.test_satz_news",
                 "sidecar.test_telemetry",
+                "sidecar.test_eval_logs",
                 "sidecar.test_translation",
                 "sidecar.test_profile_transfer",
                 "sidecar.test_speedups_and_skills",

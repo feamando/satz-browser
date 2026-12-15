@@ -1,4 +1,5 @@
 import { icon } from "./design-system/icons";
+import { renderDisclosureHtml } from "./design-system/disclosure";
 import { deviceAuthAvailable, deviceUnlockEnrolled, deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import {
   bindDriveAccountsEvents,
@@ -73,6 +74,7 @@ export interface KnowledgeActions {
   onRunSkill?: (slug: string) => void;
   onRunEvalSuite?: (evalId?: string, mode?: "deterministic" | "live") => Promise<void>;
   onDeleteEvalCase?: (evalId: string) => Promise<void>;
+  onOpenEvalLogsExport?: () => void;
   onRunRedteamAudit?: () => Promise<void>;
   onCreateProfile?: (name: string, pin: string) => void;
   onUnlockProfile?: (profileId: string, pin: string) => void;
@@ -201,6 +203,8 @@ export interface KnowledgeActions {
   onSaveTelemetryConfig?: (enabled: boolean, endpoint: string) => Promise<void>;
   onSyncTelemetry?: () => Promise<void>;
   onOpenFeedbackModal?: () => void;
+  onToggleEvalCapture?: (enabled: boolean) => Promise<void>;
+  onClearEvalLogs?: () => Promise<void>;
   onCloseKnowledgeView: () => void;
 }
 
@@ -232,6 +236,30 @@ function renderProviderAuthBadgeHtml(p: ActionProviderEntry): string {
   return `<span class="muted">${escapeHtml(t("prov.auth_none"))}</span>`;
 }
 
+function wrapSettingsAccCardHtml(opts: {
+  id?: string;
+  extraClass?: string;
+  open: boolean;
+  title: string;
+  count?: string | number;
+  subtitle?: string;
+  triggerAttrs: string;
+  headerActionsHtml?: string;
+  bodyInnerHtml: string;
+}): string {
+  return renderDisclosureHtml({
+    open: opts.open,
+    title: opts.title,
+    count: opts.count,
+    subtitle: opts.subtitle,
+    triggerAttrs: opts.triggerAttrs,
+    headerActionsHtml: opts.headerActionsHtml,
+    bodyHtml: opts.open ? opts.bodyInnerHtml : "",
+    extraClass: ["card", opts.extraClass ?? "kb-acc-card"].filter(Boolean).join(" "),
+    containerAttrs: opts.id ? `id="${escapeHtml(opts.id)}"` : undefined,
+  });
+}
+
 function renderActionProvidersSectionHtml(forceOpen = false): string {
   const reg = state.providerRegistry;
   const categories: ActionProviderCategory[] = reg?.categories ?? [];
@@ -250,21 +278,7 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
 
   const accOpen = forceOpen || Boolean(state.settingsAccordionOpen.providers);
 
-  return `
-    <div class="card kb-acc-card acc ${accOpen ? "open" : ""}">
-      <div class="settings-acc-bar">
-        <button type="button" class="acc-h" data-settings-accordion="providers">
-          <span>${escapeHtml(t("prov.section"))}</span>
-          <span class="ct">${escapeHtml(t("prov.active_ct", { count: totalConfigured }))}${suggestions.length > 0 ? ` · ${escapeHtml(t("prov.suggested_ct", { count: suggestions.length }))}` : ""}</span>
-          ${icon("chev", "ico-sm")}
-        </button>
-        <span class="muted">${escapeHtml(t("prov.section_sub"))}</span>
-      </div>
-      ${
-        !accOpen
-          ? ""
-          : `
-      <div class="acc-b section">
+  const providersBodyInnerHtml = `<div class="section">
         ${state.providerStatusMsg ? `<div class="banner"><span>${escapeHtml(state.providerStatusMsg)}</span></div>` : ""}
         <div class="muted">
           ${escapeHtml(t("prov.intro"))}
@@ -288,8 +302,8 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
                   <span class="muted">· ${escapeHtml(sg.reason)}</span>
                 </span>
                 <span class="acts">
-                  <button type="button" class="btn primary" data-prov-sug-accept="${escapeHtml(sg.suggestion_id)}">${escapeHtml(t("prov.set_first"))}</button>
-                  <button type="button" class="btn-text" data-prov-sug-dismiss="${escapeHtml(sg.suggestion_id)}">${escapeHtml(t("prov.dismiss"))}</button>
+                  <button type="button" class="btn btn--primary" data-prov-sug-accept="${escapeHtml(sg.suggestion_id)}">${escapeHtml(t("prov.set_first"))}</button>
+                  <button type="button" class="btn btn--ghost btn--s" data-prov-sug-dismiss="${escapeHtml(sg.suggestion_id)}">${escapeHtml(t("prov.dismiss"))}</button>
                 </span>
               </div>
             `
@@ -323,7 +337,7 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
                           .slice(0, 3)
                           .map(
                             (p, idx) =>
-                              `<span class="pill">#${idx + 1} ${escapeHtml(p.display_name)}${p.auth_ready ? " · Vault" : ""}</span>`
+                              `<span class="badge soft">#${idx + 1} ${escapeHtml(p.display_name)}${p.auth_ready ? " · Vault" : ""}</span>`
                           )
                           .join(" ");
                   const existingSlugs = new Set(list.map((x) => x.provider_slug));
@@ -332,29 +346,7 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
                   );
                   const draft = state.providerInferredDraft[cat.category_id];
 
-                  return `
-                  <div class="card inset acc ${expanded ? "open" : ""}">
-                    <div class="settings-acc-bar">
-                      <button type="button" class="acc-h" data-prov-toggle-cat="${escapeHtml(cat.category_id)}">
-                        <span class="badge soft">${escapeHtml(formatProviderGroupLabel(cat.parent_group))}</span>
-                        <span>${escapeHtml(cat.label)}</span>
-                        ${cat.description ? `<span class="muted">${escapeHtml(cat.description)}</span>` : ""}
-                        <span class="ct">${list.length}</span>
-                        ${icon("chev", "ico-sm")}
-                      </button>
-                      ${!expanded ? `<span class="acts">${summaryPills}</span>` : ""}
-                      ${
-                        !cat.is_builtin
-                          ? `<button type="button" class="btn-text" data-prov-delete-cat="${escapeHtml(cat.category_id)}">${escapeHtml(t("common.delete"))}</button>`
-                          : ""
-                      }
-                    </div>
-
-                    ${
-                      !expanded
-                        ? ""
-                        : `
-                    <div class="acc-b section">
+                  const catBodyHtml = `<div class="section">
                       ${
                         list.length === 0
                           ? `<div class="muted">${escapeHtml(t("prov.none_in_cat", { label: cat.label }))}</div>`
@@ -373,11 +365,11 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
                                     ${p.constraints_note ? `<span class="muted">· ${escapeHtml(p.constraints_note)}</span>` : ""}
                                   </span>
                                   <span class="acts">
-                                    <button type="button" class="btn-text" data-prov-move-up="${escapeHtml(p.id)}" data-prov-cat="${escapeHtml(cat.category_id)}" ${idx === 0 ? "disabled" : ""}>${escapeHtml(t("prov.up"))}</button>
-                                    <button type="button" class="btn-text" data-prov-move-down="${escapeHtml(p.id)}" data-prov-cat="${escapeHtml(cat.category_id)}" ${idx === list.length - 1 ? "disabled" : ""}>${escapeHtml(t("prov.down"))}</button>
-                                    <button type="button" class="btn-text" data-prov-test="${escapeHtml(p.id)}">${escapeHtml(t("prov.test"))}</button>
-                                    <button type="button" class="btn-text" data-prov-cred-toggle="${escapeHtml(p.id)}">${escapeHtml(credOpen ? t("prov.close_creds") : p.auth_ready ? t("prov.edit_vault") : t("prov.add_creds"))}</button>
-                                    <button type="button" class="btn-text" data-prov-delete="${escapeHtml(p.id)}">${escapeHtml(t("news.remove"))}</button>
+                                    <button type="button" class="btn btn--ghost btn--s" data-prov-move-up="${escapeHtml(p.id)}" data-prov-cat="${escapeHtml(cat.category_id)}" ${idx === 0 ? "disabled" : ""}>${escapeHtml(t("prov.up"))}</button>
+                                    <button type="button" class="btn btn--ghost btn--s" data-prov-move-down="${escapeHtml(p.id)}" data-prov-cat="${escapeHtml(cat.category_id)}" ${idx === list.length - 1 ? "disabled" : ""}>${escapeHtml(t("prov.down"))}</button>
+                                    <button type="button" class="btn btn--ghost btn--s" data-prov-test="${escapeHtml(p.id)}">${escapeHtml(t("prov.test"))}</button>
+                                    <button type="button" class="btn btn--ghost btn--s" data-prov-cred-toggle="${escapeHtml(p.id)}">${escapeHtml(credOpen ? t("prov.close_creds") : p.auth_ready ? t("prov.edit_vault") : t("prov.add_creds"))}</button>
+                                    <button type="button" class="btn btn--ghost btn--s" data-prov-delete="${escapeHtml(p.id)}">${escapeHtml(t("news.remove"))}</button>
                                   </span>
                                 </div>
                                 ${
@@ -397,7 +389,7 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
                                           `
                                       }
                                       <input type="text" class="input" data-prov-cred-note="${escapeHtml(p.id)}" placeholder="${escapeHtml(t("prov.note_ph"))}" value="${escapeHtml(p.constraints_note)}" />
-                                      <button type="button" class="btn primary" data-prov-cred-save="${escapeHtml(p.id)}" data-prov-cat="${escapeHtml(cat.category_id)}">${escapeHtml(t("prov.save_vault"))}</button>
+                                      <button type="button" class="btn btn--primary" data-prov-cred-save="${escapeHtml(p.id)}" data-prov-cat="${escapeHtml(cat.category_id)}">${escapeHtml(t("prov.save_vault"))}</button>
                                     </div>
                                   `
                                 }
@@ -432,7 +424,7 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
                           value="${draft ? escapeHtml(draft.domains[0] || "") : ""}"
                         />
                         <button type="button" class="btn" data-prov-detect-btn="${escapeHtml(cat.category_id)}">${escapeHtml(t("prov.detect"))}</button>
-                        <button type="button" class="btn primary" data-prov-add-btn="${escapeHtml(cat.category_id)}">${escapeHtml(t("prov.add_btn"))}</button>
+                        <button type="button" class="btn btn--primary" data-prov-add-btn="${escapeHtml(cat.category_id)}">${escapeHtml(t("prov.add_btn"))}</button>
                       </div>
                       <details ${draft ? "open" : ""}>
                         <summary class="muted pointer">${escapeHtml(t("prov.advanced_summary", { query: "{query}" }))}</summary>
@@ -451,11 +443,22 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
                             : ""
                         }
                       </details>
-                    </div>
-                  `
-                    }
-                  </div>
-                `;
+                    </div>`;
+                  const catActsHtml = `${!expanded && summaryPills ? `<span class="acts">${summaryPills}</span>` : ""}${
+                    !cat.is_builtin
+                      ? `<button type="button" class="btn btn--ghost btn--s" data-prov-delete-cat="${escapeHtml(cat.category_id)}">${escapeHtml(t("common.delete"))}</button>`
+                      : ""
+                  }`;
+                  return renderDisclosureHtml({
+                    open: expanded,
+                    title: `${formatProviderGroupLabel(cat.parent_group)} · ${cat.label}`,
+                    count: list.length,
+                    subtitle: cat.description || undefined,
+                    triggerAttrs: `data-prov-toggle-cat="${escapeHtml(cat.category_id)}"`,
+                    headerActionsHtml: catActsHtml || undefined,
+                    bodyHtml: expanded ? catBodyHtml : "",
+                    extraClass: "card inset",
+                  });
                 })
                 .join("")
         }
@@ -471,11 +474,15 @@ function renderActionProvidersSectionHtml(forceOpen = false): string {
           <input id="kb-prov-new-cat-desc" class="input" type="text" placeholder="${escapeHtml(t("prov.new_cat_desc_ph"))}" />
           <button id="kb-prov-add-cat-btn" type="button" class="btn">${escapeHtml(t("prov.add_cat_btn"))}</button>
         </div>
-      </div>
-      `
-      }
-    </div>
-  `;
+      </div>`;
+  return wrapSettingsAccCardHtml({
+    open: accOpen,
+    title: t("prov.section"),
+    count: `${t("prov.active_ct", { count: totalConfigured })}${suggestions.length > 0 ? ` · ${t("prov.suggested_ct", { count: suggestions.length })}` : ""}`,
+    subtitle: t("prov.section_sub"),
+    triggerAttrs: `data-settings-accordion="providers"`,
+    bodyInnerHtml: providersBodyInnerHtml,
+  });
 }
 
 function bindActionProvidersListeners(
@@ -703,10 +710,10 @@ function renderOverrideRowsHtml(filterRaw: string): string {
             />
           </td>
           <td>
-            <button type="button" class="btn-text" data-kb-lang-override-save="${escapeHtml(k)}">${escapeHtml(t("common.save"))}</button>
+            <button type="button" class="btn btn--ghost btn--s" data-kb-lang-override-save="${escapeHtml(k)}">${escapeHtml(t("common.save"))}</button>
             ${
               ent
-                ? `<button type="button" class="btn-text" data-kb-lang-override-reset="${escapeHtml(k)}">${escapeHtml(t("common.reset"))}</button>`
+                ? `<button type="button" class="btn btn--ghost btn--s" data-kb-lang-override-reset="${escapeHtml(k)}">${escapeHtml(t("common.reset"))}</button>`
                 : ""
             }
           </td>
@@ -803,7 +810,7 @@ function renderAppLanguageSectionHtml(): string {
           placeholder="${escapeHtml(t("i18n.custom_lang_ph"))}"
         />
         <datalist id="kb-lang-datalist">${datalistHtml}</datalist>
-        <button id="kb-lang-translate-btn" type="button" class="btn primary" ${isJobRunning ? "disabled" : ""}>
+        <button id="kb-lang-translate-btn" type="button" class="btn btn--primary" ${isJobRunning ? "disabled" : ""}>
           ${escapeHtml(
             isJobRunning
               ? t("i18n.translating_pct", { done: doneCount, total: goalCount })
@@ -832,14 +839,14 @@ function renderAppLanguageSectionHtml(): string {
           ${
             activeLocale !== "en"
               ? `
-                <button id="kb-lang-customize-toggle" type="button" class="btn-text">
+                <button id="kb-lang-customize-toggle" type="button" class="btn btn--ghost btn--s">
                   ${escapeHtml(state.i18nCustomEditorOpen ? t("i18n.customize_open") : t("i18n.customize_closed", { count: customCount }))}
                 </button>
-                <button id="kb-lang-export-btn" type="button" class="btn-text">${escapeHtml(t("i18n.export_btn"))}</button>
+                <button id="kb-lang-export-btn" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("i18n.export_btn"))}</button>
               `
               : ""
           }
-          <label class="btn-text pointer">
+          <label class="btn btn--ghost btn--s pointer">
             <span>${escapeHtml(t("i18n.import_btn"))}</span>
             <input id="kb-lang-import-input" type="file" accept=".json" class="hidden" />
           </label>
@@ -1083,20 +1090,7 @@ export function renderKnowledgeView(
     return opts;
   };
 
-  const doctorSectionHtml = `
-      <div class="card kb-acc-card acc ${acc.models ? "open" : ""}">
-        <div class="settings-acc-bar">
-          <button type="button" class="acc-h" data-settings-accordion="models">
-            <span>${escapeHtml(t("settings.models_section"))}</span>
-            <span class="ct">${escapeHtml(cloudSummaryBadge)}</span>
-            ${icon("chev", "ico-sm")}
-          </button>
-        </div>
-        ${
-          !acc.models
-            ? ""
-            : `
-          <div class="acc-b section">
+  const modelsBodyHtml = `<div class="section">
             <div class="card inset">
               <div class="card-h">
                 <b>${escapeHtml(t("settings.role_matrix_title"))}</b>
@@ -1185,7 +1179,7 @@ export function renderKnowledgeView(
                     }
                   </select>
                 </div>
-                <button id="kb-save-roles-btn" type="button" class="btn primary">${escapeHtml(t("settings.apply_roles"))}</button>
+                <button id="kb-save-roles-btn" type="button" class="btn btn--primary">${escapeHtml(t("settings.apply_roles"))}</button>
               </div>
             </div>
 
@@ -1212,7 +1206,7 @@ export function renderKnowledgeView(
                                        ? `<span class="badge ok">${escapeHtml(t("settings.whisper_active_badge"))}</span>`
                                        : w.ready
                                          ? `<button type="button" class="btn" data-whisper-use="${escapeHtml(w.id)}">${escapeHtml(t("settings.whisper_use_btn"))}</button>`
-                                         : `<button type="button" class="btn primary" data-whisper-dl="${escapeHtml(w.repo_id)}">${escapeHtml(t("settings.whisper_download_btn"))}</button>`
+                                         : `<button type="button" class="btn btn--primary" data-whisper-dl="${escapeHtml(w.repo_id)}">${escapeHtml(t("settings.whisper_download_btn"))}</button>`
                                    }
                                  </span>
                                </div>
@@ -1281,7 +1275,7 @@ export function renderKnowledgeView(
                   placeholder="${escapeHtml(t("settings.lm_hf_repo_ph"))}"
                 />
                 <button id="kb-hf-inspect-btn" type="button" class="btn">${escapeHtml(t("settings.lm_hf_inspect_btn"))}</button>
-                <button id="kb-hf-download-btn" type="button" class="btn primary">${escapeHtml(t("settings.lm_hf_download_btn"))}</button>
+                <button id="kb-hf-download-btn" type="button" class="btn btn--primary">${escapeHtml(t("settings.lm_hf_download_btn"))}</button>
               </div>
               ${
                 state.hfInspectResult
@@ -1309,7 +1303,7 @@ export function renderKnowledgeView(
                 ${
                   localSnap?.hf_token_configured
                     ? `<span class="badge soft">${escapeHtml(t("settings.lm_hf_token_saved", { masked: localSnap.hf_token_masked || "***" }))}</span>
-                       <button id="kb-hf-token-clear-btn" type="button" class="btn danger">${escapeHtml(t("settings.lm_hf_token_clear_btn"))}</button>`
+                       <button id="kb-hf-token-clear-btn" type="button" class="btn btn--danger">${escapeHtml(t("settings.lm_hf_token_clear_btn"))}</button>`
                     : ""
                 }
               </div>
@@ -1337,7 +1331,7 @@ export function renderKnowledgeView(
                                  )}</span>
                                  ${
                                    isActive
-                                     ? `<button type="button" class="btn danger" data-hf-cancel-dl="${escapeHtml(dl.download_id)}">${escapeHtml(t("settings.lm_hf_cancel_btn"))}</button>`
+                                     ? `<button type="button" class="btn btn--danger" data-hf-cancel-dl="${escapeHtml(dl.download_id)}">${escapeHtml(t("settings.lm_hf_cancel_btn"))}</button>`
                                      : ""
                                  }
                                </div>
@@ -1374,10 +1368,10 @@ export function renderKnowledgeView(
                   placeholder="${escapeHtml(t("settings.lm_path_ph"))}"
                 />
                 <button id="kb-local-browse-btn" type="button" class="btn">${escapeHtml(t("settings.lm_browse_btn"))}</button>
-                <button id="kb-local-link-btn" type="button" class="btn primary">${escapeHtml(t("settings.lm_link_btn"))}</button>
+                <button id="kb-local-link-btn" type="button" class="btn btn--primary">${escapeHtml(t("settings.lm_link_btn"))}</button>
                 ${
                   selectedSlotHasOverride
-                    ? `<button id="kb-local-reset-slot-btn" type="button" class="btn danger">${escapeHtml(t("settings.lm_reset_slot_btn"))}</button>`
+                    ? `<button id="kb-local-reset-slot-btn" type="button" class="btn btn--danger">${escapeHtml(t("settings.lm_reset_slot_btn"))}</button>`
                     : ""
                 }
               </div>
@@ -1399,10 +1393,10 @@ export function renderKnowledgeView(
                                     ? `<button type="button" class="btn" data-local-use-chat="${escapeHtml(lm.id)}">${escapeHtml(t("settings.lm_use_for_chat"))}</button>`
                                     : ""
                                 }
-                                <button type="button" class="btn danger" data-local-remove="${escapeHtml(lm.id)}">${escapeHtml(t("settings.lm_remove_btn"))}</button>
+                                <button type="button" class="btn btn--danger" data-local-remove="${escapeHtml(lm.id)}">${escapeHtml(t("settings.lm_remove_btn"))}</button>
                                 ${
                                   lm.source === "huggingface"
-                                    ? `<button type="button" class="btn danger" data-local-delete-files="${escapeHtml(lm.id)}">${escapeHtml(t("settings.lm_remove_files_btn"))}</button>`
+                                    ? `<button type="button" class="btn btn--danger" data-local-delete-files="${escapeHtml(lm.id)}">${escapeHtml(t("settings.lm_remove_files_btn"))}</button>`
                                     : ""
                                 }
                               </span>
@@ -1427,7 +1421,7 @@ export function renderKnowledgeView(
                     <div class="card-h">
                       <b>${escapeHtml(p.label)}</b>
                       <span class="muted">${escapeHtml(envKey)} · ${escapeHtml(p.host ?? "")}</span>
-                      <span class="end badge ${p.configured ? "" : "soft"}">${escapeHtml(
+                      <span class="end badge ${p.configured ?"" : "soft"}">${escapeHtml(
                         p.configured
                           ? t("settings.cloud_status_badge", { source: p.key_source ?? "vault", masked: p.masked_key || "***", count: modelsCount })
                           : t("settings.not_configured")
@@ -1446,11 +1440,11 @@ export function renderKnowledgeView(
                         placeholder="${escapeHtml(t("settings.paste_key_ph", { envKey, hint: p.placeholder ?? "api key" }))}"
                       />
                       <button data-cloud-toggle-vis="${escapeHtml(p.id)}" type="button" class="btn">${escapeHtml(t("settings.show_key"))}</button>
-                      <button data-cloud-save-key="${escapeHtml(p.id)}" type="button" class="btn primary">${escapeHtml(p.configured ? t("settings.update_pull_models") : t("settings.save_pull_models"))}</button>
+                      <button data-cloud-save-key="${escapeHtml(p.id)}" type="button" class="btn btn--primary">${escapeHtml(p.configured ? t("settings.update_pull_models") : t("settings.save_pull_models"))}</button>
                       <button data-cloud-refresh-models="${escapeHtml(p.id)}" type="button" class="btn">${escapeHtml(t("settings.refresh_models"))}</button>
                       ${
                         p.configured || storedKey
-                          ? `<button data-cloud-clear-key="${escapeHtml(p.id)}" type="button" class="btn danger">${escapeHtml(t("settings.delete_key"))}</button>`
+                          ? `<button data-cloud-clear-key="${escapeHtml(p.id)}" type="button" class="btn btn--danger">${escapeHtml(t("settings.delete_key"))}</button>`
                           : ""
                       }
                     </div>
@@ -1537,14 +1531,17 @@ export function renderKnowledgeView(
                       .join("")}</tbody></table></div>`
               }
               <div class="form-row">
-                <button id="kb-reset-routing-btn" type="button" class="btn danger" ${!state.routingPolicy || state.routingPolicy.total_signals === 0 ? "disabled" : ""}>${escapeHtml(t("settings.reset_routing_btn"))}</button>
+                <button id="kb-reset-routing-btn" type="button" class="btn btn--danger" ${!state.routingPolicy || state.routingPolicy.total_signals === 0 ? "disabled" : ""}>${escapeHtml(t("settings.reset_routing_btn"))}</button>
               </div>
             </div>
-          </div>
-        `
-        }
-      </div>
-  `;
+          </div>`;
+  const doctorSectionHtml = wrapSettingsAccCardHtml({
+    open: Boolean(acc.models),
+    title: t("settings.models_section"),
+    count: cloudSummaryBadge,
+    triggerAttrs: `data-settings-accordion="models"`,
+    bodyInnerHtml: modelsBodyHtml,
+  });
 
   const showAppearance = !isLaneView || activeLane === "profiles";
   const showModels = !isLaneView || activeLane === "models";
@@ -1565,8 +1562,8 @@ export function renderKnowledgeView(
     : 0;
 
   container.innerHTML = `
-    <div class="${isEmbedded ? "kb-embedded" : "kb-page"}" data-kb-scope="${escapeHtml(kbScope)}">
-      <div class="${isEmbedded ? "section" : "kb-page-inner"}">
+    <div class="${isEmbedded ?"kb-embedded" : "kb-page"}" data-kb-scope="${escapeHtml(kbScope)}">
+      <div class="${isEmbedded ?"section" : "kb-page-inner"}">
         ${
           isEmbedded
             ? `
@@ -1604,7 +1601,7 @@ export function renderKnowledgeView(
           <div class="end kb-head-actions">
             ${
               isLaneView && actions.onOpenSettingsChat
-                ? `<button id="kb-open-settings-chat-btn" type="button" class="btn primary">${escapeHtml(t("settings.ask_in_chat"))}</button>`
+                ? `<button id="kb-open-settings-chat-btn" type="button" class="btn btn--primary">${escapeHtml(t("settings.ask_in_chat"))}</button>`
                 : ""
             }
             ${
@@ -1622,7 +1619,7 @@ export function renderKnowledgeView(
             ${
               isLaneView
                 ? ""
-                : `<button id="kb-close-btn" type="button" class="icon-btn" title="${escapeHtml(t("settings.close_settings"))}">${icon("x", "ico-sm")}</button>`
+                : `<button id="kb-close-btn" type="button" class="ibtn ibtn--s" title="${escapeHtml(t("settings.close_settings"))}">${icon("x", "ico-sm")}</button>`
             }
           </div>
         </div>
@@ -1680,7 +1677,7 @@ export function renderKnowledgeView(
             <button id="kb-replay-tour-btn" type="button" class="btn">${escapeHtml(t("settings.replay_tour_btn"))}</button>
             ${
               showInstallBtn
-                ? `<button id="kb-install-update-btn" type="button" class="btn primary" ${up.installing ? "disabled" : ""}>${escapeHtml(installLabel)}</button>`
+                ? `<button id="kb-install-update-btn" type="button" class="btn btn--primary" ${up.installing ? "disabled" : ""}>${escapeHtml(installLabel)}</button>`
                 : ""
             }
             ${
@@ -1699,7 +1696,7 @@ export function renderKnowledgeView(
               <input id="kb-auto-check-updates-toggle" type="checkbox" ${autoCheck ? "checked" : ""} />
               <span>${escapeHtml(t("settings.app_auto_check_label"))}</span>
             </label>
-            <label class="kb-tel-toggle ${!autoCheck ? "muted" : ""}">
+            <label class="kb-tel-toggle ${!autoCheck ?"muted" : ""}">
               <input id="kb-auto-download-updates-toggle" type="checkbox" ${autoDownload ? "checked" : ""} ${!autoCheck ? "disabled" : ""} />
               <span>${escapeHtml(t("settings.app_auto_download_label"))}</span>
             </label>
@@ -1719,24 +1716,16 @@ export function renderKnowledgeView(
 
         ${showModels ? doctorSectionHtml : ""}
 
-        ${!showProfilesVault ? "" : `<div class="card kb-acc-card acc ${acc.profiles ? "open" : ""}">
-          <div class="settings-acc-bar">
-            <button type="button" class="acc-h" data-settings-accordion="profiles">
-              <span>${escapeHtml(t("settings.profiles_section"))}</span>
-              <span class="ct">${profilesList.length}</span>
-              ${icon("chev", "ico-sm")}
-            </button>
-            ${
-              isUnlocked
-                ? `<button id="kb-lock-profile-btn" type="button" class="btn">${escapeHtml(t("settings.lock_active_profile"))}</button>`
-                : `<span class="badge soft">${escapeHtml(t("rail.locked"))}</span>`
-            }
-          </div>
-          ${
-            !acc.profiles
-              ? ""
-              : `
-          <div class="acc-b section">
+        ${!showProfilesVault ? "" : wrapSettingsAccCardHtml({
+          open: Boolean(acc.profiles),
+          title: t("settings.profiles_section"),
+          count: profilesList.length,
+          triggerAttrs: `data-settings-accordion="profiles"`,
+          headerActionsHtml: isUnlocked
+            ? `<button id="kb-lock-profile-btn" type="button" class="btn">${escapeHtml(t("settings.lock_active_profile"))}</button>`
+            : `<span class="badge soft">${escapeHtml(t("rail.locked"))}</span>`,
+          bodyInnerHtml: `
+          <div class="section">
             ${
               state.profileUnlocking
                 ? `<div class="unlock-loading-row" role="status" aria-live="polite"><span class="satz-spinner" aria-hidden="true"></span><span>${escapeHtml(state.profileUnlockLabel || t("profile.unlocking_long"))}</span></div>`
@@ -1765,7 +1754,7 @@ export function renderKnowledgeView(
                 placeholder="${escapeHtml(t("profile.pin6_placeholder"))}"
                 ${state.profileUnlocking ? "disabled" : ""}
               />
-              <button id="kb-create-profile-btn" type="button" class="btn primary" ${state.profileUnlocking ? "disabled" : ""}>${icon("plus", "ico-sm")}<span>${escapeHtml(state.profileUnlocking ? t("profile.creating") : t("settings.create_profile_btn"))}</span></button>
+              <button id="kb-create-profile-btn" type="button" class="btn btn--primary" ${state.profileUnlocking ? "disabled" : ""}>${icon("plus", "ico-sm")}<span>${escapeHtml(state.profileUnlocking ? t("profile.creating") : t("settings.create_profile_btn"))}</span></button>
             </div>
             ${renderProfileUploadSectionHtml("kb")}
             ${
@@ -1797,7 +1786,7 @@ export function renderKnowledgeView(
                           data-profile-pin-input="${escapeHtml(p.id)}"
                           ${state.profileUnlocking ? "disabled" : ""}
                         />
-                        <button type="button" class="btn primary" data-unlock-profile="${escapeHtml(p.id)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
+                        <button type="button" class="btn btn--primary" data-unlock-profile="${escapeHtml(p.id)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
                         ${
                           deviceUnlockReady(p.id)
                             ? `<button type="button" class="btn" data-unlock-touchid="${escapeHtml(p.id)}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(deviceUnlockLabel())}</button>`
@@ -1814,43 +1803,32 @@ export function renderKnowledgeView(
                           : ""
                       }
                       <button type="button" class="btn" data-export-profile="${escapeHtml(p.id)}" title="${escapeHtml(t("profile.export_title"))}" ${(state.profileUnlocking || state.profileExportBusyId === p.id) ? "disabled" : ""}>${escapeHtml(state.profileExportBusyId === p.id ? t("profile.exporting_short") : t("profile.export_btn"))}</button>
-                      <button type="button" class="btn-text" data-delete-profile="${escapeHtml(p.id)}" title="${escapeHtml(t("settings.delete_profile_title"))}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("common.delete"))}</button>
+                      <button type="button" class="btn btn--ghost btn--s" data-delete-profile="${escapeHtml(p.id)}" title="${escapeHtml(t("settings.delete_profile_title"))}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("common.delete"))}</button>
                     </div>
                   </div>
                 `
                     )
                     .join("")
             }
-          </div>
-          `
-          }
-        </div>
-        `}
+          </div>`,
+        })}
 
         ${
           !showProfilesVault
             ? ""
-            : `
-        <div class="card kb-acc-card acc ${acc.vault ? "open" : ""}">
-          <div class="settings-acc-bar">
-            <button type="button" class="acc-h" data-settings-accordion="vault">
-              <span>${escapeHtml(t("settings.vault_section"))}</span>
-              <span class="ct">${escapeHtml(isUnlocked ? t("settings.services_n", { count: vaultServices.length }) : t("settings.locked_lower"))}</span>
-              ${icon("chev", "ico-sm")}
-            </button>
-            ${
-              isUnlocked && state.activeDetail?.tabs.some((tb) => tb.is_open)
-                ? `<button id="kb-autofill-tab-btn" type="button" class="btn" title="${escapeHtml(t("settings.autofill_open_tab_title"))}">${escapeHtml(t("settings.autofill_open_tab"))}</button>`
-                : `<span class="muted">AES-256-GCM + Argon2id</span>`
-            }
-          </div>
-          ${
-            !acc.vault
-              ? ""
-              : !isUnlocked
-                ? `<div class="muted acc-b">${escapeHtml(t("settings.vault_locked_note"))}</div>`
-                : `
-            <div class="acc-b section">
+            : wrapSettingsAccCardHtml({
+                open: Boolean(acc.vault),
+                title: t("settings.vault_section"),
+                count: isUnlocked ? t("settings.services_n", { count: vaultServices.length }) : t("settings.locked_lower"),
+                triggerAttrs: `data-settings-accordion="vault"`,
+                headerActionsHtml:
+                  isUnlocked && state.activeDetail?.tabs.some((tb) => tb.is_open)
+                    ? `<button id="kb-autofill-tab-btn" type="button" class="btn" title="${escapeHtml(t("settings.autofill_open_tab_title"))}">${escapeHtml(t("settings.autofill_open_tab"))}</button>`
+                    : `<span class="muted">AES-256-GCM + Argon2id</span>`,
+                bodyInnerHtml: !isUnlocked
+                  ? `<div class="muted">${escapeHtml(t("settings.vault_locked_note"))}</div>`
+                  : `
+            <div class="section">
               <div class="muted">
                 ${escapeHtml(t("settings.vault_file_note", { path: vault?.env_path ?? "", name: activeProfile?.name ?? "" }))}
               </div>
@@ -1860,7 +1838,7 @@ export function renderKnowledgeView(
                 <input id="kb-cred-username" class="input" type="text" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${escapeHtml(t("settings.cred_user_ph"))}" />
                 <input id="kb-cred-password" class="input" type="password" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${escapeHtml(t("settings.cred_pass_ph"))}" />
                 <input id="kb-cred-token" class="input" type="password" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${escapeHtml(t("settings.cred_token_ph"))}" />
-                <button id="kb-save-cred-btn" type="button" class="btn primary">${escapeHtml(t("settings.save_env_btn"))}</button>
+                <button id="kb-save-cred-btn" type="button" class="btn btn--primary">${escapeHtml(t("settings.save_env_btn"))}</button>
               </div>
 
               <div class="form-row">
@@ -1898,25 +1876,25 @@ export function renderKnowledgeView(
                         ${
                           s.has_password
                             ? revPwd
-                              ? `<span class="pill">${escapeHtml(t("settings.revealed_password", { val: revPwd }))}</span>`
-                              : `<button type="button" class="btn-text" data-reveal-service="${escapeHtml(s.service)}" data-reveal-field="password">${escapeHtml(t("settings.reveal_password"))}</button>`
+                              ? `<span class="badge soft">${escapeHtml(t("settings.revealed_password", { val: revPwd }))}</span>`
+                              : `<button type="button" class="btn btn--ghost btn--s" data-reveal-service="${escapeHtml(s.service)}" data-reveal-field="password">${escapeHtml(t("settings.reveal_password"))}</button>`
                             : ""
                         }
                         ${
                           s.has_token
                             ? revTok
-                              ? `<span class="pill">${escapeHtml(t("settings.revealed_token", { val: revTok }))}</span>`
-                              : `<button type="button" class="btn-text" data-reveal-service="${escapeHtml(s.service)}" data-reveal-field="token">${escapeHtml(t("settings.reveal_token"))}</button>`
+                              ? `<span class="badge soft">${escapeHtml(t("settings.revealed_token", { val: revTok }))}</span>`
+                              : `<button type="button" class="btn btn--ghost btn--s" data-reveal-service="${escapeHtml(s.service)}" data-reveal-field="token">${escapeHtml(t("settings.reveal_token"))}</button>`
                             : ""
                         }
                         ${
                           s.has_cookie
                             ? revCook
-                              ? `<span class="pill">${escapeHtml(t("settings.revealed_cookie", { val: revCook }))}</span>`
-                              : `<button type="button" class="btn-text" data-reveal-service="${escapeHtml(s.service)}" data-reveal-field="cookie">${escapeHtml(t("settings.reveal_cookie"))}</button>`
+                              ? `<span class="badge soft">${escapeHtml(t("settings.revealed_cookie", { val: revCook }))}</span>`
+                              : `<button type="button" class="btn btn--ghost btn--s" data-reveal-service="${escapeHtml(s.service)}" data-reveal-field="cookie">${escapeHtml(t("settings.reveal_cookie"))}</button>`
                             : ""
                         }
-                        <button type="button" class="btn-text" data-delete-cred="${escapeHtml(s.service)}">${escapeHtml(t("common.delete"))}</button>
+                        <button type="button" class="btn btn--ghost btn--s" data-delete-cred="${escapeHtml(s.service)}">${escapeHtml(t("common.delete"))}</button>
                       </span>
                     </div>
                   `;
@@ -1933,11 +1911,8 @@ export function renderKnowledgeView(
               </div>
 
               ${!isLaneView ? renderGoogleOAuthSectionHtml() : ""}
-            </div>
-          `
-          }
-        </div>
-        `
+            </div>`,
+            })
         }
 
         ${showProviders ? renderActionProvidersSectionHtml(Boolean(isLaneView && activeLane === "providers")) : ""}
@@ -1947,50 +1922,35 @@ export function renderKnowledgeView(
         ${
           !showGoogleMail
             ? ""
-            : `
-        <div class="card kb-acc-card acc ${acc.mail ? "open" : ""}">
-          <div class="settings-acc-bar">
-            <button type="button" class="acc-h" data-settings-accordion="mail">
-              <span>${escapeHtml(t("settings.mail_section"))}</span>
-              <span class="ct">${escapeHtml(t("settings.accounts_n", { count: state.mailAccounts.length }))}</span>
-              ${icon("chev", "ico-sm")}
-            </button>
-            <span class="muted">IMAP / POP3 / SMTP</span>
-          </div>
-          ${!acc.mail ? "" : `<div class="acc-b">${renderMailAccountsSectionHtml()}</div>`}
-        </div>
-        <div class="card kb-acc-card acc ${acc.drives ? "open" : ""}">
-          <div class="settings-acc-bar">
-            <button type="button" class="acc-h" data-settings-accordion="drives">
-              <span>${escapeHtml(t("settings.drives_section"))}</span>
-              <span class="ct">${escapeHtml(t("settings.drives_connected_n", { count: getConfiguredDriveProviders().list.length }))}</span>
-              ${icon("chev", "ico-sm")}
-            </button>
-            <span class="muted">${escapeHtml(t("settings.drives_sub"))}</span>
-          </div>
-          ${!acc.drives ? "" : `<div class="acc-b section">${state.drivesStatusMessage ? renderKbBannerHtml(state.drivesStatusMessage) : ""}${renderDriveAccountsPanelHtml()}</div>`}
-        </div>
-        `
+            : `${wrapSettingsAccCardHtml({
+                open: Boolean(acc.mail),
+                title: t("settings.mail_section"),
+                count: t("settings.accounts_n", { count: state.mailAccounts.length }),
+                subtitle: "IMAP / POP3 / SMTP",
+                triggerAttrs: `data-settings-accordion="mail"`,
+                bodyInnerHtml: `<div class="section">${renderMailAccountsSectionHtml()}</div>`,
+              })}
+              ${wrapSettingsAccCardHtml({
+                open: Boolean(acc.drives),
+                title: t("settings.drives_section"),
+                count: t("settings.drives_connected_n", { count: getConfiguredDriveProviders().list.length }),
+                subtitle: t("settings.drives_sub"),
+                triggerAttrs: `data-settings-accordion="drives"`,
+                bodyInnerHtml: `<div class="section">${state.drivesStatusMessage ? renderKbBannerHtml(state.drivesStatusMessage) : ""}${renderDriveAccountsPanelHtml()}</div>`,
+              })}`
         }
 
         ${
           !showSources
             ? ""
-            : `
-        <div class="card kb-acc-card acc ${acc.indexing ? "open" : ""}">
-          <div class="settings-acc-bar">
-            <button type="button" class="acc-h" data-settings-accordion="indexing">
-              <span>${escapeHtml(t("settings.indexing_section"))}</span>
-              <span class="ct">${bookmarksIndexed.length}</span>
-              ${icon("chev", "ico-sm")}
-            </button>
-            <span class="muted">${escapeHtml(t("settings.indexing_sub"))}</span>
-          </div>
-          ${
-            !acc.indexing
-              ? ""
-              : `
-          <div class="acc-b section">
+            : wrapSettingsAccCardHtml({
+                open: Boolean(acc.indexing),
+                title: t("settings.indexing_section"),
+                count: bookmarksIndexed.length,
+                subtitle: t("settings.indexing_sub"),
+                triggerAttrs: `data-settings-accordion="indexing"`,
+                bodyInnerHtml: `
+          <div class="section">
             <div class="muted">
               ${escapeHtml(t("settings.indexing_note"))}
             </div>
@@ -2014,11 +1974,8 @@ export function renderKnowledgeView(
                     )
                     .join("")
             }
-          </div>
-          `
-          }
-        </div>
-        `
+          </div>`,
+              })
         }
 
         ${
@@ -2756,23 +2713,12 @@ function renderTelemetrySectionHtml(accOpen: boolean): string {
   const lastSyncErr = sum?.instance?.last_sync_error || "";
   const subsystems = sum?.by_subsystem ?? [];
   const recentEvals = sum?.recent_evals ?? [];
+  const evalSum = state.evalLogsSummary;
+  const evalEnabled = evalSum ? Boolean(evalSum.enabled) : true;
+  const evalTotalStored = evalSum?.total_stored ?? 0;
+  const evalTodayCt = evalSum?.count ?? 0;
 
-  return `
-    <div class="card kb-acc-card acc ${accOpen ? "open" : ""}" id="kb-telemetry-card">
-      <div class="settings-acc-bar">
-        <button type="button" class="acc-h" data-settings-accordion="telemetry">
-          <span>${escapeHtml(t("settings.telemetry_title"))}</span>
-          <span class="ct">${escapeHtml(tCount("settings.telemetry_events_ct", totalEvents))}</span>
-          ${icon("chev", "ico-sm")}
-        </button>
-        <button id="kb-telemetry-feedback-btn" type="button" class="btn">${escapeHtml(t("settings.telemetry_feedback_btn"))}</button>
-        <button id="kb-telemetry-refresh-btn" type="button" class="btn" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_refresh_btn"))}</button>
-      </div>
-      ${
-        !accOpen
-          ? ""
-          : `
-      <div class="acc-b section">
+  const telemetryBodyHtml = `<div class="section">
         <div class="muted">${escapeHtml(t("settings.telemetry_desc"))}</div>
         ${
           !sum
@@ -2780,7 +2726,7 @@ function renderTelemetrySectionHtml(accOpen: boolean): string {
             : `
           <div class="kb-tel-meta-row">
             <span class="badge soft">${escapeHtml(t("settings.telemetry_total"))}: ${totalEvents}</span>
-            <span class="badge ${errEvents > 0 ? "warn" : "soft"}">${escapeHtml(t("settings.telemetry_errors"))}: ${errEvents}</span>
+            <span class="badge ${errEvents > 0 ?"warn" : "soft"}">${escapeHtml(t("settings.telemetry_errors"))}: ${errEvents}</span>
             <span class="badge soft">${escapeHtml(t("settings.telemetry_pending"))}: ${pendingEvents}</span>
             <span>${escapeHtml(t("settings.telemetry_instance"))}: <code>${escapeHtml(instShort)}</code></span>
           </div>
@@ -2860,17 +2806,37 @@ function renderTelemetrySectionHtml(accOpen: boolean): string {
               ${state.telemetryBusy ? "disabled" : ""}
             />
             <button id="kb-telemetry-save-btn" type="button" class="btn" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_save_btn"))}</button>
-            <button id="kb-telemetry-sync-btn" type="button" class="btn primary" ${state.telemetryBusy || !enabledVal || !endpointVal.trim() ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_sync_btn"))}</button>
+            <button id="kb-telemetry-sync-btn" type="button" class="btn btn--primary" ${state.telemetryBusy || !enabledVal || !endpointVal.trim() ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_sync_btn"))}</button>
           </div>
           ${lastSyncAt ? `<div class="muted">${escapeHtml(t("settings.telemetry_last_sync", { ts: lastSyncAt }))}</div>` : ""}
           ${lastSyncErr ? `<div class="muted">${escapeHtml(t("settings.telemetry_last_err", { error: lastSyncErr }))}</div>` : ""}
           ${state.telemetryStatusMsg ? `<div class="muted">${escapeHtml(state.telemetryStatusMsg)}</div>` : ""}
         </div>
-      </div>
-      `
-      }
-    </div>
-  `;
+        <div class="lm-subcard">
+          <div class="kb-kv-row">
+            <span class="label">${escapeHtml(t("settings.eval_capture_title"))}</span>
+            <span class="badge soft">${escapeHtml(tCount("settings.eval_stored_badge", evalTotalStored, { today: evalTodayCt }))}</span>
+          </div>
+          <label class="kb-tel-toggle">
+            <input id="kb-eval-capture-enabled" type="checkbox" ${evalEnabled ? "checked" : ""} ${state.telemetryBusy ? "disabled" : ""} />
+            <span>${escapeHtml(t("settings.eval_capture_toggle"))}</span>
+          </label>
+          <div class="muted">${escapeHtml(t("settings.eval_capture_sub"))}</div>
+          <div class="form-row">
+            <button id="kb-eval-export-btn" type="button" class="btn btn--primary" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.eval_export_btn"))}</button>
+            <button id="kb-eval-clear-btn" type="button" class="btn" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.eval_clear_btn"))}</button>
+          </div>
+        </div>
+      </div>`;
+  return wrapSettingsAccCardHtml({
+    id: "kb-telemetry-card",
+    open: accOpen,
+    title: t("settings.telemetry_title"),
+    count: tCount("settings.telemetry_events_ct", totalEvents),
+    triggerAttrs: `data-settings-accordion="telemetry"`,
+    headerActionsHtml: `<button id="kb-telemetry-feedback-btn" type="button" class="btn">${escapeHtml(t("settings.telemetry_feedback_btn"))}</button><button id="kb-telemetry-refresh-btn" type="button" class="btn" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_refresh_btn"))}</button>`,
+    bodyInnerHtml: telemetryBodyHtml,
+  });
 }
 
 function bindTelemetryListeners(container: HTMLElement, actions: KnowledgeActions): void {
@@ -2906,6 +2872,19 @@ function bindTelemetryListeners(container: HTMLElement, actions: KnowledgeAction
 
   container.querySelector("#kb-telemetry-sync-btn")?.addEventListener("click", () => {
     void actions.onSyncTelemetry?.();
+  });
+
+  container.querySelector("#kb-eval-capture-enabled")?.addEventListener("change", (ev) => {
+    const checked = (ev.currentTarget as HTMLInputElement).checked;
+    void actions.onToggleEvalCapture?.(checked);
+  });
+
+  container.querySelector("#kb-eval-export-btn")?.addEventListener("click", () => {
+    actions.onOpenEvalLogsExport?.();
+  });
+
+  container.querySelector("#kb-eval-clear-btn")?.addEventListener("click", () => {
+    void actions.onClearEvalLogs?.();
   });
 }
 
@@ -2951,23 +2930,9 @@ function renderContentTranslationSectionHtml(
     ? `<div class="banner danger">${escapeHtml(statusMsg)}</div>`
     : "";
 
-  return `
-    <div class="card kb-acc-card acc ${accOpen ? "open" : ""}" id="kb-translation-card">
-      <div class="settings-acc-bar">
-        <button type="button" class="acc-h" data-settings-accordion="translation">
-          <span>${escapeHtml(t("settings.tr_section"))}</span>
-          <span class="ct">${escapeHtml(ctLabel)}</span>
-          ${icon("chev", "ico-sm")}
-        </button>
-        <span class="muted">${escapeHtml(t("settings.tr_sub"))}</span>
-      </div>
-      ${
-        !accOpen
-          ? ""
-          : !isUnlocked
-            ? `<div class="muted acc-b">${escapeHtml(t("settings.tr_unlock_hint"))}</div>`
-            : `
-      <div class="acc-b section">
+  const trBodyHtml = !isUnlocked
+    ? `<div class="muted">${escapeHtml(t("settings.tr_unlock_hint"))}</div>`
+    : `<div class="section">
         ${statusBanner}
         <div class="card inset">
           <div class="card-h">
@@ -2994,11 +2959,11 @@ function renderContentTranslationSectionHtml(
                       ${
                         isPrimary
                           ? ""
-                          : `<button type="button" class="btn-text pri" data-tr-make-primary="${escapeHtml(code)}">${escapeHtml(t("settings.tr_make_primary"))}</button>`
+                          : `<button type="button" class="link" data-tr-make-primary="${escapeHtml(code)}">${escapeHtml(t("settings.tr_make_primary"))}</button>`
                       }
                       ${
                         known.length > 1
-                          ? `<button type="button" class="btn-text" data-tr-remove-lang="${escapeHtml(code)}">${escapeHtml(t("settings.tr_remove_lang"))}</button>`
+                          ? `<button type="button" class="btn btn--ghost btn--s" data-tr-remove-lang="${escapeHtml(code)}">${escapeHtml(t("settings.tr_remove_lang"))}</button>`
                           : ""
                       }
                     </span>
@@ -3029,7 +2994,7 @@ function renderContentTranslationSectionHtml(
               placeholder="${escapeHtml(t("settings.tr_add_ph"))}"
             />
             <datalist id="kb-tr-lang-datalist">${datalistHtml}</datalist>
-            <button id="kb-tr-add-lang-btn" type="button" class="btn primary">${escapeHtml(t("settings.tr_add_btn"))}</button>
+            <button id="kb-tr-add-lang-btn" type="button" class="btn btn--primary">${escapeHtml(t("settings.tr_add_btn"))}</button>
           </div>
         </div>
 
@@ -3073,11 +3038,16 @@ function renderContentTranslationSectionHtml(
             <button id="kb-tr-backfill-btn" type="button" class="btn">${escapeHtml(t("settings.tr_backfill_btn"))}</button>
           </div>
         </div>
-      </div>
-      `
-      }
-    </div>
-  `;
+      </div>`;
+  return wrapSettingsAccCardHtml({
+    id: "kb-translation-card",
+    open: accOpen,
+    title: t("settings.tr_section"),
+    count: ctLabel,
+    subtitle: t("settings.tr_sub"),
+    triggerAttrs: `data-settings-accordion="translation"`,
+    bodyInnerHtml: trBodyHtml,
+  });
 }
 
 function bindContentTranslationListeners(
@@ -3214,7 +3184,7 @@ function renderGoogleOAuthSectionHtml(): string {
       </div>
       <div class="form-row">
         <button id="kb-google-save-btn" type="button" class="btn">${escapeHtml(t("settings.google_save_btn"))}</button>
-        <button id="kb-google-signin-btn" type="button" class="btn primary">${escapeHtml(t("settings.google_signin_btn"))}</button>
+        <button id="kb-google-signin-btn" type="button" class="btn btn--primary">${escapeHtml(t("settings.google_signin_btn"))}</button>
         ${
           signedIn
             ? `
@@ -3247,12 +3217,12 @@ function renderBrainEntityCardHtml(e: BrainEntityItem): string {
     (normalizedSrcUrl.startsWith("http://") ||
       normalizedSrcUrl.startsWith("https://") ||
       normalizedSrcUrl.startsWith("satzmail://"))
-      ? `<button type="button" class="btn-text" data-brain-open-source="${escapeHtml(normalizedSrcUrl)}" data-brain-source-title="${escapeHtml(e.name)}">${escapeHtml(t("brain.source"))}</button>`
+      ? `<button type="button" class="btn btn--ghost btn--s" data-brain-open-source="${escapeHtml(normalizedSrcUrl)}" data-brain-source-title="${escapeHtml(e.name)}">${escapeHtml(t("brain.source"))}</button>`
       : "";
 
   const runSkillBtnHtml =
     e.type === "skill"
-      ? `<button type="button" class="btn-text pri" data-run-skill="${escapeHtml(e.slug)}">${escapeHtml(t("brain.run_skill"))}</button>`
+      ? `<button type="button" class="link" data-run-skill="${escapeHtml(e.slug)}">${escapeHtml(t("brain.run_skill"))}</button>`
       : "";
   const skillRedteamBadge =
     e.type === "skill"
@@ -3263,20 +3233,20 @@ function renderBrainEntityCardHtml(e: BrainEntityItem): string {
 
   return `
     <div
-      class="source-row ${isHighlighted ? "on" : ""}"
+      class="source-row ${isHighlighted ?"on" : ""}"
       id="brain-card-${escapeHtml(e.slug)}"
       data-brain-card-slug="${escapeHtml(e.slug)}"
     >
       <div class="source-row-top">
         <span class="t">
           <span class="flag">${escapeHtml(e.type)}</span>
-          <button type="button" class="btn-text pri" data-select-brain-slug="${escapeHtml(e.slug)}">${escapeHtml(e.name)}</button>
+          <button type="button" class="link" data-select-brain-slug="${escapeHtml(e.slug)}">${escapeHtml(e.name)}</button>
           <span class="muted">${escapeHtml(t("brain.tier_path", { tier: e.tier, path: e.path }))}</span>
           ${skillRedteamBadge}
         </span>
         ${runSkillBtnHtml}
         ${sourceBtnHtml}
-        <button type="button" class="btn-text" data-delete-brain-entity="${escapeHtml(e.slug)}">${escapeHtml(t("brain.forget"))}</button>
+        <button type="button" class="btn btn--ghost btn--s" data-delete-brain-entity="${escapeHtml(e.slug)}">${escapeHtml(t("brain.forget"))}</button>
       </div>
       <div>${escapeHtml(e.summary)}</div>
       ${attrEntries ? `<div class="source-row-meta">${escapeHtml(attrEntries)}</div>` : ""}
@@ -3370,7 +3340,7 @@ export function renderBrainView(
         <div class="card-h">
           <b>${escapeHtml(t("brain.search_results_for", { query: state.brainSearchQuery }))}</b>
           <span class="muted">${escapeHtml(t("brain.search_counts", { entities: searchRes.entities.length, passages: searchRes.passages.length, mail: searchRes.mail.length }))}</span>
-          <button id="brain-search-clear-btn" type="button" class="btn-text end">${escapeHtml(t("common.clear"))}</button>
+          <button id="brain-search-clear-btn" type="button" class="btn btn--ghost btn--s end">${escapeHtml(t("common.clear"))}</button>
         </div>
         ${
           searchRes.entities.length === 0 &&
@@ -3398,10 +3368,10 @@ export function renderBrainView(
                           (p) => `
                             <div class="source-row">
                               <div class="source-row-top">
-                                <button type="button" class="btn-text pri t" data-brain-open-source="${escapeHtml(p.url)}" data-brain-source-title="${escapeHtml(p.title || p.entity || p.url)}">
+                                <button type="button" class="link truncate" data-brain-open-source="${escapeHtml(p.url)}" data-brain-source-title="${escapeHtml(p.title || p.entity || p.url)}">
                                   ${escapeHtml(p.title || p.entity || p.url)}
                                 </button>
-                                <button type="button" class="btn-text" data-delete-passage="${escapeHtml(p.id)}">${escapeHtml(t("brain.forget"))}</button>
+                                <button type="button" class="btn btn--ghost btn--s" data-delete-passage="${escapeHtml(p.id)}">${escapeHtml(t("brain.forget"))}</button>
                               </div>
                               <div class="source-row-meta">${escapeHtml(p.url)}</div>
                               <div>${escapeHtml(p.text.slice(0, 260))}</div>
@@ -3427,7 +3397,7 @@ export function renderBrainView(
                           return `
                             <div class="source-row">
                               <div class="source-row-top">
-                                <button type="button" class="btn-text pri t" data-brain-open-source="satzmail://message/${escapeHtml(mid)}" data-brain-source-title="${escapeHtml(subj)}">
+                                <button type="button" class="link truncate" data-brain-open-source="satzmail://message/${escapeHtml(mid)}" data-brain-source-title="${escapeHtml(subj)}">
                                   ${escapeHtml(sender)} · ${escapeHtml(subj)}
                                 </button>
                                 <span class="badge soft">${escapeHtml(String(m.label ?? "email"))}</span>
@@ -3488,7 +3458,7 @@ export function renderBrainView(
                           <span class="muted">${Math.round((sp.confidence || 0.75) * 100)}%</span>
                           ${rtBadge}
                         </span>
-                        <button type="button" class="btn primary" data-accept-skill-proposal="${escapeHtml(sp.proposal_id)}"${rtBlocked ? " disabled" : ""}>${escapeHtml(t("brain.accept"))}</button>
+                        <button type="button" class="btn btn--primary" data-accept-skill-proposal="${escapeHtml(sp.proposal_id)}"${rtBlocked ? " disabled" : ""}>${escapeHtml(t("brain.accept"))}</button>
                         <button type="button" class="btn" data-reject-skill-proposal="${escapeHtml(sp.proposal_id)}">${escapeHtml(t("brain.reject"))}</button>
                       </div>
                       <div class="muted">${escapeHtml(sp.reason)}</div>
@@ -3503,38 +3473,60 @@ export function renderBrainView(
     `
     : "";
 
+  const noEvals = evalCases.length === 0;
   const evalsSectionHtml = `
     <div class="card" id="brain-evals-section">
       <div class="card-h">
         <b>${escapeHtml(t("brain.evals_title"))}</b>
         <span class="badge soft">${escapeHtml(tCount("brain.eval_fixtures_n", evalCases.length))}</span>
         ${
-          evalSuiteRun
+          evalSuiteRun && evalSuiteRun.total > 0
             ? `<span class="badge soft">${escapeHtml(t("brain.eval_passing_n", { passed: evalSuiteRun.passed, total: evalSuiteRun.total }))}</span>`
             : ""
         }
-        <button id="brain-run-evals-btn" type="button" class="btn primary end"${state.evalRunning ? " disabled" : ""}>
+        <button id="brain-run-evals-btn" type="button" class="btn btn--primary end"${state.evalRunning || noEvals ? " disabled" : ""}>
           ${escapeHtml(state.evalRunning ? t("brain.eval_running") : t("brain.run_eval_suite"))}
         </button>
-        <button id="brain-run-evals-live-btn" type="button" class="btn"${state.evalRunning ? " disabled" : ""}>
+        <button id="brain-run-evals-live-btn" type="button" class="btn"${state.evalRunning || noEvals ? " disabled" : ""}>
           ${escapeHtml(t("brain.run_live_models"))}
+        </button>
+        <button id="brain-export-eval-logs-btn" type="button" class="btn">
+          ${escapeHtml(t("brain.export_eval_logs_btn"))}
         </button>
       </div>
       ${state.evalStatusMsg ? `<div class="muted mb-2">${escapeHtml(state.evalStatusMsg)}</div>` : ""}
       ${
-        evalCases.length === 0
+        noEvals
           ? `<div class="muted">${escapeHtml(t("brain.empty_evals"))}</div>`
           : evalCases
               .map((ev) => {
                 const liveRes = evalSuiteRun?.results.find((r) => r.eval_id === ev.eval_id);
                 const gemmaRes = liveRes?.targets?.local_gemma ?? ev.last_run?.local_gemma;
                 const cloudRes = liveRes?.targets?.cloud ?? ev.last_run?.cloud;
-                const gemmaBadge = gemmaRes
-                  ? `<span class="badge soft">${escapeHtml(t("brain.eval_gemma_status", { status: gemmaRes.passed ? "PASS" : "FAIL" }))}</span>`
-                  : `<span class="badge soft">${escapeHtml(t("brain.eval_gemma_status", { status: "unrun" }))}</span>`;
-                const cloudBadge = cloudRes
-                  ? `<span class="badge soft">${escapeHtml(t("brain.eval_cloud_status", { status: cloudRes.passed ? "PASS" : "FAIL" }))}</span>`
-                  : `<span class="badge soft">${escapeHtml(t("brain.eval_cloud_status", { status: "unrun" }))}</span>`;
+                const gemmaSkipped = Boolean(gemmaRes?.skipped || gemmaRes?.skipped_no_model || gemmaRes?.skipped_invalid);
+                const cloudSkipped = Boolean(cloudRes?.skipped || cloudRes?.skipped_no_key || cloudRes?.skipped_invalid);
+                const gemmaStatus = gemmaRes
+                  ? gemmaRes.passed
+                    ? "PASS"
+                    : gemmaSkipped
+                      ? "SKIP"
+                      : "FAIL"
+                  : "unrun";
+                const cloudStatus = cloudRes
+                  ? cloudRes.passed
+                    ? "PASS"
+                    : cloudSkipped
+                      ? "SKIP"
+                      : "FAIL"
+                  : "unrun";
+                const gemmaBadge = `<span class="badge soft" title="${escapeHtml(gemmaRes?.summary || "")}">${escapeHtml(t("brain.eval_gemma_status", { status: gemmaStatus }))}</span>`;
+                const cloudBadge = `<span class="badge soft" title="${escapeHtml(cloudRes?.summary || "")}">${escapeHtml(t("brain.eval_cloud_status", { status: cloudStatus }))}</span>`;
+                const detailNotes = [
+                  gemmaRes && !gemmaRes.passed && gemmaRes.summary ? gemmaRes.summary : "",
+                  cloudRes && !cloudRes.passed && cloudRes.summary ? cloudRes.summary : "",
+                ]
+                  .filter(Boolean)
+                  .join(" | ");
                 const expTools = (ev.expected?.expected_tools ?? []).join(", ");
                 const expSummary = [
                   expTools ? `tools: [${expTools}]` : "",
@@ -3553,11 +3545,12 @@ export function renderBrainView(
                         ${gemmaBadge}
                         ${cloudBadge}
                       </span>
-                      <button type="button" class="btn-text pri" data-run-eval-id="${escapeHtml(ev.eval_id)}"${state.evalRunning ? " disabled" : ""}>${escapeHtml(t("brain.eval_run_btn"))}</button>
-                      <button type="button" class="btn-text" data-delete-eval-id="${escapeHtml(ev.eval_id)}">${escapeHtml(t("common.delete"))}</button>
+                      <button type="button" class="link" title="${escapeHtml(t("brain.eval_row_run_title"))}" data-run-eval-id="${escapeHtml(ev.eval_id)}"${state.evalRunning ? " disabled" : ""}>${escapeHtml(t("brain.eval_run_btn"))}</button>
+                      <button type="button" class="btn btn--ghost btn--s" data-delete-eval-id="${escapeHtml(ev.eval_id)}">${escapeHtml(t("common.delete"))}</button>
                     </div>
                     <div class="muted">${escapeHtml(t("brain.eval_prompt", { prompt: (ev.user_msg || "").slice(0, 140) }))}</div>
                     ${expSummary ? `<div class="source-row-meta">${escapeHtml(t("brain.eval_assertions", { summary: expSummary }))}</div>` : ""}
+                    ${detailNotes ? `<div class="source-row-meta">${escapeHtml(detailNotes)}</div>` : ""}
                   </div>
                 `;
               })
@@ -3580,7 +3573,7 @@ export function renderBrainView(
           </div>
           <div class="end kb-head-actions">
             <button id="brain-open-settings-btn" type="button" class="btn">${icon("settings", "ico-sm")}<span>${escapeHtml(t("common.settings"))}</span></button>
-            <button id="brain-close-btn" type="button" class="icon-btn" title="${escapeHtml(t("brain.close_btn_title"))}">${icon("x", "ico-sm")}</button>
+            <button id="brain-close-btn" type="button" class="ibtn ibtn--s" title="${escapeHtml(t("brain.close_btn_title"))}">${icon("x", "ico-sm")}</button>
           </div>
         </div>
 
@@ -3599,7 +3592,7 @@ export function renderBrainView(
                 value="${escapeHtml(state.brainSearchQuery)}"
               />
             </div>
-            <button id="brain-search-btn" type="button" class="btn primary">${escapeHtml(t("common.search"))}</button>
+            <button id="brain-search-btn" type="button" class="btn btn--primary">${escapeHtml(t("common.search"))}</button>
             ${
               state.brainSearchQuery
                 ? `<button id="brain-search-reset-btn" type="button" class="btn">${escapeHtml(t("common.clear"))}</button>`
@@ -3640,7 +3633,7 @@ export function renderBrainView(
                       <div class="kb-kv-row">
                         <span class="truncate">
                           <span class="flag">${escapeHtml(kindText)}</span>
-                          <button type="button" class="btn-text pri" data-brain-open-source="${escapeHtml(item.url)}" data-brain-source-title="${escapeHtml(item.title)}">
+                          <button type="button" class="link" data-brain-open-source="${escapeHtml(item.url)}" data-brain-source-title="${escapeHtml(item.title)}">
                             ${escapeHtml(item.title)}
                           </button>
                         </span>
@@ -3712,7 +3705,7 @@ export function renderBrainView(
                                   <span class="slider-val" data-trust-slider-val="${escapeHtml(d.domain)}">${personalScore.toFixed(1)}</span>
                                   ${
                                     hasPersonal
-                                      ? `<button type="button" class="btn-text" data-trust-reset-domain="${escapeHtml(d.domain)}">${escapeHtml(t("common.reset"))}</button>`
+                                      ? `<button type="button" class="btn btn--ghost btn--s" data-trust-reset-domain="${escapeHtml(d.domain)}">${escapeHtml(t("common.reset"))}</button>`
                                       : ""
                                   }
                                 </div>
@@ -3742,7 +3735,7 @@ export function renderBrainView(
                 <div class="source-row">
                   <div class="source-row-top">
                     <b class="t">${escapeHtml(p.entity || p.url)}</b>
-                    <button type="button" class="btn-text" data-delete-passage="${escapeHtml(p.id)}">${escapeHtml(t("brain.forget"))}</button>
+                    <button type="button" class="btn btn--ghost btn--s" data-delete-passage="${escapeHtml(p.id)}">${escapeHtml(t("brain.forget"))}</button>
                   </div>
                   <div class="source-row-meta">${escapeHtml(p.url)}</div>
                   <div>${escapeHtml(p.text.slice(0, 260))}</div>
@@ -3900,6 +3893,10 @@ export function renderBrainView(
 
   container.querySelector("#brain-run-evals-live-btn")?.addEventListener("click", () => {
     void actions.onRunEvalSuite?.(undefined, "live");
+  });
+
+  container.querySelector("#brain-export-eval-logs-btn")?.addEventListener("click", () => {
+    actions.onOpenEvalLogsExport?.();
   });
 
   container.querySelectorAll("[data-run-eval-id]").forEach((btn) => {

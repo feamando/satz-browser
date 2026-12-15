@@ -15,7 +15,8 @@ try {
   const entryCode = `
     export { buildMailIframeSrcdoc, renderEmailAccordionHtml } from ${JSON.stringify(path.join(ROOT, "src/mail.ts"))};
     export { renderNewsStoryCardHtml } from ${JSON.stringify(path.join(ROOT, "src/news.ts"))};
-    export { renderMessageBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
+    export { bindChatThreadEvents, formatCitationsInText, renderMessageBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
+    export { isNewTabModClick, shouldActivateOnClick } from ${JSON.stringify(path.join(ROOT, "src/keys.ts"))};
     export { renderBigBarHtml } from ${JSON.stringify(path.join(ROOT, "src/start.ts"))};
     export { isEffectiveWebEnabledForConv, state } from ${JSON.stringify(path.join(ROOT, "src/state.ts"))};
     export { EN_CATALOG } from ${JSON.stringify(path.join(ROOT, "src/i18n/catalog.ts"))};
@@ -39,7 +40,11 @@ try {
     buildMailIframeSrcdoc,
     renderEmailAccordionHtml,
     renderNewsStoryCardHtml,
+    bindChatThreadEvents,
+    formatCitationsInText,
     renderMessageBlock,
+    isNewTabModClick,
+    shouldActivateOnClick,
     renderBigBarHtml,
     isEffectiveWebEnabledForConv,
     state,
@@ -227,30 +232,33 @@ try {
   assert.ok(!noMatchHtml.includes("preview-grid"), "Mail must never emit preview-grid");
   assert.ok(!noMatchHtml.includes("evil.invalid/og.png"), "Mail must never emit findings OG images");
 
-  // 4. Mail summary renderMessageBlock (collapsed emails, hidden promos, empty case, escaping)
+  // 4. Mail summary renderMessageBlock (bullet text visible, email cards collapsed by default, opt-in expanded checks, empty case, escaping)
+  const itemM1 = makeMailItem(1);
+  const itemM1DupSender = { ...makeMailItem(2), from_name: itemM1.from_name, from_addr: itemM1.from_addr };
   state.messageResultShape["msg-sum"] = {
     kind: "mail_summary",
     window_days: 7,
     window: { days: 7, label: "3 to 9 May" },
-    counts: { total_in_window: 5, candidates: 1, hidden_promotions: 1, topics: 1 },
+    counts: { total_in_window: 5, candidates: 2, hidden_promotions: 1, topics: 1 },
     topics: [
       {
         title: `Lease ${xssRaw}`,
         cue: "deadline",
-        message_ids: ["m-1"],
+        message_ids: ["m-1", "m-2"],
         sentences: [{ text: `Sign by Friday ${xssRaw}`, message_ids: ["m-1"] }],
       },
     ],
-    messages: [makeMailItem(1)],
+    messages: [itemM1, itemM1DupSender],
     hidden_promotions: [{ message_id: "p-1", subject: `50% off ${xssRaw}`, from_name: "Shop", reason: "promotion" }],
     why_these: "Selected human threads with action cues.",
   };
-  const sumHtml = renderMessageBlock(
+  const sumBulletText = "**Inbox summary (1 topic, 3 to 9 May, 1 promotion hidden):**\n\n- **Lease** (deadline): Sign by Friday [1]";
+  const sumCollapsedHtml = renderMessageBlock(
     "msg-sum",
     "assistant",
-    "",
+    sumBulletText,
     "planck (reader)",
-    "[]",
+    JSON.stringify(["mail:m-1"]),
     undefined,
     undefined,
     undefined,
@@ -266,12 +274,48 @@ try {
     undefined,
     state.messageResultShape["msg-sum"]
   );
+  assert.ok(sumCollapsedHtml.includes('<div class="msg-text">'), "Mail summary bullet response must remain visible when cards are collapsed");
+  assert.ok(sumCollapsedHtml.includes("<strong>Lease</strong>"), "Mail summary bullet response must format bold headings");
+  assert.ok(
+    sumCollapsedHtml.includes('data-toggle-mail-summary="msg-sum"') &&
+      sumCollapsedHtml.includes('aria-expanded="false"'),
+    "Mail summary email cards must start collapsed by default with accessible toggle"
+  );
+  assert.ok(sumCollapsedHtml.includes("Email cards"), "Collapsed mail summary toggle must render 'Email cards' label");
+  assert.equal((sumCollapsedHtml.match(/class="mail-sum-topic"/g) || []).length, 0, "Collapsed mail summary must render 0 topic cards");
+  assert.equal((sumCollapsedHtml.match(/class="mail-acc-item/g) || []).length, 0, "Collapsed mail summary must render 0 email accordion rows");
+
+  state.expandedMailSummaryCards["msg-sum"] = true;
+  const sumHtml = renderMessageBlock(
+    "msg-sum",
+    "assistant",
+    sumBulletText,
+    "planck (reader)",
+    JSON.stringify(["mail:m-1"]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    state.messageResultShape["msg-sum"]
+  );
+  assert.ok(sumHtml.includes('aria-expanded="true"'));
   assert.ok(sumHtml.includes("Topics to consider"));
   assert.ok(sumHtml.includes("Show hidden"));
   assert.ok(sumHtml.includes("Why these?"));
   assert.ok(sumHtml.includes('data-mail-focus-mid="m-1"'));
+  assert.equal((sumHtml.match(/data-mail-focus-mid=/g) || []).length, 1, "Duplicate sender chips inside one summary topic must deduplicate");
   assert.ok(sumHtml.includes('aria-expanded="false"'), "Summary accordion rows must start collapsed");
   assert.ok(!sumHtml.toLowerCase().includes("<script"), "Summary must escape XSS in topics and promotions");
+  delete state.expandedMailSummaryCards["msg-sum"];
 
   state.messageResultShape["msg-sum-empty"] = {
     kind: "mail_summary",
@@ -382,18 +426,24 @@ try {
     state.messageResultShape["msg-news-8"]
   );
   const renderedCards = newsChatHtml.match(/<article class="story\b/g) || [];
-  assert.equal(renderedCards.length, 6, "News chat must cap story cards at 6");
-  assert.ok(newsChatHtml.includes("Show more in News"), "Capped News chat result must render 'Show more in News'");
+  assert.equal(renderedCards.length, 0, "News chat must start with story cards collapsed by default");
+  assert.ok(
+    newsChatHtml.includes('data-toggle-news-stories="msg-news-8"') &&
+      newsChatHtml.includes('aria-expanded="false"'),
+    "Collapsed News chat must render accessible toggle button with aria-expanded=false"
+  );
+  assert.ok(newsChatHtml.includes('<span class="ct">6</span>'), "Collapsed News chat toggle must display capped story count (6)");
+  assert.ok(!newsChatHtml.includes("Show more in News"), "Collapsed News chat must hide 'Show more in News' until expanded");
   assert.ok(!newsChatHtml.includes("preview-grid"), "News chat must never emit preview-grid");
   assert.ok(!newsChatHtml.includes("og.invalid/finding.jpg"), "News chat must never emit OG findings");
 
   // 7. v0.6.1: Web search defaults to enabled on the Start/Overlay search block, while Mail/Drives/Notes stay opt-in
   assert.equal(state.webSearchEnabled, true, "state.webSearchEnabled must default to true");
   const startBarHtml = renderBigBarHtml("start", [], 0);
-  assert.match(startBarHtml, /id="start-web-toggle"[^>]*class="chip on"/, "Start web toggle must be on by default");
+  assert.match(startBarHtml, /id="start-web-toggle"[^>]*class="btn btn--secondary btn--s is-on"/, "Start web toggle must be on by default");
   assert.match(startBarHtml, /id="start-web-toggle"[^>]*aria-pressed="true"/, "Start web toggle aria-pressed must be true");
   const overlayBarHtml = renderBigBarHtml("overlay", [], 0);
-  assert.match(overlayBarHtml, /id="overlay-web-toggle"[^>]*class="chip on"/, "Overlay web toggle must be on by default");
+  assert.match(overlayBarHtml, /id="overlay-web-toggle"[^>]*class="btn btn--secondary btn--s is-on"/, "Overlay web toggle must be on by default");
   assert.equal(isEffectiveWebEnabledForConv("conv-chat", "chat"), true, "General chat inherits default Web=true");
   assert.equal(isEffectiveWebEnabledForConv("conv-mail", "mail"), false, "Mail chat must not silently inherit Web=true");
   state.privateOriginWebEnabled["conv-mail"] = true;
@@ -490,7 +540,237 @@ try {
   });
   checkCollapsedRefs("msg-ref-20-fallback", undefined);
 
-  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards cap=6, escaping, tokens/dashes, default web toggle, collapsed refs)");
+  // 8. Expanded news chat story cards (opt-in via state.expandedNewsStoryLists) + inline bold+italic links
+  state.expandedNewsStoryLists["msg-news-8"] = true;
+  const expandedNewsChatHtml = renderMessageBlock(
+    "msg-news-8",
+    "assistant",
+    "Top AI developments [1].",
+    "gemma",
+    null,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    state.messageResultShape["msg-news-8"]
+  );
+  const expandedNewsCards = expandedNewsChatHtml.match(/<article class="story\b/g) || [];
+  assert.equal(expandedNewsCards.length, 6, "Expanded News chat must cap story cards at 6");
+  assert.ok(
+    expandedNewsChatHtml.includes('aria-expanded="true"') && expandedNewsChatHtml.includes("Show more in News"),
+    "Expanded News chat must set aria-expanded=true and render 'Show more in News'"
+  );
+  assert.ok(!expandedNewsChatHtml.includes("preview-grid"), "Expanded News chat must never emit preview-grid");
+  assert.ok(!expandedNewsChatHtml.includes("og.invalid/finding.jpg"), "Expanded News chat must never emit OG findings");
+  delete state.expandedNewsStoryLists["msg-news-8"];
+
+  const formattedBullet = formatCitationsInText(
+    "- **[Six photography books selected by *Le Monde des livres*](https://example.org/lemonde)**",
+    []
+  );
+  assert.ok(!formattedBullet.includes("**"), "Bold markdown around links containing single italics must not leave raw '**'");
+  assert.ok(
+    formattedBullet.includes('<strong><button type="button" class="link inline-page-link"'),
+    "Bold markdown around an inline markdown link must wrap the inline-page-link button in <strong>"
+  );
+
+  // 9. Cmd/Ctrl+Click link open activation + chat link delegation
+  assert.equal(
+    isNewTabModClick({ metaKey: false, ctrlKey: false, altKey: false }),
+    false,
+    "Plain click must not count as modifier-new-tab click"
+  );
+  assert.equal(
+    isNewTabModClick({ metaKey: true, ctrlKey: false, altKey: false }),
+    true,
+    "Cmd+Click must count as modifier-new-tab click"
+  );
+  assert.equal(
+    isNewTabModClick({ metaKey: false, ctrlKey: true, altKey: false }),
+    true,
+    "Ctrl+Click must count as modifier-new-tab click"
+  );
+  assert.equal(
+    isNewTabModClick({ metaKey: true, ctrlKey: false, altKey: true }),
+    false,
+    "Alt+Cmd+Click must not count as modifier-new-tab click"
+  );
+  assert.equal(
+    shouldActivateOnClick({ metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }),
+    true,
+    "Plain click must activate new tab in foreground"
+  );
+  assert.equal(
+    shouldActivateOnClick({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false }),
+    false,
+    "Cmd+Click must open new tab in background"
+  );
+  assert.equal(
+    shouldActivateOnClick({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false }),
+    false,
+    "Ctrl+Click must open new tab in background"
+  );
+  assert.equal(
+    shouldActivateOnClick({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: true }),
+    true,
+    "Shift+Cmd+Click must activate new tab in foreground"
+  );
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  try {
+    const noopTarget = () => ({ addEventListener() {}, removeEventListener() {} });
+    globalThis.document = {
+      addEventListener() {},
+      removeEventListener() {},
+      querySelectorAll() {
+        return [];
+      },
+      getElementById() {
+        return null;
+      },
+      body: noopTarget(),
+    };
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const makeEl = (attrs = {}, extras = {}) => {
+      const listeners = new Map();
+      const attrMap = new Map(Object.entries(attrs));
+      return {
+        ...extras,
+        classList: { contains: () => false },
+        getAttribute(k) {
+          return attrMap.has(k) ? attrMap.get(k) : null;
+        },
+        setAttribute(k, v) {
+          attrMap.set(k, String(v));
+        },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        closest() {
+          return null;
+        },
+        querySelectorAll() {
+          return [];
+        },
+        querySelector() {
+          return null;
+        },
+        dispatch(type, evProps = {}) {
+          const ev = {
+            type,
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            altKey: false,
+            shiftKey: false,
+            defaultPrevented: false,
+            stopped: false,
+            preventDefault() {
+              ev.defaultPrevented = true;
+            },
+            stopPropagation() {
+              ev.stopped = true;
+            },
+            target: null,
+            ...evProps,
+          };
+          for (const fn of listeners.get(type) ?? []) {
+            fn(ev);
+          }
+          return ev;
+        },
+      };
+    };
+
+    const openTabBtn = makeEl({
+      "data-open-tab-url": "https://example.org/card",
+      "data-open-tab-title": "Card Title",
+    });
+    const citeBtn = makeEl({
+      "data-citation-idx": "1",
+      "data-citation-src": "https://example.org/cite",
+    });
+    const plainAnchor = makeEl(
+      { href: "https://example.org/plain" },
+      { href: "https://example.org/plain", textContent: "Plain Link", title: "" }
+    );
+    plainAnchor.closest = (sel) => (sel.includes("a[href]") ? plainAnchor : null);
+
+    const container = makeEl({}, {});
+    container.querySelectorAll = (sel) => {
+      if (sel === "[data-open-tab-url]") return [openTabBtn];
+      if (sel === "[data-citation-idx]") return [citeBtn];
+      return [];
+    };
+
+    const openedTabs = [];
+    const clickedCites = [];
+    bindChatThreadEvents(
+      container,
+      {
+        onOpenUrlAsTab: (url, title, activate = true) => {
+          openedTabs.push({ url, title, activate });
+        },
+        onClickCitation: (idx, srcId) => {
+          clickedCites.push({ idx, srcId });
+        },
+      },
+      { activeConvId: "conv-test", getSources: () => [], getMessages: () => [] }
+    );
+
+    openTabBtn.dispatch("click", { metaKey: false, ctrlKey: false });
+    openTabBtn.dispatch("click", { metaKey: true, ctrlKey: false });
+    openTabBtn.dispatch("click", { metaKey: false, ctrlKey: true });
+    openTabBtn.dispatch("click", { metaKey: true, shiftKey: true });
+    openTabBtn.dispatch("auxclick", { button: 1 });
+    assert.deepEqual(openedTabs, [
+      { url: "https://example.org/card", title: "Card Title", activate: true },
+      { url: "https://example.org/card", title: "Card Title", activate: false },
+      { url: "https://example.org/card", title: "Card Title", activate: false },
+      { url: "https://example.org/card", title: "Card Title", activate: true },
+      { url: "https://example.org/card", title: "Card Title", activate: false },
+    ]);
+
+    openedTabs.length = 0;
+    const modCiteEv = citeBtn.dispatch("click", { metaKey: true });
+    assert.equal(modCiteEv.defaultPrevented, true, "Cmd+Click on citation must prevent default");
+    assert.equal(clickedCites.length, 0, "Cmd+Click on citation must open source tab, not focus rail");
+    assert.deepEqual(openedTabs, [
+      { url: "https://example.org/cite", title: "example.org", activate: false },
+    ]);
+    citeBtn.dispatch("click", { metaKey: false, ctrlKey: false });
+    assert.deepEqual(clickedCites, [{ idx: 1, srcId: "https://example.org/cite" }]);
+
+    openedTabs.length = 0;
+    const modAnchorEv = container.dispatch("click", { target: plainAnchor, metaKey: true });
+    const plainAnchorEv = container.dispatch("click", { target: plainAnchor, metaKey: false });
+    assert.equal(modAnchorEv.defaultPrevented, true, "Cmd+Click on plain anchor must prevent default");
+    assert.equal(plainAnchorEv.defaultPrevented, true, "Plain click on chat anchor must open tab safely");
+    assert.deepEqual(openedTabs, [
+      { url: "https://example.org/plain", title: "Plain Link", activate: false },
+      { url: "https://example.org/plain", title: "Plain Link", activate: true },
+    ]);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+
+  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards collapsed+cap=6, inline bold+italic links, escaping, tokens/dashes, default web toggle, collapsed refs, cmd/ctrl+click new tab)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

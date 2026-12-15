@@ -7,13 +7,17 @@ import {
   extractDomain,
   formatRelativeTime,
   getResolvedTheme,
+  getUiThemePref,
   isConvStreaming,
   MOD_LABEL,
   setRailAccordionPref,
+  setUiThemePref,
   state,
   type RailAccordionKey,
+  type UiThemePref,
 } from "./state";
 import { renderStatusLine } from "./status";
+import { scheduleWebviewLayoutSync } from "./tabs";
 import type { Conversation } from "./types";
 
 export interface RailActions {
@@ -38,6 +42,7 @@ export interface RailActions {
   onReplayOnboardingTour?: () => void;
   onOpenFeedbackModal?: () => void;
   onInstallAppUpdate?: () => void;
+  onChangeAppearance?: () => void;
 }
 
 function paintWordmark(): void {
@@ -98,8 +103,13 @@ export function renderRail(actions: RailActions): void {
   const archived = visibleConvs.filter((c) => c.status === "archived");
 
   const activeId = state.activeDetail?.conversation.id ?? null;
+  const activeOrigin = state.conversations.find((x) => x.id === activeId)?.origin;
   const isHomeActive =
     !activeId && !state.showKnowledgeView && !state.showBrainView;
+  const isChatWorkActive =
+    !state.showKnowledgeView &&
+    !state.showBrainView &&
+    (isHomeActive || activeOrigin === "chat");
 
   const acc = state.railAccordion;
   const profile = state.knowledge.profile;
@@ -116,282 +126,369 @@ export function renderRail(actions: RailActions): void {
       ? "D"
       : "L";
 
+  const totalMailUnread =
+    state.mailAccounts.length > 0
+      ? state.mailAccounts.reduce((a, acct) => a + (acct.inbox_unread ?? 0), 0) ||
+        state.mailCounts.inbox_unread ||
+        state.sidecar.mail?.inbox_unread ||
+        0
+      : state.mailCounts.inbox_unread || state.sidecar.mail?.inbox_unread || 0;
+  const newsStoriesCount =
+    state.newsStories.length || state.sidecar.news?.clusters || 0;
+  const drivesTotalCount =
+    state.drivesStatus?.total_files ?? state.sidecar.drives?.total_files ?? 0;
+  const notesTotalCount =
+    state.notesTotalCount || (state.sidecar.notes?.total_notes ?? 0);
+  const isNotesLiveRec =
+    Boolean(
+      state.audioRecording &&
+        (state.audioRecording.mode === "meeting" || state.audioRecording.mode === "thought") &&
+        (state.audioRecording.state === "recording" || state.audioRecording.state === "paused")
+    ) || Boolean(state.sidecar.notes?.recording);
+
+  const renderV2WorkNavRow = (c: Conversation): string => {
+    const isMail = c.origin === "mail";
+    const isNews = c.origin === "news";
+    const isDrives = c.origin === "drives";
+    const isNotes = c.origin === "notes";
+    const rowActive =
+      !state.showKnowledgeView &&
+      !state.showBrainView &&
+      (c.id === activeId ||
+        (isNews &&
+          (activeOrigin === "news_settings" || activeOrigin === "news_perspectives")));
+    const rowTitle = isMail
+      ? t("common.mail")
+      : isNews
+        ? t("common.news")
+        : isDrives
+          ? t("common.drives")
+          : isNotes
+            ? t("common.notes")
+            : c.title;
+    const rowIcon = isMail
+      ? icon("mail", "ico-sm")
+      : isNews
+        ? icon("news", "ico-sm")
+        : isDrives
+          ? icon("drive", "ico-sm")
+          : icon("doc", "ico-sm");
+    const ctNum = isMail
+      ? totalMailUnread
+      : isNews
+        ? newsStoriesCount
+        : isDrives
+          ? drivesTotalCount
+          : isNotes
+            ? notesTotalCount
+            : 0;
+    const badgeHtml =
+      isNotes && isNotesLiveRec
+        ? `<i class="dot rec" title="${escapeHtml(t("rail.notes_recording"))}"></i>`
+        : ctNum > 0
+          ? `<span class="ct">${ctNum}</span>`
+          : "";
+    return `
+      <div
+        class="nav-item ${rowActive ?"active on" : ""}"
+        role="button"
+        tabindex="0"
+        data-conv-id="${escapeHtml(c.id)}"
+        ${isMail ? 'data-mail-rail-all="1"' : ""}
+        title="${escapeHtml(rowTitle)}"
+      >
+        <span class="dot-ic">${rowIcon}</span>
+        <span class="lbl">${escapeHtml(rowTitle)}</span>
+        ${badgeHtml}
+      </div>
+    `;
+  };
+
+  const renderBookmarksRowsHtml = () =>
+    state.bookmarks.length === 0
+      ? `<div class="muted">${escapeHtml(t("rail.no_bookmarks"))}</div>`
+      : state.bookmarks
+          .map((b) => {
+            const idxEntry = state.knowledge.bookmarks_indexed?.find(
+              (bi) => bi.id === b.id || bi.url === b.url
+            );
+            const synced = idxEntry && idxEntry.status === "indexed";
+            const bmLabel = escapeHtml(b.title || extractDomain(b.url));
+            const bmMeta = escapeHtml(synced ? t("rail.synced") : t("rail.index"));
+            return `
+              <div
+                class="conv-row"
+                tabindex="0"
+                data-bookmark-id="${escapeHtml(b.id)}"
+                data-bookmark-url="${escapeHtml(b.url)}"
+                title="${escapeHtml(t("rail.bookmark_url_title", { url: b.url }))}"
+              >
+                ${renderSiteFaviconHtml(b.url, b.favicon_url, "globe")}
+                <span class="lbl row-title">${bmLabel}</span>
+                <span class="row-slot">
+                  <span class="row-meta">${bmMeta}</span>
+                  <span class="row-acts">
+                    <button class="ibtn ibtn--s" type="button" data-remove-bookmark="${escapeHtml(b.id)}" aria-label="${escapeHtml(t("rail.remove_bookmark"))}" title="${escapeHtml(t("rail.remove_bookmark"))}">
+                      ${icon("x", "ico-sm")}
+                    </button>
+                  </span>
+                </span>
+              </div>
+            `;
+          })
+          .join("");
+
+  const userAllConvs = [...userPinned, ...recent];
+  const convFilter = state.railConvFilter;
+  const filteredUserConvs = userAllConvs.filter((c) => {
+    if (convFilter === "pinned") return Boolean(c.pinned);
+    if (convFilter === "unread") {
+      return (
+        state.watchBadgeConvIds.includes(c.id) ||
+        Boolean(state.sidecar.watch_badges?.includes(c.id)) ||
+        state.audibleConvIds.includes(c.id) ||
+        isConvStreaming(c.id)
+      );
+    }
+    return true;
+  });
+
+  const themePref = getUiThemePref();
   container.innerHTML = `
-    <div class="brand">
-      <button id="rail-brand-home-btn" class="brand-btn" type="button" title="${escapeHtml(t("rail.home_title", { mod: MOD_LABEL }))}">
-        <canvas id="rail-wordmark-canvas" aria-label="satz"></canvas>
-      </button>
-    </div>
-
-    <div class="quick">
-      <button
-        id="rail-home-btn"
-        class="icon-btn quick-btn ${isHomeActive ? "active" : ""}"
-        type="button"
-        title="${escapeHtml(t("rail.home_title", { mod: MOD_LABEL }))}"
-      >
-        ${icon("home", "ico-sm")}
-        <span>${escapeHtml(t("rail.home"))}</span>
-      </button>
-      <button
-        id="rail-open-command-bar-btn"
-        class="icon-btn quick-btn"
-        type="button"
-        title="${escapeHtml(t("rail.cmd_title", { mod: MOD_LABEL }))}"
-      >
-        ${icon("cmd", "ico-sm")}
-        <span>${escapeHtml(t("common.search"))}</span>
-      </button>
-      <button
-        id="rail-new-conv-btn"
-        class="icon-btn quick-btn"
-        type="button"
-        title="${escapeHtml(t("rail.new_title", { mod: MOD_LABEL }))}"
-      >
-        ${icon("compose", "ico-sm")}
-        <span>${escapeHtml(t("rail.new"))}</span>
-      </button>
-    </div>
-
-    <div class="rail-filter-wrap">
-      <input
-        id="rail-filter-input"
-        class="input"
-        type="text"
-        spellcheck="false"
-        autocorrect="off"
-        autocapitalize="off"
-        placeholder="${escapeHtml(t("rail.filter_placeholder"))}"
-        value="${escapeHtml(state.railFilter)}"
-      />
-    </div>
-
-    <div class="rail-scroll">
-      <section class="acc ${acc.pinned ? "" : "closed"}" data-acc="pinned">
-        <button class="acc-h" type="button" data-acc-toggle="pinned" aria-expanded="${acc.pinned ? "true" : "false"}">
-          <span class="rail-acc-chevron">${icon("chev", "ico-sm")}</span>
-          <span class="label">${escapeHtml(t("rail.pinned"))}</span>
-          <span class="acc-count">${pinned.length}</span>
-        </button>
-        <div class="acc-body">
-          ${
-            pinned.length === 0
-              ? `<div class="muted" id="rail-empty-pinned">${escapeHtml(t("common.none"))}</div>`
-              : `
-                ${systemPinned
-                  .map((c) => {
-                    const activeOrigin = state.conversations.find((x) => x.id === activeId)?.origin;
-                    const rowActive =
-                      c.id === activeId ||
-                      (c.origin === "news" &&
-                        (activeOrigin === "news_settings" || activeOrigin === "news_perspectives"));
-                    return renderConversationRow(c, rowActive);
-                  })
-                  .join("")}
-                ${systemPinned.length > 0 && userPinned.length > 0 ? `<div class="sep"></div>` : ""}
-                ${userPinned.map((c) => renderConversationRow(c, c.id === activeId)).join("")}
-              `
-          }
-        </div>
-      </section>
-
-      <section class="acc ${acc.sources ? "" : "closed"}" data-acc="sources">
-        <button class="acc-h" type="button" data-acc-toggle="sources" data-onboard-anchor="bookmarks" aria-expanded="${acc.sources ? "true" : "false"}" title="${escapeHtml(t("rail.bookmarks_title"))}">
-          <span class="rail-acc-chevron">${icon("chev", "ico-sm")}</span>
-          <span class="label">${escapeHtml(t("rail.bookmarks"))}</span>
-          <span class="acc-count">${state.bookmarks.length}</span>
-        </button>
-        <div class="acc-body">
-          ${
-            state.bookmarks.length === 0
-              ? `<div class="muted">${escapeHtml(t("rail.no_bookmarks"))}</div>`
-              : state.bookmarks
-                  .map((b) => {
-                    const idxEntry = state.knowledge.bookmarks_indexed?.find(
-                      (bi) => bi.id === b.id || bi.url === b.url
-                    );
-                    const synced = idxEntry && idxEntry.status === "indexed";
-                    return `
-                      <div
-                        class="row"
-                        data-bookmark-id="${escapeHtml(b.id)}"
-                        data-bookmark-url="${escapeHtml(b.url)}"
-                        title="${escapeHtml(t("rail.bookmark_url_title", { url: b.url }))}"
-                      >
-                        ${renderSiteFaviconHtml(b.url, b.favicon_url, "globe")}
-                        <span class="row-title">${escapeHtml(b.title || extractDomain(b.url))}</span>
-                        <span class="row-meta">${escapeHtml(synced ? t("rail.synced") : t("rail.index"))}</span>
-                        <button class="row-menu" type="button" data-remove-bookmark="${escapeHtml(b.id)}" title="${escapeHtml(t("rail.remove_bookmark"))}">
-                          ${icon("x", "ico-sm")}
-                        </button>
-                      </div>
-                    `;
-                  })
-                  .join("")
-          }
-          <button
-            id="rail-bookmark-current-btn"
-            class="btn rail-bm-action"
-            type="button"
-            title="${escapeHtml(t("rail.bookmark_current_title", { mod: MOD_LABEL }))}"
-          >
-            ${icon("plus", "ico-sm")}
-            <span>${escapeHtml(t("rail.bookmark_current"))}</span>
+    <div class="side-top">
+        <div class="brand">
+          <button id="rail-brand-home-btn" class="brand-btn" type="button" title="${escapeHtml(t("rail.home_title", { mod: MOD_LABEL }))}">
+            <canvas id="rail-wordmark-canvas" aria-label="satz"></canvas>
           </button>
-          ${
-            state.bookmarkTooltipNotice
-              ? `<div class="muted">${escapeHtml(state.bookmarkTooltipNotice)}</div>`
-              : ""
-          }
         </div>
-      </section>
-
-      <section class="acc ${acc.conversations ? "" : "closed"}" data-acc="conversations">
-        <button class="acc-h" type="button" data-acc-toggle="conversations" data-onboard-anchor="conversations" aria-expanded="${acc.conversations ? "true" : "false"}">
-          <span class="rail-acc-chevron">${icon("chev", "ico-sm")}</span>
-          <span class="label">${escapeHtml(t("rail.conversations"))}</span>
-          <span class="acc-count">${recent.length}</span>
-        </button>
-        <div class="acc-body">
-          ${
-            recent.length === 0
-              ? `<div class="muted" id="rail-empty-recent">${escapeHtml(t("common.none"))}</div>`
-              : recent.map((c) => renderConversationRow(c, c.id === activeId)).join("")
-          }
+        <div class="side-actions">
+          <button
+            id="rail-home-btn"
+            class="ibtn ibtn--s ${isHomeActive ?"active on" : ""}"
+            type="button"
+            title="${escapeHtml(t("rail.home_title", { mod: MOD_LABEL }))}"
+            aria-label="${escapeHtml(t("rail.home"))}"
+          >
+            ${icon("home", "ico-sm")}
+          </button>
+          <button
+            id="rail-new-conv-btn"
+            class="btn btn--secondary btn--s"
+            type="button"
+            title="${escapeHtml(t("rail.new_title", { mod: MOD_LABEL }))}"
+          >
+            ${icon("compose", "ico-sm")}
+            <span>${escapeHtml(t("rail.new"))}</span>
+          </button>
         </div>
-      </section>
+      </div>
 
-      <section class="acc ${acc.archived ? "" : "closed"}" data-acc="archived">
-        <button class="acc-h" id="rail-toggle-archived" type="button" data-acc-toggle="archived" aria-expanded="${acc.archived ? "true" : "false"}">
-          <span class="rail-acc-chevron">${icon("chev", "ico-sm")}</span>
-          <span class="label">${escapeHtml(t("rail.archived"))}</span>
-          <span class="acc-count">${archived.length}</span>
-        </button>
-        <div class="acc-body">
-          ${
-            archived.length === 0
-              ? `<div class="muted">${escapeHtml(t("common.none"))}</div>`
-              : archived.map((c) => renderConversationRow(c, c.id === activeId)).join("")
-          }
+      <div class="rail-scroll">
+        <div class="group-label">${escapeHtml(t("rail.work_group"))}</div>
+        <div
+          id="rail-work-chat-btn"
+          class="nav-item ${isChatWorkActive ?"active on" : ""}"
+          role="button"
+          tabindex="0"
+          title="${escapeHtml(t("common.chat"))}"
+        >
+          <span class="dot-ic">${icon("chat", "ico-sm")}</span>
+          <span class="lbl">${escapeHtml(t("common.chat"))}</span>
         </div>
-      </section>
-    </div>
+        ${systemPinned.map((c) => renderV2WorkNavRow(c)).join("")}
 
-    ${
-      state.profileMenuOpen
-        ? `
-          <div class="menu prof-menu" id="rail-profile-menu" role="menu">
-            <div class="row">
-              <span class="row-title">${escapeHtml(profileName)}</span>
-              ${
-                state.profileUnlocking
-                  ? `<span class="badge soft"><span class="satz-spinner" aria-hidden="true"></span><span>${escapeHtml(t("profile.unlocking_short"))}</span></span>`
-                  : `<span class="badge ${isUnlocked ? "good" : "warn"}">${escapeHtml(isUnlocked ? t("rail.unlocked") : t("rail.locked"))}</span>`
-              }
-            </div>
-            <div class="sep"></div>
-            ${
-              state.appUpdateStatus.downloadedVersion
-                ? `
-                  <button class="menu-item" type="button" data-prof-action="install-update" ${state.appUpdateStatus.installing ? "disabled" : ""}>
-                    ${icon("spark", "ico-sm")}
-                    <span>${escapeHtml(t("rail.update_ready_menu", { version: state.appUpdateStatus.downloadedVersion }))}</span>
-                    <span class="badge soft end">${escapeHtml(t("rail.update_ready_badge"))}</span>
-                  </button>
-                `
-                : ""
-            }
-            <button class="menu-item" type="button" data-prof-action="settings">
-              ${icon("settings", "ico-sm")}
-              <span>${escapeHtml(t("rail.settings_appearance"))}</span>
-            </button>
-            ${
-              !isUnlocked && !hasProfiles
-                ? `
-                  <button class="menu-item" type="button" data-prof-action="replay-tour">
-                    ${icon("spark", "ico-sm")}
-                    <span>${escapeHtml(t("onboard.demo_tour_btn"))}</span>
-                  </button>
-                `
-                : ""
-            }
-            <button class="menu-item" type="button" data-prof-action="toggle-lock" ${state.profileUnlocking ? "disabled" : ""}>
-              ${icon("lock", "ico-sm")}
-              <span>${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : isUnlocked ? t("rail.lock_profile") : !hasProfiles ? t("settings.setup_profile_btn") : t("rail.unlock_profile"))}</span>
+        <section class="sec-block disc ${acc.conversations ?"is-open" : ""}" data-acc="conversations">
+          <div class="sec-head-row">
+            <button class="disc-trigger" type="button" data-acc-toggle="conversations" data-onboard-anchor="conversations" aria-expanded="${acc.conversations ? "true" : "false"}">
+              <span class="sec-label">${escapeHtml(t("rail.your_conversations"))}</span>
+              <span class="sec-count">${filteredUserConvs.length}</span>
+              <span class="chev" aria-hidden="true">${icon("chev", "ico-sm")}</span>
             </button>
           </div>
-        `
-        : ""
-    }
+          <div class="disc-body">
+            <div class="disc-inner">
+              <div class="disc-list">
+                <div class="seg seg-sm" role="group" aria-label="${escapeHtml(t("rail.your_conversations"))}">
+                  <button type="button" data-rail-conv-filter="all" aria-pressed="${convFilter === "all" ? "true" : "false"}">${escapeHtml(t("rail.filter_all"))}</button>
+                  <button type="button" data-rail-conv-filter="unread" aria-pressed="${convFilter === "unread" ? "true" : "false"}">${escapeHtml(t("rail.filter_unread"))}</button>
+                  <button type="button" data-rail-conv-filter="pinned" aria-pressed="${convFilter === "pinned" ? "true" : "false"}">${escapeHtml(t("rail.filter_pinned"))}</button>
+                </div>
+                ${
+                  filteredUserConvs.length === 0
+                    ? `<div class="muted" id="rail-empty-recent">${escapeHtml(t("common.none"))}</div>`
+                    : filteredUserConvs.map((c) => renderConversationRow(c, c.id === activeId)).join("")
+                }
+              </div>
+            </div>
+          </div>
+        </section>
 
-    <div class="foot">
-      <div class="foot-actions">
+        <section class="sec-block disc ${acc.sources ?"is-open" : ""}" data-acc="sources">
+          <div class="sec-head-row">
+            <button class="disc-trigger" type="button" data-acc-toggle="sources" data-onboard-anchor="bookmarks" aria-expanded="${acc.sources ? "true" : "false"}" title="${escapeHtml(t("rail.bookmarks_title"))}">
+              <span class="sec-label">${escapeHtml(t("rail.saved"))}</span>
+              <span class="sec-count">${state.bookmarks.length}</span>
+              <span class="chev" aria-hidden="true">${icon("chev", "ico-sm")}</span>
+            </button>
+          </div>
+          <div class="disc-body">
+            <div class="disc-inner">
+              <div class="disc-list">
+                ${renderBookmarksRowsHtml()}
+                <button
+                  id="rail-bookmark-current-btn"
+                  class="btn btn--secondary btn--s btn--s rail-bm-action"
+                  type="button"
+                  title="${escapeHtml(t("rail.bookmark_current_title", { mod: MOD_LABEL }))}"
+                >
+                  ${icon("plus", "ico-sm")}
+                  <span>${escapeHtml(t("rail.bookmark_current"))}</span>
+                </button>
+                ${
+                  state.bookmarkTooltipNotice
+                    ? `<div class="muted">${escapeHtml(state.bookmarkTooltipNotice)}</div>`
+                    : ""
+                }
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec-block disc ${acc.archived ?"is-open" : ""}" data-acc="archived">
+          <div class="sec-head-row">
+            <button class="disc-trigger" id="rail-toggle-archived" type="button" data-acc-toggle="archived" aria-expanded="${acc.archived ? "true" : "false"}">
+              <span class="sec-label">${escapeHtml(t("rail.archived"))}</span>
+              <span class="sec-count">${archived.length}</span>
+              <span class="chev" aria-hidden="true">${icon("chev", "ico-sm")}</span>
+            </button>
+          </div>
+          <div class="disc-body">
+            <div class="disc-inner">
+              <div class="disc-list">
+                ${
+                  archived.length === 0
+                    ? `<div class="muted">${escapeHtml(t("common.none"))}</div>`
+                    : archived.map((c) => renderConversationRow(c, c.id === activeId)).join("")
+                }
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      ${
+        state.profileMenuOpen
+          ? `
+            <div class="menu prof-menu" id="rail-profile-menu" role="menu">
+              <div class="row">
+                <span class="row-title">${escapeHtml(profileName)}</span>
+                ${
+                  state.profileUnlocking
+                    ? `<span class="badge soft"><span class="satz-spinner" aria-hidden="true"></span><span>${escapeHtml(t("profile.unlocking_short"))}</span></span>`
+                    : `<span class="badge ${isUnlocked ?"good" : "warn"}">${escapeHtml(isUnlocked ? t("rail.unlocked") : t("rail.locked"))}</span>`
+                }
+              </div>
+              <div class="sep"></div>
+              ${
+                state.appUpdateStatus.downloadedVersion
+                  ? `
+                    <button class="menu-item" type="button" data-prof-action="install-update" ${state.appUpdateStatus.installing ? "disabled" : ""}>
+                      ${icon("spark", "ico-sm")}
+                      <span>${escapeHtml(t("rail.update_ready_menu", { version: state.appUpdateStatus.downloadedVersion }))}</span>
+                      <span class="badge soft end">${escapeHtml(t("rail.update_ready_badge"))}</span>
+                    </button>
+                  `
+                  : ""
+              }
+              ${
+                !isUnlocked && !hasProfiles
+                  ? `
+                    <button class="menu-item" type="button" data-prof-action="replay-tour">
+                      ${icon("spark", "ico-sm")}
+                      <span>${escapeHtml(t("onboard.demo_tour_btn"))}</span>
+                    </button>
+                  `
+                  : ""
+              }
+              <button class="menu-item" type="button" data-prof-action="toggle-lock" ${state.profileUnlocking ? "disabled" : ""}>
+                ${icon("lock", "ico-sm")}
+                <span>${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : isUnlocked ? t("rail.lock_profile") : !hasProfiles ? t("settings.setup_profile_btn") : t("rail.unlock_profile"))}</span>
+              </button>
+            </div>
+          `
+          : ""
+      }
+
+      <div class="side-foot">
+        <div class="seg seg-sm" role="group" aria-label="${escapeHtml(t("settings.theme"))}">
+          <button type="button" data-rail-theme="system" aria-pressed="${themePref === "system" ? "true" : "false"}">${escapeHtml(t("settings.theme_system"))}</button>
+          <button type="button" data-rail-theme="light" aria-pressed="${themePref === "light" ? "true" : "false"}">${escapeHtml(t("settings.theme_light"))}</button>
+          <button type="button" data-rail-theme="dark" aria-pressed="${themePref === "dark" ? "true" : "false"}">${escapeHtml(t("settings.theme_dark"))}</button>
+        </div>
+        <div class="foot-actions">
+          <button
+            id="rail-open-brain-btn"
+            class="ibtn ibtn--s ${state.showBrainView ?"active on" : ""}"
+            type="button"
+            title="${escapeHtml(t("rail.brain_title", { mod: MOD_LABEL }))}"
+          >
+            ${icon("brain")}
+          </button>
+          <button
+            id="rail-open-knowledge-btn"
+            data-onboard-anchor="settings"
+            class="ibtn ibtn--s ${state.showKnowledgeView || state.activeDetail?.conversation.origin ==="settings" ? "active on" : ""}"
+            type="button"
+            title="${escapeHtml(
+              state.appUpdateStatus.downloadedVersion
+                ? `${t("rail.settings_title")} - ${t("settings.app_update_ready", { version: state.appUpdateStatus.downloadedVersion })}`
+                : state.appUpdateStatus.availableVersion
+                  ? `${t("rail.settings_title")} - ${t("settings.app_update_available", { version: state.appUpdateStatus.availableVersion })}`
+                  : t("rail.settings_title")
+            )}"
+          >
+            ${icon("settings")}
+            ${
+              state.appUpdateStatus.downloadedVersion
+                ? `<i class="dot accent" aria-hidden="true"></i>`
+                : state.appUpdateStatus.availableVersion
+                  ? `<i class="dot warn" aria-hidden="true"></i>`
+                  : ""
+            }
+          </button>
+          <button
+            id="rail-telemetry-btn"
+            class="ibtn ibtn--s ${state.telemetryOpen ?"active on" : ""}"
+            type="button"
+            title="${escapeHtml(t("rail.telemetry_title"))}"
+            aria-expanded="${state.telemetryOpen ? "true" : "false"}"
+          >
+            ${icon("pulse")}
+            <i id="rail-telemetry-dot" class="dot"></i>
+          </button>
+          <button
+            id="rail-feedback-btn"
+            class="ibtn ibtn--s ${state.feedbackModalOpen ?"active on" : ""}"
+            type="button"
+            title="${escapeHtml(t("rail.feedback_title"))}"
+            aria-label="${escapeHtml(t("rail.feedback_title"))}"
+            aria-expanded="${state.feedbackModalOpen ? "true" : "false"}"
+          >
+            ${icon("feedback")}
+          </button>
+        </div>
         <button
-          id="rail-open-brain-btn"
-          class="icon-btn ${state.showBrainView ? "active on" : ""}"
+          id="rail-profile-btn"
+          class="prof ${state.profileUnlocking ?"unlocking" : ""}"
           type="button"
-          title="${escapeHtml(t("rail.brain_title", { mod: MOD_LABEL }))}"
+          title="${escapeHtml(state.profileUnlocking ? (state.profileUnlockLabel || t("profile.unlocking_progress")) : t("rail.profile_title", { name: profileName }))}"
+          aria-expanded="${state.profileMenuOpen ? "true" : "false"}"
         >
-          ${icon("brain")}
-        </button>
-        <button
-          id="rail-open-knowledge-btn"
-          data-onboard-anchor="settings"
-          class="icon-btn ${state.showKnowledgeView || state.activeDetail?.conversation.origin === "settings" ? "active on" : ""}"
-          type="button"
-          title="${escapeHtml(
-            state.appUpdateStatus.downloadedVersion
-              ? `${t("rail.settings_title")} - ${t("settings.app_update_ready", { version: state.appUpdateStatus.downloadedVersion })}`
-              : state.appUpdateStatus.availableVersion
-                ? `${t("rail.settings_title")} - ${t("settings.app_update_available", { version: state.appUpdateStatus.availableVersion })}`
-                : t("rail.settings_title")
-          )}"
-        >
-          ${icon("settings")}
-          ${
-            state.appUpdateStatus.downloadedVersion
-              ? `<i class="dot accent" aria-hidden="true"></i>`
-              : state.appUpdateStatus.availableVersion
-                ? `<i class="dot warn" aria-hidden="true"></i>`
-                : ""
-          }
-        </button>
-        <button
-          id="rail-telemetry-btn"
-          class="icon-btn ${state.telemetryOpen ? "active on" : ""}"
-          type="button"
-          title="${escapeHtml(t("rail.telemetry_title"))}"
-          aria-expanded="${state.telemetryOpen ? "true" : "false"}"
-        >
-          ${icon("pulse")}
-          <i id="rail-telemetry-dot" class="dot"></i>
-        </button>
-        <button
-          id="rail-feedback-btn"
-          class="icon-btn ${state.feedbackModalOpen ? "active on" : ""}"
-          type="button"
-          title="${escapeHtml(t("rail.feedback_title"))}"
-          aria-label="${escapeHtml(t("rail.feedback_title"))}"
-          aria-expanded="${state.feedbackModalOpen ? "true" : "false"}"
-        >
-          ${icon("feedback")}
+          ${state.profileUnlocking ? `<span class="satz-spinner" aria-hidden="true"></span>` : `<span class="avatar">${escapeHtml(avatarInitial)}</span>`}
+          <span class="truncate">${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : profileName)}</span>
         </button>
       </div>
-      <button
-        id="rail-profile-btn"
-        class="prof ${state.profileUnlocking ? "unlocking" : ""}"
-        type="button"
-        title="${escapeHtml(state.profileUnlocking ? (state.profileUnlockLabel || t("profile.unlocking_progress")) : t("rail.profile_title", { name: profileName }))}"
-        aria-expanded="${state.profileMenuOpen ? "true" : "false"}"
-      >
-        ${state.profileUnlocking ? `<span class="satz-spinner" aria-hidden="true"></span>` : `<span class="avatar">${escapeHtml(avatarInitial)}</span>`}
-        <span class="truncate">${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : profileName)}</span>
-      </button>
-    </div>
-
-    <div id="region-telemetry"></div>
-  `;
-
+    `;
   paintWordmark();
   bindRailEvents(container, actions);
   renderStatusLine();
@@ -499,25 +596,46 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
               state.mailActiveAccountId === acct.id;
             const acctUnread = acct.inbox_unread ?? 0;
             const acctName = acct.email || acct.label;
+            const acctCount = acctUnread > 0 ? acctUnread : acct.message_count ?? 0;
             return `
               <div
-                class="row sub ${acctActive ? "active" : ""}"
+                class="conv-row sub ${acctActive ?"on" : ""}"
+                tabindex="0"
                 data-mail-rail-conv="${escapeHtml(c.id)}"
                 data-mail-rail-acct="${escapeHtml(acct.id)}"
                 title="${escapeHtml(t("rail.messages_count_title", { name: acctName, count: acct.message_count ?? 0 }))}"
               >
-                <span class="row-title">${escapeHtml(acctName)}</span>
-                <span class="row-meta">${acctUnread > 0 ? acctUnread : acct.message_count ?? 0}</span>
+                <span class="lbl row-title">${escapeHtml(acctName)}</span>
+                <span class="row-slot"><span class="row-meta">${acctCount}</span></span>
               </div>
             `;
           })
           .join("")
       : "";
 
+  const isRowSelected = isCommonMailActive || isNormalConvActive;
+  const rowCls = `conv-row ${isRowSelected ? "on" : ""}`;
+  const pinLabel = c.pinned ? t("common.unpin") : t("common.pin");
+  const titleHtml = isRenaming
+    ? `<input id="rail-rename-input-${escapeHtml(c.id)}" class="input row-rename-input" type="text" value="${escapeHtml(c.title)}" />`
+    : `<span class="lbl row-title">${escapeHtml(displayTitle)}</span>`;
+  const rightSlotHtml = isPinnedSystem
+    ? `<span class="row-slot"><span class="row-meta">${escapeHtml(countLabel)}</span></span>`
+    : `
+      <span class="row-slot">
+        <span class="row-meta">${escapeHtml(countLabel)}</span>
+        <span class="row-acts">
+          <button class="ibtn ibtn--s" type="button" data-action-pin="${escapeHtml(c.id)}" aria-label="${escapeHtml(pinLabel)}" title="${escapeHtml(pinLabel)}">${icon("pin", "ico-sm")}</button>
+          <button class="ibtn ibtn--s" type="button" data-menu-conv-id="${escapeHtml(c.id)}" aria-label="${escapeHtml(t("rail.actions"))}" title="${escapeHtml(t("rail.actions"))}">${icon("more", "ico-sm")}</button>
+        </span>
+      </span>
+    `;
+
   return `
     <div class="row-wrap">
       <div
-        class="row ${isCommonMailActive || isNormalConvActive ? "active" : ""}"
+        class="${rowCls}"
+        ${!isRenaming ? 'tabindex="0"' : ""}
         data-conv-id="${escapeHtml(c.id)}"
         ${isMail ? 'data-mail-rail-all="1" data-onboard-anchor="mail"' : isNews ? 'data-onboard-anchor="news"' : ""}
         title="${escapeHtml(displayTitle)}"
@@ -527,18 +645,9 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
         ${convRunning ? `<i class="dot live" title="${escapeHtml(t("rail.generating"))}"></i>` : ""}
         ${hasWatchBadge ? `<i class="dot warn" title="${escapeHtml(t("rail.watched_changed"))}"></i>` : ""}
         ${isSettings && !settingsUnlocked ? `<i class="dot warn" title="${escapeHtml(t("rail.locked"))}"></i>` : ""}
-        ${
-          isRenaming
-            ? `<input id="rail-rename-input-${escapeHtml(c.id)}" class="input row-rename-input" type="text" value="${escapeHtml(c.title)}" />`
-            : `<span class="row-title">${escapeHtml(displayTitle)}</span>`
-        }
+        ${titleHtml}
         ${isAudible ? `<span class="conv-audio-ico" title="${escapeHtml(t("rail.playing_audio"))}">${icon("sound", "ico-sm")}</span>` : ""}
-        <span class="row-meta">${escapeHtml(countLabel)}</span>
-        ${
-          isPinnedSystem
-            ? ""
-            : `<button class="row-menu" type="button" data-menu-conv-id="${escapeHtml(c.id)}" title="${escapeHtml(t("rail.actions"))}">${icon("more", "ico-sm")}</button>`
-        }
+        ${rightSlotHtml}
       </div>
       ${
         menuOpen
@@ -572,6 +681,40 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     if (next) {
       next.focus();
       next.setSelectionRange(pos, pos);
+    }
+  });
+
+  container.querySelectorAll("[data-rail-conv-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const f = (btn as HTMLElement).getAttribute("data-rail-conv-filter") as
+        | "all"
+        | "unread"
+        | "pinned"
+        | null;
+      if (!f) return;
+      state.railConvFilter = f;
+      renderRail(actions);
+    });
+  });
+
+  container.querySelectorAll("[data-rail-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pref = (btn as HTMLElement).getAttribute("data-rail-theme") as UiThemePref | null;
+      if (!pref) return;
+      setUiThemePref(pref);
+      actions.onChangeAppearance?.();
+    });
+  });
+
+  const workChatBtn = container.querySelector("#rail-work-chat-btn");
+  workChatBtn?.addEventListener("click", () => {
+    (actions.onOpenHome ?? actions.onNewConversation)();
+  });
+  workChatBtn?.addEventListener("keydown", (e) => {
+    const ke = e as KeyboardEvent;
+    if (ke.key === "Enter" || ke.key === " ") {
+      ke.preventDefault();
+      (actions.onOpenHome ?? actions.onNewConversation)();
     }
   });
 
@@ -641,6 +784,7 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       state.profileMenuOpen = false;
       state.telemetryOpen = !state.telemetryOpen;
       renderRail(actions);
+      scheduleWebviewLayoutSync();
     });
 
   container
@@ -650,15 +794,18 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       state.profileMenuOpen = false;
       state.telemetryOpen = false;
       actions.onOpenFeedbackModal?.();
+      scheduleWebviewLayoutSync();
     });
 
   container
     .querySelector("#rail-profile-btn")
     ?.addEventListener("click", (e) => {
       e.stopPropagation();
+      const hadTelemetry = state.telemetryOpen;
       state.telemetryOpen = false;
       state.profileMenuOpen = !state.profileMenuOpen;
       renderRail(actions);
+      if (hadTelemetry) scheduleWebviewLayoutSync();
     });
 
   container.querySelectorAll("[data-prof-action]").forEach((btn) => {
@@ -689,6 +836,7 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       const target = e.target as HTMLElement;
       if (
         target.closest("[data-menu-conv-id]") ||
+        target.closest("[data-action-pin]") ||
         target.tagName.toLowerCase() === "input"
       ) {
         return;
@@ -703,6 +851,14 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
         } else {
           actions.onSelectConversation(id);
         }
+      }
+    });
+
+    row.addEventListener("keydown", (e) => {
+      const ke = e as KeyboardEvent;
+      if ((ke.key === "Enter" || ke.key === " ") && ke.target === row) {
+        ke.preventDefault();
+        (row as HTMLElement).click();
       }
     });
 
@@ -731,6 +887,14 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
         }
       }
     });
+
+    row.addEventListener("keydown", (e) => {
+      const ke = e as KeyboardEvent;
+      if ((ke.key === "Enter" || ke.key === " ") && ke.target === row) {
+        ke.preventDefault();
+        (row as HTMLElement).click();
+      }
+    });
   });
 
   container.querySelectorAll("[data-menu-conv-id]").forEach((btn) => {
@@ -744,7 +908,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
   });
 
   container.querySelectorAll("[data-action-pin]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
       const id = (btn as HTMLElement).getAttribute("data-action-pin");
       state.openMenuConvId = null;
       if (id) actions.onTogglePin(id);

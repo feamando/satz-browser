@@ -173,7 +173,7 @@ export function renderNotesView(container: HTMLElement, actions: NotesViewAction
             return `
               <button
                 type="button"
-                class="notes-list-card ${isActive ? "active" : ""}"
+                class="notes-list-card ${isActive ?"active" : ""}"
                 data-note-select="${escapeHtml(item.note_id)}"
               >
                 <div class="notes-card-top">
@@ -215,7 +215,7 @@ export function renderNotesView(container: HTMLElement, actions: NotesViewAction
           <span id="notes-save-status" class="muted notes-save-status">${escapeHtml(state.notesSaveStatus || t("notes.status_saved"))}</span>
           <button
             id="notes-pin-btn"
-            class="icon-btn ${detail.pinned ? "active on" : ""}"
+            class="ibtn ${detail.pinned ?"active on" : ""}"
             type="button"
             title="${escapeHtml(detail.pinned ? t("common.unpin") : t("common.pin"))}"
           >
@@ -247,7 +247,7 @@ export function renderNotesView(container: HTMLElement, actions: NotesViewAction
           }
           <button
             id="notes-delete-btn"
-            class="btn ${confirmDelete ? "danger" : ""}"
+            class="btn ${confirmDelete ?"danger" : ""}"
             type="button"
             title="${escapeHtml(t("common.delete"))}"
           >
@@ -288,9 +288,9 @@ export function renderNotesView(container: HTMLElement, actions: NotesViewAction
                   <div class="notes-action-row">
                     <label class="notes-action-check">
                       <input type="checkbox" data-note-action-toggle="${idx}" ${ai.done ? "checked" : ""} />
-                      <span class="${ai.done ? "done" : ""}">${escapeHtml(ai.text)}</span>
+                      <span class="${ai.done ?"done" : ""}">${escapeHtml(ai.text)}</span>
                     </label>
-                    <button type="button" class="icon-btn notes-action-del" data-note-action-remove="${idx}" title="${escapeHtml(t("common.remove"))}">${icon("x", "ico-sm")}</button>
+                    <button type="button" class="ibtn ibtn--s" data-note-action-remove="${idx}" title="${escapeHtml(t("common.remove"))}">${icon("x", "ico-sm")}</button>
                   </div>
                 `
                     )
@@ -339,7 +339,7 @@ export function renderNotesView(container: HTMLElement, actions: NotesViewAction
               (f) => `
             <button
               type="button"
-              class="chip ${state.notesFilterMode === f.id ? "on" : ""}"
+              class="chip ${state.notesFilterMode === f.id ?"on" : ""}"
               data-notes-filter="${f.id}"
             >
               <span>${escapeHtml(f.label)}</span>
@@ -368,7 +368,7 @@ export function renderNotesView(container: HTMLElement, actions: NotesViewAction
             ${icon("mic", "ico-sm")}
             <span>${escapeHtml(t("voice.record_thought"))}</span>
           </button>
-          <button id="notes-new-manual-btn" class="btn primary" type="button">
+          <button id="notes-new-manual-btn" class="btn btn--primary" type="button">
             ${icon("plus", "ico-sm")}
             <span>${escapeHtml(t("notes.new_btn"))}</span>
           </button>

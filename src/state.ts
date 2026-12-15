@@ -47,6 +47,7 @@ import type {
   DriveProviderFilter,
   DrivesStatusResponse,
   EffortLevel,
+  EvalLogsSummaryResponse,
   EvalSuiteRunSummary,
   FeedbackDraftState,
   FindingItem,
@@ -480,6 +481,7 @@ export interface AppState {
   brainSearchResults: BrainSearchResponse | null;
   highlightedBrainSlug: string | null;
   railFilter: string;
+  railConvFilter: "all" | "unread" | "pinned";
   openMenuConvId: string | null;
   renamingConvId: string | null;
   selectedModel: LocalModelId;
@@ -560,6 +562,7 @@ export interface AppState {
   }>;
   siteTabPromoCodes: Record<string, Array<Record<string, unknown>>>;
   openCodesPopoverTabId: string | null;
+  openMsgMoreId: string | null;
   mailEvalOpen: boolean;
   mailEvalItems: Array<Record<string, unknown>>;
   mailEvalIdx: number;
@@ -603,6 +606,9 @@ export interface AppState {
   messageResultShape: Record<string, ChatResultShape>;
   expandedChatEmails: Record<string, boolean>;
   expandedRefEmailLists: Record<string, boolean>;
+  expandedMailSummaryCards: Record<string, boolean>;
+  expandedNewsStoryLists: Record<string, boolean>;
+  expandedReadSourcesByMsg: Record<string, boolean>;
   privateOriginWebEnabled: Record<string, boolean>;
   expandedMailQuotes: Record<string, boolean>;
   expandedSummaryHiddenPromos: Record<string, boolean>;
@@ -729,6 +735,7 @@ export interface AppState {
   evalStatusMsg: string;
   redteamAuditSummary: string;
   telemetrySummary: TelemetrySummaryResponse | null;
+  evalLogsSummary: EvalLogsSummaryResponse | null;
   telemetryStatusMsg: string;
   telemetryBusy: boolean;
   telemetryEndpointDraft: string;
@@ -821,6 +828,7 @@ export const state: AppState = {
   brainSearchResults: null,
   highlightedBrainSlug: null,
   railFilter: "",
+  railConvFilter: "all",
   openMenuConvId: null,
   renamingConvId: null,
   selectedModel: "planck3 (web)",
@@ -921,6 +929,7 @@ export const state: AppState = {
   mailTriageSources: [],
   siteTabPromoCodes: {},
   openCodesPopoverTabId: null,
+  openMsgMoreId: null,
   mailEvalOpen: false,
   mailEvalItems: [],
   mailEvalIdx: 0,
@@ -959,6 +968,9 @@ export const state: AppState = {
   messageResultShape: {},
   expandedChatEmails: {},
   expandedRefEmailLists: {},
+  expandedMailSummaryCards: {},
+  expandedNewsStoryLists: {},
+  expandedReadSourcesByMsg: {},
   privateOriginWebEnabled: {},
   expandedMailQuotes: {},
   expandedSummaryHiddenPromos: {},
@@ -1050,6 +1062,7 @@ export const state: AppState = {
   evalStatusMsg: "",
   redteamAuditSummary: "",
   telemetrySummary: null,
+  evalLogsSummary: null,
   telemetryStatusMsg: "",
   telemetryBusy: false,
   telemetryEndpointDraft: "",
@@ -1064,6 +1077,14 @@ export const state: AppState = {
     selectedAccountId: "",
     telemetryContext: null,
     telemetryLoading: false,
+    evalStartDate: "",
+    evalEndDate: "",
+    evalIncludePreunlock: false,
+    evalScrubPii: true,
+    evalIncludeContext: false,
+    evalSummary: null,
+    evalExport: null,
+    evalLoading: false,
     externalPanelOpen: false,
     sending: false,
     statusMsg: "",

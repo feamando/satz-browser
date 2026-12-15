@@ -166,7 +166,7 @@ export function renderWhisperSetupModal(cb: AudioUiCallbacks): void {
           ${icon("mic", "ico-sm")}
           <strong>${escapeHtml(t("voice.setup_title"))}</strong>
         </div>
-        <button id="whisper-modal-close-btn" class="icon-btn" type="button" title="${escapeHtml(t("common.close"))}">
+        <button id="whisper-modal-close-btn" class="ibtn ibtn--s" type="button" title="${escapeHtml(t("common.close"))}">
           ${icon("x", "ico-sm")}
         </button>
       </div>
@@ -198,7 +198,7 @@ export function renderWhisperSetupModal(cb: AudioUiCallbacks): void {
           <button id="whisper-modal-cancel-btn" class="btn" type="button">${escapeHtml(t("common.cancel"))}</button>
           <button
             id="whisper-modal-download-btn"
-            class="btn primary"
+            class="btn btn--primary"
             type="button"
             ${isDownloading ? "disabled" : ""}
           >

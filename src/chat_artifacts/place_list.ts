@@ -34,11 +34,11 @@ export function renderPlaceListArtifactHtml(
             const mapsUrl = safeHttpUrl(it.maps_url);
             const srcUrl = safeHttpUrl(it.source_url);
             const mapsBtn = mapsUrl
-              ? `<button type="button" class="btn primary" data-ca-open-url="${escapeHtml(mapsUrl)}" data-ca-open-title="${name}">${escapeHtml(t("places.open_in_maps"))}</button>`
+              ? `<button type="button" class="btn btn--primary" data-ca-open-url="${escapeHtml(mapsUrl)}" data-ca-open-title="${name}">${escapeHtml(t("places.open_in_maps"))}</button>`
               : "";
             const siteBtn =
               srcUrl && srcUrl !== mapsUrl
-                ? `<button type="button" class="btn-text" data-ca-open-url="${escapeHtml(srcUrl)}" data-ca-open-title="${name}">${escapeHtml(t("mail.open_tab"))}</button>`
+                ? `<button type="button" class="btn btn--ghost btn--s" data-ca-open-url="${escapeHtml(srcUrl)}" data-ca-open-title="${name}">${escapeHtml(t("mail.open_tab"))}</button>`
                 : "";
 
             return `
@@ -56,7 +56,7 @@ export function renderPlaceListArtifactHtml(
       : `<div class="settings-card-note">${escapeHtml(t("places.empty_state"))}</div>`;
 
   return `
-    <div class="card inset ca-card ca-places" data-artifact-id="${escapeHtml(art.id)}" data-artifact-type="place_list">
+    <div class="card inset ca-card ca-places artifact" data-artifact-id="${escapeHtml(art.id)}" data-artifact-type="place_list">
       ${renderArtifactStateHeaderHtml(art)}
       ${listHtml}
     </div>

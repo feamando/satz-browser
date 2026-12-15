@@ -6,9 +6,12 @@ Reference from [INSTRUCTIONS.md](INSTRUCTIONS.md) Â· Hub: [dev/](../README.md) Â
 
 ### A. Frontend & Design System (`src/`)
 - **Design Tokens First:** Only reference CSS variables from `src/design-system/tokens.css` inside `src/design-system/components.css` and TypeScript renderers. Zero raw hex colors.
+- **Design System v2:** Before modifying UI styling or renderers, consult the execution prompt (`dev/plans/v0.31-design-system-v2/EXECUTION_PROMPT.md`), plan (`dev/plans/v0.31-design-system-v2/v2.md`), and component registry (`docs/design/COMPONENTS.yaml`). Keep `scripts/design_lint.py` and `scripts/validate_components_registry.py` passing without growing `scripts/design_lint_baseline.json`.
 - **Copy & Localization:** Zero em dashes (`\u2014`) or en dashes (`\u2013`) in UI strings. Add all new user-visible text to `src/i18n/catalog.ts` (`EN_CATALOG` single-line entries) and validate via:
   ```bash
   node scripts/i18n_extract.mjs --check
+  python3 scripts/design_lint.py
+  python3 scripts/validate_components_registry.py
   npm run build
   ```
 
@@ -39,6 +42,7 @@ When modifying frontend or Rust code locally on Windows:
 
 ### E. Development Management & Dev Brain Workflow (`dev/`)
 - **New Features:** Create `dev/plans/<plan-slug>/v1.md` and `tasks.md` from [../plans/_template/v1.md](../plans/_template/v1.md). Revise plans via `v2.md`, `v3.md`, etc.
+- **Version numbering:** before numbering any new plan, version note or release, check the latest number first: `ls dev/plans dev/versions` and `git tag --sort=-v:refname`, and read `dev/versions/CHANGELOG.md`. Take the next number above the highest `vX.Y` found in any of them. Never reuse a number, even if that version never shipped.
 - **Index & Accuracy Gate:** After modifying files under `dev/`, run:
   ```bash
   python scripts/dev_brain.py reindex

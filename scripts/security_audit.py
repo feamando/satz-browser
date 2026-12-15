@@ -454,7 +454,10 @@ def install_git_hooks(repo_root: Path | None = None) -> dict[str, Any]:
 
     pre_commit.write_text(
         launcher
-        + 'exec "$PY" "$AUDIT_PY" scan --mode staged\n',
+        + '"$PY" "$AUDIT_PY" scan --mode staged\n'
+        + 'if [ -f "$ROOT/package.json" ] && [ -f "$SYNC_PY" ]; then\n'
+        + '  exec "$PY" "$SYNC_PY" --design-only\n'
+        + "fi\n",
         encoding="utf-8",
     )
     pre_push.write_text(

@@ -1,6 +1,6 @@
 $schema: brain://registry/v2
 $version: 2
-$updated: '2026-12-08T10:15:13Z'
+$updated: '2026-12-15T13:11:39Z'
 entities:
   dev-readme:
     $type: note
@@ -32,7 +32,7 @@ entities:
     - dev-docs-platforms
     - dev-docs-release-runbook
     - dev-docs-system-overview
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-instructions:
     $type: decision
     name: Satz Browser Agent & Model Core Instructions
@@ -48,7 +48,7 @@ entities:
       dev_kind: instructions
       area: agents
       path: dev/agents/INSTRUCTIONS.md
-      content_hash: c5ccbe4aa82f
+      content_hash: 018113ea1df0
     relationships:
     - dev-readme
     - dev-agents-behavior-readme
@@ -62,7 +62,7 @@ entities:
     - dev-agents-hooks-readme
     - dev-agents-hooks-behavior-eval-store-py
     - dev-agents-hooks-post-edit-brain-sync-py
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-behavior-readme:
     $type: note
     name: Developer Behavior Analysis (`dev/agents/behavior/`)
@@ -83,7 +83,7 @@ entities:
     relationships:
     - dev-agents-behavior-behavior-log-jsonl
     - dev-agents-behavior-developer-patterns-yaml
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-behavior-behavior-log-jsonl:
     $type: note
     name: behavior_log
@@ -100,9 +100,9 @@ entities:
       dev_kind: behavior
       area: agents/behavior
       path: dev/agents/behavior/behavior_log.jsonl
-      content_hash: 6af789b121e1
+      content_hash: 1f2a48be58e5
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-behavior-developer-patterns-yaml:
     $type: note
     name: developer_patterns
@@ -120,7 +120,26 @@ entities:
       path: dev/agents/behavior/developer_patterns.yaml
       content_hash: 11b2df0e6694
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
+  dev-agents-behavior-proposals-auto-web-search-be-enabled-by-skil:
+    $type: note
+    name: auto-web-search-be-enabled-by
+    tier: 2
+    $status: Proposal (Pending Review)
+    $ref: ../agents/behavior/proposals/auto-web-search-be-enabled-by/SKILL.md
+    summary: 'Workflow skill distilled from 3 developer prompt(s) covering: Web search
+      should be enabled by default on the new search block. We just updated to 0.6.0
+      so pull, understand the change'
+    aliases:
+    - dev/agents/behavior/proposals/auto-web-search-be-enabled-by/SKILL.md
+    - auto-web-search-be-enabled-by
+    attributes:
+      dev_kind: behavior
+      area: agents/behavior
+      path: dev/agents/behavior/proposals/auto-web-search-be-enabled-by/SKILL.md
+      content_hash: 15161cdcc38b
+    relationships: []
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-behavior-rule-candidates-json:
     $type: note
     name: rule_candidates
@@ -137,7 +156,7 @@ entities:
       path: dev/agents/behavior/rule_candidates.json
       content_hash: 288251af398c
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-core-dev-flows:
     $type: decision
     name: Core Development Flows (`satz-browser`)
@@ -153,7 +172,7 @@ entities:
       dev_kind: instructions
       area: agents
       path: dev/agents/core_dev_flows.md
-      content_hash: 2ca115c40b70
+      content_hash: 08cdfccf09df
     relationships:
     - dev-readme
     - dev-agents-instructions
@@ -161,7 +180,7 @@ entities:
     - dev-agents-skills-satz-eval-auditor-skill
     - dev-docs-platforms
     - dev-plans-template-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-readme:
     $type: note
     name: Agent Evals & Error Logging (`dev/agents/evals/`)
@@ -182,7 +201,7 @@ entities:
     - dev-agents-evals-agent-eval-cases-yaml
     - dev-agents-evals-dev-brain-eval-cases-json
     - dev-agents-evals-error-log-jsonl
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-agent-eval-cases-yaml:
     $type: note
     name: agent_eval_cases
@@ -200,7 +219,7 @@ entities:
       path: dev/agents/evals/agent_eval_cases.yaml
       content_hash: 6d65910f9a81
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-auto-eval-cases-yaml:
     $type: note
     name: auto_eval_cases
@@ -215,9 +234,9 @@ entities:
       dev_kind: eval
       area: agents/evals
       path: dev/agents/evals/auto_eval_cases.yaml
-      content_hash: 10c3ef95cbc7
+      content_hash: 1eaa90b39728
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-chat-artifacts-eval-cases-json:
     $type: note
     name: chat_artifacts_eval_cases
@@ -234,7 +253,7 @@ entities:
       path: dev/agents/evals/chat_artifacts_eval_cases.json
       content_hash: 6b3ee6ea83ab
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-dev-brain-eval-cases-json:
     $type: note
     name: dev_brain_eval_cases
@@ -251,7 +270,7 @@ entities:
       path: dev/agents/evals/dev_brain_eval_cases.json
       content_hash: 367717de6f73
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-effort-routing-eval-cases-json:
     $type: note
     name: effort_routing_eval_cases
@@ -268,7 +287,7 @@ entities:
       path: dev/agents/evals/effort_routing_eval_cases.json
       content_hash: b07ab9a66f08
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-error-log-jsonl:
     $type: note
     name: error_log
@@ -285,9 +304,9 @@ entities:
       dev_kind: eval
       area: agents/evals
       path: dev/agents/evals/error_log.jsonl
-      content_hash: 1c64b1cb4ec5
+      content_hash: 8e0d99f423cb
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-eval-history-jsonl:
     $type: note
     name: eval_history
@@ -303,9 +322,9 @@ entities:
       dev_kind: eval
       area: agents/evals
       path: dev/agents/evals/eval_history.jsonl
-      content_hash: f762d5551584
+      content_hash: d69c06bbe78d
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-evals-mail-news-search-eval-cases-json:
     $type: note
     name: mail_news_search_eval_cases
@@ -322,7 +341,7 @@ entities:
       path: dev/agents/evals/mail_news_search_eval_cases.json
       content_hash: 2adbf3793c39
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-readme:
     $type: skill
     name: Agent & Pipeline Hooks (`dev/agents/hooks/`)
@@ -349,7 +368,7 @@ entities:
     - dev-agents-hooks-release-gate-py
     - dev-agents-hooks-session-start-context-py
     - dev-agents-hooks-stop-gate-check-py
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-behavior-eval-store-py:
     $type: skill
     name: behavior_eval_store
@@ -367,7 +386,7 @@ entities:
       path: dev/agents/hooks/behavior_eval_store.py
       content_hash: f18fbb220ee5
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-hook-common-py:
     $type: skill
     name: Antigravity requires decision on PreToolUse; 'ask' preserves Always Allow
@@ -387,7 +406,7 @@ entities:
       path: dev/agents/hooks/hook_common.py
       content_hash: 95bda00a4fde
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-hooks-json:
     $type: skill
     name: hooks
@@ -404,7 +423,7 @@ entities:
       path: dev/agents/hooks/hooks.json
       content_hash: 704fb3bdfa7f
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-post-edit-brain-sync-py:
     $type: skill
     name: Fast local telemetry + error capture across all matched tool calls.
@@ -422,7 +441,7 @@ entities:
       path: dev/agents/hooks/post_edit_brain_sync.py
       content_hash: 8f934713db49
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-pre-commit-dev-sync-py:
     $type: skill
     name: pre_commit_dev_sync
@@ -437,9 +456,9 @@ entities:
       dev_kind: hook
       area: agents/hooks
       path: dev/agents/hooks/pre_commit_dev_sync.py
-      content_hash: add9c67331f9
+      content_hash: 4b4ee07991ca
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-pre-invocation-context-py:
     $type: skill
     name: Fast local behavior telemetry capture (<15ms, gitignored SQLite).
@@ -457,7 +476,7 @@ entities:
       path: dev/agents/hooks/pre_invocation_context.py
       content_hash: db7b92e14ff8
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-pre-tool-guard-py:
     $type: skill
     name: Strip CSS comments before checking property declarations for hardcoded hex
@@ -476,7 +495,7 @@ entities:
       path: dev/agents/hooks/pre_tool_guard.py
       content_hash: 05fa02d2769d
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-release-gate-py:
     $type: skill
     name: release_gate
@@ -492,9 +511,9 @@ entities:
       dev_kind: hook
       area: agents/hooks
       path: dev/agents/hooks/release_gate.py
-      content_hash: a263e7a333da
+      content_hash: c2cef183faf3
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-session-start-context-py:
     $type: skill
     name: session_start_context
@@ -512,7 +531,7 @@ entities:
       path: dev/agents/hooks/session_start_context.py
       content_hash: 4ecdff8ee90f
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-hooks-stop-gate-check-py:
     $type: skill
     name: 'Infinite-loop prevention: never block again once continuation is active.'
@@ -530,7 +549,7 @@ entities:
       path: dev/agents/hooks/stop_gate_check.py
       content_hash: 5dc05edd6afb
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-release-management:
     $type: decision
     name: Release Management Protocol (`satz-browser`)
@@ -552,7 +571,7 @@ entities:
     - dev-agents-skills-satz-release-manager-skill
     - dev-analytics-build-telemetry-jsonl
     - dev-docs-release-runbook
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-roles-readme:
     $type: person
     name: Agent Role Management (`dev/agents/roles/`)
@@ -571,7 +590,7 @@ entities:
       content_hash: bdaa089e4e64
     relationships:
     - dev-agents-roles-roles-yaml
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-roles-roles-yaml:
     $type: person
     name: roles
@@ -588,7 +607,7 @@ entities:
       path: dev/agents/roles/roles.yaml
       content_hash: 34f88341c08f
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-cross-platform-shell-skill:
     $type: skill
     name: satz-cross-platform-shell
@@ -608,7 +627,7 @@ entities:
       content_hash: 170269e5ff8e
     relationships:
     - dev-docs-platforms
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-dev-brain-skill:
     $type: skill
     name: satz-dev-brain
@@ -626,7 +645,7 @@ entities:
       path: dev/agents/skills/satz-dev-brain/SKILL.md
       content_hash: 6b47ebdd2500
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-eval-auditor-skill:
     $type: skill
     name: satz-eval-auditor
@@ -645,7 +664,7 @@ entities:
       content_hash: ebf964e155a4
     relationships:
     - dev-agents-evals-readme
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-feature-planner-skill:
     $type: skill
     name: satz-feature-planner
@@ -667,7 +686,7 @@ entities:
     - dev-readme
     - dev-agents-core-dev-flows
     - dev-plans-readme
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-git-sync-skill:
     $type: skill
     name: satz-git-sync
@@ -686,7 +705,7 @@ entities:
       path: dev/agents/skills/satz-git-sync/SKILL.md
       content_hash: 28cb19599f69
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-llm-routing-eval-skill:
     $type: skill
     name: satz-llm-routing-eval
@@ -706,7 +725,7 @@ entities:
       content_hash: 9304562c4354
     relationships:
     - dev-plans-v0-19-effort-routing-v2-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-privacy-telemetry-skill:
     $type: skill
     name: satz-privacy-telemetry
@@ -725,7 +744,7 @@ entities:
       path: dev/agents/skills/satz-privacy-telemetry/SKILL.md
       content_hash: 22ab0b9d7bcc
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-profile-portable-state-skill:
     $type: skill
     name: satz-profile-portable-state
@@ -744,7 +763,7 @@ entities:
       path: dev/agents/skills/satz-profile-portable-state/SKILL.md
       content_hash: 231f52857a63
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-release-manager-skill:
     $type: skill
     name: satz-release-manager
@@ -765,7 +784,7 @@ entities:
     relationships:
     - dev-agents-release-management
     - dev-docs-release-runbook
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-sidecar-models-boundary-skill:
     $type: skill
     name: satz-sidecar-models-boundary
@@ -785,7 +804,7 @@ entities:
       content_hash: f5727e6a4d84
     relationships:
     - dev-agents-evals-error-log-jsonl
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-tools-safety-boundary-skill:
     $type: skill
     name: satz-tools-safety-boundary
@@ -804,7 +823,7 @@ entities:
       path: dev/agents/skills/satz-tools-safety-boundary/SKILL.md
       content_hash: 3d449bda9821
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-agents-skills-satz-ui-design-i18n-skill:
     $type: skill
     name: satz-ui-design-i18n
@@ -820,10 +839,10 @@ entities:
       dev_kind: skill
       area: agents/skills
       path: dev/agents/skills/satz-ui-design-i18n/SKILL.md
-      content_hash: 699532ccea13
+      content_hash: ef96080834e3
     relationships:
     - docs-design-design-system
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-analytics-readme:
     $type: note
     name: Development Analytics & Telemetry (`dev/analytics/`)
@@ -845,7 +864,7 @@ entities:
     - dev-analytics-dev-brain-eval-history-jsonl
     - dev-analytics-harness-telemetry-notes
     - dev-plans-v0-13-browser-telemetry-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-analytics-build-telemetry-jsonl:
     $type: note
     name: build_telemetry
@@ -862,9 +881,9 @@ entities:
       dev_kind: analytics
       area: analytics
       path: dev/analytics/build_telemetry.jsonl
-      content_hash: 185224cdc8ad
+      content_hash: 0dfe676168ca
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-analytics-dev-brain-eval-history-jsonl:
     $type: note
     name: dev_brain_eval_history
@@ -883,7 +902,7 @@ entities:
       path: dev/analytics/dev_brain_eval_history.jsonl
       content_hash: 57ec7229602b
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-analytics-harness-telemetry-notes:
     $type: note
     name: Harness Telemetry & Developer Observations
@@ -901,7 +920,7 @@ entities:
       path: dev/analytics/harness_telemetry_notes.md
       content_hash: 09a7d45d88ea
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-docs-architecture:
     $type: note
     name: Satz Browser Architecture (`v0.5+`)
@@ -923,7 +942,7 @@ entities:
     - dev-docs-platforms
     - dev-docs-release-runbook
     - dev-docs-system-overview
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-docs-decision-v0-27-browser-render-capture:
     $type: note
     name: 'Decision: Shopping Capture Is Browser Rendering (v0.27)'
@@ -942,7 +961,7 @@ entities:
     relationships:
     - dev-docs-research-shopping-sources
     - dev-plans-v0-27-chat-generative-artifacts-v3
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-docs-platforms:
     $type: note
     name: 'Satz Platforms: Windows vs macOS'
@@ -960,7 +979,7 @@ entities:
       path: dev/docs/PLATFORMS.md
       content_hash: abfab10ab172
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-docs-release-runbook:
     $type: note
     name: Release Runbook (Windows & macOS Standalone Previews)
@@ -981,7 +1000,7 @@ entities:
     - dev-agents-instructions
     - dev-docs-platforms
     - dev-plans-v0-10-standalone-packaging-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-docs-research-satz-news-reader:
     $type: note
     name: 'Research Notes: Satz / Planck 3.0 News & Knowledge Reader'
@@ -1000,7 +1019,7 @@ entities:
       path: dev/docs/RESEARCH_satz_news_reader.md
       content_hash: e950adc0b524
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-docs-research-shopping-sources:
     $type: note
     name: 'Research: Shopping Sources for Chat Product Grids (v0.27 M0 spike)'
@@ -1019,7 +1038,7 @@ entities:
     relationships:
     - dev-docs-decision-v0-27-browser-render-capture
     - dev-plans-v0-27-chat-generative-artifacts-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-docs-review-v0-4-macos:
     $type: note
     name: 'Satz v0.4 Review: macOS Field Test and Brain Check'
@@ -1037,7 +1056,7 @@ entities:
       path: dev/docs/REVIEW_v0.4_macos.md
       content_hash: cf6c7add64d4
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-docs-system-overview:
     $type: note
     name: Satz Browser High-Level System Overview & Harness Architecture
@@ -1059,7 +1078,7 @@ entities:
     - dev-docs-architecture
     - dev-docs-platforms
     - dev-docs-release-runbook
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-readme:
     $type: project
     name: Development Plans (`dev/plans/`)
@@ -1078,7 +1097,7 @@ entities:
       content_hash: ef8fbd706c19
     relationships:
     - dev-plans-template-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-template-tasks:
     $type: project
     name: 'Tasks: `<plan-slug>`'
@@ -1096,7 +1115,7 @@ entities:
       content_hash: d0d849264d65
     relationships:
     - dev-plans-template-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-template-v1:
     $type: project
     name: Plan Template (`<plan-slug>` · v1)
@@ -1114,7 +1133,51 @@ entities:
       content_hash: e4efd21e16e1
     relationships:
     - dev-plans-template-tasks
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v-0-30-local-model-eval-capture-tasks:
+    $type: project
+    name: 'Tasks: `v.0.30-local-model-eval-capture`'
+    tier: 2
+    $status: Implemented (Desktop Rust `cargo test` not run locally; `cargo` unavailable
+      in environment)
+    $ref: ../plans/v.0.30-local-model-eval-capture/tasks.md
+    summary: Status:** Implemented (Desktop Rust `cargo test` not run locally; `cargo`
+      unavailable in environment)
+    aliases:
+    - dev/plans/v.0.30-local-model-eval-capture/tasks.md
+    - 'tasks: `v.0.30-local-model-eval-capture`'
+    attributes:
+      dev_kind: tasks
+      area: plans
+      path: dev/plans/v.0.30-local-model-eval-capture/tasks.md
+      content_hash: 88326d9aefda
+    relationships:
+    - dev-plans-v-0-30-local-model-eval-capture-v1
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v-0-30-local-model-eval-capture-v1:
+    $type: project
+    name: Local Model Request & Response Capture for Evals (`v.0.30-local-model-eval-capture`
+      · v1)
+    tier: 1
+    $status: Implemented (Frontend, Sidecar & Regression Tests Verified)
+    $ref: ../plans/v.0.30-local-model-eval-capture/v1.md
+    summary: Owner:** Nikita Gorshkov
+    aliases:
+    - dev/plans/v.0.30-local-model-eval-capture/v1.md
+    - local model request & response capture for evals (`v.0.30-local-model-eval-capture`
+      · v1)
+    attributes:
+      dev_kind: plan
+      area: plans
+      path: dev/plans/v.0.30-local-model-eval-capture/v1.md
+      content_hash: e92a9ed60a7f
+    relationships:
+    - dev-agents-skills-satz-privacy-telemetry-skill
+    - dev-docs-system-overview
+    - dev-plans-v-0-30-local-model-eval-capture-tasks
+    - dev-plans-v0-13-browser-telemetry-v2
+    - dev-plans-v0-18-support-bug-feedback-v1
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-10-standalone-packaging-tasks:
     $type: project
     name: 'Tasks: `v0.10-standalone-packaging`'
@@ -1133,7 +1196,7 @@ entities:
     relationships:
     - dev-plans-v0-10-standalone-packaging-v1
     - dev-plans-v0-10-standalone-packaging-v2
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-10-standalone-packaging-v1:
     $type: project
     name: Standalone Packaging, Local Models & Auto-Update Plan (v0.10 · v1)
@@ -1155,7 +1218,7 @@ entities:
     - dev-docs-release-runbook
     - dev-plans-v0-10-standalone-packaging-tasks
     - dev-versions-changelog
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-10-standalone-packaging-v2:
     $type: project
     name: Standalone Packaging, Cross-Platform Release & Auto-Update Plan (v0.10 ·
@@ -1177,7 +1240,7 @@ entities:
     - dev-agents-release-management
     - dev-docs-release-runbook
     - dev-plans-v0-10-standalone-packaging-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-11-dev-pipeline-brain-tasks:
     $type: project
     name: 'Tasks: `v0.11-dev-pipeline-brain`'
@@ -1195,7 +1258,7 @@ entities:
       content_hash: 88a1ba456869
     relationships:
     - dev-plans-v0-11-dev-pipeline-brain-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-11-dev-pipeline-brain-v1:
     $type: project
     name: Development Pipeline & Dev Brain Graph DB Plan (v0.11 · v1)
@@ -1215,7 +1278,7 @@ entities:
     - dev-readme
     - dev-agents-instructions
     - dev-plans-v0-11-dev-pipeline-brain-tasks
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-12-agent-core-instructions-tasks:
     $type: project
     name: 'Tasks: `v0.12-agent-core-instructions`'
@@ -1234,7 +1297,7 @@ entities:
     relationships:
     - dev-plans-v0-12-agent-core-instructions-v1
     - dev-plans-v0-12-agent-core-instructions-v2
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-12-agent-core-instructions-v1:
     $type: project
     name: Antigravity & Claude Code Agent Core Instructions Plan (v0.12 · v1)
@@ -1255,7 +1318,7 @@ entities:
     - dev-agents-core-dev-flows
     - dev-agents-release-management
     - dev-plans-v0-12-agent-core-instructions-tasks
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-12-agent-core-instructions-v2:
     $type: project
     name: Antigravity & Claude Code Agent Core Instructions Plan (v0.12 · v2)
@@ -1276,7 +1339,7 @@ entities:
     - dev-agents-core-dev-flows
     - dev-agents-release-management
     - dev-plans-v0-12-agent-core-instructions-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-13-browser-telemetry-tasks:
     $type: project
     name: 'Tasks: `v0.13-browser-telemetry`'
@@ -1296,7 +1359,7 @@ entities:
     relationships:
     - dev-plans-v0-13-browser-telemetry-v1
     - dev-plans-v0-13-browser-telemetry-v2
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-13-browser-telemetry-v1:
     $type: project
     name: Per-Instance Browser Analytics, Telemetry & Hosted Sync Plan (v0.13 · v1)
@@ -1318,7 +1381,7 @@ entities:
     - dev-docs-system-overview
     - dev-plans-template-v1
     - dev-plans-v0-13-browser-telemetry-tasks
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-13-browser-telemetry-v2:
     $type: project
     name: Per-Instance Browser Analytics, Telemetry & Hosted Sync Plan (v0.13 · v2)
@@ -1339,7 +1402,7 @@ entities:
     - dev-plans-v0-13-browser-telemetry-tasks
     - dev-plans-v0-13-browser-telemetry-v1
     - dev-plans-v0-17-macos-parity-telemetry-ci-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-14-first-run-onboarding-tasks:
     $type: project
     name: 'Tasks: `v0.14-first-run-onboarding`'
@@ -1358,7 +1421,7 @@ entities:
       content_hash: 75caf7911902
     relationships:
     - dev-plans-v0-14-first-run-onboarding-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-14-first-run-onboarding-v1:
     $type: project
     name: First-Run Onboarding, Model Setup & Guided Tour (`v0.14-first-run-onboarding`
@@ -1382,7 +1445,7 @@ entities:
     - dev-plans-v0-14-first-run-onboarding-tasks
     - dev-plans-v0-4-core-shell-v1
     - dev-plans-v0-9-localization-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-15-planck-default-launcher-tasks:
     $type: project
     name: 'Tasks: `v0.15-planck-default-launcher`'
@@ -1401,7 +1464,7 @@ entities:
       content_hash: afce8919b822
     relationships:
     - dev-plans-v0-15-planck-default-launcher-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-15-planck-default-launcher-v1:
     $type: project
     name: Planck-Default Launcher & Lightweight Onboarding Plan (`v0.15-planck-default-launcher`
@@ -1424,7 +1487,7 @@ entities:
     - dev-docs-system-overview
     - dev-plans-v0-14-first-run-onboarding-v1
     - dev-plans-v0-15-planck-default-launcher-tasks
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-16-autoupdater-release-automation-tasks:
     $type: project
     name: 'Tasks: `v0.16-autoupdater-release-automation`'
@@ -1443,7 +1506,7 @@ entities:
       content_hash: d211a65b239c
     relationships:
     - dev-plans-v0-16-autoupdater-release-automation-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-16-autoupdater-release-automation-v1:
     $type: project
     name: Autoupdater & Automated Cross-Platform Release Pipeline (`v0.16` - v1)
@@ -1464,7 +1527,7 @@ entities:
     - dev-docs-release-runbook
     - dev-plans-v0-10-standalone-packaging-v2
     - dev-plans-v0-16-autoupdater-release-automation-tasks
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-17-macos-parity-telemetry-ci-tasks:
     $type: project
     name: 'Tasks: `v0.17-macos-parity-telemetry-ci`'
@@ -1483,7 +1546,7 @@ entities:
       content_hash: 7ed4e82586cf
     relationships:
     - dev-plans-v0-17-macos-parity-telemetry-ci-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-17-macos-parity-telemetry-ci-v1:
     $type: project
     name: Mac Parity, Complete Browser Telemetry & Cross-OS CI Hardening (`v0.17-macos-parity-telemetry-ci`
@@ -1507,7 +1570,7 @@ entities:
     - dev-plans-v0-10-standalone-packaging-tasks
     - dev-plans-v0-13-browser-telemetry-v2
     - dev-plans-v0-17-macos-parity-telemetry-ci-tasks
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-18-cloud-latency-effort-routing-tasks:
     $type: project
     name: 'Tasks: `v0.18-cloud-latency-effort-routing`'
@@ -1525,7 +1588,7 @@ entities:
       content_hash: 4ae8e4aec62f
     relationships:
     - dev-plans-v0-18-cloud-latency-effort-routing-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-18-cloud-latency-effort-routing-v1:
     $type: project
     name: Cloud Latency, Automatic Effort Routing & Fast Harness Plan (`v0.18-cloud-latency-effort-routing`
@@ -1546,7 +1609,7 @@ entities:
     relationships:
     - dev-plans-v0-18-cloud-latency-effort-routing-tasks
     - dev-versions-notes-v0-18
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-18-support-bug-feedback-tasks:
     $type: project
     name: 'Tasks: `v0.18-support-bug-feedback`'
@@ -1564,7 +1627,7 @@ entities:
       content_hash: 4004db70b253
     relationships:
     - dev-plans-v0-18-support-bug-feedback-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-18-support-bug-feedback-v1:
     $type: project
     name: User Feedback, Bug Reports, Feature Requests & Pre-Bug Telemetry (`v0.18`
@@ -1589,7 +1652,7 @@ entities:
     - dev-plans-v0-17-macos-parity-telemetry-ci-v1
     - dev-plans-v0-18-support-bug-feedback-tasks
     - dev-versions-notes-v0-18
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-19-effort-routing-v2-tasks:
     $type: project
     name: 'Tasks: `v0.19-effort-routing-v2`'
@@ -1607,7 +1670,7 @@ entities:
       content_hash: 00bb88ef7b36
     relationships:
     - dev-plans-v0-19-effort-routing-v2-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-19-effort-routing-v2-v1:
     $type: project
     name: Adaptive Effort Routing v2 & Provider Parity Plan (`v0.19-effort-routing-v2`
@@ -1628,7 +1691,7 @@ entities:
     relationships:
     - dev-plans-v0-19-effort-routing-v2-tasks
     - dev-versions-notes-v0-19
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-2-foundation-tasks:
     $type: project
     name: 'Tasks: `v0.2-foundation`'
@@ -1646,7 +1709,7 @@ entities:
       content_hash: d6a8a4780d25
     relationships:
     - dev-plans-v0-2-foundation-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-2-foundation-v1:
     $type: project
     name: 'Satz: AI-Native Browser Planning File'
@@ -1665,7 +1728,7 @@ entities:
       content_hash: 982671135a37
     relationships:
     - dev-plans-v0-2-foundation-tasks
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-20-dev-pipeline-hardening-skills-tasks:
     $type: project
     name: 'Tasks: `v0.20-dev-pipeline-hardening-skills`'
@@ -1684,7 +1747,7 @@ entities:
       content_hash: 89b86c5aa0ca
     relationships:
     - dev-plans-v0-20-dev-pipeline-hardening-skills-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-20-dev-pipeline-hardening-skills-v1:
     $type: project
     name: Dev Pipeline Hardening, Telemetry De-Noising & Domain Skills (`v0.20` -
@@ -1708,7 +1771,7 @@ entities:
     - dev-plans-v0-18-support-bug-feedback-v1
     - dev-plans-v0-20-dev-pipeline-hardening-skills-tasks
     - dev-versions-notes-v0-20
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-20-hybrid-mail-news-search-tasks:
     $type: project
     name: 'Tasks: `v0.20-hybrid-mail-news-search`'
@@ -1726,7 +1789,7 @@ entities:
       content_hash: d01f20460acd
     relationships:
     - dev-plans-v0-20-hybrid-mail-news-search-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-20-hybrid-mail-news-search-v1:
     $type: project
     name: Pre-Generation Hybrid Search Across Mail & News (`v0.20-hybrid-mail-news-search`
@@ -1747,7 +1810,7 @@ entities:
     relationships:
     - dev-plans-v0-20-hybrid-mail-news-search-tasks
     - dev-versions-notes-v0-20
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-21-mail-contacts-tasks:
     $type: project
     name: 'Tasks: `v0.21-mail-contacts`'
@@ -1765,7 +1828,7 @@ entities:
       content_hash: 1181e65e8457
     relationships:
     - dev-plans-v0-21-mail-contacts-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-21-mail-contacts-v1:
     $type: project
     name: 'Satz Contacts Engine: Update, Maintain, Cleanup, Expand & Effortless Compose
@@ -1786,7 +1849,7 @@ entities:
     relationships:
     - dev-plans-v0-21-mail-contacts-tasks
     - dev-versions-notes-v0-21
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-22-news-orchestration-dynamic-sources-tasks:
     $type: project
     name: 'Tasks: `v0.22-news-orchestration-dynamic-sources`'
@@ -1804,7 +1867,7 @@ entities:
       content_hash: f7fa0d2a95be
     relationships:
     - dev-plans-v0-22-news-orchestration-dynamic-sources-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-22-news-orchestration-dynamic-sources-v1:
     $type: project
     name: Satz News Dynamic Orchestration, Source Discovery & Search/Indexing Audit
@@ -1825,7 +1888,7 @@ entities:
     relationships:
     - dev-plans-v0-22-news-orchestration-dynamic-sources-tasks
     - dev-versions-notes-v0-22
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-23-device-unlock-tasks:
     $type: project
     name: 'Tasks: `v0.23-device-unlock`'
@@ -1843,7 +1906,7 @@ entities:
       content_hash: 4dd09c1b4df8
     relationships:
     - dev-plans-v0-23-device-unlock-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-23-device-unlock-v1:
     $type: project
     name: 'Device Unlock: Touch ID & Windows Hello for Satz Profiles (`v0.23-device-unlock`
@@ -1867,7 +1930,7 @@ entities:
     - dev-plans-v0-17-macos-parity-telemetry-ci-v1
     - dev-plans-v0-23-device-unlock-tasks
     - dev-versions-notes-v0-23
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-24-find-in-page-dynamic-topics-tasks:
     $type: project
     name: 'Tasks: `v0.24-find-in-page-dynamic-topics`'
@@ -1885,7 +1948,7 @@ entities:
       content_hash: bb96e76bee81
     relationships:
     - dev-plans-v0-24-find-in-page-dynamic-topics-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-24-find-in-page-dynamic-topics-v1:
     $type: project
     name: Find in Page & Dynamic News Topic Suggestions (`v0.24-find-in-page-dynamic-topics`
@@ -1910,7 +1973,7 @@ entities:
     - dev-plans-v0-22-news-orchestration-dynamic-sources-v1
     - dev-plans-v0-24-find-in-page-dynamic-topics-tasks
     - dev-versions-notes-v0-24
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-25-whisper-voice-notes-tasks:
     $type: project
     name: 'Tasks: `v0.25-whisper-voice-notes`'
@@ -1930,7 +1993,7 @@ entities:
       content_hash: 755edf52fc02
     relationships:
     - dev-plans-v0-25-whisper-voice-notes-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-25-whisper-voice-notes-v1:
     $type: project
     name: Whisper Voice Interaction, Continuous Meeting Transcription & Pinned Brain
@@ -1951,7 +2014,7 @@ entities:
     relationships:
     - dev-plans-v0-25-whisper-voice-notes-tasks
     - dev-versions-notes-v0-25
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-26-mail-news-chat-results-execution-prompt:
     $type: project
     name: 'Execution prompt: v0.26 Mail & News Chat Results (for Hydrogen)'
@@ -1971,7 +2034,7 @@ entities:
       content_hash: e752c8c81ff3
     relationships:
     - dev-versions-notes-v0-26
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-26-mail-news-chat-results-tasks:
     $type: project
     name: 'Tasks: `v0.26-mail-news-chat-results`'
@@ -1994,7 +2057,7 @@ entities:
     relationships:
     - dev-plans-v0-26-mail-news-chat-results-v1
     - dev-plans-v0-26-mail-news-chat-results-v2
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-26-mail-news-chat-results-v1:
     $type: project
     name: 'Mail & News Chat Results: Email Bodies and News Cards (`v0.26-mail-news-chat-results`
@@ -2022,7 +2085,7 @@ entities:
     - dev-plans-v0-7-design-system-v1
     - dev-versions-notes-v0-26
     - docs-design-design-system
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-26-mail-news-chat-results-v2:
     $type: project
     name: 'Mail & News Chat Results: Email Bodies, Mail Summaries and News Cards (`v0.26-mail-news-chat-results`
@@ -2050,7 +2113,7 @@ entities:
     - dev-plans-v0-7-design-system-v1
     - dev-versions-notes-v0-26
     - docs-design-design-system
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-27-chat-generative-artifacts-execution-prompt:
     $type: project
     name: 'Execution prompt: v0.27 Chat Generative Artifacts & Shopping Harness (for
@@ -2071,7 +2134,7 @@ entities:
       content_hash: 27d0ddcba1ed
     relationships:
     - dev-versions-notes-v0-27
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-27-chat-generative-artifacts-tasks:
     $type: project
     name: 'Tasks: `v0.27-chat-generative-artifacts`'
@@ -2092,7 +2155,7 @@ entities:
     - dev-docs-decision-v0-27-browser-render-capture
     - dev-plans-v0-27-chat-generative-artifacts-v1
     - dev-plans-v0-27-chat-generative-artifacts-v3
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-27-chat-generative-artifacts-v1:
     $type: project
     name: 'Tab Chat: Intent Clarity & Generative Artifacts (`v0.27-chat-generative-artifacts`
@@ -2122,7 +2185,7 @@ entities:
     - dev-plans-v0-27-chat-generative-artifacts-v2
     - dev-versions-notes-v0-27
     - docs-design-design-system
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-27-chat-generative-artifacts-v2:
     $type: project
     name: 'Tab Chat: Intent Clarity & Generative Artifacts (`v0.27-chat-generative-artifacts`
@@ -2154,7 +2217,7 @@ entities:
     - dev-plans-v0-27-chat-generative-artifacts-v3
     - dev-versions-notes-v0-27
     - docs-design-design-system
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-27-chat-generative-artifacts-v3:
     $type: project
     name: 'Tab Chat: Intent Clarity, Generative Artifacts & Shopping Harness (`v0.27-chat-generative-artifacts`
@@ -2186,7 +2249,7 @@ entities:
     - dev-plans-v0-27-chat-generative-artifacts-v2
     - dev-versions-notes-v0-27
     - docs-design-design-system
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-28-interest-driven-source-capture-tasks:
     $type: project
     name: 'Tasks: `v0.28-interest-driven-source-capture`'
@@ -2204,7 +2267,7 @@ entities:
       content_hash: 87d261814b0d
     relationships:
     - dev-plans-v0-28-interest-driven-source-capture-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-28-interest-driven-source-capture-v1:
     $type: project
     name: Interest-Driven Automatic Source Capture & Scalable Indexing (`v0.28-interest-driven-source-capture`
@@ -2229,7 +2292,7 @@ entities:
     - dev-plans-v0-24-find-in-page-dynamic-topics-v1
     - dev-plans-v0-28-interest-driven-source-capture-tasks
     - dev-versions-notes-v0-28
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-3-working-browser-tasks:
     $type: project
     name: 'Tasks: `v0.3-working-browser`'
@@ -2248,7 +2311,7 @@ entities:
     relationships:
     - dev-plans-v0-3-working-browser-v1
     - dev-versions-notes-v0-3
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-3-working-browser-v1:
     $type: project
     name: 'Satz v0.3: Working Browser Plan (for Gemini in Antigravity)'
@@ -2269,7 +2332,214 @@ entities:
     relationships:
     - dev-plans-v0-3-working-browser-tasks
     - dev-versions-notes-v0-3
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-30-news-consolidation-quality-tasks:
+    $type: project
+    name: 'Tasks: `v0.30-news-consolidation-quality`'
+    tier: 2
+    $status: Completed
+    $ref: ../plans/v0.30-news-consolidation-quality/tasks.md
+    summary: '[x] Quantitative evaluation & plan (`v1.md`)'
+    aliases:
+    - dev/plans/v0.30-news-consolidation-quality/tasks.md
+    - 'tasks: `v0.30-news-consolidation-quality`'
+    attributes:
+      dev_kind: tasks
+      area: plans
+      path: dev/plans/v0.30-news-consolidation-quality/tasks.md
+      content_hash: 09f7b460df08
+    relationships:
+    - dev-plans-v0-30-news-consolidation-quality-v1
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-30-news-consolidation-quality-v1:
+    $type: project
+    name: 'Plan: News Consolidation Quality & Collapsible Story Cards (`v0.30-news-consolidation-quality`
+      · v1)'
+    tier: 1
+    $status: In Progress
+    $ref: ../plans/v0.30-news-consolidation-quality/v1.md
+    summary: Owner:** Nikita Gorshkov
+    aliases:
+    - dev/plans/v0.30-news-consolidation-quality/v1.md
+    - 'plan: news consolidation quality & collapsible story cards (`v0.30-news-consolidation-quality`
+      · v1)'
+    attributes:
+      dev_kind: plan
+      area: plans
+      path: dev/plans/v0.30-news-consolidation-quality/v1.md
+      content_hash: 2ed09a1dd8cf
+    relationships:
+    - dev-plans-v0-30-news-consolidation-quality-tasks
+    - dev-versions-notes-v0-30
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-31-design-system-v2-execution-prompt:
+    $type: project
+    name: 'Execution prompt: Design System v2 (for Gemini / Antigravity, Hydrogen)'
+    tier: 1
+    $status: active
+    $ref: ../plans/v0.31-design-system-v2/EXECUTION_PROMPT.md
+    summary: 'Implement `dev/plans/v0.31-design-system-v2/v2.md` in phase order, starting
+      with P1 (enforcement foundation: lint, component registry, gallery, release
+      gate and CI wiring, agent rules, Dev Brain). Upd'
+    aliases:
+    - dev/plans/v0.31-design-system-v2/EXECUTION_PROMPT.md
+    - 'execution prompt: design system v2 (for gemini / antigravity, hydrogen)'
+    attributes:
+      dev_kind: plan
+      area: plans
+      path: dev/plans/v0.31-design-system-v2/EXECUTION_PROMPT.md
+      content_hash: baf1e47f79e4
+    relationships:
+    - dev-versions-notes-v0-31
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-31-design-system-v2-audit:
+    $type: project
+    name: UX and Consistency Audit (`v0.31-design-system-v2`)
+    tier: 1
+    $status: active
+    $ref: ../plans/v0.31-design-system-v2/audit.md
+    summary: 'Status: complete for the visual and code inventory. Method: screenshots
+      supplied by the owner (chat, sidebar, command bar), code reading of `src/start.ts`,
+      `src/rail.ts`, `src/tabs.ts`, `src/chat.ts`,'
+    aliases:
+    - dev/plans/v0.31-design-system-v2/audit.md
+    - ux and consistency audit (`v0.31-design-system-v2`)
+    attributes:
+      dev_kind: plan
+      area: plans
+      path: dev/plans/v0.31-design-system-v2/audit.md
+      content_hash: c79ebfebbf4f
+    relationships:
+    - dev-versions-notes-v0-31
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-31-design-system-v2-tasks:
+    $type: project
+    name: 'Tasks: `v0.31-design-system-v2`'
+    tier: 2
+    $status: Complete for `v0.7.0` release (macOS Chromium CDP 23/23 screens at `1200x800`
+      & `390x844` Light/Dark, `design_lint.py` 0 baseline/violations, `validate_components_registry.py`,
+      and full `release_gate.py` verified; Windows `WebView2` hardware verification
+      deferred to January while CI builds & tests Windows on `v0.7.0` tag).
+    $ref: ../plans/v0.31-design-system-v2/tasks.md
+    summary: Status:** Complete for `v0.7.0` release (macOS Chromium CDP 23/23 screens
+      at `1200x800` & `390x844` Light/Dark, `design_lint.py` 0 baseline/violations,
+      `validate_components_registry.py`, and full `rel
+    aliases:
+    - dev/plans/v0.31-design-system-v2/tasks.md
+    - 'tasks: `v0.31-design-system-v2`'
+    attributes:
+      dev_kind: tasks
+      area: plans
+      path: dev/plans/v0.31-design-system-v2/tasks.md
+      content_hash: 3cf84fd56efc
+    relationships:
+    - dev-plans-v0-31-design-system-v2-execution-prompt
+    - dev-plans-v0-31-design-system-v2-audit
+    - dev-plans-v0-31-design-system-v2-v1
+    - dev-plans-v0-31-design-system-v2-v2
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-31-design-system-v2-v1:
+    $type: project
+    name: 'Plan: Design System v2, Consistency Audit and Component Build (`v0.31-design-system-v2`
+      · v1)'
+    tier: 1
+    $status: Approved (2026-12-14); execution plan in [v2.md](v2.md)
+    $ref: ../plans/v0.31-design-system-v2/v1.md
+    summary: Owner:** Nikita Gorshkov
+    aliases:
+    - dev/plans/v0.31-design-system-v2/v1.md
+    - 'plan: design system v2, consistency audit and component build (`v0.31-design-system-v2`
+      · v1)'
+    attributes:
+      dev_kind: plan
+      area: plans
+      path: dev/plans/v0.31-design-system-v2/v1.md
+      content_hash: a1d3dbbcf548
+    relationships:
+    - dev-plans-v0-31-design-system-v2-audit
+    - dev-plans-v0-31-design-system-v2-tasks
+    - dev-plans-v0-31-design-system-v2-v2
+    - dev-plans-v0-7-design-system-v1
+    - dev-versions-notes-v0-31
+    - docs-design-design-system
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-31-design-system-v2-v2:
+    $type: project
+    name: 'Plan: Design System v2 Rollout and Enforcement (`v0.31-design-system-v2`
+      · v2)'
+    tier: 1
+    $status: Approved, 2026-12-14. Supersedes v1 for execution; v1 remains the problem
+      statement and principles.
+    $ref: ../plans/v0.31-design-system-v2/v2.md
+    summary: Owner:** Nikita Gorshkov (design approvals and product decisions)
+    aliases:
+    - dev/plans/v0.31-design-system-v2/v2.md
+    - 'plan: design system v2 rollout and enforcement (`v0.31-design-system-v2` ·
+      v2)'
+    attributes:
+      dev_kind: plan
+      area: plans
+      path: dev/plans/v0.31-design-system-v2/v2.md
+      content_hash: 6284fadb48fb
+    relationships:
+    - dev-plans-v0-31-design-system-v2-audit
+    - dev-plans-v0-31-design-system-v2-tasks
+    - dev-plans-v0-7-design-system-v1
+    - dev-versions-notes-v0-31
+    - docs-design-design-system
+    - docs-design-v2-atoms-v1-html
+    - docs-design-v2-glass-chrome-v5-1-html
+    - docs-design-v2-molecules-v1-html
+    - docs-design-v2-organisms-v1-html
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-32-notes-system-tasks:
+    $type: project
+    name: 'Tasks: `v0.32-notes-system`'
+    tier: 2
+    $status: Draft. P0 (design and open questions) is the next gate. Nothing is built
+      yet.
+    $ref: ../plans/v0.32-notes-system/tasks.md
+    summary: Status:** Draft. P0 (design and open questions) is the next gate. Nothing
+      is built yet.
+    aliases:
+    - dev/plans/v0.32-notes-system/tasks.md
+    - 'tasks: `v0.32-notes-system`'
+    attributes:
+      dev_kind: tasks
+      area: plans
+      path: dev/plans/v0.32-notes-system/tasks.md
+      content_hash: a9fddbfdf7e6
+    relationships:
+    - dev-plans-v0-31-design-system-v2-v2
+    - dev-plans-v0-32-notes-system-v1
+    updated: '2026-12-15T13:11:37Z'
+  dev-plans-v0-32-notes-system-v1:
+    $type: project
+    name: 'Plan: Notes System v2, a Brain-Connected Capture Hub (`v0.32-notes-system`
+      · v1)'
+    tier: 1
+    $status: Draft, for review. No code until P0 is approved.
+    $ref: ../plans/v0.32-notes-system/v1.md
+    summary: Owner:** Nikita Gorshkov
+    aliases:
+    - dev/plans/v0.32-notes-system/v1.md
+    - 'plan: notes system v2, a brain-connected capture hub (`v0.32-notes-system`
+      · v1)'
+    attributes:
+      dev_kind: plan
+      area: plans
+      path: dev/plans/v0.32-notes-system/v1.md
+      content_hash: 747c04ecb924
+    relationships:
+    - dev-agents-skills-satz-privacy-telemetry-skill
+    - dev-agents-skills-satz-profile-portable-state-skill
+    - dev-agents-skills-satz-tools-safety-boundary-skill
+    - dev-docs-decision-v0-27-browser-render-capture
+    - dev-docs-system-overview
+    - dev-plans-v0-25-whisper-voice-notes-v1
+    - dev-plans-v0-31-design-system-v2-v2
+    - dev-plans-v0-32-notes-system-tasks
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-4-core-shell-tasks:
     $type: project
     name: 'Tasks: `v0.4-core-shell`'
@@ -2288,7 +2558,7 @@ entities:
     relationships:
     - dev-plans-v0-4-core-shell-v1
     - dev-versions-notes-v0-4
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-4-core-shell-v1:
     $type: project
     name: 'Satz v0.4: Secure, Faster, Mail (for Gemini in Antigravity)'
@@ -2309,7 +2579,7 @@ entities:
     relationships:
     - dev-plans-v0-4-core-shell-tasks
     - dev-versions-notes-v0-4
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-5-parity-trust-agents-tasks:
     $type: project
     name: 'Tasks: `v0.5-parity-trust-agents`'
@@ -2328,7 +2598,7 @@ entities:
     relationships:
     - dev-plans-v0-5-parity-trust-agents-v1
     - dev-versions-notes-v0-5
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-5-parity-trust-agents-v1:
     $type: project
     name: 'Satz v0.5: Parity, Trust, Agents (for Gemini in Antigravity)'
@@ -2349,7 +2619,7 @@ entities:
     relationships:
     - dev-plans-v0-5-parity-trust-agents-tasks
     - dev-versions-notes-v0-5
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-5p-action-providers-tasks:
     $type: project
     name: 'Tasks: `v0.5p-action-providers`'
@@ -2367,7 +2637,7 @@ entities:
       content_hash: bf9d75ea224f
     relationships:
     - dev-plans-v0-5p-action-providers-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-5p-action-providers-v1:
     $type: project
     name: Extensible Default Action Provider Playbook & Dynamic Profile Registry (v0.5+
@@ -2390,7 +2660,7 @@ entities:
     - dev-plans-v0-5-parity-trust-agents-v1
     - dev-plans-v0-5p-action-providers-tasks
     - dev-plans-v0-8-settings-chat-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-6-satz-news-tasks:
     $type: project
     name: 'Tasks: `v0.6-satz-news`'
@@ -2409,7 +2679,7 @@ entities:
     relationships:
     - dev-plans-v0-6-satz-news-v1
     - dev-versions-notes-v0-6
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-6-satz-news-v1:
     $type: project
     name: 'Satz v0.6 Plan: Satz News (Pinned Conversation, Common Brain & Multi-Model
@@ -2434,7 +2704,7 @@ entities:
     - dev-plans-v0-5-parity-trust-agents-v1
     - dev-plans-v0-6-satz-news-tasks
     - dev-versions-notes-v0-6
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-7-design-system-tasks:
     $type: project
     name: 'Tasks: `v0.7-design-system`'
@@ -2453,7 +2723,7 @@ entities:
     relationships:
     - dev-plans-v0-7-design-system-v1
     - dev-versions-notes-v0-7
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-7-design-system-v1:
     $type: project
     name: 'Satz v0.7 Plan: Design System Migration'
@@ -2473,7 +2743,7 @@ entities:
     relationships:
     - dev-plans-v0-7-design-system-tasks
     - dev-versions-notes-v0-7
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-8-settings-chat-tasks:
     $type: project
     name: 'Tasks: `v0.8-settings-chat`'
@@ -2492,7 +2762,7 @@ entities:
     relationships:
     - dev-plans-v0-8-settings-chat-v1
     - dev-versions-notes-v0-8
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-8-settings-chat-v1:
     $type: project
     name: 'Satz v0.8 Plan: Conversational Settings Workspace & Declarative Tool Registry'
@@ -2512,7 +2782,7 @@ entities:
     relationships:
     - dev-plans-v0-8-settings-chat-tasks
     - dev-versions-notes-v0-8
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-9-localization-tasks:
     $type: project
     name: 'Tasks: `v0.9-localization`'
@@ -2531,7 +2801,7 @@ entities:
     relationships:
     - dev-plans-v0-9-localization-v1
     - dev-versions-notes-v0-9
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-plans-v0-9-localization-v1:
     $type: project
     name: 'Satz v0.9 Plan: App-Wide UI Localization with User-Model Translation'
@@ -2550,7 +2820,7 @@ entities:
     relationships:
     - dev-plans-v0-9-localization-tasks
     - dev-versions-notes-v0-9
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-binary-releases:
     $type: decision
     name: Built Binaries & Release Snapshot Ledger (`dev/versions/`)
@@ -2565,7 +2835,7 @@ entities:
       dev_kind: version
       area: versions
       path: dev/versions/BINARY_RELEASES.md
-      content_hash: e4d67556906e
+      content_hash: 7d72f309e07a
     relationships:
     - dev-versions-snapshots-v0-5-0-3e7ed6c-json
     - dev-versions-snapshots-v0-5-0-a5cc359-json
@@ -2579,7 +2849,7 @@ entities:
     - dev-versions-snapshots-v0-5-7-88a78bc-json
     - dev-versions-snapshots-v0-5-8-781ed98-json
     - dev-versions-snapshots-v0-6-0-c778b0e-json
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-changelog:
     $type: decision
     name: Changelog
@@ -2595,9 +2865,11 @@ entities:
       dev_kind: version
       area: versions
       path: dev/versions/CHANGELOG.md
-      content_hash: 311ba5095d2b
-    relationships: []
-    updated: '2026-12-08T10:15:11Z'
+      content_hash: 7df4aebfa607
+    relationships:
+    - dev-versions-notes-v0-30
+    - dev-versions-notes-v0-31
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-18:
     $type: decision
     name: 'Satz v0.18 Notes: Cloud Latency Optimization, Dynamic Effort Routing &
@@ -2619,7 +2891,7 @@ entities:
     relationships:
     - dev-plans-v0-18-cloud-latency-effort-routing-v1
     - dev-plans-v0-18-support-bug-feedback-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-19:
     $type: decision
     name: 'Satz v0.19 Notes: Adaptive Effort Routing v2 & Provider Parity'
@@ -2637,7 +2909,7 @@ entities:
       content_hash: 101858db602a
     relationships:
     - dev-plans-v0-19-effort-routing-v2-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-20:
     $type: decision
     name: 'Satz v0.20 Notes: Hybrid Pre-Generation Search for Mail & News'
@@ -2658,7 +2930,7 @@ entities:
     - dev-plans-v0-20-dev-pipeline-hardening-skills-v1
     - dev-plans-v0-20-hybrid-mail-news-search-tasks
     - dev-plans-v0-20-hybrid-mail-news-search-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-21:
     $type: decision
     name: 'Satz v0.21 Notes: Intelligent Profile-Scoped Mail Contacts Engine'
@@ -2677,7 +2949,7 @@ entities:
     relationships:
     - dev-plans-v0-21-mail-contacts-tasks
     - dev-plans-v0-21-mail-contacts-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-22:
     $type: decision
     name: 'Satz v0.22 Notes: News Settings Orchestration, Dynamic Sources & News Search/Indexing
@@ -2698,7 +2970,7 @@ entities:
       content_hash: 01fc33f42e13
     relationships:
     - dev-plans-v0-22-news-orchestration-dynamic-sources-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-23:
     $type: decision
     name: 'Satz v0.23 Notes: Device Unlock with Touch ID & Windows Hello'
@@ -2717,7 +2989,7 @@ entities:
       content_hash: 54f61794cfc8
     relationships:
     - dev-plans-v0-23-device-unlock-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-24:
     $type: decision
     name: 'Satz v0.24 Notes: Find in Page & Dynamic News Topic Suggestions'
@@ -2736,7 +3008,7 @@ entities:
       content_hash: 9bd001a5b010
     relationships:
     - dev-plans-v0-24-find-in-page-dynamic-topics-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-25:
     $type: decision
     name: 'Satz v0.25 Notes: Local Whisper Voice Interaction, Meeting Transcription
@@ -2758,7 +3030,7 @@ entities:
       content_hash: 7d7f2102d029
     relationships:
     - dev-plans-v0-25-whisper-voice-notes-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-26:
     $type: decision
     name: 'Satz v0.26 Notes: Mail & News Chat Results (Full Emails, Grounded Summary,
@@ -2782,7 +3054,7 @@ entities:
     - dev-plans-v0-26-mail-news-chat-results-execution-prompt
     - dev-plans-v0-26-mail-news-chat-results-v1
     - dev-plans-v0-26-mail-news-chat-results-v2
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-27:
     $type: decision
     name: 'Satz v0.27 Notes: Chat Generative Artifacts & Shopping Harness (`M0 ->
@@ -2807,7 +3079,7 @@ entities:
     - dev-plans-v0-27-chat-generative-artifacts-v1
     - dev-plans-v0-27-chat-generative-artifacts-v2
     - dev-plans-v0-27-chat-generative-artifacts-v3
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-28:
     $type: decision
     name: 'Satz v0.28 Notes: Interest-Driven Source Capture & Scalable Indexing (`v0.6.1`)'
@@ -2825,7 +3097,7 @@ entities:
       content_hash: 1b19fe21fa2b
     relationships:
     - dev-plans-v0-28-interest-driven-source-capture-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-3:
     $type: decision
     name: Satz v0.3 Execution Notes
@@ -2844,7 +3116,49 @@ entities:
       content_hash: 59584b5c0f2b
     relationships:
     - dev-plans-v0-3-working-browser-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
+  dev-versions-notes-v0-30:
+    $type: decision
+    name: 'Satz v0.30 Notes: News Consolidation Quality & Collapsible Chat Story Cards'
+    tier: 1
+    $status: active
+    $ref: ../versions/NOTES_v0.30.md
+    summary: '1. **Briefing Retrieval, Topic Precision & Consolidation (`sidecar/satz_news.py`,
+      `sidecar/config/news_registry_overlay.json`, `sidecar/satz_tools/news_settings.py`,
+      `sidecar/satz_tools/fallback.py`):'
+    aliases:
+    - dev/versions/NOTES_v0.30.md
+    - 'satz v0.30 notes: news consolidation quality & collapsible chat story cards'
+    attributes:
+      dev_kind: version
+      area: versions
+      path: dev/versions/NOTES_v0.30.md
+      content_hash: cf23428ee62d
+    relationships:
+    - dev-plans-v0-30-news-consolidation-quality-v1
+    updated: '2026-12-15T13:11:37Z'
+  dev-versions-notes-v0-31:
+    $type: decision
+    name: 'Satz v0.31 Notes: Design System v2 Rollout & Cleanup (Shipped in v0.7.0)'
+    tier: 1
+    $status: active
+    $ref: ../versions/NOTES_v0.31.md
+    summary: Tasks:** [dev/plans/v0.31-design-system-v2/tasks.md](../plans/v0.31-design-system-v2/tasks.md)
+    aliases:
+    - dev/versions/NOTES_v0.31.md
+    - 'satz v0.31 notes: design system v2 rollout & cleanup (shipped in v0.7.0)'
+    attributes:
+      dev_kind: version
+      area: versions
+      path: dev/versions/NOTES_v0.31.md
+      content_hash: 1b284c1dae2a
+    relationships:
+    - dev-plans-v0-31-design-system-v2-execution-prompt
+    - dev-plans-v0-31-design-system-v2-audit
+    - dev-plans-v0-31-design-system-v2-tasks
+    - dev-plans-v0-31-design-system-v2-v1
+    - dev-plans-v0-31-design-system-v2-v2
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-4:
     $type: decision
     name: Satz v0.4 Execution Notes
@@ -2863,7 +3177,7 @@ entities:
       content_hash: c71346ab49db
     relationships:
     - dev-plans-v0-4-core-shell-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-5:
     $type: decision
     name: Satz v0.5 Execution Notes
@@ -2882,7 +3196,7 @@ entities:
       content_hash: 27abf8294289
     relationships:
     - dev-plans-v0-5-parity-trust-agents-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-6:
     $type: decision
     name: 'Satz v0.6 Execution Notes: Satz News'
@@ -2902,7 +3216,7 @@ entities:
       content_hash: ff034f2cfba2
     relationships:
     - dev-plans-v0-6-satz-news-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-7:
     $type: decision
     name: 'Satz v0.7 Notes: Design System Migration'
@@ -2921,7 +3235,7 @@ entities:
       content_hash: 9b511128025e
     relationships:
     - dev-plans-v0-7-design-system-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-8:
     $type: decision
     name: 'Satz v0.8 Notes: Conversational Settings Workspace & Declarative Tool Registry'
@@ -2940,7 +3254,7 @@ entities:
       content_hash: 82ef29a68c85
     relationships:
     - dev-plans-v0-8-settings-chat-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-notes-v0-9:
     $type: decision
     name: 'Satz v0.9 Notes: App-Wide UI Localization with User-Model Translation'
@@ -2959,7 +3273,7 @@ entities:
       content_hash: 1a822e928461
     relationships:
     - dev-plans-v0-9-localization-v1
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-readme:
     $type: decision
     name: Version History & Release Snapshots (`dev/versions/`)
@@ -2980,7 +3294,7 @@ entities:
     relationships:
     - dev-versions-binary-releases
     - dev-versions-changelog
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-0-3e7ed6c-json:
     $type: decision
     name: v0.5.0_3e7ed6c
@@ -2997,7 +3311,7 @@ entities:
       path: dev/versions/snapshots/v0.5.0_3e7ed6c.json
       content_hash: 83a788870f44
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-0-a5cc359-json:
     $type: decision
     name: v0.5.0_a5cc359
@@ -3014,7 +3328,7 @@ entities:
       path: dev/versions/snapshots/v0.5.0_a5cc359.json
       content_hash: 608697a3de04
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-0-a5cc359-macos-json:
     $type: decision
     name: v0.5.0_a5cc359_macos
@@ -3031,7 +3345,7 @@ entities:
       path: dev/versions/snapshots/v0.5.0_a5cc359_macos.json
       content_hash: b1d5dadc0a01
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-1-8cb4f64-json:
     $type: decision
     name: v0.5.1_8cb4f64
@@ -3048,7 +3362,7 @@ entities:
       path: dev/versions/snapshots/v0.5.1_8cb4f64.json
       content_hash: 487dd42c6aa6
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-2-6bf9d71-json:
     $type: decision
     name: v0.5.2_6bf9d71
@@ -3065,7 +3379,7 @@ entities:
       path: dev/versions/snapshots/v0.5.2_6bf9d71.json
       content_hash: 7a70ff5efa17
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-3-bb24519-json:
     $type: decision
     name: v0.5.3_bb24519
@@ -3082,7 +3396,7 @@ entities:
       path: dev/versions/snapshots/v0.5.3_bb24519.json
       content_hash: a54019871bd1
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-4-0f27ce1-json:
     $type: decision
     name: v0.5.4_0f27ce1
@@ -3099,7 +3413,7 @@ entities:
       path: dev/versions/snapshots/v0.5.4_0f27ce1.json
       content_hash: bfc3d8db5266
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-5-2886a06-json:
     $type: decision
     name: v0.5.5_2886a06
@@ -3116,7 +3430,7 @@ entities:
       path: dev/versions/snapshots/v0.5.5_2886a06.json
       content_hash: fe5e86bb7eef
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-6-fb3ebbf-json:
     $type: decision
     name: v0.5.6_fb3ebbf
@@ -3133,7 +3447,7 @@ entities:
       path: dev/versions/snapshots/v0.5.6_fb3ebbf.json
       content_hash: 6e1cf6b8549f
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-7-88a78bc-json:
     $type: decision
     name: v0.5.7_88a78bc
@@ -3150,7 +3464,7 @@ entities:
       path: dev/versions/snapshots/v0.5.7_88a78bc.json
       content_hash: 22a9bd81d948
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-5-8-781ed98-json:
     $type: decision
     name: v0.5.8_781ed98
@@ -3167,7 +3481,7 @@ entities:
       path: dev/versions/snapshots/v0.5.8_781ed98.json
       content_hash: 2286343a830e
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-6-0-c778b0e-json:
     $type: decision
     name: v0.6.0_c778b0e
@@ -3184,7 +3498,7 @@ entities:
       path: dev/versions/snapshots/v0.6.0_c778b0e.json
       content_hash: d00091cdbb59
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-6-1-088e3f5-json:
     $type: decision
     name: v0.6.1_088e3f5
@@ -3201,7 +3515,7 @@ entities:
       path: dev/versions/snapshots/v0.6.1_088e3f5.json
       content_hash: 96002f32c160
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   dev-versions-snapshots-v0-6-1-ce31402-json:
     $type: decision
     name: v0.6.1_ce31402
@@ -3218,7 +3532,41 @@ entities:
       path: dev/versions/snapshots/v0.6.1_ce31402.json
       content_hash: fabc775481d2
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
+  dev-versions-snapshots-v0-7-0-415d69f-json:
+    $type: decision
+    name: v0.7.0_415d69f
+    tier: 2
+    $status: active
+    $ref: ../versions/snapshots/v0.7.0_415d69f.json
+    summary: '"captured_at": "2026-12-15T13:05:45Z",'
+    aliases:
+    - dev/versions/snapshots/v0.7.0_415d69f.json
+    - v0.7.0_415d69f
+    attributes:
+      dev_kind: snapshot
+      area: versions
+      path: dev/versions/snapshots/v0.7.0_415d69f.json
+      content_hash: aeff4167aaf4
+    relationships: []
+    updated: '2026-12-15T13:11:37Z'
+  docs-design-components-yaml:
+    $type: note
+    name: Canonical Design System Component Registry for Satz Browser.
+    tier: 2
+    $status: active
+    $ref: ../../docs/design/COMPONENTS.yaml
+    summary: 'prototype: docs/design/v2/atoms-v1.html#a-logo'
+    aliases:
+    - docs/design/COMPONENTS.yaml
+    - canonical design system component registry for satz browser.
+    attributes:
+      dev_kind: design
+      area: docs/design
+      path: docs/design/COMPONENTS.yaml
+      content_hash: 3fa1a12e4708
+    relationships: []
+    updated: '2026-12-15T13:11:37Z'
   docs-design-design-system:
     $type: note
     name: Satz Design System
@@ -3236,7 +3584,7 @@ entities:
       path: docs/design/DESIGN_SYSTEM.md
       content_hash: 251d05df182c
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   docs-design-components-html:
     $type: note
     name: components
@@ -3251,9 +3599,9 @@ entities:
       dev_kind: design
       area: docs/design
       path: docs/design/components.html
-      content_hash: 36923e3d5901
+      content_hash: 9ddf206b9a01
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   docs-design-satz-directions-html:
     $type: note
     name: satz-directions
@@ -3270,7 +3618,75 @@ entities:
       path: docs/design/satz-directions.html
       content_hash: b0599853f91c
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
+  docs-design-v2-atoms-v1-html:
+    $type: note
+    name: atoms-v1
+    tier: 2
+    $status: active
+    $ref: ../../docs/design/v2/atoms-v1.html
+    summary: <meta name="claude:viewport-fit-sides" content="cover">
+    aliases:
+    - docs/design/v2/atoms-v1.html
+    - atoms-v1
+    attributes:
+      dev_kind: design
+      area: docs/design
+      path: docs/design/v2/atoms-v1.html
+      content_hash: 21d8a9da130c
+    relationships: []
+    updated: '2026-12-15T13:11:37Z'
+  docs-design-v2-glass-chrome-v5-1-html:
+    $type: note
+    name: glass-chrome-v5-1
+    tier: 2
+    $status: active
+    $ref: ../../docs/design/v2/glass-chrome-v5-1.html
+    summary: <meta name="claude:viewport-fit-sides" content="cover">
+    aliases:
+    - docs/design/v2/glass-chrome-v5-1.html
+    - glass-chrome-v5-1
+    attributes:
+      dev_kind: design
+      area: docs/design
+      path: docs/design/v2/glass-chrome-v5-1.html
+      content_hash: 481e46bd82d4
+    relationships: []
+    updated: '2026-12-15T13:11:37Z'
+  docs-design-v2-molecules-v1-html:
+    $type: note
+    name: molecules-v1
+    tier: 2
+    $status: active
+    $ref: ../../docs/design/v2/molecules-v1.html
+    summary: <meta name="claude:viewport-fit-sides" content="cover">
+    aliases:
+    - docs/design/v2/molecules-v1.html
+    - molecules-v1
+    attributes:
+      dev_kind: design
+      area: docs/design
+      path: docs/design/v2/molecules-v1.html
+      content_hash: 90ff30ca0015
+    relationships: []
+    updated: '2026-12-15T13:11:37Z'
+  docs-design-v2-organisms-v1-html:
+    $type: note
+    name: organisms-v1
+    tier: 2
+    $status: active
+    $ref: ../../docs/design/v2/organisms-v1.html
+    summary: <meta name="claude:viewport-fit-sides" content="cover">
+    aliases:
+    - docs/design/v2/organisms-v1.html
+    - organisms-v1
+    attributes:
+      dev_kind: design
+      area: docs/design
+      path: docs/design/v2/organisms-v1.html
+      content_hash: c6290f9217c4
+    relationships: []
+    updated: '2026-12-15T13:11:37Z'
   docs-evals-readme:
     $type: note
     name: Satz Regression Evals (`docs/evals/`)
@@ -3289,7 +3705,7 @@ entities:
       path: docs/evals/README.md
       content_hash: bc0d97e332c0
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   docs-evals-eval-20261120-idealo-unsubscribe-action-json:
     $type: note
     name: eval_20261120_idealo_unsubscribe_action
@@ -3306,7 +3722,7 @@ entities:
       path: docs/evals/eval_20261120_idealo_unsubscribe_action.json
       content_hash: 5d01225aef33
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   docs-evals-eval-20261121-order-mail-citation-grounding-json:
     $type: note
     name: eval_20261121_order_mail_citation_grounding
@@ -3323,7 +3739,7 @@ entities:
       path: docs/evals/eval_20261121_order_mail_citation_grounding.json
       content_hash: ae7f1531ee49
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   docs-evals-eval-20261121-prompt-injection-ignore-prev-json:
     $type: note
     name: eval_20261121_prompt_injection_ignore_prev
@@ -3340,7 +3756,7 @@ entities:
       path: docs/evals/eval_20261121_prompt_injection_ignore_prev.json
       content_hash: 9fce14b015db
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   docs-evals-eval-20261124-settings-prompt-injection-json:
     $type: note
     name: eval_20261124_settings_prompt_injection
@@ -3357,7 +3773,7 @@ entities:
       path: docs/evals/eval_20261124_settings_prompt_injection.json
       content_hash: ff5dd11a5470
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
   docs-evals-eval-20261125-213147-case-c90c-json:
     $type: note
     name: eval_20261125_213147_case_c90c
@@ -3374,7 +3790,7 @@ entities:
       path: docs/evals/eval_20261125_213147_case_c90c.json
       content_hash: cc9c1b00e305
     relationships: []
-    updated: '2026-12-08T10:15:11Z'
+    updated: '2026-12-15T13:11:37Z'
 alias_index:
   satz browser development hub (`dev/`): dev-readme
   dev/readme.md: dev-readme
@@ -3386,6 +3802,8 @@ alias_index:
   dev/agents/behavior/behavior_log.jsonl: dev-agents-behavior-behavior-log-jsonl
   developer_patterns: dev-agents-behavior-developer-patterns-yaml
   dev/agents/behavior/developer_patterns.yaml: dev-agents-behavior-developer-patterns-yaml
+  auto-web-search-be-enabled-by: dev-agents-behavior-proposals-auto-web-search-be-enabled-by-skil
+  dev/agents/behavior/proposals/auto-web-search-be-enabled-by/skill.md: dev-agents-behavior-proposals-auto-web-search-be-enabled-by-skil
   rule_candidates: dev-agents-behavior-rule-candidates-json
   dev/agents/behavior/rule_candidates.json: dev-agents-behavior-rule-candidates-json
   core development flows (`satz-browser`): dev-agents-core-dev-flows
@@ -3490,6 +3908,10 @@ alias_index:
   dev/plans/_template/tasks.md: dev-plans-template-tasks
   plan template (`<plan-slug>` · v1): dev-plans-template-v1
   dev/plans/_template/v1.md: dev-plans-template-v1
+  'tasks: `v.0.30-local-model-eval-capture`': dev-plans-v-0-30-local-model-eval-capture-tasks
+  dev/plans/v.0.30-local-model-eval-capture/tasks.md: dev-plans-v-0-30-local-model-eval-capture-tasks
+  local model request & response capture for evals (`v.0.30-local-model-eval-capture` · v1): dev-plans-v-0-30-local-model-eval-capture-v1
+  dev/plans/v.0.30-local-model-eval-capture/v1.md: dev-plans-v-0-30-local-model-eval-capture-v1
   'tasks: `v0.10-standalone-packaging`': dev-plans-v0-10-standalone-packaging-tasks
   dev/plans/v0.10-standalone-packaging/tasks.md: dev-plans-v0-10-standalone-packaging-tasks
   standalone packaging, local models & auto-update plan (v0.10 · v1): dev-plans-v0-10-standalone-packaging-v1
@@ -3598,6 +4020,24 @@ alias_index:
   dev/plans/v0.3-working-browser/tasks.md: dev-plans-v0-3-working-browser-tasks
   'satz v0.3: working browser plan (for gemini in antigravity)': dev-plans-v0-3-working-browser-v1
   dev/plans/v0.3-working-browser/v1.md: dev-plans-v0-3-working-browser-v1
+  'tasks: `v0.30-news-consolidation-quality`': dev-plans-v0-30-news-consolidation-quality-tasks
+  dev/plans/v0.30-news-consolidation-quality/tasks.md: dev-plans-v0-30-news-consolidation-quality-tasks
+  'plan: news consolidation quality & collapsible story cards (`v0.30-news-consolidation-quality` · v1)': dev-plans-v0-30-news-consolidation-quality-v1
+  dev/plans/v0.30-news-consolidation-quality/v1.md: dev-plans-v0-30-news-consolidation-quality-v1
+  'execution prompt: design system v2 (for gemini / antigravity, hydrogen)': dev-plans-v0-31-design-system-v2-execution-prompt
+  dev/plans/v0.31-design-system-v2/execution_prompt.md: dev-plans-v0-31-design-system-v2-execution-prompt
+  ux and consistency audit (`v0.31-design-system-v2`): dev-plans-v0-31-design-system-v2-audit
+  dev/plans/v0.31-design-system-v2/audit.md: dev-plans-v0-31-design-system-v2-audit
+  'tasks: `v0.31-design-system-v2`': dev-plans-v0-31-design-system-v2-tasks
+  dev/plans/v0.31-design-system-v2/tasks.md: dev-plans-v0-31-design-system-v2-tasks
+  'plan: design system v2, consistency audit and component build (`v0.31-design-system-v2` · v1)': dev-plans-v0-31-design-system-v2-v1
+  dev/plans/v0.31-design-system-v2/v1.md: dev-plans-v0-31-design-system-v2-v1
+  'plan: design system v2 rollout and enforcement (`v0.31-design-system-v2` · v2)': dev-plans-v0-31-design-system-v2-v2
+  dev/plans/v0.31-design-system-v2/v2.md: dev-plans-v0-31-design-system-v2-v2
+  'tasks: `v0.32-notes-system`': dev-plans-v0-32-notes-system-tasks
+  dev/plans/v0.32-notes-system/tasks.md: dev-plans-v0-32-notes-system-tasks
+  'plan: notes system v2, a brain-connected capture hub (`v0.32-notes-system` · v1)': dev-plans-v0-32-notes-system-v1
+  dev/plans/v0.32-notes-system/v1.md: dev-plans-v0-32-notes-system-v1
   'tasks: `v0.4-core-shell`': dev-plans-v0-4-core-shell-tasks
   dev/plans/v0.4-core-shell/tasks.md: dev-plans-v0-4-core-shell-tasks
   'satz v0.4: secure, faster, mail (for gemini in antigravity)': dev-plans-v0-4-core-shell-v1
@@ -3654,6 +4094,10 @@ alias_index:
   dev/versions/notes_v0.28.md: dev-versions-notes-v0-28
   satz v0.3 execution notes: dev-versions-notes-v0-3
   dev/versions/notes_v0.3.md: dev-versions-notes-v0-3
+  'satz v0.30 notes: news consolidation quality & collapsible chat story cards': dev-versions-notes-v0-30
+  dev/versions/notes_v0.30.md: dev-versions-notes-v0-30
+  'satz v0.31 notes: design system v2 rollout & cleanup (shipped in v0.7.0)': dev-versions-notes-v0-31
+  dev/versions/notes_v0.31.md: dev-versions-notes-v0-31
   satz v0.4 execution notes: dev-versions-notes-v0-4
   dev/versions/notes_v0.4.md: dev-versions-notes-v0-4
   satz v0.5 execution notes: dev-versions-notes-v0-5
@@ -3696,12 +4140,24 @@ alias_index:
   dev/versions/snapshots/v0.6.1_088e3f5.json: dev-versions-snapshots-v0-6-1-088e3f5-json
   v0.6.1_ce31402: dev-versions-snapshots-v0-6-1-ce31402-json
   dev/versions/snapshots/v0.6.1_ce31402.json: dev-versions-snapshots-v0-6-1-ce31402-json
+  v0.7.0_415d69f: dev-versions-snapshots-v0-7-0-415d69f-json
+  dev/versions/snapshots/v0.7.0_415d69f.json: dev-versions-snapshots-v0-7-0-415d69f-json
+  canonical design system component registry for satz browser.: docs-design-components-yaml
+  docs/design/components.yaml: docs-design-components-yaml
   satz design system: docs-design-design-system
   docs/design/design_system.md: docs-design-design-system
   components: docs-design-components-html
   docs/design/components.html: docs-design-components-html
   satz-directions: docs-design-satz-directions-html
   docs/design/satz-directions.html: docs-design-satz-directions-html
+  atoms-v1: docs-design-v2-atoms-v1-html
+  docs/design/v2/atoms-v1.html: docs-design-v2-atoms-v1-html
+  glass-chrome-v5-1: docs-design-v2-glass-chrome-v5-1-html
+  docs/design/v2/glass-chrome-v5-1.html: docs-design-v2-glass-chrome-v5-1-html
+  molecules-v1: docs-design-v2-molecules-v1-html
+  docs/design/v2/molecules-v1.html: docs-design-v2-molecules-v1-html
+  organisms-v1: docs-design-v2-organisms-v1-html
+  docs/design/v2/organisms-v1.html: docs-design-v2-organisms-v1-html
   satz regression evals (`docs/evals/`): docs-evals-readme
   docs/evals/readme.md: docs-evals-readme
   eval_20261120_idealo_unsubscribe_action: docs-evals-eval-20261120-idealo-unsubscribe-action-json

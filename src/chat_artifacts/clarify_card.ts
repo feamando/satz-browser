@@ -16,12 +16,12 @@ export function renderClarifyCardArtifactHtml(
       const chips = Array.isArray(q?.chips) ? q.chips.slice(0, 6) : [];
       const chipsHtml =
         chips.length > 0
-          ? `<div class="clarify-chips">${chips
+          ? `<div class="chips clarify-chips">${chips
               .map((ch) => {
                 const lbl = String(ch?.label ?? ch?.value ?? "").trim();
                 const val = String(ch?.value ?? lbl).trim();
                 if (!lbl) return "";
-                return `<button type="button" class="btn pill clarify-chip" data-sc-clarify-chip="${escapeHtml(art.id)}" data-sc-msg="${escapeHtml(ctx.msgId)}" data-sc-choice-val="${escapeHtml(val)}" data-sc-choice-lbl="${escapeHtml(lbl)}">${escapeHtml(lbl)}</button>`;
+                return `<button type="button" class="chip" data-sc-clarify-chip="${escapeHtml(art.id)}" data-sc-msg="${escapeHtml(ctx.msgId)}" data-sc-choice-val="${escapeHtml(val)}" data-sc-choice-lbl="${escapeHtml(lbl)}">${escapeHtml(lbl)}</button>`;
               })
               .join("")}</div>`
           : "";
@@ -33,7 +33,7 @@ export function renderClarifyCardArtifactHtml(
     .join("");
 
   return `
-    <div class="card inset ca-card ca-clarify" data-artifact-id="${escapeHtml(art.id)}" data-artifact-type="clarify_card" data-settings-card-id="${escapeHtml(art.id)}" data-settings-card-msg="${escapeHtml(ctx.msgId)}" data-settings-card-kind="clarify_card">
+    <div class="card inset ca-card ca-clarify artifact clarify" data-artifact-id="${escapeHtml(art.id)}" data-artifact-type="clarify_card" data-settings-card-id="${escapeHtml(art.id)}" data-settings-card-msg="${escapeHtml(ctx.msgId)}" data-settings-card-kind="clarify_card">
       ${renderArtifactStateHeaderHtml(art)}
       ${qsHtml ? `<div class="clarify-card-qs">${qsHtml}</div>` : ""}
       <div class="clarify-actions">

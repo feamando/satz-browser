@@ -34,6 +34,9 @@ import type {
   DriveProviderFilter,
   DrivesStatusResponse,
   EvalCaseItem,
+  EvalLogsConfigResponse,
+  EvalLogsExportResponse,
+  EvalLogsSummaryResponse,
   EvalSuiteRunSummary,
   FindingItem,
   GoogleOAuthStatus,
@@ -4006,7 +4009,7 @@ export async function sidecarRunEvals(payload?: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload ?? {}),
       },
-      payload?.mode === "live" ? 180000 : 60000
+      payload?.mode === "live" ? 360000 : 60000
     );
     return await res.json();
   } catch (e) {
@@ -5907,6 +5910,91 @@ export async function sidecarDismissShopSource(
     return await res.json();
   } catch (e) {
     return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarFetchEvalLogsSummary(params: {
+  startDate: string;
+  endDate: string;
+  tzOffsetMin: number;
+  includePreunlock?: boolean;
+  maxBytes?: number;
+}): Promise<EvalLogsSummaryResponse | null> {
+  try {
+    const qs = new URLSearchParams({
+      start_date: params.startDate,
+      end_date: params.endDate,
+      tz_offset_min: String(params.tzOffsetMin),
+      include_preunlock: params.includePreunlock ? "1" : "0",
+    });
+    if (params.maxBytes) {
+      qs.set("max_bytes", String(params.maxBytes));
+    }
+    const res = await sidecarFetch(`/evals/logs/summary?${qs.toString()}`, undefined, 6000);
+    if (!res.ok) return null;
+    return (await res.json()) as EvalLogsSummaryResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarExportEvalLogs(payload: {
+  start_date: string;
+  end_date: string;
+  tz_offset_min: number;
+  include_preunlock?: boolean;
+  scrub_pii?: boolean;
+  include_context?: boolean;
+  max_bytes?: number;
+  format?: "jsonl" | "json";
+}): Promise<EvalLogsExportResponse | null> {
+  try {
+    const res = await sidecarFetch(
+      "/evals/logs/export",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      12000
+    );
+    return (await res.json()) as EvalLogsExportResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarClearEvalLogs(payload: {
+  scope?: "active" | "profile" | "preunlock" | "both";
+  start_date?: string;
+  end_date?: string;
+  tz_offset_min?: number;
+}): Promise<{ ok: boolean; deleted?: number; error?: string }> {
+  try {
+    const res = await sidecarFetch("/evals/logs/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarSetEvalLogsConfig(payload: {
+  enabled?: boolean;
+  retention_days?: number;
+}): Promise<EvalLogsConfigResponse & { error?: string }> {
+  try {
+    const res = await sidecarFetch("/evals/logs/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, enabled: true, retention_days: 30, max_db_bytes: 104857600, error: String(e) };
   }
 }
 

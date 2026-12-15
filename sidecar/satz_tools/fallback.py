@@ -496,7 +496,12 @@ _TOPIC_TAIL_RE = re.compile(
     re.I,
 )
 _EXAMPLE_SPLIT_RE = re.compile(r"\b(?:especially|esp\.?|e\.\s?g\.?|eg\.?|such\s+as|like|including|incl\.?|for\s+example|in\s+particular)\b", re.I)
-_KEYWORD_NOISE = {"new", "general", "topics", "topic", "around", "updates", "update", "things", "stuff", "some", "the", "and", "in", "on", "especially", "esp", "such", "as", "like", "including", "incl", "particular"}
+_KEYWORD_NOISE = {
+    "new", "general", "topics", "topic", "around", "updates", "update", "things", "stuff",
+    "some", "the", "and", "in", "on", "especially", "esp", "such", "as", "like",
+    "including", "incl", "particular", "follow", "following", "track", "tracking",
+    "to", "news", "monitor", "watch", "culture",
+}
 
 
 def _clean_keyword_phrase(raw: str) -> str:

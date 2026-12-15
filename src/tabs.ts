@@ -37,6 +37,17 @@ export interface TabStripActions {
   onOpenNewsHome?: () => void;
 }
 
+function syncChromeContainer(): void {
+  const chrome = document.getElementById("region-chrome");
+  const topEl = document.getElementById("region-top");
+  const stripEl = document.getElementById("region-tab-strip");
+  if (!chrome || !topEl || !stripEl) return;
+  const bothHidden =
+    topEl.classList.contains("hidden") && stripEl.classList.contains("hidden");
+  chrome.classList.add("chrome", "glass");
+  chrome.classList.toggle("hidden", bothHidden);
+}
+
 export function renderTopBar(actions: TopBarActions): void {
   const container = document.getElementById("region-top");
   if (!container) return;
@@ -44,11 +55,14 @@ export function renderTopBar(actions: TopBarActions): void {
   const detail = state.activeDetail;
   if (!detail || state.showKnowledgeView || state.showBrainView) {
     container.classList.add("hidden");
+    container.classList.remove("chrome-row");
     container.innerHTML = "";
+    syncChromeContainer();
     return;
   }
 
   container.classList.remove("hidden");
+  container.classList.add("chrome-row");
 
   const openTabs = detail.tabs.filter((t) => t.is_open);
   const isMailConv = detail.conversation.origin === "mail";
@@ -91,19 +105,11 @@ export function renderTopBar(actions: TopBarActions): void {
       activePromoCodes.length > 0
   );
 
-  const navHtml = siteTab
-    ? `
+  const navHtml = `
       <div class="top-nav">
-        <button class="icon-btn" type="button" data-nav-btn="back" data-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.back"))}">${icon("back")}</button>
-        <button class="icon-btn" type="button" data-nav-btn="forward" data-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.forward"))}">${icon("fwd")}</button>
-        <button class="icon-btn" type="button" data-nav-btn="reload" data-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.reload"))}">${icon("reload")}</button>
-      </div>
-    `
-    : `
-      <div class="top-nav">
-        <button class="icon-btn" type="button" disabled title="${escapeHtml(t("top.back"))}">${icon("back")}</button>
-        <button class="icon-btn" type="button" disabled title="${escapeHtml(t("top.forward"))}">${icon("fwd")}</button>
-        <button class="icon-btn" type="button" disabled title="${escapeHtml(t("top.reload"))}">${icon("reload")}</button>
+        <button class="ibtn ibtn--s" type="button" data-nav-btn="back"${siteTab ? ` data-tab="${escapeHtml(siteTab.id)}"` : ""} title="${escapeHtml(t("top.back"))}">${icon("back")}</button>
+        <button class="ibtn ibtn--s" type="button" data-nav-btn="forward"${siteTab ? ` data-tab="${escapeHtml(siteTab.id)}"` : ""} title="${escapeHtml(t("top.forward"))}">${icon("fwd")}</button>
+        <button class="ibtn ibtn--s" type="button" data-nav-btn="reload"${siteTab ? ` data-tab="${escapeHtml(siteTab.id)}"` : ""} title="${escapeHtml(t("top.reload"))}">${icon("reload")}</button>
       </div>
     `;
 
@@ -113,7 +119,7 @@ export function renderTopBar(actions: TopBarActions): void {
     const addrIcon = isSecure ? icon("lock", "ico-sm") : icon("globe", "ico-sm");
     const displayVal = siteTab.url === "about:blank" ? "" : siteTab.url;
     centerHtml = `
-      <div class="addr">
+      <div class="addr" data-tier="2">
         ${addrIcon}
         <input
           id="address-input-${escapeHtml(siteTab.id)}"
@@ -129,11 +135,11 @@ export function renderTopBar(actions: TopBarActions): void {
         ${
           activePromoCodes.length > 0
             ? `
-              <div class="codes-pop-anchor">
+              <div class="suffix codes-pop-anchor">
                 <button
                   type="button"
                   data-codes-pill-tab="${escapeHtml(siteTab.id)}"
-                  class="pill accent ${showCodesPopover ? "active" : ""}"
+                  class="chip is-on ${showCodesPopover ?"active" : ""}"
                   title="${escapeHtml(t("top.promo_title", { domain: tabDomain }))}"
                 >
                   ${escapeHtml(tCount("top.promo_count", activePromoCodes.length))}
@@ -161,27 +167,27 @@ export function renderTopBar(actions: TopBarActions): void {
                 }
               </div>
             `
-            : ""
+            : `<span class="suffix"><span class="kbd">${escapeHtml(MOD_LABEL.toUpperCase())}+L</span></span>`
         }
       </div>
     `;
   } else if (isCompare) {
     centerHtml = `
-      <div class="addr">
+      <div class="addr" data-tier="2">
         ${icon("compare", "ico-sm")}
         <span class="addr-static truncate">${escapeHtml(t("top.compare_panes", { count: Math.min(4, state.compareTabIds.length) }))}</span>
       </div>
     `;
   } else if (isComposeTab) {
     centerHtml = `
-      <div class="addr">
+      <div class="addr" data-tier="2">
         ${icon("compose", "ico-sm")}
         <span class="addr-static truncate">${escapeHtml(t("top.compose_message"))}</span>
       </div>
     `;
   } else if (isMailMsgTab && activeTab) {
     centerHtml = `
-      <div class="addr">
+      <div class="addr" data-tier="2">
         ${icon("mail", "ico-sm")}
         <span class="addr-static truncate">${escapeHtml(activeTab.title || t("top.email_message"))}</span>
       </div>
@@ -205,7 +211,7 @@ export function renderTopBar(actions: TopBarActions): void {
         ? ` · ${t("common.chat")}`
         : "";
     centerHtml = `
-      <div class="addr addr-static-box">
+      <div class="addr addr-static-box" data-tier="2">
         ${icon("mail", "ico-sm")}
         <span class="addr-static truncate">${escapeHtml(t("common.mail"))} · ${escapeHtml(scopeLabel)}${escapeHtml(laneLabel)}</span>
       </div>
@@ -221,7 +227,7 @@ export function renderTopBar(actions: TopBarActions): void {
         ? t("top.settings_unlocked", { name: prof?.active_profile?.name || "profile" })
         : t("top.settings_locked");
     centerHtml = `
-      <div class="addr addr-static-box">
+      <div class="addr addr-static-box" data-tier="2">
         ${icon("settings", "ico-sm")}
         <span class="addr-static truncate">${escapeHtml(labelText)}</span>
       </div>
@@ -238,15 +244,15 @@ export function renderTopBar(actions: TopBarActions): void {
           ? t("top.search_explore_notes")
           : detail.conversation.title || t("top.search_or_url");
     centerHtml = `
-      <div class="addr">
+      <div class="addr" data-tier="2">
         <button id="top-cmd-addr-btn" class="addr-trigger" type="button" title="${escapeHtml(t("rail.cmd_title", { mod: MOD_LABEL }))}">
           ${icon("search", "ico-sm")}
           <span class="truncate">${escapeHtml(promptHint)}</span>
-          <span class="kbd">${escapeHtml(MOD_LABEL.toUpperCase())}+K</span>
+          <span class="suffix"><span class="kbd">${escapeHtml(MOD_LABEL.toUpperCase())}+K</span></span>
         </button>
         ${
           isDrivesConv && drivesQuery
-            ? `<button id="top-clear-drives-search-btn" class="icon-btn addr-clear-btn" type="button" title="${escapeHtml(t("common.clear"))}">${icon("x", "ico-sm")}</button>`
+            ? `<button id="top-clear-drives-search-btn" class="ibtn ibtn--s" type="button" title="${escapeHtml(t("common.clear"))}">${icon("x", "ico-sm")}</button>`
             : ""
         }
       </div>
@@ -263,7 +269,7 @@ export function renderTopBar(actions: TopBarActions): void {
     : 0;
   const recControlsHtml = isRecLive && activeRec
     ? `
-      <div class="rec-live-pill ${activeRec.state === "paused" ? "paused" : ""}">
+      <div class="rec-live-pill rec ${activeRec.state ==="paused" ? "paused" : ""}">
         <span class="dot rec" aria-hidden="true"></span>
         <span class="rec-live-badge">${escapeHtml(activeRec.state === "paused" ? t("voice.paused") : t("voice.rec_label"))}</span>
         <span id="top-rec-timer" class="rec-live-timer">${escapeHtml(formatClockSecs(activeRec.elapsed_secs))}</span>
@@ -281,12 +287,12 @@ export function renderTopBar(actions: TopBarActions): void {
       <div class="rec-anchor">
         <button
           id="top-rec-menu-btn"
-          class="btn rec-trigger ${isMeetingPage ? "rec-suggested" : ""} ${state.recPopoverOpen ? "on" : ""}"
+          class="btn btn--secondary btn--s rec rec-trigger ${isMeetingPage ?"rec-suggested" : ""} ${state.recPopoverOpen ? "on" : ""}"
           type="button"
           aria-expanded="${state.recPopoverOpen ? "true" : "false"}"
           title="${escapeHtml(isMeetingPage ? t("voice.record_meeting_hint") : t("voice.rec_btn_title"))}"
         >
-          ${icon("rec", "ico-sm")}
+          <span class="dot rec" aria-hidden="true"></span>
           <span>${escapeHtml(t("voice.rec_short"))}</span>
         </button>
         ${
@@ -308,16 +314,18 @@ export function renderTopBar(actions: TopBarActions): void {
       </div>
     `;
 
+  const topActionBtnCls = "btn btn--secondary btn--s";
+  const topIconBtnCls = "ibtn ibtn--s";
   const actionsHtml = `
     <div class="top-actions">
       ${
         !tabsVisible
-          ? `<button id="tab-strip-add-btn" class="icon-btn" type="button" title="${escapeHtml(t("top.new_tab_title", { mod: MOD_LABEL }))}">${icon("plus")}</button>`
+          ? `<button id="tab-strip-add-btn" class="${topIconBtnCls}" type="button" title="${escapeHtml(t("top.new_tab_title", { mod: MOD_LABEL }))}">${icon("plus")}</button>`
           : ""
       }
       ${
         siteTab && state.tabCanFillLogin[siteTab.id]
-          ? `<button class="btn" type="button" data-autofill-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.fill_login_title", { mod: MOD_LABEL }))}">${icon("lock", "ico-sm")}<span>${escapeHtml(t("top.fill_login"))}</span></button>`
+          ? `<button class="${topActionBtnCls}" type="button" data-autofill-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.fill_login_title", { mod: MOD_LABEL }))}">${icon("lock", "ico-sm")}<span>${escapeHtml(t("top.fill_login"))}</span></button>`
           : ""
       }
       ${
@@ -333,7 +341,7 @@ export function renderTopBar(actions: TopBarActions): void {
                         total: tr.blocksTotal,
                       })
                     : t("top.translating_page");
-                return `<button class="btn active" type="button" data-translate-tab="${escapeHtml(siteTab.id)}" disabled title="${escapeHtml(t("top.translate_title", { lang: primaryLang }))}">${icon("translate", "ico-sm")}<span>${escapeHtml(lbl)}</span></button>`;
+                return `<button class="${topActionBtnCls} active" type="button" data-translate-tab="${escapeHtml(siteTab.id)}" disabled title="${escapeHtml(t("top.translate_title", { lang: primaryLang }))}">${icon("translate", "ico-sm")}<span>${escapeHtml(lbl)}</span></button>`;
               }
               if (tr?.status === "translated") {
                 const showingTr = tr.showingTranslated !== false;
@@ -342,37 +350,37 @@ export function renderTopBar(actions: TopBarActions): void {
                 const lbl = showingTr
                   ? t("top.translated_badge", { src, tgt })
                   : t("top.show_translated_badge", { src, tgt });
-                return `<button class="btn ${showingTr ? "active on" : ""}" type="button" data-translate-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.restore_page_title"))}">${icon("translate", "ico-sm")}<span>${escapeHtml(lbl)}</span></button>`;
+                return `<button class="${topActionBtnCls} ${showingTr ?"active on" : ""}" type="button" data-translate-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.restore_page_title"))}">${icon("translate", "ico-sm")}<span>${escapeHtml(lbl)}</span></button>`;
               }
               if (tr?.status === "allowed_notice") {
                 const src = tr.sourceLang || primaryLang;
-                return `<span class="badge soft">${escapeHtml(t("top.page_allowed_notice", { lang: src }))}</span><button class="btn" type="button" data-translate-tab="${escapeHtml(siteTab.id)}" data-translate-force="1" title="${escapeHtml(t("top.page_allowed_title", { lang: src }))}">${icon("translate", "ico-sm")}<span>${escapeHtml(t("top.translate_anyway"))}</span></button>`;
+                return `<span class="badge soft">${escapeHtml(t("top.page_allowed_notice", { lang: src }))}</span><button class="${topActionBtnCls}" type="button" data-translate-tab="${escapeHtml(siteTab.id)}" data-translate-force="1" title="${escapeHtml(t("top.page_allowed_title", { lang: src }))}">${icon("translate", "ico-sm")}<span>${escapeHtml(t("top.translate_anyway"))}</span></button>`;
               }
               const errTitle =
                 tr?.status === "error" && tr.errorMsg
                   ? t("top.translate_error", { error: tr.errorMsg })
                   : t("top.translate_title", { lang: primaryLang });
-              return `<button class="btn" type="button" data-translate-tab="${escapeHtml(siteTab.id)}"${tr?.status === "error" ? ` data-translate-force="1"` : ""} title="${escapeHtml(errTitle)}">${icon("translate", "ico-sm")}<span>${escapeHtml(t("top.translate_page"))}</span></button>`;
+              return `<button class="${topActionBtnCls}" type="button" data-translate-tab="${escapeHtml(siteTab.id)}"${tr?.status === "error" ? ` data-translate-force="1"` : ""} title="${escapeHtml(errTitle)}">${icon("translate", "ico-sm")}<span>${escapeHtml(t("top.translate_page"))}</span></button>`;
             })()
           : ""
       }
       ${
         siteTab
-          ? `<button class="icon-btn" type="button" data-watch-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.watch_title"))}">${icon("watch")}</button>`
+          ? `<button class="${topIconBtnCls}" type="button" data-watch-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.watch_title"))}">${icon("watch")}</button>`
           : ""
       }
       ${recControlsHtml}
       ${
         isCompare
           ? `
-            <button id="compare-run-comparer-btn" class="btn primary" type="button" title="${escapeHtml(t("top.compare_these_title"))}">${icon("compare", "ico-sm")}<span>${escapeHtml(t("top.compare_these"))}</span></button>
-            <button id="compare-exit-btn" class="btn" type="button">${escapeHtml(t("common.exit"))}</button>
+            <button id="compare-run-comparer-btn" class="btn btn--primary btn--s" type="button" title="${escapeHtml(t("top.compare_these_title"))}">${icon("compare", "ico-sm")}<span>${escapeHtml(t("top.compare_these"))}</span></button>
+            <button id="compare-exit-btn" class="${topActionBtnCls}" type="button">${escapeHtml(t("common.exit"))}</button>
           `
           : openTabs.length >= 2
             ? `
               <button
                 id="tab-strip-compare-btn"
-                class="btn ${state.compareTabIds.length >= 2 ? "active on" : ""}"
+                class="${topActionBtnCls} ${state.compareTabIds.length >= 2 ?"active on" : ""}"
                 type="button"
                 title="${escapeHtml(t("top.compare_title", { mod: MOD_LABEL }))}"
               >
@@ -387,7 +395,7 @@ export function renderTopBar(actions: TopBarActions): void {
           ? `
             <button
               id="toggle-agent-rail-btn"
-              class="icon-btn ${state.agentRailOpen ? "active on" : ""}"
+              class="${topIconBtnCls} ${state.agentRailOpen ?"active on" : ""}"
               type="button"
               title="${escapeHtml(t("top.toggle_agent_title", { mod: MOD_LABEL }))}"
             >
@@ -400,6 +408,7 @@ export function renderTopBar(actions: TopBarActions): void {
   `;
 
   container.innerHTML = `${navHtml}${centerHtml}${actionsHtml}`;
+  syncChromeContainer();
 
   container.querySelector("#top-rec-menu-btn")?.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -539,7 +548,9 @@ export function renderTabStrip(actions: TabStripActions): void {
   const detail = state.activeDetail;
   if (!detail || state.showKnowledgeView || state.showBrainView) {
     container.classList.add("hidden");
+    container.classList.remove("chrome-row");
     container.innerHTML = "";
+    syncChromeContainer();
     return;
   }
 
@@ -554,30 +565,33 @@ export function renderTabStrip(actions: TabStripActions): void {
 
   if (!isMailConv && !isNewsConv && !isDrivesConv && !isNotesConv && !isAnySettingsConv && openTabs.length === 0) {
     container.classList.add("hidden");
+    container.classList.remove("chrome-row");
     container.innerHTML = "";
+    syncChromeContainer();
     return;
   }
 
   container.classList.remove("hidden");
+  container.classList.add("chrome-row");
 
   const isChatActive = state.activeTabId === "chat" && !state.compareMode;
   const counts = state.mailCounts;
 
   const mailLaneTabsHtml = isMailConv
     ? `
-      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId === "lane:inbox" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "lane:inbox" ? "true" : "false"}" data-lane-tab="inbox">
+      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="lane:inbox" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "lane:inbox" ? "true" : "false"}" data-lane-tab="inbox">
         <span>${escapeHtml(t("top.mail_inbox"))}</span>
         ${counts.inbox_unread > 0 ? `<span class="count">${counts.inbox_unread}</span>` : ""}
       </button>
-      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId === "lane:pings" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "lane:pings" ? "true" : "false"}" data-lane-tab="pings">
+      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="lane:pings" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "lane:pings" ? "true" : "false"}" data-lane-tab="pings">
         <span>${escapeHtml(t("top.mail_pings"))}</span>
         ${counts.pings > 0 ? `<span class="count">${counts.pings}</span>` : ""}
       </button>
-      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId === "lane:orders" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "lane:orders" ? "true" : "false"}" data-lane-tab="orders">
+      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="lane:orders" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "lane:orders" ? "true" : "false"}" data-lane-tab="orders">
         <span>${escapeHtml(t("top.mail_orders"))}</span>
         ${counts.orders > 0 ? `<span class="count">${counts.orders}</span>` : ""}
       </button>
-      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId === "lane:promos" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "lane:promos" ? "true" : "false"}" data-lane-tab="promos">
+      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="lane:promos" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "lane:promos" ? "true" : "false"}" data-lane-tab="promos">
         <span>${escapeHtml(t("top.mail_promos"))}</span>
         ${counts.promos > 0 ? `<span class="count">${counts.promos}</span>` : ""}
       </button>
@@ -589,15 +603,15 @@ export function renderTabStrip(actions: TabStripActions): void {
   const newsTopicCount = state.newsTopics.length || state.sidecar.news?.topics || 0;
   const newsLaneTabsHtml = isNewsConv
     ? `
-      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId === "news-lane:stories" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "news-lane:stories" ? "true" : "false"}" data-news-lane-tab="stories" title="${escapeHtml(t("top.news_stories_title"))}">
+      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="news-lane:stories" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "news-lane:stories" ? "true" : "false"}" data-news-lane-tab="stories" title="${escapeHtml(t("top.news_stories_title"))}">
         <span>${escapeHtml(t("top.news_stories"))}</span>
         ${newsClusterCount > 0 ? `<span class="count">${newsClusterCount}</span>` : ""}
       </button>
-      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId === "news-lane:tracked" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "news-lane:tracked" ? "true" : "false"}" data-news-lane-tab="tracked" title="${escapeHtml(t("top.news_tracked_title"))}">
+      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="news-lane:tracked" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "news-lane:tracked" ? "true" : "false"}" data-news-lane-tab="tracked" title="${escapeHtml(t("top.news_tracked_title"))}">
         <span>${escapeHtml(t("top.news_tracked"))}</span>
         ${newsTrackedCount > 0 ? `<span class="count">${newsTrackedCount}</span>` : ""}
       </button>
-      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId === "news-lane:perspectives" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "news-lane:perspectives" ? "true" : "false"}" data-news-lane-tab="perspectives" title="${escapeHtml(t("top.news_perspectives_title"))}">
+      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="news-lane:perspectives" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "news-lane:perspectives" ? "true" : "false"}" data-news-lane-tab="perspectives" title="${escapeHtml(t("top.news_perspectives_title"))}">
         <span>${escapeHtml(t("top.news_perspectives"))}</span>
       </button>
       <button type="button" class="tab tab-pinned" data-open-news-settings="1" title="${escapeHtml(t("top.news_settings_title"))}">
@@ -614,7 +628,7 @@ export function renderTabStrip(actions: TabStripActions): void {
     state.drivesStatus?.total_files ?? state.sidecar.drives?.total_files ?? 0;
   const drivesLaneTabsHtml = isDrivesConv
     ? `
-      <button type="button" class="tab tab-pinned ${isDrivesFilesActive ? "active on" : ""}" aria-selected="${isDrivesFilesActive ? "true" : "false"}" data-drives-lane-tab="files" title="${escapeHtml(t("top.drives_files_title"))}">
+      <button type="button" class="tab tab-pinned ${isDrivesFilesActive ?"active on" : ""}" aria-selected="${isDrivesFilesActive ? "true" : "false"}" data-drives-lane-tab="files" title="${escapeHtml(t("top.drives_files_title"))}">
         ${icon("folder", "ico-sm")}
         <span>${escapeHtml(t("top.drives_files"))}</span>
         ${drivesTotalCount > 0 ? `<span class="count">${drivesTotalCount}</span>` : ""}
@@ -628,7 +642,7 @@ export function renderTabStrip(actions: TabStripActions): void {
     state.notesTotalCount || (state.sidecar.notes?.total_notes ?? 0);
   const notesLaneTabsHtml = isNotesConv
     ? `
-      <button type="button" class="tab tab-pinned ${isNotesListActive ? "active on" : ""}" aria-selected="${isNotesListActive ? "true" : "false"}" data-notes-lane-tab="list" title="${escapeHtml(t("top.notes_list_title"))}">
+      <button type="button" class="tab tab-pinned ${isNotesListActive ?"active on" : ""}" aria-selected="${isNotesListActive ? "true" : "false"}" data-notes-lane-tab="list" title="${escapeHtml(t("top.notes_list_title"))}">
         ${icon("doc", "ico-sm")}
         <span>${escapeHtml(t("common.notes"))}</span>
         ${notesTotalCount > 0 ? `<span class="count">${notesTotalCount}</span>` : ""}
@@ -642,14 +656,14 @@ export function renderTabStrip(actions: TabStripActions): void {
     !state.compareMode && state.activeTabId === "news-settings-manual";
   const settingsLaneTabsHtml = isSettingsConv
     ? `
-      <button type="button" class="tab tab-pinned ${isManualSettingsActive ? "active on" : ""}" aria-selected="${isManualSettingsActive ? "true" : "false"}" data-tab-id="settings-manual">
+      <button type="button" class="tab tab-pinned ${isManualSettingsActive ?"active on" : ""}" aria-selected="${isManualSettingsActive ? "true" : "false"}" data-tab-id="settings-manual">
         ${icon("settings", "ico-sm")}
         <span>${escapeHtml(t("top.settings_manual"))}</span>
       </button>
     `
     : isNewsSettingsConv
       ? `
-        <button type="button" class="tab tab-pinned ${isManualNewsSettingsActive ? "active on" : ""}" aria-selected="${isManualNewsSettingsActive ? "true" : "false"}" data-tab-id="news-settings-manual">
+        <button type="button" class="tab tab-pinned ${isManualNewsSettingsActive ?"active on" : ""}" aria-selected="${isManualNewsSettingsActive ? "true" : "false"}" data-tab-id="news-settings-manual">
           ${icon("settings", "ico-sm")}
           <span>${escapeHtml(t("top.news_settings_manual"))}</span>
         </button>
@@ -660,8 +674,8 @@ export function renderTabStrip(actions: TabStripActions): void {
       `
       : "";
 
-  container.innerHTML = `
-    <button type="button" class="tab tab-pinned ${isChatActive ? "active on" : ""}" aria-selected="${isChatActive ? "true" : "false"}" data-tab-id="chat">
+  const laneTabsContentHtml = `
+    <button type="button" class="${isChatActive ?"active on" : ""}" aria-selected="${isChatActive ? "true" : "false"}" data-tab-id="chat">
       ${icon("chat", "ico-sm")}
       <span>${escapeHtml(t("common.chat"))}</span>
     </button>
@@ -670,45 +684,54 @@ export function renderTabStrip(actions: TabStripActions): void {
     ${drivesLaneTabsHtml}
     ${notesLaneTabsHtml}
     ${settingsLaneTabsHtml}
-    ${openTabs.length > 0 ? `<span class="tabs-sep" aria-hidden="true"></span>` : ""}
-    ${openTabs
-      .map((tab, idx) => {
-        const isActive = !state.compareMode && state.activeTabId === tab.id;
-        const isSelectedForCompare = state.compareTabIds.includes(tab.id);
-        const isTabAudible = state.audibleTabIds.includes(tab.id);
-        const openElapsedMs = getTabOpeningElapsedMs(tab.id);
-        const domain =
-          tab.kind === "mail"
-            ? t("common.mail")
-            : tab.kind === "compose"
-              ? t("top.tab_compose")
-              : extractDomain(tab.url);
-        const leadIcon =
-          tab.kind === "mail"
-            ? icon("mail", "ico-sm")
-            : tab.kind === "compose"
-              ? icon("compose", "ico-sm")
-              : renderSiteFaviconHtml(tab.url, null, "globe");
-        const label = tab.title || domain;
-        return `
-          <div
-            class="tab ${isActive ? "active on" : ""} ${isSelectedForCompare ? "selected-compare" : ""} ${openElapsedMs !== null ? "tab-opening" : ""}"
-            ${openElapsedMs !== null ? `style="--tab-open-delay: -${openElapsedMs}ms"` : ""}
-            aria-selected="${isActive ? "true" : "false"}"
-            data-site-tab-id="${escapeHtml(tab.id)}"
-            title="${escapeHtml(t("top.tab_source_title", { index: idx + 1, label: tab.title || tab.url }))}"
-          >
-            ${leadIcon}
-            <span class="truncate">${escapeHtml(label)}</span>
-            ${isTabAudible ? `<span class="tab-audio-ico" title="${escapeHtml(t("top.tab_playing_audio"))}">${icon("sound", "ico-sm")}</span>` : ""}
-            <button class="tab-close-btn" type="button" data-close-tab-id="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.close_tab"))}">${icon("x", "ico-sm")}</button>
-          </div>
-        `;
-      })
-      .join("")}
-    ${isAnySettingsConv ? "" : `<button id="tab-strip-add-btn" class="icon-btn" type="button" title="${escapeHtml(t("top.new_tab_title", { mod: MOD_LABEL }))}">${icon("plus", "ico-sm")}</button>`}
   `;
 
+  const openTabsContentHtml = openTabs
+    .map((tab, idx) => {
+      const isActive = !state.compareMode && state.activeTabId === tab.id;
+      const isSelectedForCompare = state.compareTabIds.includes(tab.id);
+      const isTabAudible = state.audibleTabIds.includes(tab.id);
+      const openElapsedMs = getTabOpeningElapsedMs(tab.id);
+      const domain =
+        tab.kind === "mail"
+          ? t("common.mail")
+          : tab.kind === "compose"
+            ? t("top.tab_compose")
+            : extractDomain(tab.url);
+      const leadIcon =
+        tab.kind === "mail"
+          ? icon("mail", "ico-sm")
+          : tab.kind === "compose"
+            ? icon("compose", "ico-sm")
+            : renderSiteFaviconHtml(tab.url, null, "globe");
+      const label = tab.title || domain;
+      return `
+        <div
+          class="webtab ${isActive ?"active on" : ""} ${isSelectedForCompare ? "selected-compare" : ""} ${openElapsedMs !== null ? "tab-opening" : ""}"
+          ${openElapsedMs !== null ? `style="--tab-open-delay: -${openElapsedMs}ms"` : ""}
+          aria-selected="${isActive ? "true" : "false"}"
+          data-site-tab-id="${escapeHtml(tab.id)}"
+          title="${escapeHtml(t("top.tab_source_title", { index: idx + 1, label: tab.title || tab.url }))}"
+        >
+          ${leadIcon}
+          <span class="ttl">${escapeHtml(label)}</span>
+          ${isTabAudible ? `<span class="tab-audio-ico" title="${escapeHtml(t("top.tab_playing_audio"))}">${icon("sound", "ico-sm")}</span>` : ""}
+          <button class="ibtn ibtn--s" type="button" data-close-tab-id="${escapeHtml(tab.id)}" title="${escapeHtml(t("top.close_tab"))}">${icon("x", "ico-sm")}</button>
+        </div>
+      `;
+    })
+    .join("");
+
+  container.innerHTML = `
+      <div class="lanes seg seg-sm" role="tablist">
+        ${laneTabsContentHtml}
+      </div>
+      ${openTabs.length > 0 ? `<span class="tabs-sep" aria-hidden="true"></span>` : ""}
+      ${openTabsContentHtml}
+      ${isAnySettingsConv ? "" : `<button id="tab-strip-add-btn" class="ibtn ibtn--s" type="button" title="${escapeHtml(t("top.new_tab_title", { mod: MOD_LABEL }))}">${icon("plus", "ico-sm")}</button>`}
+    `;
+
+  syncChromeContainer();
   bindFaviconFallbacks(container);
 
   container.querySelector('[data-tab-id="chat"]')?.addEventListener("click", () => {
@@ -858,6 +881,8 @@ export async function syncWebviewsNow(): Promise<void> {
     state.feedbackModalOpen ||
     state.whisperPromptModalOpen ||
     state.recPopoverOpen ||
+    state.telemetryOpen ||
+    state.showErrorLog ||
     state.chatImagePreview !== null ||
     (!state.compareMode &&
       (state.activeTabId === "chat" ||
@@ -877,7 +902,11 @@ export async function syncWebviewsNow(): Promise<void> {
   const tabStripRect = document
     .getElementById("region-tab-strip")
     ?.getBoundingClientRect();
-  const minStripBottom = tabStripRect ? Math.ceil(tabStripRect.bottom) : 34;
+  const chromeRect = document.getElementById("region-chrome")?.getBoundingClientRect();
+  const minStripBottom = Math.max(
+    tabStripRect ? Math.ceil(tabStripRect.bottom) : 34,
+    chromeRect ? Math.ceil(chromeRect.bottom) : 0
+  );
 
   const measureSlotBounds = (tabId: string, url: string, slot: HTMLElement): TabBoundsSpec => {
     const rect = slot.getBoundingClientRect();

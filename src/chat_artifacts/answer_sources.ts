@@ -32,11 +32,11 @@ export function renderAnswerSourcesArtifactHtml(
               ? `<span class="badge soft">${escapeHtml(t("chat.art_read_badge"))}</span>`
               : "";
             const openBtn = url
-              ? `<button type="button" class="btn-text" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${title}">${escapeHtml(t("mail.open_tab"))}</button>`
+              ? `<button type="button" class="btn btn--ghost btn--s" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${title}">${escapeHtml(t("mail.open_tab"))}</button>`
               : "";
-            const readBtn = `<button type="button" class="btn-text" data-ca-read-cite="${Number(s.index || 1)}" data-ca-source-id="${escapeHtml(s.source_id || "")}" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${title}">${escapeHtml(t("chat.art_read_btn"))}</button>`;
+            const readBtn = `<button type="button" class="btn btn--ghost btn--s" data-ca-read-cite="${Number(s.index || 1)}" data-ca-source-id="${escapeHtml(s.source_id || "")}" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${title}">${escapeHtml(t("chat.art_read_btn"))}</button>`;
             return `
-              <div class="ca-source-row">
+              <div class="ca-source-row src-row">
                 <div class="ca-source-head">
                   <span class="preview-card-idx">${Number(s.index || 1)}</span>
                   ${renderSiteFaviconHtml(url || s.domain, safeHttpUrl(s.favicon_url) || undefined, "globe")}
@@ -53,7 +53,7 @@ export function renderAnswerSourcesArtifactHtml(
       : "";
 
   return `
-    <div class="card inset ca-card ca-answer" data-artifact-id="${escapeHtml(art.id)}" data-artifact-type="answer_sources">
+    <div class="card inset ca-card ca-answer artifact" data-artifact-id="${escapeHtml(art.id)}" data-artifact-type="answer_sources">
       ${renderArtifactStateHeaderHtml(art)}
       ${summaryHtml}
       ${unverifiedHtml}

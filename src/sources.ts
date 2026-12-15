@@ -1,12 +1,13 @@
 import { icon } from "./design-system/icons";
 import { t } from "./i18n";
+import { isNewTabModClick, shouldActivateOnClick } from "./keys";
 import { escapeHtml, state } from "./state";
 import type { SourceItem } from "./types";
 
 export interface SourcesPanelActions {
   onToggleSourceInContext: (sourceId: string, inContext: boolean) => void;
   onJumpToSource: (source: SourceItem) => void;
-  onOpenSourceInNewTab?: (url: string, title: string) => void;
+  onOpenSourceInNewTab?: (url: string, title: string, activate?: boolean) => void;
   onRecaptureTab?: (tabId: string) => void;
 }
 
@@ -76,13 +77,13 @@ export function renderSourcesPanel(
                 const charsBadgeHtml =
                   charsCaptured > 0
                     ? `<span>${escapeHtml(t("sources.chars_frac", { sent: charsSent.toLocaleString(), captured: charsCaptured.toLocaleString(), mode: modeLabel }))}</span>${tierBadgeHtml}`
-                    : `<span>${escapeHtml(t("sources.empty_capture"))}</span>${src.tab_id ? `<button type="button" class="btn-text" data-recapture-src-tab="${escapeHtml(src.tab_id)}">${escapeHtml(t("sources.recapture"))}</button>` : ""}`;
+                    : `<span>${escapeHtml(t("sources.empty_capture"))}</span>${src.tab_id ? `<button type="button" class="btn btn--ghost btn--s" data-recapture-src-tab="${escapeHtml(src.tab_id)}">${escapeHtml(t("sources.recapture"))}</button>` : ""}`;
                 return `
-                  <div class="source-row ${charsCaptured === 0 ? "muted" : ""}" data-source-id="${escapeHtml(src.id)}">
+                  <div class="source-row ${charsCaptured === 0 ?"muted" : ""}" data-source-id="${escapeHtml(src.id)}">
                     <div class="source-row-top">
                       <button
                         type="button"
-                        class="icon-btn src-ctx-btn ${src.in_context ? "on" : ""}"
+                        class="ibtn ibtn--s ${src.in_context ?"on" : ""}"
                         data-toggle-src="${escapeHtml(src.id)}"
                         data-current-ctx="${src.in_context ? "1" : "0"}"
                         title="${escapeHtml(src.in_context ? t("sources.in_ctx_title") : t("sources.excluded_title"))}"
@@ -126,7 +127,22 @@ export function renderSourcesPanel(
   });
 
   container.querySelectorAll("[data-jump-src]").forEach((el) => {
-    el.addEventListener("click", () => {
+    const openSourceTab = (activate: boolean): boolean => {
+      const id = (el as HTMLElement).getAttribute("data-jump-src");
+      const found = sources.find((s) => s.id === id);
+      if (found && /^https?:\/\//i.test(found.url) && actions.onOpenSourceInNewTab) {
+        actions.onOpenSourceInNewTab(found.url, found.title, activate);
+        return true;
+      }
+      return false;
+    };
+    el.addEventListener("click", (e) => {
+      const me = e as MouseEvent;
+      if (isNewTabModClick(me) && openSourceTab(shouldActivateOnClick(me))) {
+        me.preventDefault();
+        me.stopPropagation();
+        return;
+      }
       const id = (el as HTMLElement).getAttribute("data-jump-src");
       const found = sources.find((s) => s.id === id);
       if (found) actions.onJumpToSource(found);
@@ -139,11 +155,7 @@ export function renderSourcesPanel(
       if (me.button !== 1) return;
       me.preventDefault();
       me.stopPropagation();
-      const id = (el as HTMLElement).getAttribute("data-jump-src");
-      const found = sources.find((s) => s.id === id);
-      if (found && /^https?:\/\//i.test(found.url) && actions.onOpenSourceInNewTab) {
-        actions.onOpenSourceInNewTab(found.url, found.title);
-      }
+      openSourceTab(false);
     });
   });
 }

@@ -1,0 +1,1628 @@
+#!/usr/bin/env node
+/**
+ * Design System runtime probe (headless Chrome via CDP over WebSocket, zero deps).
+ * Serves `dist/` over localhost HTTP, launches Chrome headless with remote debugging,
+ * checks overflow (390px and 1200px, light and dark), resolves CSS tokens, and captures
+ * screenshots for pre/post comparisons.
+ */
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+const DIST_DIR = path.join(ROOT, "dist");
+
+const CHROME_CANDIDATES = [
+  process.env.SATZ_CHROME_BIN,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "google-chrome",
+  "chromium",
+].filter(Boolean);
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".json": "application/json",
+  ".md": "text/plain; charset=utf-8",
+};
+
+function findChrome() {
+  for (const cand of CHROME_CANDIDATES) {
+    if (cand.includes("/") && fs.existsSync(cand)) return cand;
+  }
+  throw new Error(`No Chrome/Chromium binary found (checked ${CHROME_CANDIDATES.join(", ")})`);
+}
+
+function parseArgs(argv) {
+  const opts = {
+    out: "",
+    screenshots: "",
+    checkV2Tokens: false,
+    viewports: [
+      { name: "desktop-1200", width: 1200, height: 800 },
+      { name: "mobile-390", width: 390, height: 844 },
+    ],
+    themes: ["light", "dark"],
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--flag") { i++; }
+    else if (a === "--out") opts.out = argv[++i] || "";
+    else if (a === "--screenshots") opts.screenshots = argv[++i] || "";
+    else if (a === "--check-v2-tokens") opts.checkV2Tokens = true;
+    else if (a === "--check-sidebar-row") opts.checkSidebarRow = true;
+    else if (a === "--check-chat") opts.checkChat = true;
+    else if (a === "--check-reduced-motion") opts.checkReducedMotion = true;
+    else if (a === "--bench-glass") opts.benchGlass = true;
+    else if (a === "--check-all-screens") opts.checkAllScreens = true;
+    else if (a === "--vp") { const v = argv[++i]; opts.viewports = opts.viewports.filter((x) => x.name === v); }
+    else if (a === "--theme") { const th = argv[++i]; opts.themes = opts.themes.filter((x) => x === th); }
+  }
+  return opts;
+}
+
+function startStaticServer(rootDir, { allScreens = false } = {}) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date().toISOString();
+  const mockState = { unlocked: true, profilesEmpty: false, slowUnlockMs: 550 };
+
+  const json = (res, data, status = 200) => {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(data));
+  };
+
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const fullUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const reqUrl = fullUrl.pathname;
+
+      if (allScreens && reqUrl === "/__probe/config" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          try {
+            const patch = JSON.parse(body || "{}");
+            if (typeof patch.unlocked === "boolean") mockState.unlocked = patch.unlocked;
+            if (typeof patch.profilesEmpty === "boolean") mockState.profilesEmpty = patch.profilesEmpty;
+            if (typeof patch.slowUnlockMs === "number") mockState.slowUnlockMs = patch.slowUnlockMs;
+          } catch {
+            // ignore
+          }
+          json(res, { ok: true, ...mockState });
+        });
+        return;
+      }
+
+      if (reqUrl === "/health") {
+        json(res, {
+          ok: true,
+          status: "ok",
+          ready: true,
+          version: "0.6.1",
+          profile_unlocked: mockState.unlocked,
+          models: [
+            { id: "gemma-4-e4b", state: "ready" },
+            { id: "planck3 (web)", state: "ready" },
+          ],
+          news: { clusters: 2, followed_stories: 1, topics: 2 },
+          drives: { total_files: 3, indexed_docs: 3 },
+          notes: { total_notes: 2 },
+        });
+        return;
+      }
+
+      if (allScreens) {
+        if (reqUrl === "/doctor") {
+          json(res, {
+            roles: [
+              { role: "chat", state: "ready", model: "planck3 (web)", device: "cpu", label: "Primary Chat", ok: true, detail: "Warm" },
+              { role: "reader", state: "ready", model: "hertz (reader)", device: "cpu", label: "Reader", ok: true, detail: "Ready" },
+            ],
+          });
+          return;
+        }
+        if (reqUrl === "/digest") {
+          json(res, {
+            entries: [
+              { domain: "trail.example", title: "Wide toe box trail fit guide", url: "https://trail.example/boots", summary: "Sizing & wet-rock traction notes.", updated_at: nowIso },
+              { domain: "topo.example", title: "Topo Trailventure 2 review", url: "https://topo.example/tv2", summary: "Vibram Megagrip lug comparison.", updated_at: nowIso },
+            ],
+          });
+          return;
+        }
+        if (reqUrl === "/knowledge") {
+          const profiles = mockState.profilesEmpty
+            ? []
+            : [{ id: "prof-1", name: "Default", created_at: nowIso, last_active_at: nowIso, credential_services_count: 2, is_active: true, failed_attempts: 0, retry_after_seconds: 0 }];
+          json(res, {
+            pause_learning: false,
+            queue_len: 0,
+            top_domains: [{ domain: "trail.example", score: 0.9, visits: 4 }],
+            top_topics: [{ topic: "Hiking Boots", weight: 0.8 }],
+            passages: [{ passage_id: "p1", url: "https://trail.example/boots", title: "Boot Fit", snippet: "Wide forefoot box for long hikes.", created_at: nowSec }],
+            this_week: [],
+            bookmarks_indexed: [
+              { id: "bm-1", url: "https://trail.example/boots", domain: "trail.example", title: "Trail Boot Guide", last_indexed_at: nowSec, text_chars: 4200, status: "indexed" },
+            ],
+            brain: {
+              brain_dir: "~/.satz/brain",
+              brain_md: "# Brain\n\nIndexed topics and research memory.",
+              entity_count: 2,
+              locked: !mockState.unlocked,
+              encoder: { mode: "local", state: "ready", label: "Ready" },
+              entities: [
+                { slug: "wide-trail-boots", type: "topic", name: "Wide Trail Boots", tier: 1, summary: "Zero-drop footwear notes.", path: "topics/boots.md", updated: nowIso },
+                { slug: "nordic-grid", type: "topic", name: "Nordic Grid", tier: 2, summary: "Energy interconnectors.", path: "topics/grid.md", updated: nowIso },
+              ],
+            },
+            profile: {
+              profiles,
+              active_profile_id: mockState.profilesEmpty ? null : "prof-1",
+              unlocked: mockState.unlocked,
+              active_profile: mockState.profilesEmpty || !mockState.unlocked
+                ? null
+                : {
+                    id: "prof-1",
+                    name: "Default",
+                    created_at: nowIso,
+                    last_active_at: nowIso,
+                    credential_services_count: 2,
+                    is_active: true,
+                  },
+            },
+            vault: { backend: "keychain", locked: !mockState.unlocked },
+          });
+          return;
+        }
+        if (reqUrl === "/profile/lock") {
+          mockState.unlocked = false;
+          json(res, { ok: true });
+          return;
+        }
+        if (reqUrl === "/profile/unlock") {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+          res.write(`data: ${JSON.stringify({ step: "derive_key", label: "Deriving vault key", status: "done" })}\n\n`);
+          res.write(`data: ${JSON.stringify({ step: "load_brain", label: "Loading Brain index", status: "running", detail: "2 entities" })}\n\n`);
+          setTimeout(() => {
+            mockState.unlocked = true;
+            res.write(`data: ${JSON.stringify({ done: true, ok: true, profile: { id: "prof-1", name: "Default", unlocked: true } })}\n\n`);
+            res.end();
+          }, mockState.slowUnlockMs);
+          return;
+        }
+        if (reqUrl === "/mail/status") {
+          json(res, { unlocked: mockState.unlocked, accounts_count: 1, inbox_unread: 2, processing_done: 12, processing_total: 12, model_version: "v2" });
+          return;
+        }
+        if (reqUrl === "/mail/accounts") {
+          json(res, {
+            unlocked: mockState.unlocked,
+            accounts: [
+              {
+                id: "acc-1",
+                label: "Work Mail",
+                email: "alex@example.org",
+                protocol: "imap",
+                in_host: "imap.example.org",
+                in_port: 993,
+                in_security: "ssl",
+                smtp_host: "smtp.example.org",
+                smtp_port: 465,
+                smtp_security: "ssl",
+                vault_prefix: "mail:acc-1",
+                sync_days: 30,
+                last_sync_at: nowSec - 60,
+              },
+            ],
+            presets: [],
+          });
+          return;
+        }
+        if (reqUrl === "/mail/triage") {
+          json(res, {
+            ok: true,
+            unlocked: mockState.unlocked,
+            needs_reply: [
+              { id: "mail-1", account_id: "acc-1", thread_id: "th-1", from_name: "Maya Lin", from_addr: "maya@example.org", subject: "Itinerary for Thursday trip", snippet: "Can you confirm the train arrival time?", date: nowSec - 1800, seen: 0, needs_reply: 1, label: "inbox" },
+            ],
+            counts: { inbox_unread: 2, pings: 1, orders: 1, promos: 1 },
+          });
+          return;
+        }
+        if (reqUrl === "/mail/lane") {
+          const lane = fullUrl.searchParams.get("name") || "inbox";
+          json(res, {
+            unlocked: mockState.unlocked,
+            lane,
+            rows: [
+              { id: "mail-1", account_id: "acc-1", thread_id: "th-1", from_name: "Maya Lin", from_addr: "maya@example.org", subject: "Itinerary for Thursday trip", snippet: "Can you confirm the train arrival time?", date: nowSec - 1800, seen: 0, needs_reply: 1, label: lane },
+              { id: "mail-2", account_id: "acc-1", thread_id: "th-2", from_name: "Nordic Rail", from_addr: "tickets@rail.example", subject: "Seat reservation confirmed", snippet: "Coach 4, Seat 18 departing 09:15.", date: nowSec - 7200, seen: 1, needs_reply: 0, label: lane },
+            ],
+            counts: { inbox_unread: 2, pings: 1, orders: 1, promos: 1 },
+          });
+          return;
+        }
+        if (reqUrl === "/mail/message/mail-1" || reqUrl === "/mail/message/mail-2") {
+          json(res, {
+            ok: true,
+            id: "mail-1",
+            subject: "Itinerary for Thursday trip",
+            from_name: "Maya Lin",
+            from_addr: "maya@example.org",
+            to: ["alex@example.org"],
+            date: nowSec - 1800,
+            snippet: "Can you confirm the train arrival time?",
+            body_text: "Hi Alex,\n\nCan you confirm the train arrival time so we can book dinner?\n\nBest,\nMaya",
+            attachments: [],
+          });
+          return;
+        }
+        if (reqUrl.endsWith("/html") && reqUrl.startsWith("/mail/message/")) {
+          json(res, { ok: true, html: "<p>Hi Alex,</p><p>Can you confirm the train arrival time so we can book dinner?</p>" });
+          return;
+        }
+        if (reqUrl === "/news/stories") {
+          json(res, {
+            ok: true,
+            lane: "stories",
+            explore: false,
+            total: 2,
+            stories: [
+              {
+                cluster_id: "c1",
+                headline: "European grid operators expand North Sea HVDC interconnectors",
+                summary_md: "Six grid operators approved capacity upgrades for offshore wind integration.",
+                confidence10: 8.6,
+                band: "high",
+                band_label: "High corroboration",
+                independent_families: 4,
+                collapsed_mirrors: 2,
+                topic_tags: ["Energy", "Grid"],
+                brain_match_reasons: ["Matches Nordic Grid note"],
+                outside_usual: false,
+                story_rank: 1,
+                updated_at: nowSec - 300,
+                articles: [{ article_id: "art-1", title: "Grid expansion update", url: "https://dw.com/grid", source_name: "DW", family_id: "dw", published_at: nowSec - 300, snippet: "Six grid operators approved..." }, { article_id: "art-2", title: "North Sea link", url: "https://ft.com/grid", source_name: "FT", family_id: "ft", published_at: nowSec - 400, snippet: "Capacity upgrades..." }],
+              },
+              {
+                cluster_id: "c2",
+                headline: "Alpine rail tunnel schedules summer maintenance window",
+                summary_md: "Night freight rerouting begins next month.",
+                confidence10: 7.4,
+                band: "medium",
+                band_label: "Corroborated",
+                independent_families: 2,
+                collapsed_mirrors: 0,
+                topic_tags: ["Transport"],
+                brain_match_reasons: [],
+                outside_usual: false,
+                story_rank: 2,
+                updated_at: nowSec - 3600,
+                articles: [{ article_id: "art-3", title: "Alpine tunnel notice", url: "https://rail.example/tunnel", source_name: "Rail", family_id: "rail", published_at: nowSec - 3600, snippet: "Night freight..." }],
+              },
+            ],
+          });
+          return;
+        }
+        if (reqUrl === "/news/followed_stories") {
+          json(res, {
+            ok: true,
+            stories: [
+              {
+                story_id: "ts1",
+                cluster_id: "c1",
+                title: "North Sea HVDC interconnectors",
+                summary_overview: "Grid operators finalized phase-2 links.",
+                confidence10: 8.6,
+                band: "high",
+                independent_families: 3,
+                update_count: 1,
+                unread_updates: 1,
+                updated_at: nowSec - 200,
+                created_at: nowSec - 900,
+                updates: [
+                  { update_id: "u1", article_id: "art-1", url: "https://dw.com/grid", domain: "dw.com", source_name: "DW", title: "Phase-2 approved", snippet: "Approved by six European transmission operators.", trust_effective: 8.6, published_at: nowSec - 200 },
+                ],
+              },
+            ],
+          });
+          return;
+        }
+        if (reqUrl === "/news/perspectives") {
+          json(res, { ok: true, topic: "European energy grid", sources: [], rows: [], matrix: [] });
+          return;
+        }
+        if (reqUrl === "/news/topics") {
+          json(res, {
+            ok: true,
+            topics: [
+              { topic_id: "tp-1", id: "tp-1", name: "Energy", slug: "energy", keywords: ["grid", "wind"], last_checked_at: nowSec - 300, enabled: true },
+              { topic_id: "tp-2", id: "tp-2", name: "Outdoor Gear", slug: "outdoor-gear", keywords: ["boots", "trail"], last_checked_at: nowSec - 600, enabled: true },
+            ],
+          });
+          return;
+        }
+        if (reqUrl === "/news/sources") {
+          json(res, {
+            ok: true,
+            as_of: "2026-10-09",
+            categories: [{ id: "science", score: 8.6, rubric: "evidence-based", what: "Science and energy reporting" }],
+            total: 1,
+            sources: [
+              {
+                domain: "dw.com",
+                category: "science",
+                rubric: "public-broadcaster",
+                family: "DW",
+                system: 8.6,
+                personal: null,
+                effective: 8.6,
+                band: "high",
+                band_label: "High",
+                why: "Public international broadcaster",
+                scored: true,
+                conflict: false,
+                visits: 4,
+                feed_eligible: true,
+                feeds: [
+                  {
+                    feed_id: "feed-dw",
+                    feed_url: "https://rss.dw.com/xml/rss-en-all",
+                    title: "DW Top Stories",
+                    language: "en",
+                    enabled: true,
+                    last_fetched_at: nowSec - 300,
+                    error_count: 0,
+                    user_paused: false,
+                    source_origin: "registry",
+                    topic_tags: ["Energy"],
+                  },
+                ],
+              },
+            ],
+          });
+          return;
+        }
+        if (reqUrl === "/news/settings/onboard") {
+          json(res, { ok: true, needs_onboarding: false });
+          return;
+        }
+        if (reqUrl === "/drives/status") {
+          json(res, {
+            ok: true,
+            unlocked: mockState.unlocked,
+            syncing: false,
+            indexing: false,
+            total_files: 3,
+            indexed_docs: 3,
+            last_synced_at: nowSec - 120,
+            google: { provider: "gdrive", connected: true, configured: true, email: "alex@example.org" },
+            onedrive: { provider: "onedrive", connected: false, configured: false },
+          });
+          return;
+        }
+        if (reqUrl === "/drives/list") {
+          json(res, {
+            ok: true,
+            unlocked: mockState.unlocked,
+            folder_key: "",
+            parent_key: null,
+            breadcrumbs: [{ key: "", name: "My Drive" }, { key: "proj", name: "Field Trip" }],
+            items: [
+              { item_key: "drv-f1", navigate_key: "drv-f1", provider: "gdrive", name: "Trail Gear Checklist.docx", is_folder: false, is_shortcut: false, mime_type: "application/vnd.google-apps.document", file_category: "doc", resolved_path: "/Field Trip/Checklist", path_crumbs: [], owner_name: "Alex", owner_email: "alex@example.org", is_me: true, modified_at: nowSec - 600, size_bytes: 24500, web_url: "https://docs.google.com/d/1", core_summary: "Boot & pack weights comparison.", indexed: true, brain_slug: "trail-gear" },
+              { item_key: "drv-f2", navigate_key: "drv-f2", provider: "gdrive", name: "Trip Budget 2026.xlsx", is_folder: false, is_shortcut: false, mime_type: "application/vnd.google-apps.spreadsheet", file_category: "sheet", resolved_path: "/Field Trip/Budget", path_crumbs: [], owner_name: "Maya", owner_email: "maya@example.org", is_me: false, modified_at: nowSec - 3600, size_bytes: 18200, web_url: "https://docs.google.com/s/2", core_summary: "Rail & hut booking split.", indexed: false, brain_slug: "" },
+            ],
+            facets: { providers: [{ id: "gdrive", count: 2 }], file_types: { doc: 1, sheet: 1 }, owners: [{ value: "alex@example.org", label: "Alex", is_me: true, count: 2 }] },
+            scope: "folder",
+          });
+          return;
+        }
+        if (reqUrl === "/drives/create_targets") {
+          json(res, { targets: [{ id: "gd-doc", provider: "gdrive", provider_label: "Google Drive", label: "New Doc", url: "https://docs.new" }] });
+          return;
+        }
+        if (reqUrl === "/notes") {
+          json(res, {
+            ok: true,
+            notes: [
+              { note_id: "note-1", slug: "trail-sync", entity_type: "meeting_note", mode: "meeting", title: "Trail Route Sync", md_rel_path: "notes/trail-sync.md", summary: "Confirmed 3-day loop & wide-fit boots test.", action_items: [{ text: "Order gaiters", done: false }], action_items_count: 1, source_url: "", source_title: "", conversation_id: "conv-1", duration_secs: 420, word_count: 180, pinned: true, created_at: nowSec - 900, updated_at: nowSec - 300, created_iso: nowIso },
+              { note_id: "note-2", slug: "quick-gear", entity_type: "note", mode: "thought", title: "Ultraleicht Sock Note", md_rel_path: "notes/quick-gear.md", summary: "Pack merino liner socks for wet crossings.", action_items: [], action_items_count: 0, source_url: "", source_title: "", conversation_id: "", duration_secs: 0, word_count: 42, pinned: false, created_at: nowSec - 4000, updated_at: nowSec - 4000, created_iso: nowIso },
+            ],
+            total: 2,
+            counts: { all: 2, meeting: 1, thought: 1, manual: 0, pinned: 1 },
+          });
+          return;
+        }
+        if (reqUrl === "/notes/detail") {
+          json(res, {
+            ok: true,
+            note: {
+              note_id: "note-1",
+              slug: "trail-sync",
+              entity_type: "meeting_note",
+              mode: "meeting",
+              title: "Trail Route Sync",
+              md_rel_path: "notes/trail-sync.md",
+              abs_path: "~/.satz/notes/trail-sync.md",
+              summary: "Confirmed 3-day loop & wide-fit boots test.",
+              action_items: [{ text: "Order gaiters", done: false }],
+              action_items_count: 1,
+              source_url: "",
+              source_title: "",
+              conversation_id: "conv-1",
+              duration_secs: 420,
+              word_count: 180,
+              pinned: true,
+              created_at: nowSec - 900,
+              updated_at: nowSec - 300,
+              created_iso: nowIso,
+              notes_body: "Focus on wet granite grip.",
+              transcript: [{ start_s: 0, end_s: 12, speaker: "Alex", text: "Let's test wide toe box boots first." }],
+              transcript_text: "Let's test wide toe box boots first.",
+              raw_markdown: "# Trail Route Sync",
+            },
+          });
+          return;
+        }
+        if (reqUrl === "/audio/status") {
+          json(res, { ok: true, recording: false, state: "idle", elapsed_secs: 0 });
+          return;
+        }
+        if (reqUrl === "/telemetry/summary") {
+          json(res, {
+            ok: true,
+            dev_dir: "~/.satz/dev",
+            instance: { app_version: "0.6.1", platform: "darwin", locale: "en" },
+            totals: { total_events: 42, error_events: 0, unexported_events: 2 },
+            by_subsystem: [{ subsystem: "chat", count: 24, errors: 0, avg_duration_ms: 140 }],
+            recent_evals: [{ ts: nowIso, run_type: "routing", cases_total: 12, passed_count: 12 }],
+          });
+          return;
+        }
+        if (reqUrl === "/translation/config") {
+          json(res, {
+            ok: true,
+            primary_language: "en",
+            known_languages: ["en", "de"],
+            known_language_details: [
+              { code: "en", name: "English", native: "English", rtl: false },
+              { code: "de", name: "German", native: "Deutsch", rtl: false },
+            ],
+            catalog: [
+              { code: "fr", name: "French", native: "Français", rtl: false },
+            ],
+            model_preference: "auto_cheapest",
+            auto_translate_mail: false,
+            mail_include_promos_pings: false,
+            auto_translate_news: false,
+          });
+          return;
+        }
+        if (reqUrl === "/evals/logs" || reqUrl.startsWith("/evals/logs?")) {
+          json(res, {
+            ok: true,
+            enabled: true,
+            retention_days: 30,
+            scope: "profile",
+            start_date: nowIso.slice(0, 10),
+            end_date: nowIso.slice(0, 10),
+            tz_offset_min: 0,
+            include_preunlock: false,
+            count: 0,
+            profile_count: 0,
+            preunlock_count: 0,
+            total_stored: 0,
+          });
+          return;
+        }
+        if (reqUrl === "/oauth/google/config" || reqUrl === "/oauth/google/status") {
+          json(res, {
+            ok: true,
+            unlocked: mockState.unlocked,
+            configured: false,
+            signed_in: false,
+            has_client_id: false,
+            has_client_secret: false,
+            has_refresh_token: false,
+            masked_client_id: "",
+            email: "",
+            name: "",
+            scopes: [],
+            expires_at: 0,
+          });
+          return;
+        }
+        if (reqUrl === "/knowledge/pause") {
+          json(res, { ok: true, pause_learning: true });
+          return;
+        }
+        if (reqUrl === "/routing/policy") {
+          json(res, { ok: true, total_signals: 0, ready_cloud_model: "", rules: [], by_query_type: {} });
+          return;
+        }
+        if (reqUrl === "/providers") {
+          json(res, {
+            ok: true,
+            unlocked: mockState.unlocked,
+            profile_id: mockState.profilesEmpty ? null : "prof-1",
+            categories: [],
+            providers_by_category: {},
+            presets: {},
+            suggestions: [],
+          });
+          return;
+        }
+        if (reqUrl === "/models/config") {
+          json(res, {
+            ok: true,
+            roles: {
+              chat: "planck3 (web)",
+              web_answer: "planck3 (web)",
+              reader: "hertz (reader)",
+              mail_classifier: "planck",
+              brain_encoder: "planck",
+            },
+            cloud_providers: [],
+          });
+          return;
+        }
+        if (reqUrl === "/models/browse" || reqUrl === "/models/local" || reqUrl === "/models/hf/downloads" || reqUrl === "/evals") {
+          json(res, {
+            ok: true,
+            roles: { chat: "planck3 (web)", reader: "hertz (reader)" },
+            providers: [],
+            models: [],
+            downloads: [],
+            items: [],
+            cases: [],
+            evals: [],
+            primary_language: "en",
+          });
+          return;
+        }
+      }
+
+      if (reqUrl.startsWith("/api/")) {
+        if (reqUrl === "/api/models" || reqUrl === "/api/models/status") {
+          json(res, { active: "x-planck", warm: true, models: [] });
+        } else if (reqUrl.includes("digest") || reqUrl.includes("news")) {
+          json(res, { stories: [], entries: [], items: [], topics: [] });
+        } else if (reqUrl.includes("mail")) {
+          json(res, { counts: { all: 0, primary: 0, ping: 0, order: 0, promo: 0 }, messages: [], accounts: [] });
+        } else {
+          json(res, { ok: true, items: [], data: {} });
+        }
+        return;
+      }
+      const rel = reqUrl === "/" ? "index.html" : reqUrl.replace(/^\/+/, "");
+      const filePath = path.resolve(rootDir, rel);
+      if (!filePath.startsWith(rootDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function tauriStubScript(baseUrl, { allScreens = false } = {}) {
+  const now = new Date().toISOString();
+  const sampleConvs = allScreens
+    ? [
+        { id: "sys-mail", title: "Mail", origin: "mail", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
+        { id: "sys-news", title: "News", origin: "news", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
+        { id: "sys-drives", title: "Drives", origin: "drives", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
+        { id: "sys-notes", title: "Notes", origin: "notes", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
+        { id: "sys-settings", title: "Settings", origin: "settings", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
+        { id: "conv-1", title: "Compare hiking boots across EU outdoor stores with wide toe boxes", origin: "chat", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 2, source_count: 4 },
+        { id: "conv-arch", title: "Winter layering research", origin: "chat", pinned: false, status: "archived", created_at: now, updated_at: now, tab_count: 0, source_count: 1 },
+      ]
+    : [
+        { id: "sys-mail", title: "Mail", origin: "mail", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 0 },
+        { id: "sys-news", title: "News", origin: "news", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 0 },
+        { id: "conv-1", title: "Compare hiking boots across EU outdoor stores with wide toe boxes", origin: "chat", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 2, source_count: 4 },
+      ];
+  const sampleBookmarks = allScreens
+    ? [
+        { id: "bm-1", title: "Trail Boot Guide", url: "https://trail.example/boots", favicon_url: null, position: 0, created_at: now },
+        { id: "bm-2", title: "Topo Size Chart", url: "https://topo.example/fit", favicon_url: null, position: 1, created_at: now },
+      ]
+    : [];
+  return `(() => {
+    window.__probeErrors = [];
+    window.addEventListener("error", (e) => window.__probeErrors.push("err: " + (e.error?.stack || e.message)));
+    window.addEventListener("unhandledrejection", (e) => window.__probeErrors.push("rej: " + (e.reason?.stack || String(e.reason))));
+    let cbId = 1;
+    const cbs = new Map();
+    const convs = ${JSON.stringify(sampleConvs)};
+    const bookmarks = ${JSON.stringify(sampleBookmarks)};
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+      transformCallback(fn, once) {
+        const id = cbId++;
+        cbs.set(id, { fn, once });
+        return id;
+      },
+      unregisterCallback(id) { cbs.delete(id); },
+      async invoke(cmd, args) {
+        if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe" };
+        if (cmd === "get_conversation" || cmd === "get_conversation_bundle") {
+          const cid = (args && (args.conversationId || args.conversation_id)) || "conv-1";
+          const extraSysConvs = {
+            "sys-news-settings": { id: "sys-news-settings", title: "News Settings", origin: "news_settings", pinned: false, status: "active", created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)}, tab_count: 0, source_count: 0 },
+            "sys-news-persp": { id: "sys-news-persp", title: "News Perspectives", origin: "news_perspectives", pinned: false, status: "active", created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)}, tab_count: 0, source_count: 0 },
+          };
+          const convMeta = extraSysConvs[cid] || convs.find(c => c.id === cid) || convs.find(c => c.id === "conv-1") || convs[convs.length - 1];
+          const chatArtifacts = [
+            {
+              id: "art-clar-1",
+              type: "clarify_card",
+              schema_version: "1.0",
+              state: "done",
+              title: "Fit preference",
+              data: {
+                intent: "shopping",
+                questions: [{ id: "q1", slot: "width", prompt: "Preferred width?", chips: [{ label: "Wide toe box", value: "wide" }, { label: "Standard", value: "std" }] }],
+                just_show_me_label: "Just show me"
+              }
+            },
+            {
+              id: "art-prod-1",
+              type: "product_grid",
+              schema_version: "1.0",
+              state: "partial",
+              partial_warnings: ["alpine-gear.example"],
+              title: "Hiking Boots",
+              data: {
+                query: "wide hiking boots",
+                products: [
+                  { title: "Altra Lone Peak Mid", price_text: "EUR 169", price_amount: 169, currency: "EUR", image_url: "", product_url: "https://trail.example/altra", domain: "trail.example", source_url: "https://trail.example", color: "Olive" },
+                  { title: "Topo Trailventure 2", price_text: "EUR 185", price_amount: 185, currency: "EUR", image_url: "", product_url: "https://topo.example/tv2", domain: "topo.example", source_url: "https://topo.example", color: "Slate" }
+                ],
+                sources: [{ domain: "trail.example", status: "captured", product_count: 2 }],
+                refine_facets: { colors: ["Olive", "Slate"], sizes: ["42"], currencies: ["EUR"], max_price: 200 }
+              }
+            }
+          ];
+          const isChatLike = convMeta.origin === "chat";
+          const tabs = isChatLike
+            ? (${allScreens ? "true" : "false"}
+                ? [
+                    { id: "tab-1", conversation_id: convMeta.id, position: 0, url: "https://trail.example/boots", title: "trail.example - Wide Toe Box Boots", is_open: true, created_at: ${JSON.stringify(now)}, kind: "site" },
+                    { id: "tab-2", conversation_id: convMeta.id, position: 1, url: "https://topo.example/tv2", title: "topo.example - Trailventure 2", is_open: true, created_at: ${JSON.stringify(now)}, kind: "site" }
+                  ]
+                : [
+                    { id: "tab-1", conversation_id: convMeta.id, position: 0, url: "https://trail.example/boots", title: "trail.example - Wide Toe Box Boots", is_open: true, created_at: ${JSON.stringify(now)}, kind: "site" }
+                  ])
+            : [];
+          return {
+            conversation: convMeta,
+            tabs,
+            sources: isChatLike ? [
+              { id: "src-1", conversation_id: convMeta.id, tab_id: "tab-1", url: "https://trail.example/boots", title: "Wide Toe Box Boot Guide", domain: "trail.example", in_context: true, added_at: ${JSON.stringify(now)}, captured_at: ${JSON.stringify(now)}, text_chars: 4200 },
+              { id: "src-2", conversation_id: convMeta.id, tab_id: ${allScreens ? '"tab-2"' : "null"}, url: "https://topo.example/fit", title: "Topo Fit Review", domain: "topo.example", in_context: true, added_at: ${JSON.stringify(now)}, captured_at: ${JSON.stringify(now)}, text_chars: 3100 }
+            ] : [],
+            messages: isChatLike ? [
+              { id: "msg-u1", conversation_id: convMeta.id, role: "user", content: "Compare wide toe box hiking boots for long wet trails.", created_at: ${JSON.stringify(now)} },
+              {
+                id: "msg-a1",
+                conversation_id: convMeta.id,
+                role: "assistant",
+                content: "Two top zero-drop wide-toe boots stand out for wet alpine terrain [1][2].",
+                model: "planck3 (web)",
+                source_ids_json: JSON.stringify(["src-1", "src-2"]),
+                citations_ok: 2,
+                citations_flagged: 0,
+                extras_json: JSON.stringify({ chat_artifacts: chatArtifacts }),
+                created_at: ${JSON.stringify(now)}
+              }
+            ] : []
+          };
+        }
+        if (cmd === "list_conversations") return convs;
+        if (cmd === "list_bookmarks") return bookmarks;
+        if (cmd === "get_audio_state") return { audible_tab_ids: [], audible_conversation_ids: [] };
+        if (cmd === "audio_check_capabilities") return { supported: false, reason: "probe" };
+        if (cmd === "find_in_tab") return { total: 3, index: 1, capped: false, skipped_frames: 0 };
+        if (cmd === "ensure_mail_conversation") return convs.find(c => c.origin === "mail") || convs[0];
+        if (cmd === "ensure_news_conversation") return convs.find(c => c.origin === "news") || convs[0];
+        if (cmd === "ensure_drives_conversation") return convs.find(c => c.origin === "drives") || convs[0];
+        if (cmd === "ensure_notes_conversation") return convs.find(c => c.origin === "notes") || convs[0];
+        if (cmd === "ensure_settings_conversation") return convs.find(c => c.origin === "settings") || convs[0];
+        if (cmd === "ensure_news_settings_conversation") return { id: "sys-news-settings", title: "News Settings", origin: "news_settings", pinned: false, status: "active", created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)}, tab_count: 0, source_count: 0 };
+        if (cmd === "ensure_news_perspectives_conversation") return { id: "sys-news-persp", title: "News Perspectives", origin: "news_perspectives", pinned: false, status: "active", created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)}, tab_count: 0, source_count: 0 };
+        if (cmd.startsWith("ensure_")) return convs[0];
+        if (cmd.startsWith("plugin:event|listen")) return 1;
+        if (cmd.startsWith("plugin:app|version")) return "0.6.1";
+        return null;
+      }
+    };
+  })();`;
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", resolve, { once: true });
+      this.ws.addEventListener("error", reject, { once: true });
+    });
+    this.ws.addEventListener("message", (evt) => {
+      const msg = JSON.parse(String(evt.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
+        else resolve(msg.result);
+      }
+    });
+  }
+
+  async send(method, params = {}) {
+    await this.ready;
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function waitForDevTools(port, timeoutMs = 10000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
+      if (res.ok) {
+        const list = await res.json();
+        const page = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+        if (page) return page.webSocketDebuggerUrl;
+      }
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timed out waiting for Chrome DevTools on port ${port}`);
+}
+
+const REQUIRED_V2_TOKENS = [
+  "--white", "--ink", "--muted", "--faint", "--line", "--ground", "--dot", "--solid",
+  "--field", "--accent", "--accent-ink", "--accent-soft", "--hover", "--lilac",
+  "--thumb", "--thumb-shadow", "--good", "--warn", "--danger",
+  "--glass-fill", "--glass-blur", "--glass-inner", "--glass-shadow",
+  "--spec", "--rim-top", "--rim-bot",
+  "--r-6", "--r-8", "--r-10", "--r-12", "--r-16", "--r-18",
+  "--r-glass", "--r-outer", "--r-inner", "--r-bubble", "--r-ctl", "--r-sm", "--r-chip",
+  "--sz-22", "--sz-24", "--sz-28", "--sz-32",
+  "--dur-1", "--dur-2", "--dur-3", "--dur-pulse", "--ease-out", "--ease-emph", "--measure",
+  "--shadow-bar", "--shadow-pop",
+];
+
+async function run() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (!fs.existsSync(path.join(DIST_DIR, "index.html"))) {
+    throw new Error("dist/index.html missing; run `npm run build` first");
+  }
+  const chromeBin = findChrome();
+  const { server, baseUrl } = await startStaticServer(DIST_DIR, { allScreens: Boolean(opts.checkAllScreens) });
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-cdp-"));
+
+  // Allocate ephemeral debug port via temporary Node server close
+  const debugPort = await new Promise((resolve, reject) => {
+    const tmp = http.createServer();
+    tmp.listen(0, "127.0.0.1", () => {
+      const p = tmp.address().port;
+      tmp.close(() => resolve(p));
+    });
+    tmp.on("error", reject);
+  });
+
+  const chrome = spawn(
+    chromeBin,
+    [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-sandbox",
+      `--remote-debugging-port=${debugPort}`,
+      `--user-data-dir=${userDataDir}`,
+      "--window-size=1200,800",
+      "about:blank",
+    ],
+    { stdio: "ignore" }
+  );
+
+  let client;
+  try {
+    const wsUrl = await waitForDevTools(debugPort);
+    client = new CdpClient(wsUrl);
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+    await client.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: tauriStubScript(baseUrl, { allScreens: Boolean(opts.checkAllScreens) }),
+    });
+    if (opts.checkAllScreens) {
+      await client.send("Browser.setPermission", {
+        permission: { name: "clipboard-write" },
+        setting: "granted",
+        origin: baseUrl,
+      }).catch(() => {});
+    }
+
+    if (opts.screenshots) fs.mkdirSync(opts.screenshots, { recursive: true });
+
+    const cases = [];
+    for (const vp of opts.viewports) {
+      for (const theme of opts.themes) {
+        await client.send("Emulation.setDeviceMetricsOverride", {
+          width: vp.width,
+          height: vp.height,
+          deviceScaleFactor: 1,
+          mobile: vp.width < 600,
+        });
+        await client.send("Emulation.setEmulatedMedia", {
+          features: [
+            { name: "prefers-color-scheme", value: theme },
+            { name: "prefers-reduced-motion", value: "no-preference" },
+          ],
+        });
+
+        await client.send("Page.navigate", { url: `${baseUrl}/` });
+        await new Promise((r) => setTimeout(r, 350));
+
+        // Seed storage cleanly for deterministic theme & layout, then reload
+        await client.send("Runtime.evaluate", {
+          expression: `
+            localStorage.clear();
+            localStorage.setItem("satz.ui.theme", ${JSON.stringify(theme)});
+            localStorage.setItem("satz.ui.layout", "floating");
+          `,
+        });
+        await client.send("Page.reload", { ignoreCache: true });
+
+        // Wait for shell mount & fonts
+        await client.send("Runtime.evaluate", {
+          awaitPromise: true,
+          expression: `(async () => {
+            for (let i = 0; i < 60; i++) {
+              if (document.querySelector(".shell")) break;
+              await new Promise(r => setTimeout(r, 50));
+            }
+            await document.fonts.ready;
+            await new Promise(r => setTimeout(r, 300));
+          })()`,
+        });
+
+        const probeRes = await client.send("Runtime.evaluate", {
+          returnByValue: true,
+          expression: `(() => {
+            const root = document.documentElement;
+            const cs = getComputedStyle(root);
+            const docEl = document.documentElement;
+            const overflowX = docEl.scrollWidth - docEl.clientWidth;
+            const overflowing = [];
+            for (const el of document.querySelectorAll("body *")) {
+              const r = el.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && r.right > docEl.clientWidth + 1) {
+                overflowing.push({
+                  tag: el.tagName.toLowerCase(),
+                  id: el.id || "",
+                  cls: String(el.className || "").slice(0, 60),
+                  right: Math.round(r.right),
+                  vw: docEl.clientWidth
+                });
+                if (overflowing.length >= 10) break;
+              }
+            }
+            const tokenList = ${JSON.stringify(REQUIRED_V2_TOKENS)};
+            const tokens = {};
+            const unresolved = [];
+            for (const t of tokenList) {
+              const val = cs.getPropertyValue(t).trim();
+              tokens[t] = val;
+              if (!val) unresolved.push(t);
+            }
+            // Check active var(--x) declarations across stylesheets
+            const undefinedInDom = [];
+            const scanRules = (ruleList) => {
+              for (const rule of ruleList) {
+                if (rule.cssRules) {
+                  if (rule.conditionText && !window.matchMedia(rule.conditionText).matches) continue;
+                  scanRules(rule.cssRules);
+                  continue;
+                }
+                if (!rule.cssText) continue;
+                const matches = rule.cssText.matchAll(/var\\(\\s*(--[a-zA-Z0-9_-]+)/g);
+                for (const m of matches) {
+                  const v = m[1];
+                  if (v === "--v" || v === "--c" || v === "--tab-open-delay" || v === "--rail-w" || v === "--agent-w") continue;
+                  const resolved = cs.getPropertyValue(v).trim();
+                  if (!resolved && !undefinedInDom.includes(v)) undefinedInDom.push(v);
+                }
+              }
+            };
+            for (const sheet of document.styleSheets) {
+              try { scanRules(sheet.cssRules); } catch { continue; }
+            }
+            return {
+              dataTheme: root.getAttribute("data-theme") || "",
+              dataLayout: root.getAttribute("data-layout") || "",
+              scrollWidth: docEl.scrollWidth,
+              clientWidth: docEl.clientWidth,
+              overflowX,
+              overflowing,
+              unresolved,
+              undefinedInDom,
+              sampleTokens: {
+                accent: tokens["--accent"],
+                accentInk: tokens["--accent-ink"],
+                hover: tokens["--hover"],
+                lilac: tokens["--lilac"],
+                glassFill: tokens["--glass-fill"],
+                thumb: tokens["--thumb"],
+                rimTop: tokens["--rim-top"],
+                ground: tokens["--ground"],
+                solid: tokens["--solid"],
+                r6: tokens["--r-6"],
+                r10: tokens["--r-10"],
+                r16: tokens["--r-16"],
+                sz22: tokens["--sz-22"],
+                sz32: tokens["--sz-32"],
+                dur1: tokens["--dur-1"],
+                dur2: tokens["--dur-2"],
+                dur3: tokens["--dur-3"],
+                easeOut: tokens["--ease-out"],
+                easeEmph: tokens["--ease-emph"],
+              }
+            };
+          })()`,
+        });
+
+        const metrics = probeRes.result.value;
+        if (opts.checkSidebarRow && vp.width >= 1000) {
+          const rowCheckRes = await client.send("Runtime.evaluate", {
+            awaitPromise: true,
+            returnByValue: true,
+            expression: `(async () => {
+              const row = document.querySelector('#region-rail .conv-row[data-conv-id="conv-1"]');
+              if (!row) return { ok: false, error: "conv-1 .conv-row missing" };
+              const lbl = row.querySelector(".lbl");
+              const slot = row.querySelector(".row-slot");
+              const meta = row.querySelector(".row-meta");
+              const acts = row.querySelector(".row-acts");
+              if (!lbl || !slot || !meta || !acts) return { ok: false, error: "missing slot sub-elements" };
+              const beforeLblR = lbl.getBoundingClientRect();
+              const beforeSlotR = slot.getBoundingClientRect();
+              await new Promise(r => setTimeout(r, 340));
+              const beforeMetaCs = getComputedStyle(meta);
+              const beforeActsCs = getComputedStyle(acts);
+              const restMetaOpacity = beforeMetaCs.opacity;
+              const restActsOpacity = beforeActsCs.opacity;
+              const restMatchesHover = row.matches(":hover");
+              const restMatchesFocus = row.matches(":focus-within");
+              const mediaHoverNone = window.matchMedia("(hover: none)").matches;
+              const noOverlapRest = beforeLblR.right <= beforeSlotR.left + 0.5;
+              const btns = Array.from(acts.querySelectorAll("button.ibtn"));
+              const ariaOk = btns.length >= 2 && btns.every(b => (b.getAttribute("aria-label") || "").trim().length > 0 && b.tabIndex >= 0);
+
+              row.classList.add("is-hover");
+              await new Promise(r => setTimeout(r, 340));
+              const hoverLblR = lbl.getBoundingClientRect();
+              const hoverSlotR = slot.getBoundingClientRect();
+              const hoverMetaOpacity = getComputedStyle(meta).opacity;
+              const hoverActsOpacity = getComputedStyle(acts).opacity;
+              const slotStable = Math.abs(beforeSlotR.width - hoverSlotR.width) <= 0.5 && Math.abs(beforeSlotR.left - hoverSlotR.left) <= 0.5;
+              const noOverlapHover = hoverLblR.right <= hoverSlotR.left + 0.5;
+
+              const restOk = !mediaHoverNone
+                ? (restMetaOpacity === "1" && restActsOpacity === "0")
+                : (restActsOpacity === "1");
+              return {
+                ok: noOverlapRest && noOverlapHover && slotStable && ariaOk && restOk && hoverMetaOpacity === "0" && hoverActsOpacity === "1",
+                noOverlapRest,
+                noOverlapHover,
+                slotStable,
+                ariaOk,
+                restMatchesHover,
+                restMatchesFocus,
+                mediaHoverNone,
+                restMetaOpacity,
+                restActsOpacity,
+                hoverMetaOpacity,
+                hoverActsOpacity,
+                lblRight: Math.round(hoverLblR.right * 10) / 10,
+                slotLeft: Math.round(hoverSlotR.left * 10) / 10,
+                slotWidthBefore: Math.round(beforeSlotR.width * 10) / 10,
+                slotWidthHover: Math.round(hoverSlotR.width * 10) / 10,
+              };
+            })()`,
+          });
+          metrics.sidebarRowCheck = rowCheckRes.result.value;
+          await client.send("Runtime.evaluate", {
+            expression: `document.querySelector('#region-rail .conv-row[data-conv-id="conv-1"]')?.classList.remove("is-hover")`,
+          });
+          await new Promise(r => setTimeout(r, 340));
+        }
+        const shotName = `${vp.name}_${theme}.png`;
+        if (opts.screenshots) {
+          const shot = await client.send("Page.captureScreenshot", { format: "png" });
+          fs.writeFileSync(path.join(opts.screenshots, shotName), Buffer.from(shot.data, "base64"));
+          metrics.screenshot = shotName;
+        }
+        if (opts.checkChat) {
+          await client.send("Runtime.evaluate", {
+            expression: `(() => {
+              const convRow = document.querySelector('#region-rail .conv-row[data-conv-id="conv-1"]');
+              if (convRow) convRow.click();
+            })()`,
+          });
+          await new Promise((r) => setTimeout(r, 420));
+          // Open disclosures and More menu once to verify interactive states, then restore More menu
+          const chatRes = await client.send("Runtime.evaluate", {
+            returnByValue: true,
+            expression: `(() => {
+              const discTrigger = document.querySelector('[data-toggle-read-sources="msg-a1"]');
+              const discBefore = discTrigger?.closest(".disc")?.classList.contains("is-open") ?? false;
+              discTrigger?.click();
+              const discAfter = discTrigger?.closest(".disc")?.classList.contains("is-open") ?? false;
+              const srcRows = document.querySelectorAll('.disc.msg-sources .src-row').length;
+
+              const moreBtn = document.querySelector('[data-toggle-msg-more="msg-a1"]');
+              moreBtn?.click();
+              const moreOpen = document.querySelector('[data-msg-more-menu="msg-a1"]')?.classList.contains("is-open") ?? false;
+              moreBtn?.click();
+
+              const chromeEl = document.getElementById("region-chrome");
+              const chromeRows = chromeEl ? Array.from(chromeEl.querySelectorAll(".chrome-row:not(.hidden)")).length : 0;
+              const hasLanes = Boolean(chromeEl?.querySelector(".lanes.seg"));
+              const hasWebTab = Boolean(chromeEl?.querySelector(".webtab .ttl"));
+              const hasAddrTier2 = Boolean(chromeEl?.querySelector('.addr[data-tier="2"]'));
+              const hasRec = Boolean(chromeEl?.querySelector(".rec"));
+              const hasUserBubble = Boolean(document.querySelector(".msg.user .bubble"));
+              const asstEl = document.querySelector(".msg.asst");
+              const threadEl = document.querySelector(".thread");
+              const threadMaxWidth = threadEl ? getComputedStyle(threadEl).maxWidth : "";
+              const hasDockComposer = Boolean(document.querySelector(".dock .dock-inner #chat-composer-box.composer.glass .composer-foot"));
+              const tileCount = document.querySelectorAll(".artifact .grid-products .tile").length;
+              const tilePrice = Boolean(document.querySelector(".tile .tile-body .price"));
+
+              const vw = document.documentElement.clientWidth;
+              const sw = document.documentElement.scrollWidth;
+              const chatOverflow = [];
+              for (const el of document.querySelectorAll("#region-shell *, .main *, .thread *")) {
+                const st = getComputedStyle(el);
+                if (st.display === "none" || st.visibility === "hidden") continue;
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) continue;
+                if (r.right > vw + 1) {
+                  chatOverflow.push({ tag: el.tagName.toLowerCase(), id: el.id || "", cls: String(el.className || "").slice(0, 60), right: Math.round(r.right), vw });
+                  if (chatOverflow.length >= 6) break;
+                }
+              }
+              return {
+                ok: chromeRows === 2 && hasLanes && hasWebTab && hasAddrTier2 && hasRec && hasUserBubble && Boolean(asstEl) && threadMaxWidth === "620px" && hasDockComposer && tileCount >= 2 && tilePrice && !discBefore && discAfter && srcRows >= 2 && moreOpen && sw <= vw && chatOverflow.length === 0,
+                chromeRows,
+                hasLanes,
+                hasWebTab,
+                hasAddrTier2,
+                hasRec,
+                hasUserBubble,
+                hasAsst: Boolean(asstEl),
+                threadMaxWidth,
+                hasDockComposer,
+                tileCount,
+                tilePrice,
+                discToggled: !discBefore && discAfter,
+                srcRows,
+                moreOpen,
+                overflowX: Math.max(0, sw - vw),
+                chatOverflow,
+              };
+            })()`,
+          });
+          metrics.chatCheck = chatRes.result.value;
+
+          if (opts.screenshots) {
+            const chatShot = `chat_${vp.name}_${theme}.png`;
+            const shot = await client.send("Page.captureScreenshot", { format: "png" });
+            fs.writeFileSync(path.join(opts.screenshots, chatShot), Buffer.from(shot.data, "base64"));
+            metrics.chatScreenshot = chatShot;
+          }
+
+          if (opts.benchGlass && vp.name === "desktop-1200" && theme === "light") {
+            await client.send("Performance.enable");
+            const runGlassPass = async (disableBlur) => {
+              if (disableBlur) {
+                await client.send("Runtime.evaluate", {
+                  expression: `(() => {
+                    let s = document.getElementById("probe-noblur");
+                    if (!s) {
+                      s = document.createElement("style");
+                      s.id = "probe-noblur";
+                      s.textContent = "* { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }";
+                      document.head.appendChild(s);
+                    }
+                  })()`,
+                });
+              } else {
+                await client.send("Runtime.evaluate", {
+                  expression: `document.getElementById("probe-noblur")?.remove()`,
+                });
+              }
+              await new Promise((r) => setTimeout(r, 80));
+              const mBefore = await client.send("Performance.getMetrics");
+              const res = await client.send("Runtime.evaluate", {
+                awaitPromise: true,
+                returnByValue: true,
+                expression: `new Promise((resolve) => {
+                  const sc = document.getElementById("chat-messages-list");
+                  const times = [];
+                  let prev = performance.now();
+                  let i = 0;
+                  function step(now) {
+                    times.push(now - prev);
+                    prev = now;
+                    if (sc) sc.scrollTop = (i % 2 === 0) ? 120 : 0;
+                    i++;
+                    if (i <= 24) requestAnimationFrame(step);
+                    else {
+                      const trimmed = times.slice(1).sort((a, b) => a - b);
+                      const sum = trimmed.reduce((a, b) => a + b, 0);
+                      const p95 = trimmed[Math.min(trimmed.length - 1, Math.floor(trimmed.length * 0.95))];
+                      resolve({
+                        frames: trimmed.length,
+                        avgFrameMs: Math.round((sum / trimmed.length) * 100) / 100,
+                        p95FrameMs: Math.round(p95 * 100) / 100,
+                        maxFrameMs: Math.round(trimmed[trimmed.length - 1] * 100) / 100,
+                      });
+                    }
+                  }
+                  requestAnimationFrame(step);
+                })`,
+              });
+              const mAfter = await client.send("Performance.getMetrics");
+              const pick = (arr, name) => arr.metrics.find((x) => x.name === name)?.value ?? 0;
+              return {
+                ...res.result.value,
+                layoutMs: Math.round((pick(mAfter, "LayoutDuration") - pick(mBefore, "LayoutDuration")) * 100000) / 100,
+                recalcStyleMs: Math.round((pick(mAfter, "RecalcStyleDuration") - pick(mBefore, "RecalcStyleDuration")) * 100000) / 100,
+                taskMs: Math.round((pick(mAfter, "TaskDuration") - pick(mBefore, "TaskDuration")) * 100000) / 100,
+              };
+            };
+            const withBlur = await runGlassPass(false);
+            const withoutBlur = await runGlassPass(true);
+            await client.send("Performance.disable").catch(() => {});
+            metrics.glassBenchmarkMacChromeCdp = { withBlur, withoutBlur };
+          }
+        }
+
+        if (opts.checkAllScreens) {
+          metrics.allScreens = await runAll18ScreensProbe({
+            baseUrl,
+            client,
+            vp,
+            theme,
+            screenshotsDir: opts.screenshots,
+          });
+        }
+
+        if (opts.checkReducedMotion && vp.name === "desktop-1200") {
+          await client.send("Emulation.setEmulatedMedia", {
+            media: "screen",
+            features: [
+              { name: "prefers-color-scheme", value: theme },
+              { name: "prefers-reduced-motion", value: "reduce" },
+            ],
+          });
+          await new Promise((r) => setTimeout(r, 80));
+          const rmRes = await client.send("Runtime.evaluate", {
+            returnByValue: true,
+            expression: `(() => {
+              const cs = getComputedStyle(document.documentElement);
+              const d1 = cs.getPropertyValue("--dur-1").trim();
+              const d2 = cs.getPropertyValue("--dur-2").trim();
+              const d3 = cs.getPropertyValue("--dur-3").trim();
+              const dp = cs.getPropertyValue("--dur-pulse").trim();
+              const probe = document.createElement("div");
+              probe.className = "enter-stack";
+              const msg = document.createElement("div");
+              msg.className = "msg";
+              probe.appendChild(msg);
+              const dl = document.createElement("div");
+              dl.className = "dl";
+              const dot = document.createElement("i");
+              dl.appendChild(dot);
+              document.body.append(probe, dl);
+              const msgAnim = getComputedStyle(msg).animationName;
+              const dotAnim = getComputedStyle(dot).animationName;
+              probe.remove();
+              dl.remove();
+              const isZero = (v) => v === "0s" || v === "0ms";
+              return {
+                ok: isZero(d1) && isZero(d2) && isZero(d3) && isZero(dp) && msgAnim === "none" && dotAnim === "none",
+                dur1: d1,
+                dur2: d2,
+                dur3: d3,
+                durPulse: dp,
+                msgAnim,
+                dotAnim,
+              };
+            })()`,
+          });
+          metrics.reducedMotionCheck = rmRes.result.value;
+        }
+
+        cases.push({ viewport: vp.name, theme, ...metrics });
+      }
+    }
+
+    const summary = {
+      ok: cases.every(
+        (c) =>
+          c.overflowX <= 0 &&
+          c.undefinedInDom.length === 0 &&
+          (!opts.checkV2Tokens || c.unresolved.length === 0) &&
+          (!c.sidebarRowCheck || c.sidebarRowCheck.ok) &&
+          (!c.chatCheck || c.chatCheck.ok) &&
+          (!c.allScreens || c.allScreens.ok) &&
+          (!c.reducedMotionCheck || c.reducedMotionCheck.ok)
+      ),
+      checkV2Tokens: opts.checkV2Tokens,
+      cases,
+    };
+
+    if (opts.out) {
+      fs.writeFileSync(opts.out, JSON.stringify(summary, null, 2) + "\n", "utf-8");
+    }
+    console.log(JSON.stringify(summary, null, 2));
+    if (!summary.ok) process.exitCode = 1;
+  } finally {
+    client?.close();
+    chrome.kill("SIGKILL");
+    await new Promise((r) => { chrome.once("exit", r); setTimeout(r, 400); });
+    server.closeAllConnections?.();
+    server.close();
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Ignore transient macOS temp cleanup lock
+    }
+  }
+}
+
+async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir }) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const runtimeErrors = [];
+  const evalJs = async (expression) => {
+    const res = await client.send("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.text || res.exceptionDetails.exception?.description || "Runtime exception");
+    }
+    return res.result?.value;
+  };
+  const setMockConfig = async (patch) => {
+    await fetch(`${baseUrl}/__probe/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+  };
+  const pressEscape = async () => {
+    await client.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await sleep(120);
+  };
+  const clickSel = async (sel) =>
+    evalJs(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return false; el.click(); return true; })()`);
+  const waitForSel = async (sel, timeoutMs = 2500) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const hit = await evalJs(`Boolean(document.querySelector(${JSON.stringify(sel)}))`);
+      if (hit) return true;
+      await sleep(50);
+    }
+    return false;
+  };
+
+  let shotDir = "";
+  if (screenshotsDir) {
+    shotDir = path.join(screenshotsDir, "screens", `${vp.name}_${theme}`);
+    fs.mkdirSync(shotDir, { recursive: true });
+  }
+
+  const auditScreen = async (id, label, selector, { allowHiddenOnMobile = false, skipShot = false, settleMs = 320 } = {}) => {
+    const present = selector ? await waitForSel(selector, 2200) : true;
+    await sleep(settleMs);
+    const res = await evalJs(`(() => {
+      const vw = document.documentElement.clientWidth;
+      const sw = document.documentElement.scrollWidth;
+      const overflowX = Math.max(0, sw - vw);
+      const isVisible = (el) => {
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const hasBlur = (cs) => {
+        const bf = cs.backdropFilter || "";
+        const wbf = cs.webkitBackdropFilter || "";
+        return (bf && bf !== "none") || (wbf && wbf !== "none");
+      };
+      const glassOnGlass = [];
+      const pillRadii = [];
+      const overflowing = [];
+      for (const el of document.querySelectorAll("#region-shell *, .modal-backdrop *, .cmd-backdrop *, .glass-load-backdrop *, #telemetry-popover, #err-log-popover, #satz-find-bar, #region-toast .toast")) {
+        if (!isVisible(el)) continue;
+        const cs = getComputedStyle(el);
+        if (hasBlur(cs)) {
+          let p = el.parentElement;
+          while (p && p !== document.documentElement) {
+            if (isVisible(p) && hasBlur(getComputedStyle(p))) {
+              glassOnGlass.push({ child: el.className?.toString() || el.tagName, parent: p.className?.toString() || p.tagName });
+              break;
+            }
+            p = p.parentElement;
+          }
+        }
+        const r = el.getBoundingClientRect();
+        if (r.height <= 36 && el.matches(".btn, .ibtn, .chip, .badge, .webtab, .addr, .send, .act, .disc-trigger")) {
+          const rtl = parseFloat(cs.borderTopLeftRadius || "0");
+          if (rtl > 12.1) {
+            pillRadii.push({ cls: String(el.className || ""), h: Math.round(r.height), r: Math.round(rtl * 10) / 10 });
+          }
+        }
+        if (r.right > vw + 1) {
+          let clipped = false;
+          let p = el.parentElement;
+          while (p && p !== document.body) {
+            const pcs = getComputedStyle(p);
+            if (pcs.overflowX === "auto" || pcs.overflowX === "scroll" || pcs.overflowX === "hidden") { clipped = true; break; }
+            p = p.parentElement;
+          }
+          if (!clipped && overflowing.length < 6) {
+            overflowing.push({ cls: String(el.className || "").slice(0, 50), right: Math.round(r.right), vw });
+          }
+        }
+      }
+      const targetEl = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : "document.body"};
+      const targetVisible = targetEl ? (getComputedStyle(targetEl).display !== "none") : false;
+      return { overflowX, overflowing, glassOnGlass, pillRadii, targetVisible };
+    })()`);
+
+    let shotFile = "";
+    if (shotDir && !skipShot) {
+      shotFile = `${id}.png`;
+      const shot = await client.send("Page.captureScreenshot", { format: "png" });
+      fs.writeFileSync(path.join(shotDir, shotFile), Buffer.from(shot.data, "base64"));
+    }
+    const mobileHiddenOk = allowHiddenOnMobile && vp.width <= 760;
+    const ok =
+      present &&
+      (mobileHiddenOk || res.targetVisible) &&
+      res.overflowX <= 0 &&
+      res.overflowing.length === 0 &&
+      res.glassOnGlass.length === 0 &&
+      res.pillRadii.length === 0;
+    return { id, label, present, ...res, ok, screenshot: shotFile };
+  };
+
+  await setMockConfig({ unlocked: true, profilesEmpty: false, slowUnlockMs: 650 });
+  const screens = [];
+
+  // 02 Home
+  await clickSel("#rail-home-btn");
+  screens.push(await auditScreen("02_home", "Home", ".home"));
+
+  // 04 Sidebar groups (rail) + profile menu
+  await clickSel("#rail-profile-btn");
+  screens.push(await auditScreen("04_sidebar_rail", "Sidebar groups (rail)", "#region-rail .nav-item", { allowHiddenOnMobile: true }));
+  await pressEscape();
+
+  // 01 Chat thread and artifacts (+ focus-visible Tab check on desktop)
+  await clickSel('#region-rail .conv-row[data-conv-id="conv-1"]');
+  const s01 = await auditScreen("01_chat", "Chat thread and artifacts", ".artifact .grid-products .tile");
+  if (vp.width >= 1000) {
+    await evalJs(`document.querySelector('#region-rail .nav-item')?.focus()`);
+    await client.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    const focusInfo = await evalJs(`(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return { ok: false, reason: "no activeElement" };
+      const cs = getComputedStyle(el);
+      const hasOutline = cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth || "0") >= 1;
+      const hasBoxFocus = cs.boxShadow && cs.boxShadow !== "none";
+      return { ok: hasOutline || hasBoxFocus, tag: el.tagName, cls: String(el.className || ""), outline: cs.outline };
+    })()`);
+    s01.focusRingCheck = focusInfo;
+    if (!focusInfo.ok) s01.ok = false;
+  }
+  screens.push(s01);
+
+  // 03 Command bar overlay (from chrome address bar trigger)
+  await clickSel("#top-cmd-addr-btn");
+  screens.push(await auditScreen("03_command_bar", "Command bar overlay", "#command-bar-modal"));
+  await pressEscape();
+
+  // 17 Agent panel (open site tab + agent rail)
+  await clickSel('[data-site-tab-id="tab-1"]');
+  await sleep(160);
+  await evalJs(`(() => { const shell = document.querySelector(".shell"); if (shell?.classList.contains("agent-folded")) document.getElementById("toggle-agent-rail-btn")?.click(); })()`);
+  screens.push(await auditScreen("17_agent_panel", "Agent panel", "#region-agent.agent", { allowHiddenOnMobile: true }));
+
+  // 14 Find in page (on site tab tab-1)
+  await evalJs(`(() => { document.body.focus(); window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", metaKey: true, bubbles: true, cancelable: true })); })()`);
+  screens.push(await auditScreen("14_find_in_page", "Find in page", "#satz-find-bar"));
+  await pressEscape();
+
+  // 15 Compare
+  await clickSel("#tab-strip-compare-btn");
+  screens.push(await auditScreen("15_compare", "Compare", ".compare-tile"));
+  await clickSel("#compare-exit-btn");
+
+  // 05 Mail: lanes, list, message + compose modal
+  await clickSel('#region-rail [data-conv-id="sys-mail"]');
+  await waitForSel('[data-lane-tab="inbox"]');
+  await clickSel('[data-lane-tab="inbox"]');
+  await waitForSel(".mail-row");
+  await clickSel(".mail-row");
+  screens.push(await auditScreen("05_mail", "Mail: lanes, list, message", ".mail-row"));
+  if (await waitForSel("#mail-compose-btn", 1200)) {
+    await clickSel("#mail-compose-btn");
+  }
+  screens.push(await auditScreen("05_mail_compose", "Mail compose modal", "#mail-compose-overlay .compose-modal"));
+  await pressEscape();
+  await evalJs(`document.getElementById("mail-compose-overlay")?.remove()`);
+
+  // 06 News: stories, tracked, perspectives, reader, news settings
+  await clickSel('#region-rail [data-conv-id="sys-news"]');
+  await waitForSel('[data-news-lane-tab="stories"]');
+  await clickSel('[data-news-lane-tab="stories"]');
+  screens.push(await auditScreen("06_news_stories", "News: stories", "article.story"));
+  await clickSel('[data-news-lane-tab="tracked"]');
+  screens.push(await auditScreen("06_news_tracked", "News: tracked", ".tracked-story-card"));
+  await clickSel('[data-news-lane-tab="perspectives"]');
+  screens.push(await auditScreen("06_news_perspectives", "News: perspectives", ".news-view"));
+  await clickSel('[data-open-news-settings="1"]');
+  await waitForSel('[data-tab-id="news-settings-manual"]');
+  await sleep(160);
+  await clickSel('[data-tab-id="news-settings-manual"]');
+  screens.push(await auditScreen("06_news_settings", "News settings", ".news-view"));
+
+  // 07 Drives
+  await clickSel('#region-rail [data-conv-id="sys-drives"]');
+  await waitForSel('[data-drives-lane-tab="files"]');
+  await clickSel('[data-drives-lane-tab="files"]');
+  screens.push(await auditScreen("07_drives", "Drives", ".drives-crumb-btn"));
+
+  // 08 Notes
+  await clickSel('#region-rail [data-conv-id="sys-notes"]');
+  await waitForSel('[data-notes-lane-tab="list"]');
+  await clickSel('[data-notes-lane-tab="list"]');
+  await waitForSel(".notes-list-card");
+  await clickSel(".notes-list-card");
+  screens.push(await auditScreen("08_notes", "Notes", ".notes-list-card"));
+
+  // 09 Settings sections + 16 Toasts (via #kb-pause-btn)
+  await clickSel("#rail-open-knowledge-btn");
+  await waitForSel('[data-tab-id="settings-manual"]');
+  await sleep(180);
+  await clickSel('[data-tab-id="settings-manual"]');
+  screens.push(await auditScreen("09_settings", "Settings sections", ".kb-page [data-settings-accordion], .settings-acc-bar"));
+  await clickSel("#kb-pause-btn");
+  screens.push(await auditScreen("16_toasts", "Toasts", "#region-toast .toast", { settleMs: 220 }));
+
+  // 10 Brain
+  await clickSel("#rail-open-brain-btn");
+  screens.push(await auditScreen("10_brain", "Brain", "#brain-view-root"));
+  await clickSel("#rail-open-brain-btn");
+  await sleep(140);
+
+  // 13 Feedback and telemetry
+  await clickSel("#rail-telemetry-btn");
+  screens.push(await auditScreen("13_telemetry", "Telemetry popover", "#telemetry-popover"));
+  await clickSel("#status-error-log-btn");
+  await waitForSel("#region-error-log-overlay", 800);
+  const errLogTexts = await evalJs(`Array.from(document.querySelectorAll('#region-error-log-overlay .row-title')).map(el => el.textContent?.trim()).filter(Boolean)`);
+  await clickSel("#error-log-close-btn");
+  await clickSel("#rail-feedback-btn");
+  screens.push(await auditScreen("13_feedback", "Feedback modal", "#feedback-modal-overlay .feedback-modal"));
+  await pressEscape();
+  await evalJs(`document.getElementById("feedback-modal-overlay")?.remove()`);
+
+  // 12 Profile unlock & create modals + 18 Post-unlock overlay
+  await clickSel("#rail-profile-btn");
+  await waitForSel('[data-prof-action="toggle-lock"]');
+  await clickSel('[data-prof-action="toggle-lock"]');
+  await sleep(220);
+  await clickSel("#rail-profile-btn");
+  await waitForSel('[data-prof-action="toggle-lock"]');
+  await clickSel('[data-prof-action="toggle-lock"]');
+  screens.push(await auditScreen("12_profile_modals", "Profile unlock and create modals", ".profile-modal"));
+
+  // Trigger SSE unlock from profile modal -> captures 18 Post-unlock overlay live during slow SSE
+  await evalJs(`(() => {
+    const pin = document.getElementById("profile-modal-pin");
+    if (pin) { pin.value = "1234"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
+    document.getElementById("profile-modal-unlock-btn")?.click();
+  })()`);
+  const unlockShown = await waitForSel("#post-unlock-glass-overlay .glass-load-panel", 1500);
+  screens.push(
+    unlockShown
+      ? await auditScreen("18_post_unlock_overlay", "Post-unlock overlay and device unlock", "#post-unlock-glass-overlay .glass-load-panel", { settleMs: 120 })
+      : { id: "18_post_unlock_overlay", label: "Post-unlock overlay and device unlock", present: false, ok: false }
+  );
+  await sleep(750);
+
+  const preReloadErrors = await evalJs(`window.__probeErrors || []`);
+
+  // 11 Onboarding (clean empty-profiles session)
+  await setMockConfig({ unlocked: false, profilesEmpty: true, slowUnlockMs: 650 });
+  await evalJs(`localStorage.removeItem("satz.onboard_dismissed")`);
+  await client.send("Page.reload", { ignoreCache: true });
+  await waitForSel(".shell");
+  await sleep(260);
+  if (!(await waitForSel(".onboard-modal", 400))) {
+    await clickSel("#rail-profile-btn");
+    await waitForSel('[data-prof-action="toggle-lock"]');
+    await clickSel('[data-prof-action="toggle-lock"]');
+  }
+  screens.push(await auditScreen("11_onboarding", "Onboarding", ".onboard-modal"));
+  await evalJs(`(() => {
+    window.__probeErrors = [];
+    window.addEventListener("error", (e) => window.__probeErrors.push("err: " + (e.error?.stack || e.message)));
+    window.addEventListener("unhandledrejection", (e) => window.__probeErrors.push("rej: " + (e.reason?.stack || String(e.reason))));
+  })()`);
+  const loggedErrors = await evalJs(`(() => {
+    const tab = document.querySelector('#region-tab-strip .lanes.seg > .tab.tab-pinned.active');
+    const tabCs = tab ? getComputedStyle(tab) : null;
+    return {
+      probeErrors: window.__probeErrors || [],
+      tabStyle: tabCs ? { border: tabCs.border, outline: tabCs.outline, boxShadow: tabCs.boxShadow, cls: tab.className } : null,
+      failedRequests: null,
+    };
+  })()`);
+  loggedErrors.probeErrors = [...preReloadErrors, ...(loggedErrors.probeErrors || [])];
+  await setMockConfig({ unlocked: true, profilesEmpty: false, slowUnlockMs: 650 });
+
+  return {
+    ok: screens.every((s) => s.ok) && loggedErrors.probeErrors.length === 0,
+    screenCount: screens.length,
+    failedScreens: screens.filter((s) => !s.ok),
+    loggedErrors: { ...loggedErrors, errLogTexts },
+    screens,
+  };
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

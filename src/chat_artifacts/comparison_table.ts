@@ -33,7 +33,7 @@ export function renderComparisonTableArtifactHtml(
             : `<span>${escapeHtml(cell.value)}${cell.unit ? ` ${escapeHtml(cell.unit)}` : ""}</span>`;
           const citeHtml =
             !isUnknown && typeof cell.source_index === "number"
-              ? `<span class="cite-chip" data-ca-read-cite="${cell.source_index}" title="${escapeHtml(cell.read_at ? t("chat.art_read_at", { date: cell.read_at }) : "")}">[${cell.source_index}]</span>`
+              ? `<span class="cite" data-ca-read-cite="${cell.source_index}" title="${escapeHtml(cell.read_at ? t("chat.art_read_at", { date: cell.read_at }) : "")}">[${cell.source_index}]</span>`
               : "";
           const reasonHtml = cell.reason
             ? `<div class="ca-cmp-reason">${escapeHtml(cell.reason)}</div>`
@@ -42,7 +42,7 @@ export function renderComparisonTableArtifactHtml(
             !isUnknown && cell.read_at
               ? `<div class="ca-cmp-meta">${escapeHtml(t("chat.art_read_at", { date: cell.read_at }))}</div>`
               : "";
-          return `<td class="${isUnknown ? "ca-cmp-unknown" : ""}">${valLine} ${citeHtml}${reasonHtml}${metaHtml}</td>`;
+          return `<td class="${isUnknown ?"ca-cmp-unknown" : ""}">${valLine} ${citeHtml}${reasonHtml}${metaHtml}</td>`;
         })
         .join("");
       return `<tr><th scope="row">${escapeHtml(r.criterion)}</th>${cells}</tr>`;
@@ -51,7 +51,7 @@ export function renderComparisonTableArtifactHtml(
 
   const tableHtml =
     cols.length > 0
-      ? `<div class="ca-table-wrap"><table class="ca-cmp-table"><thead><tr><th>${escapeHtml(t("chat.art_criterion"))}</th>${headerCells}</tr></thead><tbody>${bodyRows}</tbody></table></div>`
+      ? `<div class="ca-table-wrap tbl-scroll"><table class="ca-cmp-table cmp"><thead><tr><th>${escapeHtml(t("chat.art_criterion"))}</th>${headerCells}</tr></thead><tbody>${bodyRows}</tbody></table></div>`
       : "";
 
   const srcFooter =
@@ -61,14 +61,14 @@ export function renderComparisonTableArtifactHtml(
             const url = safeHttpUrl(s.url);
             const label = `[${Number(s.index || 1)}] ${s.domain || s.title}`;
             return url
-              ? `<button type="button" class="btn-text ca-cmp-src-btn" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${escapeHtml(s.title || s.domain)}">${escapeHtml(label)}</button>`
-              : `<span class="pill soft">${escapeHtml(label)}</span>`;
+              ? `<button type="button" class="btn btn--ghost btn--s ca-cmp-src-btn" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${escapeHtml(s.title || s.domain)}">${escapeHtml(label)}</button>`
+              : `<span class="badge soft">${escapeHtml(label)}</span>`;
           })
           .join("")}</div>`
       : "";
 
   return `
-    <div class="card inset ca-card ca-compare" data-artifact-id="${escapeHtml(art.id)}" data-artifact-type="comparison_table">
+    <div class="card inset ca-card ca-compare artifact" data-artifact-id="${escapeHtml(art.id)}" data-artifact-type="comparison_table">
       ${renderArtifactStateHeaderHtml(art)}
       ${tableHtml}
       ${srcFooter}

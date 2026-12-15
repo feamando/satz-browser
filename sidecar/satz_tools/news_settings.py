@@ -69,7 +69,7 @@ _TOPIC_CATALOG: list[dict[str, Any]] = [
     },
     {
         "name": "Gaming & RPGs",
-        "keywords": ["rpg", "role-playing game", "video games", "gaming", "baldur's gate", "elden ring", "final fantasy", "game release"],
+        "keywords": ["rpg", "role-playing game", "video games", "gaming", "game awards", "the game awards", "baldur's gate", "elden ring", "final fantasy", "trailer"],
         "tags": ["gaming", "games", "game", "rpg", "rpgs", "roleplaying", "videogames", "esports", "consoles"],
     },
     {
@@ -89,7 +89,7 @@ _TOPIC_CATALOG: list[dict[str, Any]] = [
     },
     {
         "name": "Cyberpunk & Sci-Fi Culture",
-        "keywords": ["cyberpunk", "science fiction", "sci-fi", "dystopia", "william gibson", "blade runner", "transhumanism"],
+        "keywords": ["cyberpunk", "science fiction", "sci-fi", "dystopia", "william gibson", "neuromancer", "blade runner", "transhumanism", "trailer"],
         "tags": ["cyberpunk", "scifi", "sci-fi", "dystopian", "speculative", "fiction", "culture"],
     },
 ]
@@ -628,18 +628,16 @@ def _normalize_topic_specs(
     """Merges legacy `name`/`names`/`keywords` with v0.22 batch `topics: [{name, keywords[]}]` into clean specs."""
 
     def _kw_list(raw: Any) -> list[str]:
+        from satz_news import _sanitize_topic_keywords
+
         if isinstance(raw, str):
             items = [x for x in re.split(r"[,;]", raw)]
         elif isinstance(raw, (list, tuple)):
             items = [str(x) for x in raw]
         else:
             items = []
-        out: list[str] = []
-        for k in items:
-            ck = clean_topic_text(str(k)).strip(" .")
-            if ck and len(ck) >= 2 and ck.lower() not in {o.lower() for o in out}:
-                out.append(ck[:60])
-        return out[:10]
+        cleaned = _sanitize_topic_keywords("", [clean_topic_text(str(k)).strip(" .") for k in items])
+        return cleaned[:10]
 
     specs: list[dict[str, Any]] = []
     seen: set[str] = set()

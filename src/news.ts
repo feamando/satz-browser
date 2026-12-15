@@ -22,8 +22,10 @@ import {
 import { bindChatThreadEvents, formatCitationsInText, renderMessageBlock, type ChatActions } from "./chat";
 import { drawWordmark, fontsReady } from "./design-system/brand";
 import { icon } from "./design-system/icons";
+import { renderDisclosureHtml } from "./design-system/disclosure";
 import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount } from "./i18n";
+import { shouldActivateOnClick } from "./keys";
 import {
   escapeHtml,
   formatRelativeTime,
@@ -159,7 +161,7 @@ function renderBandPillHtml(band: string, conf10: number): string {
   const pct = Math.max(0, Math.min(100, Math.round(num * 10)));
   const isLow = band === "low" || band === "sceptical" || band === "contested";
   const tip = `${(band || "low").toUpperCase()} · ${num.toFixed(1)}/10`;
-  return `<span class="conf ${isLow ? "low" : ""}" style="--c:${pct}%" title="${escapeHtml(tip)}"><i></i>${num.toFixed(1)}</span>`;
+  return `<span class="conf ${isLow ?"low" : ""}" style="--c:${pct}%" title="${escapeHtml(tip)}"><i></i>${num.toFixed(1)}</span>`;
 }
 
 export interface RenderNewsStoryCardOptions {
@@ -211,7 +213,7 @@ export function renderNewsStoryCardHtml(
       const langTag =
         f.language && !isContentLanguageAllowed(f.language) ? ` (${f.language})` : "";
       const favHtml = inChat ? renderSiteFaviconHtml(f.url, undefined, "globe") : "";
-      return `<button type="button" class="pill" data-news-open-url="${escapeHtml(f.url)}" data-news-open-title="${escapeHtml(dispHeadline)}" title="${escapeHtml(t("news.trust_title", { trust: f.trust_effective.toFixed(1), category: f.category, langTag }))}">${favHtml}${escapeHtml(f.domain)} · ${f.trust_effective.toFixed(1)}${escapeHtml(confMark)}${escapeHtml(langTag)}</button>`;
+      return `<button type="button" class="chip" data-news-open-url="${escapeHtml(f.url)}" data-news-open-title="${escapeHtml(dispHeadline)}" title="${escapeHtml(t("news.trust_title", { trust: f.trust_effective.toFixed(1), category: f.category, langTag }))}">${favHtml}${escapeHtml(f.domain)} · ${f.trust_effective.toFixed(1)}${escapeHtml(confMark)}${escapeHtml(langTag)}</button>`;
     })
     .join("");
   const moreFamsTooltip = hiddenFams
@@ -219,9 +221,9 @@ export function renderNewsStoryCardHtml(
     .join(", ");
   const moreFamsPill =
     hiddenFams.length > 0
-      ? `<button type="button" class="pill" data-news-expand-fams="${escapeHtml(s.cluster_id)}" title="${escapeHtml(moreFamsTooltip)}">+${hiddenFams.length}</button>`
+      ? `<button type="button" class="chip" data-news-expand-fams="${escapeHtml(s.cluster_id)}" title="${escapeHtml(moreFamsTooltip)}">+${hiddenFams.length}</button>`
       : isExpanded && fams.length > 2
-        ? `<button type="button" class="pill" data-news-expand-fams="${escapeHtml(s.cluster_id)}" title="${escapeHtml(t("news.collapse_sources"))}">${escapeHtml(t("news.less"))}</button>`
+        ? `<button type="button" class="chip" data-news-expand-fams="${escapeHtml(s.cluster_id)}" title="${escapeHtml(t("news.collapse_sources"))}">${escapeHtml(t("news.less"))}</button>`
         : "";
 
   const reasonsParts = s.brain_match_reasons ?? [];
@@ -260,10 +262,10 @@ export function renderNewsStoryCardHtml(
 
   const secondActionHtml =
     secondActionKind === "perspectives"
-      ? `<button type="button" class="btn-text" data-news-open-perspectives="${escapeHtml(s.cluster_id)}">${escapeHtml(t("news.perspectives_n", { count: Math.max(1, fams.length) }))}</button>`
+      ? `<button type="button" class="btn btn--ghost btn--s" data-news-open-perspectives="${escapeHtml(s.cluster_id)}">${escapeHtml(t("news.perspectives_n", { count: Math.max(1, fams.length) }))}</button>`
       : secondActionKind === "translate" && leadArt
-        ? `<button type="button" class="btn-text" data-news-translate="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.translate_arrow", { lang: artLang, target: primaryLang }))}</button>`
-        : `<button type="button" class="btn-text" data-news-ask-chat="${escapeHtml(dispHeadline)}">${escapeHtml(t("news.ask_in_chat"))}</button>`;
+        ? `<button type="button" class="btn btn--ghost btn--s" data-news-translate="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.translate_arrow", { lang: artLang, target: primaryLang }))}</button>`
+        : `<button type="button" class="btn btn--ghost btn--s" data-news-ask-chat="${escapeHtml(dispHeadline)}">${escapeHtml(t("news.ask_in_chat"))}</button>`;
 
   const menuOpen = state.newsStoryMenuId === s.cluster_id;
   const pinnedStoryId = pinnedByCluster.get(s.cluster_id) ?? "";
@@ -275,7 +277,7 @@ export function renderNewsStoryCardHtml(
       : "";
 
   return `
-    <article class="story ${thumbHtml ? "" : "no-thumb"}" data-news-cluster="${escapeHtml(s.cluster_id)}">
+    <article class="story ${thumbHtml ?"" : "no-thumb"}" data-news-cluster="${escapeHtml(s.cluster_id)}">
       ${thumbHtml}
       <div class="story-c">
         <div class="story-meta">
@@ -293,28 +295,28 @@ export function renderNewsStoryCardHtml(
         ${bulletsHtml}
         ${reasonsHtml}
         <div class="story-foot">
-          <div class="pills ${isExpanded ? "expanded" : ""}">
+          <div class="pills ${isExpanded ?"expanded" : ""}">
             ${famHtml}${moreFamsPill}
           </div>
           <div class="acts">
             ${
               !inChat && leadArt
-                ? `<button type="button" class="btn-text pri" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
+                ? `<button type="button" class="link" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
                 : ""
             }
             ${
               inChat && leadUrl
-                ? `<button type="button" class="btn-text pri" data-news-open-url="${escapeHtml(leadUrl)}" data-news-open-title="${escapeHtml(dispHeadline)}">${escapeHtml(t("news.open_original"))}</button>`
+                ? `<button type="button" class="link" data-news-open-url="${escapeHtml(leadUrl)}" data-news-open-title="${escapeHtml(dispHeadline)}">${escapeHtml(t("news.open_original"))}</button>`
                 : ""
             }
             ${
               inChat && leadArt
-                ? `<button type="button" class="btn-text" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
+                ? `<button type="button" class="btn btn--ghost btn--s" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
                 : ""
             }
             ${
               hasClusterTr
-                ? `<button type="button" class="btn-text" data-news-toggle-orig="${escapeHtml(s.cluster_id)}">${escapeHtml(
+                ? `<button type="button" class="btn btn--ghost btn--s" data-news-toggle-orig="${escapeHtml(s.cluster_id)}">${escapeHtml(
                     showOrig
                       ? t("news.tr_show_tr", { src: trSrc, tgt: trTgt })
                       : t("news.tr_show_orig", { src: trSrc })
@@ -324,17 +326,17 @@ export function renderNewsStoryCardHtml(
             ${secondActionHtml}
             <button
               type="button"
-              class="btn-text ${pinnedStoryId ? "pri" : ""}"
+              class="btn btn--ghost btn--s ${pinnedStoryId ?"on" : ""}"
               data-news-pin-story="${escapeHtml(s.cluster_id)}"
               data-news-pinned-id="${escapeHtml(pinnedStoryId)}"
             >${icon("pin", "ico-sm")}<span>${escapeHtml(
                 pinnedStoryId ? t("news.pinned_story") : t("news.pin_story")
               )}</span></button>
-            <button type="button" class="btn-text" data-news-save-brain="${escapeHtml(s.cluster_id)}">${escapeHtml(t("common.save"))}</button>
+            <button type="button" class="btn btn--ghost btn--s" data-news-save-brain="${escapeHtml(s.cluster_id)}">${escapeHtml(t("common.save"))}</button>
             <div class="story-more-anchor">
               <button
                 type="button"
-                class="icon-btn"
+                class="ibtn"
                 data-news-story-menu="${escapeHtml(s.cluster_id)}"
                 title="${escapeHtml(t("news.more_actions"))}"
                 aria-expanded="${menuOpen ? "true" : "false"}"
@@ -412,7 +414,7 @@ function renderTrackedStoriesLaneHtml(): string {
       <div class="card inset">
         <div class="card-h">
           <b>${escapeHtml(t("news.story_empty_title"))}</b>
-          <button type="button" class="btn primary sm" data-news-goto-top="1">${escapeHtml(t("news.story_goto_top"))}</button>
+          <button type="button" class="btn btn--primary btn--s" data-news-goto-top="1">${escapeHtml(t("news.story_goto_top"))}</button>
         </div>
         <div class="settings-card-note">${escapeHtml(t("news.story_empty_sub"))}</div>
       </div>
@@ -435,7 +437,7 @@ function renderTrackedStoriesLaneHtml(): string {
               const uTitle = u.title_tr || u.title;
               const uSnip = u.snippet_tr || u.snippet;
               return `
-                <div class="tracked-update-row ${u.is_new ? "is-new" : ""}">
+                <div class="tracked-update-row ${u.is_new ?"is-new" : ""}">
                   <div class="tracked-update-meta">
                     <span class="badge soft">${idx + 1}</span>
                     ${u.is_new ? `<span class="badge accent">${escapeHtml(t("news.story_new_badge"))}</span>` : ""}
@@ -446,8 +448,8 @@ function renderTrackedStoriesLaneHtml(): string {
                   <div class="tracked-update-title">${escapeHtml(uTitle)}</div>
                   ${uSnip ? `<div class="tracked-update-snip">${escapeHtml(uSnip.slice(0, 220))}</div>` : ""}
                   <div class="tracked-update-acts">
-                    <button type="button" class="btn-text pri" data-news-open-reader="${escapeHtml(u.article_id)}">${escapeHtml(t("news.open_reader"))}</button>
-                    <button type="button" class="btn-text" data-news-open-url="${escapeHtml(u.url)}" data-news-open-title="${escapeHtml(uTitle)}">${escapeHtml(t("news.open_live_tab"))}</button>
+                    <button type="button" class="link" data-news-open-reader="${escapeHtml(u.article_id)}">${escapeHtml(t("news.open_reader"))}</button>
+                    <button type="button" class="btn btn--ghost btn--s" data-news-open-url="${escapeHtml(u.url)}" data-news-open-title="${escapeHtml(uTitle)}">${escapeHtml(t("news.open_live_tab"))}</button>
                   </div>
                 </div>
               `;
@@ -480,14 +482,14 @@ function renderTrackedStoriesLaneHtml(): string {
 
               <div class="story-foot">
                 <div class="acts">
-                  <button type="button" class="btn primary sm" data-tracked-open-persp="${escapeHtml(st.story_id)}" data-tracked-title="${escapeHtml(st.title)}">${escapeHtml(t("news.story_perspectives_btn"))}</button>
-                  <button type="button" class="btn sm" data-tracked-refresh="${escapeHtml(st.story_id)}">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.story_refresh_overview"))}</span></button>
+                  <button type="button" class="btn btn--primary btn--s" data-tracked-open-persp="${escapeHtml(st.story_id)}" data-tracked-title="${escapeHtml(st.title)}">${escapeHtml(t("news.story_perspectives_btn"))}</button>
+                  <button type="button" class="btn btn--s" data-tracked-refresh="${escapeHtml(st.story_id)}">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.story_refresh_overview"))}</span></button>
                   ${
                     st.unread_updates > 0
-                      ? `<button type="button" class="btn sm" data-tracked-read="${escapeHtml(st.story_id)}">${escapeHtml(t("news.story_mark_read"))}</button>`
+                      ? `<button type="button" class="btn btn--s" data-tracked-read="${escapeHtml(st.story_id)}">${escapeHtml(t("news.story_mark_read"))}</button>`
                       : ""
                   }
-                  <button type="button" class="btn-text" data-tracked-unpin="${escapeHtml(st.story_id)}">${icon("pin", "ico-sm")}<span>${escapeHtml(t("news.unpin_story"))}</span></button>
+                  <button type="button" class="btn btn--ghost btn--s" data-tracked-unpin="${escapeHtml(st.story_id)}">${icon("pin", "ico-sm")}<span>${escapeHtml(t("news.unpin_story"))}</span></button>
                 </div>
               </div>
 
@@ -519,7 +521,7 @@ function renderPerspectivesLaneHtml(): string {
     .slice(0, 10)
     .map(
       (tp) =>
-        `<button type="button" class="pill" ${isStreaming ? "disabled" : ""} data-persp-pick-topic="${escapeHtml(tp.name)}">${escapeHtml(tp.name)}</button>`
+        `<button type="button" class="chip" ${isStreaming ? "disabled" : ""} data-persp-pick-topic="${escapeHtml(tp.name)}">${escapeHtml(tp.name)}</button>`
     )
     .join("");
 
@@ -527,7 +529,7 @@ function renderPerspectivesLaneHtml(): string {
     .slice(0, 8)
     .map(
       (fs) =>
-        `<button type="button" class="pill ${fs.unread_updates > 0 ? "accent" : ""}" ${isStreaming ? "disabled" : ""} data-persp-pick-followed="${escapeHtml(fs.story_id)}" data-persp-pick-title="${escapeHtml(fs.title)}">${escapeHtml(fs.title.length > 50 ? `${fs.title.slice(0, 49)}...` : fs.title)}${fs.update_count > 1 ? ` · ${fs.update_count}` : ""}</button>`
+        `<button type="button" class="chip ${fs.unread_updates > 0 ?"accent" : ""}" ${isStreaming ? "disabled" : ""} data-persp-pick-followed="${escapeHtml(fs.story_id)}" data-persp-pick-title="${escapeHtml(fs.title)}">${escapeHtml(fs.title.length > 50 ? `${fs.title.slice(0, 49)}...` : fs.title)}${fs.update_count > 1 ? ` · ${fs.update_count}` : ""}</button>`
     )
     .join("");
 
@@ -535,7 +537,7 @@ function renderPerspectivesLaneHtml(): string {
     .slice(0, 5)
     .map((s) => {
       const headline = s.translated_headline || s.headline;
-      return `<button type="button" class="pill" ${isStreaming ? "disabled" : ""} data-persp-pick-cluster="${escapeHtml(s.cluster_id)}" data-persp-pick-title="${escapeHtml(headline)}">${escapeHtml(headline.length > 52 ? `${headline.slice(0, 51)}...` : headline)}</button>`;
+      return `<button type="button" class="chip" ${isStreaming ? "disabled" : ""} data-persp-pick-cluster="${escapeHtml(s.cluster_id)}" data-persp-pick-title="${escapeHtml(headline)}">${escapeHtml(headline.length > 52 ? `${headline.slice(0, 51)}...` : headline)}</button>`;
     })
     .join("");
 
@@ -595,9 +597,9 @@ function renderPerspectivesLaneHtml(): string {
           ${
             topics.length === 0
               ? `
-            <button type="button" class="pill" data-persp-pick-topic="European energy policy and grid tariffs">European energy policy</button>
-            <button type="button" class="pill" data-persp-pick-topic="Global AI regulation and chip export rules">AI regulation &amp; chips</button>
-            <button type="button" class="pill" data-persp-pick-topic="ECB and Federal Reserve interest rates">Central bank rates</button>
+            <button type="button" class="chip" data-persp-pick-topic="European energy policy and grid tariffs">European energy policy</button>
+            <button type="button" class="chip" data-persp-pick-topic="Global AI regulation and chip export rules">AI regulation &amp; chips</button>
+            <button type="button" class="chip" data-persp-pick-topic="ECB and Federal Reserve interest rates">Central bank rates</button>
           `
               : ""
           }
@@ -612,7 +614,7 @@ function renderPerspectivesLaneHtml(): string {
         <div class="persp-chips-row">
           <span class="persp-chips-label">${escapeHtml(t("news.persp_tracked_topics"))}:</span>
           ${topicChipsHtml || `<span class="muted">${escapeHtml(t("news.no_topics_yet"))}</span>`}
-          <button type="button" class="btn-text end" data-news-open-settings="chat">${icon("settings", "ico-sm")}<span>${escapeHtml(t("news.persp_manage_topics"))}</span></button>
+          <button type="button" class="btn btn--ghost btn--s end" data-news-open-settings="chat">${icon("settings", "ico-sm")}<span>${escapeHtml(t("news.persp_manage_topics"))}</span></button>
         </div>
         ${
           followedChipsHtml
@@ -648,7 +650,7 @@ function renderPerspectivesLaneHtml(): string {
             placeholder="${escapeHtml(t("news.persp_topic_ph"))}"
             ${isStreaming ? "disabled" : ""}
           />
-          <button id="persp-send-btn" type="button" class="btn primary" ${isStreaming ? "disabled" : ""}>
+          <button id="persp-send-btn" type="button" class="btn btn--primary" ${isStreaming ? "disabled" : ""}>
             <span>${escapeHtml(t("news.persp_compare_btn"))}</span>
           </button>
         </div>
@@ -674,7 +676,7 @@ function renderTopicsLaneHtml(): string {
         <b>${escapeHtml(t("news.tracked_topics_title"))}</b>
         ${
           topics.length > 0
-            ? `<button id="news-match-topic-feeds-btn" type="button" class="btn-text">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.match_topic_feeds_btn"))}</span></button>`
+            ? `<button id="news-match-topic-feeds-btn" type="button" class="btn btn--ghost btn--s">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.match_topic_feeds_btn"))}</span></button>`
             : ""
         }
         <span class="end muted">${escapeHtml(t("news.topics_scrubber_note"))}</span>
@@ -682,7 +684,7 @@ function renderTopicsLaneHtml(): string {
       <div class="form-row">
         <input id="news-topic-name-input" class="input" placeholder="${escapeHtml(t("news.topic_name_placeholder"))}" />
         <input id="news-topic-kw-input" class="input" placeholder="${escapeHtml(t("news.topic_kw_placeholder"))}" />
-        <button id="news-topic-add-btn" type="button" class="btn primary">${icon("plus", "ico-sm")}<span>${escapeHtml(t("news.track_topic"))}</span></button>
+        <button id="news-topic-add-btn" type="button" class="btn btn--primary">${icon("plus", "ico-sm")}<span>${escapeHtml(t("news.track_topic"))}</span></button>
       </div>
     </div>
     ${
@@ -699,8 +701,8 @@ function renderTopicsLaneHtml(): string {
                     ${tp.suppressed ? ` <span class="flag">${escapeHtml(t("news.suppressed"))}</span>` : ""}
                     ${tp.badge_unread ? ` <span class="badge">${escapeHtml(t("news.watch_badge"))}</span>` : ""}
                   </span>
-                  <button type="button" class="btn-text" data-news-ask-chat="${escapeHtml(queryTextForTopic(tp))}">${escapeHtml(t("news.query_now"))}</button>
-                  <button type="button" class="btn-text" data-news-topic-del="${escapeHtml(tp.topic_id)}">${escapeHtml(t("news.remove"))}</button>
+                  <button type="button" class="btn btn--ghost btn--s" data-news-ask-chat="${escapeHtml(queryTextForTopic(tp))}">${escapeHtml(t("news.query_now"))}</button>
+                  <button type="button" class="btn btn--ghost btn--s" data-news-topic-del="${escapeHtml(tp.topic_id)}">${escapeHtml(t("news.remove"))}</button>
                 </div>
                 <div class="source-row-meta">
                   ${escapeHtml(t("news.topic_meta", {
@@ -766,11 +768,11 @@ function renderSourcesLaneHtml(): string {
         <input id="news-add-feed-url" class="input" placeholder="${escapeHtml(t("news.add_feed_placeholder"))}" />
         <input id="news-add-feed-title" class="input" placeholder="${escapeHtml(t("news.optional_label"))}" />
         <button id="news-add-feed-btn" type="button" class="btn">${icon("plus", "ico-sm")}<span>${escapeHtml(t("news.add_feed_btn"))}</span></button>
-        <button id="news-capture-interests-btn" type="button" class="btn-text">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.capture_interests_btn"))}</span></button>
+        <button id="news-capture-interests-btn" type="button" class="btn btn--ghost btn--s">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.capture_interests_btn"))}</span></button>
         ${
           shownFeedCount > 0
-            ? `<button id="news-sync-shown-btn" type="button" class="btn-text">${escapeHtml(t("news.sync_shown_btn"))}</button>
-               <button id="news-pause-shown-btn" type="button" class="btn-text">${escapeHtml(t("news.pause_shown_btn"))}</button>`
+            ? `<button id="news-sync-shown-btn" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("news.sync_shown_btn"))}</button>
+               <button id="news-pause-shown-btn" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("news.pause_shown_btn"))}</button>`
             : ""
         }
       </div>
@@ -798,7 +800,7 @@ function renderSourcesLaneHtml(): string {
                       ? ` <span class="badge soft" title="${escapeHtml(t("news.conflict_title"))}">${escapeHtml(t("news.conflict_badge"))}</span>`
                       : "";
                     const rubricTag = d.rubric ? ` · rubric: ${d.rubric}` : "";
-                    const feedsHtml = d.feeds
+                    const feedsHtml = (d.feeds ?? [])
                       .map((f) => {
                         const topicHint = (f.topic_tags ?? []).join(", ");
                         const badgeText = !f.enabled
@@ -816,8 +818,8 @@ function renderSourcesLaneHtml(): string {
                       <div class="news-src-rss-row"${topicHint ? ` title="${escapeHtml(topicHint)}"` : ""}>
                         <span class="truncate">RSS (${escapeHtml(f.language)}): ${escapeHtml(f.feed_url)}</span>
                         ${autoBadge}
-                        <span class="badge ${f.enabled && f.last_fetched_at > 0 ? "good" : "soft"}">${escapeHtml(badgeText)}</span>
-                        <button type="button" class="btn-text" data-news-toggle-feed="${escapeHtml(f.feed_id)}" data-enabled="${f.enabled ? "0" : "1"}">${escapeHtml(f.enabled ? t("news.pause") : t("news.sync"))}</button>
+                        <span class="badge ${f.enabled && f.last_fetched_at > 0 ?"good" : "soft"}">${escapeHtml(badgeText)}</span>
+                        <button type="button" class="btn btn--ghost btn--s" data-news-toggle-feed="${escapeHtml(f.feed_id)}" data-enabled="${f.enabled ? "0" : "1"}">${escapeHtml(f.enabled ? t("news.pause") : t("news.sync"))}</button>
                       </div>`;
                       })
                       .join("");
@@ -836,7 +838,7 @@ function renderSourcesLaneHtml(): string {
                             <span class="slider-val" data-news-src-slider-val="${escapeHtml(d.domain)}">${personalVal.toFixed(1)}</span>
                             ${
                               d.personal !== null
-                                ? `<button type="button" class="btn-text" data-news-src-reset="${escapeHtml(d.domain)}">${escapeHtml(t("common.reset"))}</button>`
+                                ? `<button type="button" class="btn btn--ghost btn--s" data-news-src-reset="${escapeHtml(d.domain)}">${escapeHtml(t("common.reset"))}</button>`
                                 : ""
                             }
                           </div>
@@ -884,8 +886,8 @@ function renderReaderOverlayHtml(): string {
               ? `<button id="news-reader-toggle-orig-btn" type="button" class="btn">${escapeHtml(showingTranslated ? t("news.show_original", { lang: art.language || "?" }) : t("news.show_translation"))}</button>`
               : `<button type="button" class="btn" data-news-translate="${escapeHtml(art.article_id)}">${icon("translate", "ico-sm")}<span>${escapeHtml(t("news.translate"))}</span></button>`
           }
-          <button type="button" class="btn primary" data-news-open-url="${escapeHtml(art.url)}" data-news-open-title="${escapeHtml(displayTitle)}">${icon("external", "ico-sm")}<span>${escapeHtml(t("news.open_live_tab"))}</span></button>
-          <button id="news-reader-close-btn" type="button" class="icon-btn" title="${escapeHtml(t("news.close_reader"))}">${icon("x", "ico-sm")}</button>
+          <button type="button" class="btn btn--primary" data-news-open-url="${escapeHtml(art.url)}" data-news-open-title="${escapeHtml(displayTitle)}">${icon("external", "ico-sm")}<span>${escapeHtml(t("news.open_live_tab"))}</span></button>
+          <button id="news-reader-close-btn" type="button" class="ibtn ibtn--s" title="${escapeHtml(t("news.close_reader"))}">${icon("x", "ico-sm")}</button>
         </span>
       </div>
       <div class="reader">
@@ -971,7 +973,7 @@ export function renderNewsLaneView(
       <div class="card inset news-onboard-banner">
         <div class="card-h">
           <b>${escapeHtml(t("news.empty_onboard_banner_title"))}</b>
-          <button type="button" class="btn primary sm" data-news-open-settings="chat">${escapeHtml(t("news.open_settings_btn"))}</button>
+          <button type="button" class="btn btn--primary btn--s" data-news-open-settings="chat">${escapeHtml(t("news.open_settings_btn"))}</button>
         </div>
         <div class="settings-card-note">${escapeHtml(t("news.empty_onboard_banner_sub"))}</div>
       </div>
@@ -994,7 +996,7 @@ export function renderNewsLaneView(
       ? `
       <div class="banner news-filter-bar">
         <span>${escapeHtml(t("news.filtered_by", { query: state.newsStoriesFilterQuery }))}</span>
-        <button id="news-clear-filter-btn" type="button" class="btn sm">${escapeHtml(t("news.clear_filter"))}</button>
+        <button id="news-clear-filter-btn" type="button" class="btn btn--s">${escapeHtml(t("news.clear_filter"))}</button>
       </div>
     `
       : "";
@@ -1021,7 +1023,7 @@ export function renderNewsLaneView(
             ${icon("reload", "ico-sm")}
             <span>${escapeHtml(t("news.sync_feeds_btn"))}</span>
           </button>
-          <button id="news-refresh-search-btn" class="btn primary" type="button">
+          <button id="news-refresh-search-btn" class="btn btn--primary" type="button">
             ${icon("search", "ico-sm")}
             <span>${escapeHtml(t("news.refresh_web_btn"))}</span>
           </button>
@@ -1089,7 +1091,7 @@ export function renderNewsSettingsManualView(
             ${icon("reload", "ico-sm")}
             <span>${escapeHtml(t("news.sync_feeds_btn"))}</span>
           </button>
-          <button id="news-refresh-search-btn" class="btn primary" type="button">
+          <button id="news-refresh-search-btn" class="btn btn--primary" type="button">
             ${icon("search", "ico-sm")}
             <span>${escapeHtml(t("news.refresh_web_btn"))}</span>
           </button>
@@ -1107,27 +1109,24 @@ export function renderNewsSettingsManualView(
           : ""
       }
 
-      <section class="acc news-manual-acc ${acc.topics ? "" : "closed"}" data-ns-acc="topics">
-        <button class="acc-h" type="button" data-ns-acc-toggle="topics" aria-expanded="${acc.topics ? "true" : "false"}">
-          <span class="rail-acc-chevron">${icon("chev", "ico-sm")}</span>
-          <span class="label">${escapeHtml(t("news.manual_topics_head"))}</span>
-          <span class="acc-count">${escapeHtml(tCount("news.manual_topics_count", state.newsTopics.length))}</span>
-        </button>
-        <div class="acc-body">
-          ${renderTopicsLaneHtml()}
-        </div>
-      </section>
-
-      <section class="acc news-manual-acc ${acc.sources ? "" : "closed"}" data-ns-acc="sources">
-        <button class="acc-h" type="button" data-ns-acc-toggle="sources" aria-expanded="${acc.sources ? "true" : "false"}">
-          <span class="rail-acc-chevron">${icon("chev", "ico-sm")}</span>
-          <span class="label">${escapeHtml(t("news.manual_sources_head"))}</span>
-          <span class="acc-count">${escapeHtml(t("news.manual_sources_count", { enabled: enabledFeeds, total: totalScored }))}</span>
-        </button>
-        <div class="acc-body">
-          ${renderSourcesLaneHtml()}
-        </div>
-      </section>
+      ${renderDisclosureHtml({
+        open: acc.topics,
+        title: t("news.manual_topics_head"),
+        subtitle: tCount("news.manual_topics_count", state.newsTopics.length),
+        triggerAttrs: `data-ns-acc-toggle="topics"`,
+        bodyHtml: acc.topics ? renderTopicsLaneHtml() : "",
+        extraClass: "news-manual-acc",
+        containerAttrs: `data-ns-acc="topics"`,
+      })}
+      ${renderDisclosureHtml({
+        open: acc.sources,
+        title: t("news.manual_sources_head"),
+        subtitle: t("news.manual_sources_count", { enabled: enabledFeeds, total: totalScored }),
+        triggerAttrs: `data-ns-acc-toggle="sources"`,
+        bodyHtml: acc.sources ? renderSourcesLaneHtml() : "",
+        extraClass: "news-manual-acc",
+        containerAttrs: `data-ns-acc="sources"`,
+      })}
     </div>
   `;
 
@@ -1228,9 +1227,9 @@ export function bindNewsStoryCardEvents(
       url: btn.getAttribute("data-news-open-url") ?? "",
       title: btn.getAttribute("data-news-open-title") ?? "",
     });
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
       const { url, title } = readNewsTarget();
-      if (url) opts.onOpenSiteUrl(url, title, true);
+      if (url) opts.onOpenSiteUrl(url, title, shouldActivateOnClick(e as MouseEvent));
     });
     btn.addEventListener("mousedown", (e) => {
       if ((e as MouseEvent).button === 1) e.preventDefault();

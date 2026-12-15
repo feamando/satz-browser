@@ -1,6 +1,8 @@
 import {
   openExternalMailtoViaTauri,
   sidecarConfirmMailSend,
+  sidecarExportEvalLogs,
+  sidecarFetchEvalLogsSummary,
   sidecarFetchTelemetryBugContext,
   sidecarGetMailOutboxStatus,
   sidecarPrepareMailSend,
@@ -20,6 +22,8 @@ import {
   buildWebmailComposeUrl,
   getActiveHttpTabDomain,
   getClientBreadcrumbs,
+  getLocalDateString,
+  getLocalTzOffsetMinutes,
   recordClientTelemetry,
   resolveFeedbackRecipient,
 } from "./telemetry_client";
@@ -32,7 +36,72 @@ export interface FeedbackModalActions {
   onOpenProfileUnlock?: () => void;
   onOpenMailSettings?: () => void;
   onOpenWebmailTab?: (url: string, title: string) => Promise<void> | void;
-  onSaveReportTxt?: (filename: string, content: string) => Promise<void> | void;
+  onSaveReportTxt?: (
+    filename: string,
+    content: string,
+    opts?: { extension?: string; mimeType?: string; filterName?: string }
+  ) => Promise<void> | void;
+}
+
+let evalFetchSeq = 0;
+
+function shiftLocalDateStr(daysDelta: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + daysDelta);
+  return getLocalDateString(d);
+}
+
+async function refreshEvalDraftExport(onLoaded?: () => void): Promise<void> {
+  const draft = state.feedbackDraft;
+  const today = getLocalDateString();
+  if (!draft.evalStartDate) draft.evalStartDate = today;
+  if (!draft.evalEndDate) draft.evalEndDate = draft.evalStartDate;
+  if (draft.evalStartDate > draft.evalEndDate) {
+    draft.evalEndDate = draft.evalStartDate;
+  }
+  if (!state.sidecar.online) {
+    draft.evalLoading = false;
+    onLoaded?.();
+    return;
+  }
+
+  const seq = ++evalFetchSeq;
+  draft.evalLoading = true;
+  const tzOffsetMin = getLocalTzOffsetMinutes();
+  try {
+    const [sumRes, expRes] = await Promise.all([
+      sidecarFetchEvalLogsSummary({
+        startDate: draft.evalStartDate,
+        endDate: draft.evalEndDate,
+        tzOffsetMin,
+        includePreunlock: draft.evalIncludePreunlock,
+      }),
+      sidecarExportEvalLogs({
+        start_date: draft.evalStartDate,
+        end_date: draft.evalEndDate,
+        tz_offset_min: tzOffsetMin,
+        include_preunlock: draft.evalIncludePreunlock,
+        scrub_pii: draft.evalScrubPii,
+        include_context: draft.evalIncludeContext,
+        format: "jsonl",
+      }),
+    ]);
+    if (seq !== evalFetchSeq) return;
+    if (sumRes && sumRes.ok) {
+      draft.evalSummary = sumRes;
+      state.evalLogsSummary = sumRes;
+    }
+    if (expRes && expRes.ok) {
+      draft.evalExport = expRes;
+    } else {
+      draft.evalExport = null;
+    }
+  } finally {
+    if (seq === evalFetchSeq) {
+      draft.evalLoading = false;
+      onLoaded?.();
+    }
+  }
 }
 
 let outboxWatcher: OutboxStatusWatcher | null = null;
@@ -157,6 +226,11 @@ export function openFeedbackModal(
     draft.externalPanelOpen = opts.openExternal;
   }
 
+  if (!draft.evalStartDate || !draft.evalEndDate || opts?.kind === "eval") {
+    const today = getLocalDateString();
+    draft.evalStartDate = today;
+    draft.evalEndDate = today;
+  }
   draft.sending = false;
   draft.confirmOutboxId = undefined;
   draft.confirmToken = undefined;
@@ -164,6 +238,7 @@ export function openFeedbackModal(
   draft.statusMsg = "";
   draft.statusTone = "info";
   draft.telemetryLoading = state.sidecar.online;
+  draft.evalLoading = state.sidecar.online && draft.kind === "eval";
 
   if (!draft.selectedAccountId && state.mailAccounts.length > 0) {
     draft.selectedAccountId = state.mailAccounts[0].id;
@@ -177,6 +252,14 @@ export function openFeedbackModal(
     metrics: { kind: draft.kind, has_mail: state.mailAccounts.length > 0 },
   });
   scheduleWebviewLayoutSync();
+
+  if (draft.kind === "eval") {
+    void refreshEvalDraftExport(() => {
+      if (state.feedbackModalOpen) {
+        onLoaded?.();
+      }
+    });
+  }
 
   if (draft.queuedOutboxId && state.sidecar.online) {
     const prevQueuedId = draft.queuedOutboxId;
@@ -278,11 +361,18 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
   const activeDomain = getActiveHttpTabDomain();
 
   const fullSubject = buildFeedbackEmailSubject(draft.kind, draft.subject);
-  const fullBody = assembleFeedbackEmailBody(draft, { activeTabDomain: activeDomain });
+  const fullBody = assembleFeedbackEmailBody(draft, {
+    activeTabDomain: activeDomain,
+    includeInlineEvalContent: false,
+  });
+  const externalBody = assembleFeedbackEmailBody(draft, {
+    activeTabDomain: activeDomain,
+    includeInlineEvalContent: true,
+  });
   const completeExternalText = assembleCompleteExternalEmailText(
     recipient,
     fullSubject,
-    fullBody
+    externalBody
   );
   const telPreviewText = assembleTelemetryPreviewText(draft, {
     activeTabDomain: activeDomain,
@@ -299,14 +389,18 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
       ? t("feedback.desc_ph_bug")
       : draft.kind === "feature"
         ? t("feedback.desc_ph_feature")
-        : t("feedback.desc_ph_support");
+        : draft.kind === "eval"
+          ? t("feedback.desc_ph_eval")
+          : t("feedback.desc_ph_support");
 
   const subjectPlaceholder =
     draft.kind === "bug"
       ? t("feedback.subject_ph_bug")
       : draft.kind === "feature"
         ? t("feedback.subject_ph_feature")
-        : t("feedback.subject_ph_support");
+        : draft.kind === "eval"
+          ? t("feedback.subject_ph_eval")
+          : t("feedback.subject_ph_support");
 
   const accountPickerHtml =
     hasSatzMail && accounts.length > 1
@@ -319,7 +413,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
             .join("")}
         </select>`
       : hasSatzMail && accounts.length === 1
-        ? `<span class="pill">${escapeHtml(t("feedback.from_badge", { email: accounts[0].email }))}</span>`
+        ? `<span class="badge soft">${escapeHtml(t("feedback.from_badge", { email: accounts[0].email }))}</span>`
         : "";
 
   const satzMailHintHtml = hasSatzMail
@@ -329,7 +423,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
            <span class="muted">${escapeHtml(t("feedback.satz_locked_hint"))}</span>
            ${
              actions.onOpenProfileUnlock
-               ? `<button id="feedback-unlock-btn" type="button" class="btn-text pri">${escapeHtml(t("rail.unlock_profile"))}</button>`
+               ? `<button id="feedback-unlock-btn" type="button" class="link">${escapeHtml(t("rail.unlock_profile"))}</button>`
                : ""
            }
          </div>`
@@ -337,7 +431,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
            <span class="muted">${escapeHtml(t("feedback.satz_nomail_hint"))}</span>
            ${
              actions.onOpenMailSettings
-               ? `<button id="feedback-setup-mail-btn" type="button" class="btn-text pri">${escapeHtml(t("feedback.setup_mail_btn"))}</button>`
+               ? `<button id="feedback-setup-mail-btn" type="button" class="link">${escapeHtml(t("feedback.setup_mail_btn"))}</button>`
                : ""
            }
          </div>`;
@@ -348,7 +442,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
            <div><b>${escapeHtml(t("mail.confirm_send_heading"))}</b></div>
            <div class="gate">${escapeHtml(draft.confirmLine ?? "")}</div>
            <div class="acts">
-             <button id="feedback-confirm-send-btn" type="button" class="btn primary">${escapeHtml(t("mail.confirm_send_btn"))}</button>
+             <button id="feedback-confirm-send-btn" type="button" class="btn btn--primary">${escapeHtml(t("mail.confirm_send_btn"))}</button>
              <button id="feedback-cancel-send-btn" type="button" class="btn">${escapeHtml(t("common.cancel"))}</button>
            </div>
          </div>`
@@ -362,6 +456,120 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
        </div>`
     : "";
 
+  const todayStr = getLocalDateString();
+  const yesterdayStr = shiftLocalDateStr(-1);
+  const threeDaysStr = shiftLocalDateStr(-2);
+  const sevenDaysStr = shiftLocalDateStr(-6);
+  const evalStart = draft.evalStartDate || todayStr;
+  const evalEnd = draft.evalEndDate || evalStart;
+  const evalSummary = draft.evalSummary;
+  const evalExport = draft.evalExport;
+  const evalCount = evalExport?.included_count ?? evalSummary?.count ?? 0;
+  const evalBytes = evalExport?.size_bytes ?? evalSummary?.estimated_bytes ?? 0;
+  const evalKb = Math.max(1, Math.round(evalBytes / 1024));
+  const evalEmpty = draft.kind === "eval" && !draft.evalLoading && evalCount === 0;
+  const evalShowPreunlock = Boolean(
+    evalSummary &&
+      evalSummary.scope === "profile" &&
+      (evalSummary.preunlock_count > 0 || evalSummary.preunlock_total_stored > 0)
+  );
+  const evalPreviewBody = evalExport
+    ? `${evalExport.summary_text}\n\n${evalExport.preview_sample || ""}`.trim()
+    : "";
+
+  const optionsBlockHtml =
+    draft.kind === "eval"
+      ? `<div class="feedback-eval-box">
+           <div class="feedback-eval-head">
+             <span class="label">${escapeHtml(t("feedback.eval_range_label"))}</span>
+             <span class="badge soft">${escapeHtml(
+               draft.evalLoading
+                 ? t("feedback.eval_loading")
+                 : evalCount > 0
+                   ? tCount("feedback.eval_count_badge", evalCount, { kb: evalKb })
+                   : t("feedback.eval_empty_range")
+             )}</span>
+           </div>
+           <div class="feedback-eval-presets">
+             <button type="button" class="btn ${evalStart === todayStr && evalEnd === todayStr ?"active" : ""}" data-eval-preset="today">${escapeHtml(t("feedback.eval_preset_today"))}</button>
+             <button type="button" class="btn ${evalStart === yesterdayStr && evalEnd === yesterdayStr ?"active" : ""}" data-eval-preset="yesterday">${escapeHtml(t("feedback.eval_preset_yesterday"))}</button>
+             <button type="button" class="btn ${evalStart === threeDaysStr && evalEnd === todayStr ?"active" : ""}" data-eval-preset="3d">${escapeHtml(t("feedback.eval_preset_3d"))}</button>
+             <button type="button" class="btn ${evalStart === sevenDaysStr && evalEnd === todayStr ?"active" : ""}" data-eval-preset="7d">${escapeHtml(t("feedback.eval_preset_7d"))}</button>
+           </div>
+           <div class="feedback-eval-dates">
+             <label class="feedback-eval-date-field">
+               <span class="label">${escapeHtml(t("feedback.eval_from_label"))}</span>
+               <input id="feedback-eval-start" class="input" type="date" value="${escapeHtml(evalStart)}" max="${escapeHtml(todayStr)}" />
+             </label>
+             <label class="feedback-eval-date-field">
+               <span class="label">${escapeHtml(t("feedback.eval_to_label"))}</span>
+               <input id="feedback-eval-end" class="input" type="date" value="${escapeHtml(evalEnd)}" min="${escapeHtml(evalStart)}" max="${escapeHtml(todayStr)}" />
+             </label>
+           </div>
+           <label class="kb-tel-toggle">
+             <input id="feedback-eval-scrub" type="checkbox" ${draft.evalScrubPii ? "checked" : ""} />
+             <span>${escapeHtml(t("feedback.eval_scrub_label"))}</span>
+           </label>
+           <label class="kb-tel-toggle">
+             <input id="feedback-eval-context" type="checkbox" ${draft.evalIncludeContext ? "checked" : ""} />
+             <span>${escapeHtml(t("feedback.eval_context_label"))}</span>
+           </label>
+           ${
+             evalShowPreunlock
+               ? `<label class="kb-tel-toggle">
+                    <input id="feedback-eval-preunlock" type="checkbox" ${draft.evalIncludePreunlock ? "checked" : ""} />
+                    <span>${escapeHtml(t("feedback.eval_preunlock_label", { count: evalSummary?.preunlock_count || evalSummary?.preunlock_total_stored || 0 }))}</span>
+                  </label>`
+               : ""
+           }
+           ${
+             evalExport?.truncated
+               ? `<div class="feedback-eval-warn">${escapeHtml(
+                   t("feedback.eval_truncated_warn", {
+                     included: evalExport.included_count,
+                     total: evalExport.total_count,
+                   })
+                 )}</div>`
+               : ""
+           }
+           ${
+             evalExport && evalExport.included_count > 0
+               ? `<details id="feedback-tel-preview-details" class="feedback-tel-details" ${prevDetailsOpen ? "open" : ""}>
+                    <summary class="btn btn--ghost btn--s">${escapeHtml(t("feedback.eval_preview_toggle", { filename: evalExport.filename }))}</summary>
+                    <pre class="feedback-tel-pre mono">${escapeHtml(evalPreviewBody)}</pre>
+                  </details>`
+               : ""
+           }
+         </div>`
+      : `<div class="feedback-options-col">
+           <label class="kb-tel-toggle">
+             <input id="feedback-include-tel" type="checkbox" ${draft.includeTelemetry ? "checked" : ""} />
+             <span>${escapeHtml(t("feedback.include_tel_label"))}</span>
+             <span class="badge soft">${escapeHtml(tCount("feedback.tel_badge", sidecarEventCt, { errors: sidecarErrCt }))}</span>
+           </label>
+           ${
+             activeDomain
+               ? `<label class="kb-tel-toggle">
+                    <input id="feedback-include-domain" type="checkbox" ${draft.includeCurrentDomain ? "checked" : ""} />
+                    <span>${escapeHtml(t("feedback.include_domain_label", { domain: activeDomain }))}</span>
+                  </label>`
+               : ""
+           }
+           ${
+             draft.includeTelemetry
+               ? `<details id="feedback-tel-preview-details" class="feedback-tel-details" ${prevDetailsOpen ? "open" : ""}>
+                    <summary class="btn btn--ghost btn--s">${escapeHtml(draft.telemetryLoading ? t("feedback.tel_loading") : t("feedback.tel_preview_toggle"))}</summary>
+                    <pre class="feedback-tel-pre mono">${escapeHtml(telPreviewText)}</pre>
+                  </details>`
+               : ""
+           }
+         </div>`;
+
+  const saveExtLabel =
+    draft.kind === "eval" && evalExport?.content
+      ? t("feedback.eval_save_jsonl_btn")
+      : t("feedback.ext_save_txt_btn");
+
   const externalPanelHtml = draft.externalPanelOpen
     ? `<div class="card inset feedback-external-panel">
          <div class="card-h">
@@ -369,7 +577,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
            <span class="end muted">${escapeHtml(t("feedback.ext_panel_sub"))}</span>
          </div>
          <div class="feedback-ext-actions">
-           <button id="feedback-open-mailto-btn" type="button" class="btn primary">
+           <button id="feedback-open-mailto-btn" type="button" class="btn btn--primary">
              ${icon("external", "ico-sm")}
              <span>${escapeHtml(t("feedback.ext_mailto_btn"))}</span>
            </button>
@@ -383,7 +591,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
              <span>${escapeHtml(t("feedback.ext_outlook_btn"))}</span>
            </button>
            <button id="feedback-save-txt-btn" type="button" class="btn">
-             <span>${escapeHtml(t("feedback.ext_save_txt_btn"))}</span>
+             <span>${escapeHtml(saveExtLabel)}</span>
            </button>
          </div>
          <label class="label" for="feedback-full-email-preview">${escapeHtml(t("feedback.ext_preview_label"))}</label>
@@ -398,15 +606,15 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
     : "";
 
   overlay.innerHTML = `
-    <div class="card glass feedback-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("feedback.modal_title"))}">
+    <div class="card feedback-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("feedback.modal_title"))}">
       <div class="card-h">
         ${icon("feedback", "ico-sm")}
         <b>${escapeHtml(t("feedback.modal_title"))}</b>
-        <span class="pill feedback-to-pill" title="${escapeHtml(recipient)}">
+        <span class="badge soft feedback-to-pill" title="${escapeHtml(recipient)}">
           <span>${escapeHtml(t("feedback.to_label"))}</span>
           <strong>${escapeHtml(recipient)}</strong>
         </span>
-        <button id="feedback-close-btn" type="button" class="icon-btn end" title="${escapeHtml(t("common.close"))}" aria-label="${escapeHtml(t("common.close"))}">
+        <button id="feedback-close-btn" type="button" class="ibtn ibtn--s end" title="${escapeHtml(t("common.close"))}" aria-label="${escapeHtml(t("common.close"))}">
           ${icon("x", "ico-sm")}
         </button>
       </div>
@@ -416,6 +624,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
           <button type="button" data-feedback-kind="bug" aria-pressed="${draft.kind === "bug"}">${escapeHtml(t("feedback.kind_bug"))}</button>
           <button type="button" data-feedback-kind="feature" aria-pressed="${draft.kind === "feature"}">${escapeHtml(t("feedback.kind_feature"))}</button>
           <button type="button" data-feedback-kind="support" aria-pressed="${draft.kind === "support"}">${escapeHtml(t("feedback.kind_support"))}</button>
+          <button type="button" data-feedback-kind="eval" aria-pressed="${draft.kind === "eval"}">${escapeHtml(t("feedback.kind_eval"))}</button>
         </div>
         <span class="muted feedback-subj-preview truncate" title="${escapeHtml(fullSubject)}">${escapeHtml(fullSubject)}</span>
       </div>
@@ -431,38 +640,16 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
         <textarea
           id="feedback-description-input"
           class="textarea feedback-desc-textarea"
-          rows="5"
+          rows="${draft.kind === "eval" ? "3" : "5"}"
           placeholder="${escapeHtml(descPlaceholder)}"
         >${escapeHtml(draft.description)}</textarea>
       </div>
 
-      <div class="feedback-options-col">
-        <label class="kb-tel-toggle">
-          <input id="feedback-include-tel" type="checkbox" ${draft.includeTelemetry ? "checked" : ""} />
-          <span>${escapeHtml(t("feedback.include_tel_label"))}</span>
-          <span class="badge soft">${escapeHtml(tCount("feedback.tel_badge", sidecarEventCt, { errors: sidecarErrCt }))}</span>
-        </label>
-        ${
-          activeDomain
-            ? `<label class="kb-tel-toggle">
-                 <input id="feedback-include-domain" type="checkbox" ${draft.includeCurrentDomain ? "checked" : ""} />
-                 <span>${escapeHtml(t("feedback.include_domain_label", { domain: activeDomain }))}</span>
-               </label>`
-            : ""
-        }
-        ${
-          draft.includeTelemetry
-            ? `<details id="feedback-tel-preview-details" class="feedback-tel-details" ${prevDetailsOpen ? "open" : ""}>
-                 <summary class="btn-text">${escapeHtml(draft.telemetryLoading ? t("feedback.tel_loading") : t("feedback.tel_preview_toggle"))}</summary>
-                 <pre class="feedback-tel-pre mono">${escapeHtml(telPreviewText)}</pre>
-               </details>`
-            : ""
-        }
-      </div>
+      ${optionsBlockHtml}
 
       ${
         draft.statusMsg
-          ? `<div class="banner ${draft.statusTone === "danger" ? "danger" : ""}">${escapeHtml(draft.statusMsg)}</div>`
+          ? `<div class="banner ${draft.statusTone ==="danger" ? "danger" : ""}">${escapeHtml(draft.statusMsg)}</div>`
           : ""
       }
 
@@ -474,8 +661,8 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
           <button
             id="feedback-send-satz-btn"
             type="button"
-            class="btn ${hasSatzMail && !draft.confirmOutboxId ? "primary" : ""}"
-            ${!hasSatzMail || draft.sending || Boolean(draft.confirmOutboxId) || Boolean(draft.queuedOutboxId) ? "disabled" : ""}
+            class="btn ${hasSatzMail && !draft.confirmOutboxId ?"primary" : ""}"
+            ${!hasSatzMail || draft.sending || draft.evalLoading || evalEmpty || Boolean(draft.confirmOutboxId) || Boolean(draft.queuedOutboxId) ? "disabled" : ""}
           >
             ${icon("mail", "ico-sm")}
             <span>${escapeHtml(
@@ -489,7 +676,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
           <button
             id="feedback-send-other-btn"
             type="button"
-            class="btn ${!hasSatzMail ? "primary" : ""}"
+            class="btn ${!hasSatzMail ?"primary" : ""}"
             aria-expanded="${draft.externalPanelOpen ? "true" : "false"}"
           >
             ${icon("external", "ico-sm")}
@@ -566,7 +753,10 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
     const extPreview = overlay?.querySelector("#feedback-full-email-preview") as HTMLTextAreaElement | null;
     if (extPreview) {
       const nextSubj = buildFeedbackEmailSubject(draft.kind, draft.subject);
-      const nextBody = assembleFeedbackEmailBody(draft, { activeTabDomain: activeDomain });
+      const nextBody = assembleFeedbackEmailBody(draft, {
+        activeTabDomain: activeDomain,
+        includeInlineEvalContent: true,
+      });
       extPreview.value = assembleCompleteExternalEmailText(recipient, nextSubj, nextBody);
     }
   };
@@ -608,8 +798,85 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
       draft.includeTelemetry = nextKind === "bug";
       invalidatePendingConfirm();
       draft.statusMsg = "";
+      if (nextKind === "eval") {
+        void refreshEvalDraftExport(() => {
+          if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+        });
+      }
       renderFeedbackModalOverlay(actions);
     });
+  });
+
+  const triggerEvalReload = () => {
+    invalidatePendingConfirm();
+    draft.statusMsg = "";
+    renderFeedbackModalOverlay(actions);
+    void refreshEvalDraftExport(() => {
+      if (state.feedbackModalOpen) renderFeedbackModalOverlay(actions);
+    });
+  };
+
+  overlay.querySelectorAll("[data-eval-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      syncTextInputs();
+      const preset = (btn as HTMLElement).getAttribute("data-eval-preset");
+      const today = getLocalDateString();
+      if (preset === "today") {
+        draft.evalStartDate = today;
+        draft.evalEndDate = today;
+      } else if (preset === "yesterday") {
+        const y = shiftLocalDateStr(-1);
+        draft.evalStartDate = y;
+        draft.evalEndDate = y;
+      } else if (preset === "3d") {
+        draft.evalStartDate = shiftLocalDateStr(-2);
+        draft.evalEndDate = today;
+      } else if (preset === "7d") {
+        draft.evalStartDate = shiftLocalDateStr(-6);
+        draft.evalEndDate = today;
+      }
+      triggerEvalReload();
+    });
+  });
+
+  overlay.querySelector("#feedback-eval-start")?.addEventListener("change", (ev) => {
+    syncTextInputs();
+    const val = (ev.currentTarget as HTMLInputElement).value;
+    if (!val) return;
+    draft.evalStartDate = val;
+    if (!draft.evalEndDate || draft.evalEndDate < val) {
+      draft.evalEndDate = val;
+    }
+    triggerEvalReload();
+  });
+
+  overlay.querySelector("#feedback-eval-end")?.addEventListener("change", (ev) => {
+    syncTextInputs();
+    const val = (ev.currentTarget as HTMLInputElement).value;
+    if (!val) return;
+    draft.evalEndDate = val;
+    if (!draft.evalStartDate || draft.evalStartDate > val) {
+      draft.evalStartDate = val;
+    }
+    triggerEvalReload();
+  });
+
+  overlay.querySelector("#feedback-eval-scrub")?.addEventListener("change", (ev) => {
+    syncTextInputs();
+    draft.evalScrubPii = (ev.currentTarget as HTMLInputElement).checked;
+    triggerEvalReload();
+  });
+
+  overlay.querySelector("#feedback-eval-context")?.addEventListener("change", (ev) => {
+    syncTextInputs();
+    draft.evalIncludeContext = (ev.currentTarget as HTMLInputElement).checked;
+    triggerEvalReload();
+  });
+
+  overlay.querySelector("#feedback-eval-preunlock")?.addEventListener("change", (ev) => {
+    syncTextInputs();
+    draft.evalIncludePreunlock = (ev.currentTarget as HTMLInputElement).checked;
+    triggerEvalReload();
   });
 
   overlay.querySelector("#feedback-include-tel")?.addEventListener("change", (ev) => {
@@ -649,7 +916,14 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
   const handlePrepareSatzSend = async () => {
     syncTextInputs();
     if (!hasSatzMail || draft.sending) return;
-    if (!draft.description.trim() && !draft.subject.trim()) {
+    if (draft.kind === "eval") {
+      if (!draft.evalExport?.content || (draft.evalExport.included_count ?? 0) === 0) {
+        draft.statusMsg = t("feedback.eval_err_empty_range");
+        draft.statusTone = "danger";
+        renderFeedbackModalOverlay(actions);
+        return;
+      }
+    } else if (!draft.description.trim() && !draft.subject.trim()) {
       draft.statusMsg = t("feedback.err_empty_message");
       draft.statusTone = "danger";
       renderFeedbackModalOverlay(actions);
@@ -662,13 +936,27 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
 
     const acctId = draft.selectedAccountId || accounts[0]?.id || "";
     const curSubj = buildFeedbackEmailSubject(draft.kind, draft.subject);
-    const curBody = assembleFeedbackEmailBody(draft, { activeTabDomain: activeDomain });
+    const curBody = assembleFeedbackEmailBody(draft, {
+      activeTabDomain: activeDomain,
+      includeInlineEvalContent: false,
+    });
+    const attachments =
+      draft.kind === "eval" && draft.evalExport?.content
+        ? [
+            {
+              filename: draft.evalExport.filename,
+              mime_type: draft.evalExport.mime_type,
+              content: draft.evalExport.content,
+            },
+          ]
+        : undefined;
     try {
       const res = await sidecarPrepareMailSend({
         account_id: acctId,
         to: recipient,
         subject: curSubj,
         body: curBody,
+        ...(attachments ? { attachments } : {}),
       });
       if (res.ok && res.outbox_id && res.confirm_token) {
         draft.confirmOutboxId = res.outbox_id;
@@ -769,7 +1057,10 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
   overlay.querySelector("#feedback-copy-full-btn")?.addEventListener("click", async () => {
     syncTextInputs();
     const curSubj = buildFeedbackEmailSubject(draft.kind, draft.subject);
-    const curBody = assembleFeedbackEmailBody(draft, { activeTabDomain: activeDomain });
+    const curBody = assembleFeedbackEmailBody(draft, {
+      activeTabDomain: activeDomain,
+      includeInlineEvalContent: true,
+    });
     const fullText = assembleCompleteExternalEmailText(recipient, curSubj, curBody);
     const copied = await copyTextToClipboard(fullText);
     const msg = copied ? t("feedback.copied_all_ok") : t("feedback.copy_failed");
@@ -782,7 +1073,10 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
   overlay.querySelector("#feedback-open-mailto-btn")?.addEventListener("click", async () => {
     syncTextInputs();
     const curSubj = buildFeedbackEmailSubject(draft.kind, draft.subject);
-    const curBody = assembleFeedbackEmailBody(draft, { activeTabDomain: activeDomain });
+    const curBody = assembleFeedbackEmailBody(draft, {
+      activeTabDomain: activeDomain,
+      includeInlineEvalContent: true,
+    });
     const pasteHint = t("feedback.clipboard_paste_body_hint");
     const { uri, truncated } = buildSafeMailtoUri(recipient, curSubj, curBody, pasteHint);
     if (truncated) {
@@ -816,7 +1110,10 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
   const openWebmailProvider = async (provider: "gmail" | "outlook") => {
     syncTextInputs();
     const curSubj = buildFeedbackEmailSubject(draft.kind, draft.subject);
-    const curBody = assembleFeedbackEmailBody(draft, { activeTabDomain: activeDomain });
+    const curBody = assembleFeedbackEmailBody(draft, {
+      activeTabDomain: activeDomain,
+      includeInlineEvalContent: true,
+    });
     const pasteHint = t("feedback.clipboard_paste_body_hint");
     const { url, truncated } = buildWebmailComposeUrl(
       provider,
@@ -849,10 +1146,21 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
 
   overlay.querySelector("#feedback-save-txt-btn")?.addEventListener("click", async () => {
     syncTextInputs();
+    if (draft.kind === "eval" && draft.evalExport?.content) {
+      await actions.onSaveReportTxt?.(draft.evalExport.filename, draft.evalExport.content, {
+        extension: draft.evalExport.format === "json" ? "json" : "jsonl",
+        mimeType: draft.evalExport.mime_type || "application/x-ndjson",
+        filterName: "Satz Eval Logs",
+      });
+      return;
+    }
     const curSubj = buildFeedbackEmailSubject(draft.kind, draft.subject);
-    const curBody = assembleFeedbackEmailBody(draft, { activeTabDomain: activeDomain });
+    const curBody = assembleFeedbackEmailBody(draft, {
+      activeTabDomain: activeDomain,
+      includeInlineEvalContent: true,
+    });
     const fullText = assembleCompleteExternalEmailText(recipient, curSubj, curBody);
-    const stamp = new Date().toISOString().slice(0, 10);
+    const stamp = getLocalDateString();
     await actions.onSaveReportTxt?.(`satz-${draft.kind}-${stamp}.txt`, fullText);
   });
 }

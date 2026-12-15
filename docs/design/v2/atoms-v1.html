@@ -1,0 +1,698 @@
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Satz Atoms</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Besley:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+:root {
+  --white: #fffefe;
+  --ink: #1a1a20;
+  --muted: #5a5a66;
+  --faint: #8c8c98;
+  --line: rgba(20, 20, 30, .09);
+  --ground: #e6e6ea;
+  --dot: rgba(40, 40, 52, .16);
+  --solid: #f8f8fa;
+  --field: rgba(20, 20, 30, .05);
+  --accent: #4d4173;
+  --accent-ink: #fffefe;
+  --accent-soft: rgba(77, 65, 115, .1);
+  --thumb: #ffffff;
+  --thumb-shadow: 0 1px 2px rgba(20, 20, 30, .12), 0 2px 8px -3px rgba(20, 20, 30, .14);
+  --good: #2f8a5b;
+  --warn: #a86f14;
+  --danger: #c04848;
+
+  /* Glass material */
+  --glass-fill: rgba(255, 255, 255, .42);
+  --glass-blur: blur(28px) saturate(170%);
+  --glass-inner: rgba(255, 255, 255, .55);
+  --glass-shadow: rgba(20, 20, 30, .16);
+  --spec: rgba(255, 255, 255, .95);
+  --rim-top: rgba(255, 255, 255, .85);
+  --rim-bot: rgba(20, 20, 30, .14);
+
+  --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Besley", "Clarendon", Georgia, serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --r-glass: 16px;
+  --r-outer: 16px;
+  --r-inner: 12px;
+  --r-bubble: 14px;
+  --r-ctl: 10px;
+  --r-sm: 8px;
+  --measure: 620px;
+
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+  --ease-emph: cubic-bezier(.4, 0, .2, 1);
+  --dur-1: 180ms;
+  --dur-2: 280ms;
+  --dur-3: 420ms;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ink: #ececf0;
+    --muted: #a2a2ad;
+    --faint: #6c6c78;
+    --line: rgba(255, 255, 255, .08);
+    --ground: #0b0b0e;
+    --dot: rgba(255, 255, 255, .1);
+    --solid: #151519;
+    --field: rgba(255, 255, 255, .06);
+    --accent: #5a4a8a;
+    --accent-ink: #f6f4fb;
+    --accent-soft: rgba(157, 144, 196, .14);
+    --thumb: rgba(255, 255, 255, .16);
+    --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+    --good: #5fc28d;
+    --warn: #e0a94a;
+    --danger: #ef7d7d;
+    --glass-fill: rgba(255, 255, 255, .07);
+    --glass-inner: rgba(255, 255, 255, .05);
+    --glass-shadow: rgba(0, 0, 0, .55);
+    --spec: rgba(255, 255, 255, .35);
+    --rim-top: rgba(255, 255, 255, .22);
+    --rim-bot: rgba(255, 255, 255, .04);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --ink: #ececf0;
+  --muted: #a2a2ad;
+  --faint: #6c6c78;
+  --line: rgba(255, 255, 255, .08);
+  --ground: #0b0b0e;
+  --dot: rgba(255, 255, 255, .1);
+  --solid: #151519;
+  --field: rgba(255, 255, 255, .06);
+  --accent: #5a4a8a;
+  --accent-ink: #f6f4fb;
+  --accent-soft: rgba(157, 144, 196, .14);
+  --thumb: rgba(255, 255, 255, .16);
+  --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  --good: #5fc28d;
+  --warn: #e0a94a;
+  --danger: #ef7d7d;
+  --glass-fill: rgba(255, 255, 255, .07);
+  --glass-inner: rgba(255, 255, 255, .05);
+  --glass-shadow: rgba(0, 0, 0, .55);
+  --spec: rgba(255, 255, 255, .35);
+  --rim-top: rgba(255, 255, 255, .22);
+  --rim-bot: rgba(255, 255, 255, .04);
+  color-scheme: dark;
+}
+:root[data-motion="reduce"] { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; }
+
+
+/* ---------- Glass material ---------- */
+.glass {
+  position: relative;
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-radius: var(--r-glass);
+  box-shadow: inset 0 1px 0 var(--glass-inner), 0 14px 30px -16px var(--glass-shadow), 0 1px 2px rgba(0, 0, 0, .05);
+  isolation: isolate;
+}
+/* Specular rim: a 1 px edge that catches light. Brighter where the pointer is. */
+.glass::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; padding: 1px; pointer-events: none;
+  background:
+    radial-gradient(160px 110px at var(--lx, 18%) var(--ly, 0%), var(--spec), transparent 70%),
+    linear-gradient(180deg, var(--rim-top), transparent 38%, transparent 66%, var(--rim-bot));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+
+.seg { position: relative; display: inline-flex; gap: 2px; padding: 2px; border-radius: var(--r-ctl); background: var(--field); max-width: 100%; }
+.seg-ind {
+  position: absolute; top: 2px; bottom: 2px; left: 0; width: 0; border-radius: var(--r-sm);
+  background: var(--thumb); box-shadow: var(--thumb-shadow);
+  transition: transform var(--dur-3) var(--ease-emph), width var(--dur-3) var(--ease-emph);
+}
+.seg button {
+  position: relative; z-index: 1; height: 24px; padding: 0 9px; border: 0; background: transparent; border-radius: var(--r-sm);
+  font-size: 12px; font-weight: 500; color: var(--muted); cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  transition: color var(--dur-2) var(--ease-out);
+}
+.seg button[aria-selected="true"] { color: var(--ink); }
+.seg-sm { width: 100%; }
+.seg-sm button { flex: 1; height: 22px; padding: 0 6px; }
+
+
+/* Dot-matrix loader (the one ambient motion) */
+.dl { display: grid; grid-template-columns: repeat(5, 5px); gap: 4px; flex: none; }
+.dl i { width: 5px; height: 5px; border-radius: 50%; background: var(--ink); opacity: .18; animation: dl-pulse 1.4s var(--ease-out) infinite; animation-delay: calc(var(--d, 0) * 70ms); }
+@keyframes dl-pulse { 0%, 100% { opacity: .18; transform: scale(.8); } 40% { opacity: 1; transform: scale(1); } }
+:root[data-motion="reduce"] .dl i { animation: none; opacity: .5; }
+@media (prefers-reduced-motion: reduce) { .dl i { animation: none; opacity: .5; } }
+.working { display: flex; align-items: center; gap: 10px; font: 500 12px/1.3 var(--font-mono); color: var(--muted); }
+
+.caret { display: inline-block; width: 2px; height: 1em; margin-left: 2px; vertical-align: -2px; background: var(--accent); border-radius: 1px; animation: caret 1s steps(2, start) infinite; }
+.caret.done { animation: none; opacity: 0; }
+@keyframes caret { to { visibility: hidden; } }
+:root[data-motion="reduce"] .caret { animation: none; }
+.tok { display: inline; }
+.stream-live .tok { opacity: 0; filter: blur(2px); transition: opacity var(--dur-2) var(--ease-out), filter var(--dur-2) var(--ease-out); }
+.stream-live .tok.in { opacity: 1; filter: none; }
+
+
+/* ---------- Catalogue base ---------- */
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 400 14px/1.55 var(--font-ui); }
+.page { max-width: 1120px; margin: 0 auto; padding-block: 24px 64px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: flex; flex-direction: column; gap: 28px; }
+h1, h2, h3, h4 { margin: 0; text-wrap: balance; }
+p { margin: 0; }
+.eyebrow { font: 500 11px/1 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
+.lede { color: var(--muted); max-width: 70ch; }
+.sec { display: flex; flex-direction: column; gap: 12px; }
+.sec-head { display: flex; flex-direction: column; gap: 4px; }
+.sec-head h2 { font: 700 22px/1.2 var(--font-display); }
+.sec-head p { color: var(--muted); max-width: 72ch; font-size: 13px; }
+.panel { border-radius: var(--r-outer); padding: 16px; background: var(--solid); box-shadow: inset 0 0 0 1px var(--line); }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+.cell { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.cell > .lab { font: 500 10.5px/1.3 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--faint); }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.spec-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.spec-table th, .spec-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.spec-table th { font: 500 10px/1.2 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--faint); }
+.spec-table tr:last-child td { border-bottom: 0; }
+.spec-table code { font: 500 11.5px/1.3 var(--font-mono); }
+.tbl-wrap { overflow-x: auto; border-radius: var(--r-inner); background: var(--solid); box-shadow: inset 0 0 0 1px var(--line); }
+.ico { width: 14px; height: 14px; flex: none; }
+.ico-16 { width: 16px; height: 16px; }
+
+/* ---------- Atom 1: Button ----------
+   Variants: primary (accent, one per region), secondary (field), ghost (text), danger.
+   Sizes: s 24, m 28, l 32. Icon-only buttons share the same size scale. */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; padding: 0 12px;
+  border: 0; border-radius: var(--r-ctl); cursor: pointer; white-space: nowrap;
+  font: 500 12.5px/1 var(--font-ui); color: var(--ink); background: var(--field);
+  transition: background var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out), transform var(--dur-1) var(--ease-out);
+}
+.btn:active, .btn.is-press { transform: scale(.96); }
+.btn--primary { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.btn--primary:hover, .btn--primary.is-hover { filter: brightness(1.08); }
+.btn--secondary { background: var(--field); color: var(--ink); }
+.btn--secondary:hover, .btn--secondary.is-hover { background: var(--thumb); box-shadow: var(--thumb-shadow); }
+.btn--ghost { background: transparent; color: var(--muted); }
+.btn--ghost:hover, .btn--ghost.is-hover { background: var(--field); color: var(--ink); }
+.btn--danger { background: transparent; color: var(--danger); }
+.btn--danger:hover, .btn--danger.is-hover { background: var(--field); }
+.btn--s { height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: var(--r-sm); }
+.btn--l { height: 32px; padding: 0 14px; font-size: 13px; }
+.btn.is-focus, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn:disabled, .btn.is-disabled { opacity: .4; cursor: default; transform: none; }
+.btn.is-loading { color: transparent; position: relative; }
+.btn.is-loading .dl { position: absolute; inset: 0; margin: auto; width: 20px; height: 20px; grid-template-columns: repeat(5, 3px); gap: 2px; }
+.btn.is-loading .dl i { width: 3px; height: 3px; }
+.btn--primary.is-loading .dl i, .btn--primary.is-loading .dl i { background: var(--accent-ink); }
+
+/* Icon buttons */
+.ibtn {
+  width: 28px; height: 28px; display: grid; place-items: center; flex: none; border: 0; border-radius: var(--r-sm);
+  background: transparent; color: var(--muted); cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out), transform var(--dur-1) var(--ease-out);
+}
+.ibtn:hover, .ibtn.is-hover { background: var(--field); color: var(--ink); }
+.ibtn:active, .ibtn.is-press { transform: scale(.94); }
+.ibtn:focus-visible, .ibtn.is-focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ibtn--s { width: 22px; height: 22px; border-radius: 6px; }
+.ibtn--s .ico { width: 12px; height: 12px; }
+.ibtn--l { width: 32px; height: 32px; }
+.ibtn--primary { background: var(--accent); color: var(--accent-ink); border-radius: 12px; }
+.ibtn--primary:hover { background: var(--accent); filter: brightness(1.08); color: var(--accent-ink); }
+.ibtn:disabled { opacity: .4; cursor: default; }
+
+/* ---------- Atom 2: Chip, tab and count ---------- */
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 0; border-radius: var(--r-ctl);
+  background: var(--field); color: var(--muted); font: 500 12.5px/1 var(--font-ui); cursor: pointer; white-space: nowrap;
+  transition: background var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out);
+}
+.chip:hover, .chip.is-hover { color: var(--ink); }
+.chip[aria-pressed="true"], .chip.is-on { background: var(--thumb); color: var(--ink); box-shadow: var(--thumb-shadow); }
+.chip:focus-visible, .chip.is-focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chip:disabled { opacity: .4; cursor: default; }
+.count { font: 500 10.5px/1 var(--font-mono); color: var(--faint); padding: 3px 6px; border-radius: 6px; background: var(--field); }
+.count--accent { background: var(--accent); color: var(--accent-ink); }
+.kbd { display: inline-flex; align-items: center; height: 18px; padding: 0 5px; border-radius: 6px; background: var(--field); color: var(--faint); font: 500 10px/1 var(--font-mono); }
+
+/* ---------- Atom 3: Field, search and address ---------- */
+.field {
+  display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border-radius: var(--r-ctl);
+  background: var(--field); color: var(--faint); font-size: 13px; min-width: 0;
+  box-shadow: inset 0 0 0 1px transparent; transition: box-shadow var(--dur-2) var(--ease-out);
+}
+.field input, .field .val { flex: 1; min-width: 0; border: 0; background: transparent; outline: none; font: 500 13px/1 var(--font-ui); color: var(--ink); }
+.field .val { color: var(--faint); font-weight: 400; }
+.field:focus-within, .field.is-focus { box-shadow: 0 0 0 3px var(--accent-soft), inset 0 0 0 1px var(--accent); }
+.field.is-error { box-shadow: inset 0 0 0 1px var(--danger); }
+.field.is-error .hint { color: var(--danger); }
+.field.is-disabled { opacity: .4; }
+.field .hint { font: 500 11px/1 var(--font-mono); color: var(--faint); margin-left: auto; white-space: nowrap; }
+.field .meta { font: 500 11px/1 var(--font-mono); color: var(--faint); margin-left: auto; white-space: nowrap; }
+
+/* Toggle */
+.switch { appearance: none; width: 34px; height: 20px; border-radius: 10px; background: color-mix(in srgb, var(--ink) 20%, transparent); position: relative; cursor: pointer; margin: 0; transition: background var(--dur-2) var(--ease-out); }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--white); box-shadow: 0 1px 3px rgba(0, 0, 0, .35); transition: transform var(--dur-2) var(--ease-out); }
+.switch:checked { background: var(--accent); }
+.switch:checked::after { transform: translateX(14px); }
+.switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ---------- Atom 4: Status, badge, avatar, mark, flag ---------- */
+.status { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: var(--r-sm); background: var(--field); font: 500 10.5px/1 var(--font-mono); color: var(--muted); white-space: nowrap; }
+.status i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.status--good i { background: var(--good); }
+.status--warn i { background: var(--warn); }
+.status--danger i { background: var(--danger); }
+.status--live i { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.flag { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 6px; font: 500 10.5px/1 var(--font-mono); color: var(--warn); box-shadow: inset 0 0 0 1px currentColor; white-space: nowrap; }
+.flag--danger { color: var(--danger); }
+.avatar { width: 24px; height: 24px; border-radius: 8px; display: grid; place-items: center; background: var(--field); font: 600 11px/1 var(--font-ui); color: var(--ink); flex: none; }
+.avatar--l { width: 32px; height: 32px; border-radius: 10px; font-size: 13px; }
+.cite { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 16px; padding: 0 4px; border-radius: 5px; font: 600 10.5px/1 var(--font-mono); color: var(--ink); background: var(--field); }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); display: inline-block; }
+.dot--accent { background: var(--accent); }
+.dot--good { background: var(--good); }
+.dot--danger { background: var(--danger); }
+.link { color: var(--accent); text-decoration: none; font-weight: 500; }
+.link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.mark-tile { width: 36px; height: 36px; border-radius: 12px; background: radial-gradient(circle, var(--accent) 1.2px, transparent 1.7px) 0 0 / 6px 6px, var(--field); }
+
+/* ---------- Atom 5: Icons ---------- */
+.icon-tile { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px 6px; border-radius: var(--r-inner); background: var(--field); min-width: 0; }
+.icon-tile .ico { width: 18px; height: 18px; color: var(--ink); }
+.icon-tile span { font: 500 10px/1.2 var(--font-mono); color: var(--faint); text-align: center; overflow-wrap: anywhere; }
+.icon-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
+
+/* ---------- Atom 6: Type, radius, space, elevation ---------- */
+.type-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.type-row:last-child { border-bottom: 0; }
+.type-row .k { font: 500 11px/1.3 var(--font-mono); color: var(--faint); }
+.radius-row { display: flex; gap: 14px; flex-wrap: wrap; }
+.radius-tile { display: flex; flex-direction: column; gap: 6px; font: 500 10.5px/1.3 var(--font-mono); color: var(--faint); }
+.radius-tile i { display: block; width: 84px; height: 56px; background: var(--solid); box-shadow: inset 0 0 0 1px var(--line); }
+.space-row { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.space-tile { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; font: 500 10.5px/1.3 var(--font-mono); color: var(--faint); }
+.space-tile i { display: block; background: var(--accent-soft); height: 12px; border-radius: 2px; }
+
+/* ---------- Atom 7: Motion ---------- */
+.motion-demo { display: flex; gap: 10px; flex-wrap: wrap; }
+.motion-demo .btn { min-width: 150px; }
+
+@media (max-width: 760px) {
+  .type-row { grid-template-columns: 1fr; gap: 4px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .motion-demo .btn { transition: none; }
+}
+
+
+/* v2.1: lilac hover tint and slower, smoother motion (shared by atoms, molecules, organisms) */
+:root { --hover: #e9e4f4; --lilac: #b8afd0; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --hover: rgba(122, 104, 170, .24); --lilac: #7a68aa; } }
+:root[data-theme="dark"] { --hover: rgba(122, 104, 170, .24); --lilac: #7a68aa; }
+:root { --ease-out: cubic-bezier(.22, .61, .36, 1); --ease-emph: cubic-bezier(.4, 0, .2, 1); }
+:root[data-motion="reduce"] { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; }
+.btn--secondary:hover, .btn--secondary.is-hover,
+.btn--ghost:hover, .btn--ghost.is-hover,
+.btn--danger:hover, .btn--danger.is-hover,
+.ibtn:hover, .ibtn.is-hover,
+.icon-btn:hover, .icon-btn.is-hover,
+.chip:hover, .chip.is-hover,
+.nav-item:hover, .conv-row:hover, .reveal:hover,
+.menu-item:hover, .menu-item.is-hover,
+.act:hover, .tool:hover, .opt:hover, .disc-trigger:hover,
+.seg button:hover, .webtab:hover,
+.cmd-results li:hover { background: var(--hover); color: var(--ink); }
+.btn--primary:hover, .btn--primary.is-hover { background: color-mix(in srgb, var(--accent) 86%, var(--lilac)); }
+.btn:active, .ibtn:active, .chip:active, .icon-btn:active, .act:active { transform: scale(.97); transition-duration: var(--dur-1); }
+.btn, .ibtn, .chip, .icon-btn, .act, .nav-item, .conv-row, .menu-item, .tool, .opt {
+  transition: background var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out), transform var(--dur-1) var(--ease-out), box-shadow var(--dur-2) var(--ease-out);
+}
+.btn--secondary:hover, .btn--secondary.is-hover { box-shadow: none; }
+</style>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-sidebar" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6.5 3v10" stroke="currentColor" stroke-width="1.4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></symbol>
+    <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.3 10.3L13.5 13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="5.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.2 2.1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 16 16"><path d="M12.8 9.6A5.2 5.2 0 1 1 6.4 3.2a4.2 4.2 0 0 0 6.4 6.4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+    <symbol id="i-auto" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2.7a5.3 5.3 0 0 1 0 10.6z" fill="currentColor"/></symbol>
+    <symbol id="i-dots" viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.2" fill="currentColor"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/><circle cx="12.5" cy="8" r="1.2" fill="currentColor"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 16 16"><path d="M5.5 2.5h5l-.8 4 1.8 1.8v1h-3.5V14l-.5.5-.5-.5V9.3H4.5v-1L6.3 6.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 16 16"><path d="M4 6.2l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-send" viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-back" viewBox="0 0 16 16"><path d="M10 3.5 5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-fwd" viewBox="0 0 16 16"><path d="M6 3.5l4.5 4.5L6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-reload" viewBox="0 0 16 16"><path d="M12.8 8a4.8 4.8 0 1 1-1.4-3.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M12.6 2.6v2.6h-2.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
+    <symbol id="i-share" viewBox="0 0 16 16"><path d="M8 2.5v7.5M5.2 5.2 8 2.5l2.8 2.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 8.5v4h7v-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 16 16"><path d="M4.5 2.5h7v11L8 11l-3.5 2.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+    <symbol id="i-x" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+  </defs>
+</svg>
+<main class="page">
+
+  <header class="sec" style="gap:10px;">
+    <span class="eyebrow">Phase 2 · Atoms · Built on v5.1</span>
+    <h1 style="font:700 clamp(28px,4.6vw,42px)/1.08 var(--font-display);max-width:24ch;">Atoms: the smallest controls and marks</h1>
+    <p class="lede">Every component in the app is built from these. Each atom has one job, a fixed size scale, and a state set. If a screen needs a control that is not here, it is a new atom, not a local style.</p>
+  </header>
+
+  <!-- Wordmark -->
+  <section class="sec" aria-labelledby="a-logo">
+    <div class="sec-head"><h2 id="a-logo">Wordmark</h2><p>An ordered-dither disc behind the S, drawn to canvas at any size. Brand purples live here only. Light and dark variants use the same draw.</p></div>
+    <div class="panel row" style="gap:28px;">
+      <canvas id="wm-light" role="img" aria-label="Satz wordmark, light" style="background:#f5f5f7;padding:0;border-radius:12px;"></canvas>
+      <canvas id="wm-dark" role="img" aria-label="Satz wordmark, dark" style="background:#0b0b0e;border-radius:12px;"></canvas>
+      <canvas id="wm-small" role="img" aria-label="Satz wordmark, 16px" style="background:#f5f5f7;border-radius:8px;"></canvas>
+    </div>
+  </section>
+
+  <!-- Buttons -->
+  <section class="sec" aria-labelledby="a-btn">
+    <div class="sec-head"><h2 id="a-btn">Button</h2><p>Four variants and three sizes (24, 28, 32 px). Primary is the only solid accent. One primary per region. Secondary sits on a field fill. Ghost is for tertiary actions. Danger is text only, and the confirmation is a separate step.</p></div>
+    <div class="panel tbl-wrap" style="padding:0;background:transparent;box-shadow:none;">
+      <table class="spec-table">
+        <thead><tr><th>Variant</th><th>Default</th><th>Hover</th><th>Focus</th><th>Pressed</th><th>Disabled</th><th>Loading</th></tr></thead>
+        <tbody>
+          <tr><td>Primary</td>
+            <td><button class="btn btn--primary">Send</button></td>
+            <td><button class="btn btn--primary is-hover">Send</button></td>
+            <td><button class="btn btn--primary is-focus">Send</button></td>
+            <td><button class="btn btn--primary is-press">Send</button></td>
+            <td><button class="btn btn--primary" disabled>Send</button></td>
+            <td><button class="btn btn--primary is-loading">Send<span class="dl" data-dl aria-hidden="true"></span></button></td></tr>
+          <tr><td>Secondary</td>
+            <td><button class="btn btn--secondary">Open</button></td>
+            <td><button class="btn btn--secondary is-hover">Open</button></td>
+            <td><button class="btn btn--secondary is-focus">Open</button></td>
+            <td><button class="btn btn--secondary is-press">Open</button></td>
+            <td><button class="btn btn--secondary" disabled>Open</button></td>
+            <td><button class="btn btn--secondary is-loading">Open<span class="dl" data-dl aria-hidden="true"></span></button></td></tr>
+          <tr><td>Ghost</td>
+            <td><button class="btn btn--ghost">Copy</button></td>
+            <td><button class="btn btn--ghost is-hover">Copy</button></td>
+            <td><button class="btn btn--ghost is-focus">Copy</button></td>
+            <td><button class="btn btn--ghost is-press">Copy</button></td>
+            <td><button class="btn btn--ghost" disabled>Copy</button></td>
+            <td><button class="btn btn--ghost is-loading">Copy<span class="dl" data-dl aria-hidden="true"></span></button></td></tr>
+          <tr><td>Danger</td>
+            <td><button class="btn btn--danger">Remove</button></td>
+            <td><button class="btn btn--danger is-hover">Remove</button></td>
+            <td><button class="btn btn--danger is-focus">Remove</button></td>
+            <td><button class="btn btn--danger is-press">Remove</button></td>
+            <td><button class="btn btn--danger" disabled>Remove</button></td>
+            <td><button class="btn btn--danger is-loading">Remove<span class="dl" data-dl aria-hidden="true"></span></button></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="grid">
+      <div class="cell"><span class="lab">Size s · 24 px</span><div class="row"><button class="btn btn--primary btn--s">Retry</button><button class="btn btn--secondary btn--s">Retry</button><button class="ibtn ibtn--s" aria-label="More"><svg class="ico" aria-hidden="true"><use href="#i-dots"/></svg></button></div></div>
+      <div class="cell"><span class="lab">Size m · 28 px (default)</span><div class="row"><button class="btn btn--primary">Send</button><button class="btn btn--secondary">Retry</button><button class="ibtn" aria-label="Share"><svg class="ico" aria-hidden="true"><use href="#i-share"/></svg></button></div></div>
+      <div class="cell"><span class="lab">Size l · 32 px</span><div class="row"><button class="btn btn--primary btn--l">New chat</button><button class="btn btn--secondary btn--l">Filter</button><button class="ibtn ibtn--l" aria-label="Search"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg></button></div></div>
+      <div class="cell"><span class="lab">Icon primary · 28 px</span><div class="row"><button class="ibtn ibtn--primary" aria-label="Send"><svg class="ico" aria-hidden="true"><use href="#i-send"/></svg></button><button class="ibtn ibtn--primary ibtn--l" aria-label="Send, large"><svg class="ico" aria-hidden="true"><use href="#i-send"/></svg></button></div></div>
+    </div>
+  </section>
+
+  <!-- Chips, segments, counts -->
+  <section class="sec" aria-labelledby="a-chip">
+    <div class="sec-head"><h2 id="a-chip">Chip, segment and count</h2><p>Selection is a thumb: a bright, lifted surface with ink text. Accent is never used for selection. Chips toggle; segments choose one of a few; counts report a number and never act as buttons.</p></div>
+    <div class="panel" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="row"><span class="lab" style="font:500 10.5px/1 var(--font-mono);color:var(--faint);width:70px;">Chip</span>
+        <button class="chip" aria-pressed="false">Day hikes</button>
+        <button class="chip" aria-pressed="true">Multi-day</button>
+        <button class="chip is-hover">Just show me</button>
+        <button class="chip" disabled>Disabled</button>
+        <button class="chip" aria-pressed="false">Web <span class="count">on</span></button>
+      </div>
+      <div class="row"><span style="font:500 10.5px/1 var(--font-mono);color:var(--faint);width:70px;">Segment</span>
+        <div class="seg" role="tablist" aria-label="Lanes demo" id="seg-atom">
+          <span class="seg-ind" aria-hidden="true"></span>
+          <button role="tab" aria-selected="true" type="button">Chat</button>
+          <button role="tab" aria-selected="false" type="button">Inbox <span class="count">12</span></button>
+          <button role="tab" aria-selected="false" type="button">Pings <span class="count">3</span></button>
+        </div>
+      </div>
+      <div class="row"><span style="font:500 10.5px/1 var(--font-mono);color:var(--faint);width:70px;">Count</span>
+        <span class="count">12</span><span class="count count--accent">New 3</span><span class="kbd">Ctrl K</span><span class="kbd">Enter</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Fields -->
+  <section class="sec" aria-labelledby="a-field">
+    <div class="sec-head"><h2 id="a-field">Field, address and switch</h2><p>All fields are 32 px tall with a 10 px radius. Focus is a soft accent ring plus a 1 px accent edge. Errors use an edge and a message, never colour alone.</p></div>
+    <div class="grid">
+      <div class="cell"><span class="lab">Text field, default</span><label class="field"><span class="val">Search conversations</span><span class="meta">Ctrl K</span></label></div>
+      <div class="cell"><span class="lab">Text field, focus</span><label class="field is-focus"><input value="Trailline"><span class="meta">3</span></label></div>
+      <div class="cell"><span class="lab">Text field, error</span><label class="field is-error"><input value="budget"><span class="hint">Enter a number</span></label></div>
+      <div class="cell"><span class="lab">Text field, disabled</span><label class="field is-disabled"><span class="val">Locked profile</span></label></div>
+      <div class="cell"><span class="lab">Address field</span><label class="field"><svg class="ico" aria-hidden="true"><use href="#i-lock"/></svg><input value="satz / chat / hiking-boots-wide-feet" aria-label="Address demo" style="font:400 12px/1 var(--font-mono);color:var(--muted);"><span class="meta">Chat</span></label></div>
+      <div class="cell"><span class="lab">Switch</span><div class="row"><input class="switch" type="checkbox" aria-label="Off demo"><input class="switch" type="checkbox" checked aria-label="On demo"></div></div>
+    </div>
+  </section>
+
+  <!-- Status and marks -->
+  <section class="sec" aria-labelledby="a-status">
+    <div class="sec-head"><h2 id="a-status">Status, flag, avatar and cite</h2><p>Status is a dot plus a mono label. Good, warn and danger use semantic colour. Live uses the accent. A flag marks a claim that is not verified. Cites sit on the baseline.</p></div>
+    <div class="panel" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="row"><span class="status"><i></i>Local model</span><span class="status status--good"><i></i>Captured</span><span class="status status--warn"><i></i>Timed out</span><span class="status status--danger"><i></i>Failed</span><span class="status status--live"><i></i>Live</span></div>
+      <div class="row"><span class="flag">not verified</span><span class="flag flag--danger">conflict</span><span class="cite">1</span><span class="cite">12</span><span class="dot"></span><span class="dot dot--accent"></span><span class="dot dot--good"></span><span class="dot dot--danger"></span><a class="link" href="#">Open source</a></div>
+      <div class="row"><span class="avatar">S</span><span class="avatar avatar--l">S</span><span class="mark-tile" aria-hidden="true"></span></div>
+    </div>
+  </section>
+
+  <!-- Icons -->
+  <section class="sec" aria-labelledby="a-icons">
+    <div class="sec-head"><h2 id="a-icons">Icon</h2><p>One 16-unit stroke set, 1.4 to 1.8 px stroke, drawn in currentColor. Icons never carry meaning alone: every icon button has an accessible name and a tooltip.</p></div>
+    <div class="icon-grid">
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg><span>sidebar</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-back"/></svg><span>back</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-fwd"/></svg><span>forward</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-reload"/></svg><span>reload</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-lock"/></svg><span>lock</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><span>search</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span>new</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-send"/></svg><span>send</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-share"/></svg><span>share</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-bookmark"/></svg><span>bookmark</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-pin"/></svg><span>pin</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-dots"/></svg><span>more</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-chev"/></svg><span>chevron</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg><span>close</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-gear"/></svg><span>settings</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-sun"/></svg><span>light</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-moon"/></svg><span>dark</span></div>
+      <div class="icon-tile"><svg class="ico" aria-hidden="true"><use href="#i-auto"/></svg><span>system</span></div>
+    </div>
+  </section>
+
+  <!-- Type -->
+  <section class="sec" aria-labelledby="a-type">
+    <div class="sec-head"><h2 id="a-type">Type scale</h2><p>Fonts are unchanged: Besley for display and titles, Inter for UI and reading, JetBrains Mono for labels, meta and data. Nine sizes, no others.</p></div>
+    <div class="panel">
+      <div class="type-row"><span class="k">display · Besley 700 · 30/34</span><span style="font:700 30px/1.13 var(--font-display);">Hiking boots for wide feet</span></div>
+      <div class="type-row"><span class="k">title · Besley 700 · 19/24</span><span style="font:700 19px/1.26 var(--font-display);">Chat thread title</span></div>
+      <div class="type-row"><span class="k">heading · Inter 600 · 14/20</span><span style="font:600 14px/1.43 var(--font-ui);">Products, comparison, sources</span></div>
+      <div class="type-row"><span class="k">body · Inter 400 · 15/24</span><span style="font:400 15px/1.6 var(--font-ui);color:var(--ink);">Ridgeback Low has the widest toe box in both reviews.</span></div>
+      <div class="type-row"><span class="k">ui · Inter 500 · 13/18</span><span style="font:500 13px/1.4 var(--font-ui);">Local model · Web on · Save as skill</span></div>
+      <div class="type-row"><span class="k">small · Inter 400 · 12.5/18</span><span style="font:400 12.5px/1.45 var(--font-ui);color:var(--muted);">Also at 2 sites, captured 14 December</span></div>
+      <div class="type-row"><span class="k">meta · JetBrains Mono 500 · 11/14</span><span style="font:500 11px/1.3 var(--font-mono);color:var(--faint);">Local model · 4 sources · 3 cited</span></div>
+      <div class="type-row"><span class="k">label · JetBrains Mono 500 · 10.5 caps</span><span style="font:500 10.5px/1 var(--font-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--faint);">Pinned · Recent · For you</span></div>
+      <div class="type-row"><span class="k">price · JetBrains Mono 600 · 13.5</span><span style="font:600 13.5px/1.2 var(--font-mono);">139 EUR</span></div>
+    </div>
+  </section>
+
+  <!-- Radius, space, elevation -->
+  <section class="sec" aria-labelledby="a-shape">
+    <div class="sec-head"><h2 id="a-shape">Radius, space and elevation</h2><p>Corners nest: an outer radius of 16 to 18 holds 12 inside, and 8 or 10 inside that. Pills are retired. Space is a 4 px grid with 8, 12 and 16 as the common steps.</p></div>
+    <div class="panel" style="display:flex;flex-direction:column;gap:18px;">
+      <div class="radius-row">
+        <div class="radius-tile"><i style="border-radius:16px"></i>glass 16</div>
+        <div class="radius-tile"><i style="border-radius:18px"></i>outer 18</div>
+        <div class="radius-tile"><i style="border-radius:12px"></i>inner 12</div>
+        <div class="radius-tile"><i style="border-radius:10px"></i>control 10</div>
+        <div class="radius-tile"><i style="border-radius:8px"></i>small 8</div>
+        <div class="radius-tile"><i style="border-radius:6px"></i>chip 6</div>
+      </div>
+      <div class="space-row">
+        <div class="space-tile"><i style="width:4px"></i>4</div>
+        <div class="space-tile"><i style="width:8px"></i>8</div>
+        <div class="space-tile"><i style="width:12px"></i>12</div>
+        <div class="space-tile"><i style="width:16px"></i>16</div>
+        <div class="space-tile"><i style="width:24px"></i>24</div>
+        <div class="space-tile"><i style="width:32px"></i>32</div>
+      </div>
+      <div class="row" style="gap:14px;">
+        <div class="glass" style="width:150px;height:72px;border-radius:var(--r-glass);display:grid;place-items:center;font:500 11px/1 var(--font-mono);color:var(--muted);">glass</div>
+        <div style="width:150px;height:72px;border-radius:var(--r-inner);background:var(--solid);box-shadow:inset 0 0 0 1px var(--line);display:grid;place-items:center;font:500 11px/1 var(--font-mono);color:var(--muted);">solid</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Motion atoms -->
+  <section class="sec" aria-labelledby="a-motion">
+    <div class="sec-head"><h2 id="a-motion">Motion atoms</h2><p>Three durations and two easings, set as tokens. Press feedback uses 180 ms. State changes use 280 ms. Layout moves use 420 ms with ease-emph. Only the dot loader loops.</p></div>
+    <div class="panel motion-demo">
+      <button class="btn btn--primary" type="button" id="press-demo">Press me</button>
+      <button class="btn btn--secondary" type="button" id="hover-demo">Hover me</button>
+      <span class="status" style="align-self:center;"><span class="dl" data-dl aria-hidden="true" style="grid-template-columns:repeat(5,3px);gap:2px;"></span>Reading source 2 of 4</span>
+    </div>
+  </section>
+
+  <!-- Spec table -->
+  <section class="sec" aria-labelledby="a-spec">
+    <div class="sec-head"><h2 id="a-spec">Atom spec</h2><p>The contract for each atom. The app implementation reads these tokens from src/design-system/tokens.css, and component rules live in components.css.</p></div>
+    <div class="tbl-wrap">
+      <table class="spec-table">
+        <thead><tr><th>Atom</th><th>Sizes</th><th>States</th><th>Token and class</th><th>Rule</th></tr></thead>
+        <tbody>
+          <tr><td>Button</td><td>24, 28, 32 px</td><td>default, hover, focus, press, disabled, loading</td><td><code>.btn--primary/secondary/ghost/danger</code></td><td>One primary per region. Accent is solid, text is accent-ink.</td></tr>
+          <tr><td>Icon button</td><td>22, 28, 32 px</td><td>as button, plus radius 8 to 12</td><td><code>.ibtn</code></td><td>Always has an accessible name. Same size scale as buttons.</td></tr>
+          <tr><td>Chip</td><td>28 px</td><td>default, hover, selected (thumb), disabled</td><td><code>.chip[aria-pressed]</code></td><td>Selected is a thumb, never accent.</td></tr>
+          <tr><td>Segment</td><td>22 or 24 px</td><td>selected thumb slides 420 ms</td><td><code>.seg</code></td><td>Two to four items. Use tabs for views, a chip group for filters.</td></tr>
+          <tr><td>Count and kbd</td><td>18 px</td><td>neutral, accent</td><td><code>.count .kbd</code></td><td>Never clickable. Carries a number or a key only.</td></tr>
+          <tr><td>Field</td><td>32 px</td><td>default, focus, error, disabled</td><td><code>.field</code></td><td>Error uses edge plus message.</td></tr>
+          <tr><td>Switch</td><td>34 by 20 px</td><td>off, on, focus</td><td><code>.switch</code></td><td>Use only for settings that apply at once. Use a button for actions.</td></tr>
+          <tr><td>Status</td><td>22 px</td><td>neutral, good, warn, danger, live</td><td><code>.status--*</code></td><td>Dot plus mono label. Never colour alone.</td></tr>
+          <tr><td>Flag and cite</td><td>16 to 18 px</td><td>default, danger</td><td><code>.flag .cite</code></td><td>Flags state a claim's status. Cites open a hover card.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+</main>
+
+<!-- Icon sprite -->
+
+<script>
+(function () {
+  var root = document.documentElement;
+  var mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var DITHER = ["#3f2775", "#5b3f99", "#8466c2", "#ad95de", "#cdbdec", "#ddd6e8", "#e7e5eb"];
+  var BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  var schemeMq = window.matchMedia("(prefers-color-scheme: dark)");
+  function currentTheme() {
+    var t = root.getAttribute("data-theme");
+    if (t === "dark" || t === "light") return t;
+    return schemeMq.matches ? "dark" : "light";
+  }
+  function drawWordmark(cv, height, forced) {
+    if (!cv) return;
+    var theme = forced || currentTheme();
+    var font = "700 " + height + "px Besley, Georgia, serif";
+    var m = document.createElement("canvas").getContext("2d");
+    m.font = font;
+    var mS = m.measureText("S");
+    var word = m.measureText("Satz");
+    var capH = mS.actualBoundingBoxAscent;
+    var r = 1.02 * capH;
+    var dx = mS.width / 2;
+    var dy = -capH / 2;
+    var x0 = Math.max(2, r - dx + 2);
+    var base = Math.max(capH + 2, r - dy + 2);
+    var w = Math.ceil(x0 + word.width + 3);
+    var h = Math.ceil(Math.max(base + word.actualBoundingBoxDescent, base + dy + r) + 2);
+    var k = Math.max(2, window.devicePixelRatio || 1);
+    cv.width = Math.ceil(w * k);
+    cv.height = Math.ceil(h * k);
+    cv.style.width = w + "px";
+    cv.style.height = h + "px";
+    var g = cv.getContext("2d");
+    g.setTransform(k, 0, 0, k, 0, 0);
+    g.clearRect(0, 0, w, h);
+    var cx = x0 + dx, cy = base + dy;
+    var step = Math.max(1.3, (2 * r) / 25);
+    var n = Math.ceil((2 * r) / step);
+    var ux = Math.cos(Math.PI * 0.25), uy = Math.sin(Math.PI * 0.25);
+    for (var gy = 0; gy < n; gy++) {
+      for (var gx = 0; gx < n; gx++) {
+        var x = cx - r + (gx + 0.5) * step;
+        var y = cy - r + (gy + 0.5) * step;
+        var d = Math.hypot(x - cx, y - cy) / r;
+        if (d > 0.98) continue;
+        var proj = ((x - cx) * ux + (y - cy) * uy) / (2 * r) + 0.5;
+        var t = Math.min(1, Math.max(0, proj * 1.3 - 0.28));
+        var vv = t * (DITHER.length - 1);
+        var i = Math.floor(vv);
+        var th = (BAYER[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16;
+        var rad = step * 0.42;
+        if (d > 0.9) rad *= 1 - (d - 0.9) * 5;
+        g.fillStyle = DITHER[Math.min(DITHER.length - 1, vv - i > th ? i + 1 : i)];
+        g.beginPath();
+        g.arc(x, y, Math.max(0.35, rad), 0, Math.PI * 2);
+        g.fill();
+      }
+    }
+    g.font = font;
+    g.textBaseline = "alphabetic";
+    g.lineJoin = "round";
+    g.globalCompositeOperation = "destination-out";
+    g.lineWidth = Math.max(1.4, height * 0.08);
+    g.strokeText("atz", x0 + word.width - m.measureText("atz").width, base);
+    if (theme === "light") g.strokeText("S", x0, base);
+    g.globalCompositeOperation = "source-over";
+    g.fillStyle = theme === "light" ? "#1f1b22" : "#f4f1f8";
+    g.fillText("Satz", x0, base);
+  }
+
+  drawWordmarkAll();
+  function drawWordmarkAll() {
+    document.fonts.load("700 30px Besley").then(paint, paint);
+  }
+  function paint() {
+    drawWordmark(document.getElementById("wm-light"), 30, "light");
+    drawWordmark(document.getElementById("wm-dark"), 30, "dark");
+    drawWordmark(document.getElementById("wm-small"), 16, "light");
+  }
+
+  /* Dot loaders */
+  document.querySelectorAll("[data-dl]").forEach(function (el) {
+    if (el.children.length) return;
+    for (var r = 0; r < 5; r++) for (var c = 0; c < 5; c++) {
+      var d = document.createElement("i");
+      d.style.setProperty("--d", String(r + c));
+      el.appendChild(d);
+    }
+  });
+
+  /* Segment thumb */
+  var seg = document.getElementById("seg-atom");
+  function placeIndicator(s) {
+    var ind = s.querySelector(".seg-ind");
+    var sel = s.querySelector('[aria-selected="true"]');
+    if (!ind || !sel || !sel.offsetWidth) return;
+    ind.style.width = sel.offsetWidth + "px";
+    ind.style.transform = "translateX(" + sel.offsetLeft + "px)";
+  }
+  if (seg) {
+    placeIndicator(seg);
+    seg.querySelectorAll('[role="tab"]').forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        seg.querySelectorAll('[role="tab"]').forEach(function (t) { t.setAttribute("aria-selected", "false"); });
+        tab.setAttribute("aria-selected", "true");
+        placeIndicator(seg);
+      });
+    });
+  }
+
+  /* Press and hover demos */
+  var press = document.getElementById("press-demo");
+  if (press) press.addEventListener("click", function () {
+    press.classList.add("is-press");
+    setTimeout(function () { press.classList.remove("is-press"); }, 160);
+  });
+  var hover = document.getElementById("hover-demo");
+  if (hover) hover.addEventListener("click", function () { hover.classList.toggle("is-hover"); });
+})();
+</script>

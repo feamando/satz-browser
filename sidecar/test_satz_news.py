@@ -1047,6 +1047,126 @@ class TestSatzNewsEngine(unittest.TestCase):
             ref = self.rt.news.refresh_news_feeds(force=False, include_topic_search=False, translate_recent=False, process_to_brain=False)
         self.assertIn("articles_pruned", ref)
 
+    def test_faithful_news_allows_markdown_section_headers_only(self) -> None:
+        sources = [
+            {
+                "id": "src-1",
+                "idx": 1,
+                "title": "EU sets new grid interconnect targets",
+                "domain": "dw.com",
+                "snippet": "European energy ministers approved an offshore grid expansion plan today.",
+                "text": "European energy ministers approved an offshore grid expansion plan today.",
+                "published_at": time.time(),
+                "language": "en",
+            }
+        ]
+        ok_hdr, fails_hdr = faithful_news(
+            "### Culture & Books\n- **EU sets new grid interconnect targets** (dw.com) [1].",
+            "What happened in EU energy?",
+            sources,
+        )
+        self.assertTrue(ok_hdr, f"Standalone markdown section header should pass: {fails_hdr}")
+
+        ok_bold_hdr, fails_bold_hdr = faithful_news(
+            "**Top European Developments**\n- Ministers approved an offshore grid expansion plan [1].",
+            "What happened in EU energy?",
+            sources,
+        )
+        self.assertTrue(ok_bold_hdr, f"Standalone bold heading should pass: {fails_bold_hdr}")
+
+        ok_fake, fails_fake = faithful_news(
+            "### Energy Brief\n- Ministers launched **Galactic Fantasy Tourism** plan today [1].",
+            "What happened in EU energy?",
+            sources,
+        )
+        self.assertFalse(ok_fake, "Inline fabricated bold entity must still fail faithfulness check")
+        self.assertTrue(fails_fake)
+
+    def test_url_slug_fts_and_ambiguous_topic_precision(self) -> None:
+        self.rt.passwords.create_profile("Precision Test", "123456")
+        self.rt._refresh_active_profile_brain()
+        now = time.time()
+
+        # 1. URL slug extraction makes opaque RSS titles searchable in FTS5/hybrid search
+        self.rt.news.upsert_article(
+            {
+                "url": "https://screenrant.com/neuromancer-apple-tv-sci-fi-series-replace-blade-runner/",
+                "domain": "screenrant.com",
+                "title": "Apple TV+ New Sci-Fi Series Could Replace Blade Runner",
+                "snippet": "The upcoming adaptation arrives soon.",
+                "body_text": "",
+                "published_at": now - 120,
+            },
+            language="en",
+        )
+        self.rt.news.backfill_news_search_indexes(batch_limit=20, fts_limit=20)
+        hits_res = self.rt.news.hybrid_search_articles("neuromancer", limit=5)
+        hits = list(hits_res.get("articles") or [])
+        self.assertTrue(
+            any("neuromancer" in str(h.get("url") or "").lower() for h in hits),
+            f"Expected URL-slug match for neuromancer, got: {hits}",
+        )
+
+        # 2. Polluted topic keywords & Brain entity_type='story' loop are sanitized/ignored
+        self.rt.news.manage_topic(
+            {
+                "action": "add",
+                "name": "Games & Gaming Culture",
+                "keywords": "track, to follow, culture, games, gaming, game awards",
+                "watch": False,
+            }
+        )
+        topics, _domains = self.rt.news._collect_user_interest_topics()
+        game_kws = dict(topics).get("Games & Gaming Culture", [])
+        self.assertNotIn("track", game_kws)
+        self.assertNotIn("to follow", game_kws)
+        self.assertNotIn("culture", game_kws)
+        self.assertIn("gaming", game_kws)
+        self.assertIn("game awards", game_kws)
+
+        self.rt.brain.upsert_entity(
+            entity_type="story",
+            name="Erdbeben Serbien G20",
+            summary="Synced headline",
+            actor="news/hourly_sync",
+            tier=1,
+        )
+        sigs = self.rt.news.build_local_interest_signals()
+        sig_names = {str(s.get("name") or "") for s in sigs}
+        self.assertNotIn("Erdbeben Serbien G20", sig_names)
+
+        # 3. Ambiguous words ('games', 'culture') do not mis-tag Handball or Bundestag to Gaming
+        self.rt.news.upsert_article(
+            {
+                "url": "https://www.dw.com/en/european-handball-games-report/a-7001",
+                "domain": "dw.com",
+                "title": "European handball games draw big audiences",
+                "snippet": "Culture officials celebrate regional sports funding.",
+                "published_at": now - 180,
+            },
+            language="en",
+        )
+        self.rt.news.upsert_article(
+            {
+                "url": "https://www.pcgamer.com/gta-6-wins-most-anticipated-at-the-game-awards/",
+                "domain": "pcgamer.com",
+                "title": "GTA 6 wins top prize at The Game Awards alongside new RPG trailers",
+                "snippet": "Video game trailers premiered during The Game Awards livestream.",
+                "published_at": now - 90,
+            },
+            language="en",
+        )
+        self.rt.news.recluster_and_rank()
+        with self.rt.store_lock:
+            rows = self.rt.store.db.execute(
+                "SELECT headline, topic_tags_json FROM satz_news_clusters"
+            ).fetchall()
+        tags_by_hl = {str(r["headline"]): json.loads(str(r["topic_tags_json"] or "[]")) for r in rows}
+        handball_tags = next((v for k, v in tags_by_hl.items() if "handball" in k.lower()), [])
+        ga_tags = next((v for k, v in tags_by_hl.items() if "game awards" in k.lower()), [])
+        self.assertNotIn("Games & Gaming Culture", handball_tags)
+        self.assertIn("Games & Gaming Culture", ga_tags)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SIDECAR_SRC = REPO_ROOT / "sidecar"
+DOCS_EVALS_SRC = REPO_ROOT / "docs" / "evals"
 DEFAULT_STAGE_DIR = REPO_ROOT / "src-tauri" / "target" / "staged-resources"
 REQ_FILE = SIDECAR_SRC / "requirements-runtime.txt"
 
@@ -80,6 +81,18 @@ def stage_sidecar(out_dir: Path) -> Path:
                     dest / sub,
                     ignore=_ignore_sidecar_entries,
                 )
+
+    evals_dest = out_dir / "docs" / "evals"
+    if evals_dest.exists():
+        shutil.rmtree(evals_dest)
+    evals_dest.mkdir(parents=True, exist_ok=True)
+    if DOCS_EVALS_SRC.is_dir():
+        readme_src = DOCS_EVALS_SRC / "README.md"
+        if readme_src.is_file():
+            shutil.copy2(readme_src, evals_dest / "README.md")
+        for eval_json in sorted(DOCS_EVALS_SRC.glob("eval_*.json")):
+            if eval_json.is_file():
+                shutil.copy2(eval_json, evals_dest / eval_json.name)
 
     print(f"[stage] sidecar staged at {dest}", flush=True)
     return dest

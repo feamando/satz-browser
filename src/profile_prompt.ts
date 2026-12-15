@@ -51,8 +51,8 @@ function renderProfileUploadInnerHtml(prefix: string): string {
     <div class="section profile-upload-block">
       <div class="profile-upload-meta">
         <span>${escapeHtml(t("profile.upload_selected", { filename: draft.filename, size: formatBundleBytes(draft.sizeBytes) }))}</span>
-        <button id="${escapeHtml(prefix)}-upload-pick-btn" type="button" class="btn-text" data-prof-upload-pick="${escapeHtml(prefix)}" ${dis}>${escapeHtml(t("profile.upload_btn"))}</button>
-        <button id="${escapeHtml(prefix)}-import-cancel-btn" type="button" class="btn-text end" data-prof-import-cancel="${escapeHtml(prefix)}" ${dis}>${escapeHtml(t("profile.upload_cancel_btn"))}</button>
+        <button id="${escapeHtml(prefix)}-upload-pick-btn" type="button" class="btn btn--ghost btn--s" data-prof-upload-pick="${escapeHtml(prefix)}" ${dis}>${escapeHtml(t("profile.upload_btn"))}</button>
+        <button id="${escapeHtml(prefix)}-import-cancel-btn" type="button" class="btn btn--ghost btn--s end" data-prof-import-cancel="${escapeHtml(prefix)}" ${dis}>${escapeHtml(t("profile.upload_cancel_btn"))}</button>
         ${fileInput}
       </div>
       <div class="muted">${escapeHtml(t("profile.upload_pin_hint"))}</div>
@@ -92,7 +92,7 @@ function renderProfileUploadInnerHtml(prefix: string): string {
         <button
           id="${escapeHtml(prefix)}-import-submit-btn"
           type="button"
-          class="btn primary"
+          class="btn btn--primary"
           data-prof-import-submit="${escapeHtml(prefix)}"
           ${dis}
         >${escapeHtml(busy ? t("profile.importing_short") : t("profile.upload_open_btn"))}</button>
@@ -270,7 +270,7 @@ export function renderInlineProfileGateHtml(opts: {
                   <button
                     id="inline-unlock-submit-btn"
                     type="button"
-                    class="btn primary"
+                    class="btn btn--primary"
                     ${unlocking ? "disabled" : ""}
                   >
                     ${unlocking ? `<span class="satz-spinner" aria-hidden="true"></span>` : ""}
@@ -320,7 +320,7 @@ export function renderInlineProfileGateHtml(opts: {
             <button
               id="inline-create-submit-btn"
               type="button"
-              class="btn ${hasProfiles ? "" : "primary"}"
+              class="btn ${hasProfiles ?"" : "primary"}"
               ${unlocking ? "disabled" : ""}
             >
               ${escapeHtml(unlocking ? t("profile.creating") : t("profile.create_unlock"))}

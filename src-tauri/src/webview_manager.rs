@@ -595,6 +595,7 @@ fn teardown_tab_webview_native(wv: &tauri::Webview) {
             }
             let ucc = wk.configuration().userContentController();
             ucc.removeScriptMessageHandlerForName(&NSString::from_str("satzAudio"));
+            ucc.removeScriptMessageHandlerForName(&NSString::from_str("satzBg"));
             wk.loadHTMLString_baseURL(&NSString::from_str(""), None);
         }
         #[cfg(windows)]
@@ -864,36 +865,136 @@ pub fn sync_tab_webviews_impl(
     Ok(())
 }
 
-fn child_tab_bg_open_script() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        r#"(() => {
+fn handle_webview_bg_message(app: &AppHandle, tab_id: &str, msg: &str) {
+    if msg == "__satz_bg_open__" {
+        if let Some(wv_state) = app.try_state::<WebviewManagerState>() {
+            wv_state.record_bg_open_gesture(tab_id);
+        }
+        return;
+    }
+    let (raw_url, background) = if let Some(u) = msg.strip_prefix("__satz_bg_fallback__:") {
+        (u, true)
+    } else if let Some(u) = msg.strip_prefix("__satz_fg_fallback__:") {
+        (u, false)
+    } else {
+        return;
+    };
+    let trimmed = raw_url.trim();
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://")) && trimmed.len() <= 8192 {
+        let should_emit = app
+            .try_state::<WebviewManagerState>()
+            .map(|st| st.should_emit_aux_fallback(tab_id, trimmed))
+            .unwrap_or(false);
+        if should_emit {
+            let _ = app.emit(
+                "tab-new-window-requested",
+                TabNewWindowPayload {
+                    source_tab_id: tab_id.to_string(),
+                    url: trimmed.to_string(),
+                    background,
+                },
+            );
+        }
+    }
+}
+
+macro_rules! child_tab_link_open_js {
+    ($post_expr:expr) => {
+        concat!(
+            r#"(() => {
   if (window.__satzMidInit) return;
   window.__satzMidInit = true;
+  const postBg = (m) => {
+    try { "#,
+            $post_expr,
+            r#" } catch (_) {}
+    return false;
+  };
   const findAnchor = (e) => {
     try {
       const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
       for (const n of path) {
-        if (n && n.tagName && (n.tagName === 'A' || n.tagName === 'AREA') && n.href) return n;
+        if (n && n.tagName) {
+          const tn = String(n.tagName).toUpperCase();
+          if ((tn === 'A' || tn === 'AREA') && (n.href || (n.getAttribute && (n.getAttribute('href') || n.getAttribute('xlink:href'))))) return n;
+        }
       }
-      if (e.target && e.target.closest) return e.target.closest('a[href], area[href]');
+      const rawT = e.target && e.target.nodeType === 3 ? e.target.parentElement : e.target;
+      if (rawT && rawT.closest) return rawT.closest('a[href], area[href], a[xlink\\:href]');
     } catch (_) {}
     return null;
   };
-  window.addEventListener('auxclick', (e) => {
+  const readHref = (anchor) => {
     try {
-      if (!e || e.button !== 1) return;
+      if (!anchor) return '';
+      let raw = typeof anchor.href === 'string'
+        ? anchor.href
+        : (anchor.href && typeof anchor.href.baseVal === 'string' ? anchor.href.baseVal : '');
+      if (!raw && anchor.getAttribute) {
+        raw = anchor.getAttribute('href') || anchor.getAttribute('xlink:href') || '';
+      }
+      const trimmed = String(raw || '').trim();
+      if (!trimmed || /^(?:javascript|mailto|tel|data|blob|#)/i.test(trimmed)) return '';
+      if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return trimmed;
+      return new URL(trimmed, document.baseURI).href;
+    } catch (_) {
+      return '';
+    }
+  };
+  const isWebUrl = (u) => u.startsWith('http://') || u.startsWith('https://');
+  const isModLeftClick = (e) => Boolean(e && !e.altKey && (e.ctrlKey || e.metaKey) && e.button === 0);
+  const notifyBgGesture = (e) => {
+    try {
+      if (!e) return;
+      if (e.button !== 1 && !isModLeftClick(e)) return;
       const anchor = findAnchor(e);
-      if (!anchor) return;
-      const href = String(anchor.href || '').trim();
-      if (href.startsWith('http://') || href.startsWith('https://')) {
-        e.preventDefault();
-        e.stopPropagation();
+      if (!anchor || !isWebUrl(readHref(anchor))) return;
+      postBg('__satz_bg_open__');
+    } catch (_) {}
+  };
+  window.addEventListener('mousedown', notifyBgGesture, true);
+  window.addEventListener('click', (e) => {
+    try {
+      if (!isModLeftClick(e)) return;
+      const anchor = findAnchor(e);
+      const href = readHref(anchor);
+      if (!isWebUrl(href)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      const msg = (e.shiftKey ? '__satz_fg_fallback__:' : '__satz_bg_fallback__:') + href;
+      if (!postBg(msg)) {
         window.open(href, '_blank', 'noopener');
       }
     } catch (_) {}
   }, true);
+  window.addEventListener('auxclick', (e) => {
+    notifyBgGesture(e);
+    try {
+      if (!e || e.button !== 1) return;
+      const anchor = findAnchor(e);
+      const href = readHref(anchor);
+      if (!isWebUrl(href)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      if (!postBg('__satz_bg_fallback__:' + href)) {
+        window.open(href, '_blank', 'noopener');
+      }
+    } catch (_) {}
+  }, true);"#
+        )
+    };
+}
 
+fn child_tab_bg_open_script() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        concat!(
+            child_tab_link_open_js!(
+                r#"const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.satzBg; if (h && typeof h.postMessage === 'function') { h.postMessage(m); return true; }"#
+            ),
+            r#"
   if (!window.__satzAudioInit) {
     window.__satzAudioInit = true;
     const frameId = Math.random().toString(36).slice(2) + ':' + Date.now();
@@ -997,53 +1098,16 @@ fn child_tab_bg_open_script() -> &'static str {
     };
   }
 })();"#
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        r#"(() => {
-  if (window.__satzMidInit) return;
-  window.__satzMidInit = true;
-  const findAnchor = (e) => {
-    try {
-      const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-      for (const n of path) {
-        if (n && n.tagName && (n.tagName === 'A' || n.tagName === 'AREA') && n.href) return n;
-      }
-      if (e.target && e.target.closest) return e.target.closest('a[href], area[href]');
-    } catch (_) {}
-    return null;
-  };
-  const notifyBgGesture = (e) => {
-    try {
-      if (!e) return;
-      const isMid = e.button === 1;
-      const isModClick = (e.ctrlKey || e.metaKey) && e.button === 0;
-      if (!isMid && !isModClick) return;
-      if (!findAnchor(e)) return;
-      if (window.chrome && window.chrome.webview) {
-        window.chrome.webview.postMessage('__satz_bg_open__');
-      }
-    } catch (_) {}
-  };
-  window.addEventListener('mousedown', notifyBgGesture, true);
-  window.addEventListener('auxclick', (e) => {
-    notifyBgGesture(e);
-    try {
-      if (!e || e.button !== 1 || e.defaultPrevented) return;
-      const anchor = findAnchor(e);
-      if (!anchor) return;
-      const href = String(anchor.href || '').trim();
-      if (!href.startsWith('http://') && !href.startsWith('https://')) return;
-      window.setTimeout(() => {
-        try {
-          if (window.chrome && window.chrome.webview) {
-            window.chrome.webview.postMessage('__satz_bg_fallback__:' + href);
-          }
-        } catch (_) {}
-      }, 90);
-    } catch (_) {}
-  }, true);
-})();"#
+        concat!(
+            child_tab_link_open_js!(
+                r#"if (window.chrome && window.chrome.webview) { window.chrome.webview.postMessage(m); return true; }"#
+            ),
+            "\n})();"
+        )
     }
 }
 
@@ -1147,6 +1211,10 @@ objc2::define_class!(
                         {
                             return;
                         }
+                        if raw.starts_with("__satz_") {
+                            handle_webview_bg_message(&ivars.app, &ivars.tab_id, raw);
+                            return;
+                        }
                         let playing = if let Some(fid) = raw.strip_prefix("1|") {
                             ivars
                                 .app
@@ -1212,6 +1280,7 @@ fn build_macos_tab_wk_config(
     let ucc = unsafe { config.userContentController() };
     unsafe {
         ucc.addScriptMessageHandler_name(proto_handler, &NSString::from_str("satzAudio"));
+        ucc.addScriptMessageHandler_name(proto_handler, &NSString::from_str("satzBg"));
     }
     SendableWkConfig(config)
 }
@@ -1714,31 +1783,7 @@ fn attach_child_webview_accelerators(app: AppHandle, child_wv: &tauri::Webview, 
                         let mut raw_ptr = PWSTR::null();
                         if args.TryGetWebMessageAsString(&mut raw_ptr).is_ok() {
                             let msg = take_pwstr(raw_ptr);
-                            if msg == "__satz_bg_open__" {
-                                if let Some(wv_state) = app_msg.try_state::<WebviewManagerState>() {
-                                    wv_state.record_bg_open_gesture(&tid_msg);
-                                }
-                            } else if let Some(raw_url) = msg.strip_prefix("__satz_bg_fallback__:") {
-                                let trimmed = raw_url.trim();
-                                if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-                                    && trimmed.len() <= 8192
-                                {
-                                    let should_emit = app_msg
-                                        .try_state::<WebviewManagerState>()
-                                        .map(|st| st.should_emit_aux_fallback(&tid_msg, trimmed))
-                                        .unwrap_or(false);
-                                    if should_emit {
-                                        let _ = app_msg.emit(
-                                            "tab-new-window-requested",
-                                            TabNewWindowPayload {
-                                                source_tab_id: tid_msg.clone(),
-                                                url: trimmed.to_string(),
-                                                background: true,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
+                            handle_webview_bg_message(&app_msg, &tid_msg, &msg);
                         }
                         Ok(())
                     },
@@ -4758,7 +4803,17 @@ mod tests {
             !mgr_state.should_emit_aux_fallback("tab-2", "https://example.com/c"),
             "Duplicate aux fallback on same tab within cooldown is suppressed"
         );
-        assert!(child_tab_bg_open_script().contains("auxclick"));
+        let bg_js = child_tab_bg_open_script();
+        assert!(bg_js.contains("auxclick"));
+        assert!(bg_js.contains("ctrlKey"));
+        assert!(bg_js.contains("metaKey"));
+        assert!(bg_js.contains("'click'"));
+        assert!(bg_js.contains("__satz_bg_fallback__:"));
+        assert!(bg_js.contains("__satz_fg_fallback__:"));
+        #[cfg(target_os = "macos")]
+        assert!(bg_js.contains("satzBg"));
+        #[cfg(target_os = "windows")]
+        assert!(bg_js.contains("postMessage"));
 
         // 9. Website DOM translation extract + in-place patch/restore builders
         let extract_js = build_translate_extract_js();

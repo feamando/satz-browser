@@ -38,6 +38,7 @@ import {
 } from "./api";
 import { icon } from "./design-system/icons";
 import { t, tCount } from "./i18n";
+import { shouldActivateOnClick } from "./keys";
 import {
   bindInlineProfileGateEvents,
   renderInlineProfileGateHtml,
@@ -154,7 +155,7 @@ export interface MailViewActions {
     references?: string;
     reply_to_message_id?: string;
   }) => void;
-  onOpenSiteUrl: (url: string, title: string) => void;
+  onOpenSiteUrl: (url: string, title: string, activate?: boolean) => void;
   onSelectMailAccount?: (accountId: string | null) => void;
   onAddMailAccount?: () => void;
   onBindEmailReader?: (
@@ -265,7 +266,7 @@ function readEmailAnchorRawHref(anchor: Element): string {
 export function bindMailIframeInteractions(
   container: HTMLElement,
   opts: {
-    onOpenUrl: (url: string, title: string) => void;
+    onOpenUrl: (url: string, title: string, activate?: boolean) => void;
     onOpenMailto?: (seed: {
       to: string;
       cc?: string;
@@ -350,7 +351,11 @@ export function bindMailIframeInteractions(
             .replace(/\s+/g, " ")
             .trim()
             .slice(0, 80);
-          opts.onOpenUrl(webUrl, label);
+          opts.onOpenUrl(
+            webUrl,
+            label,
+            ev.type === "auxclick" ? false : shouldActivateOnClick(ev)
+          );
         }
       };
 
@@ -433,7 +438,7 @@ export function buildMailIframeSrcdoc(
     typeof document !== "undefined" && typeof getComputedStyle === "function";
   const resolvedTheme = hasDom ? getResolvedTheme() : "light";
   const cs = hasDom ? getComputedStyle(document.documentElement) : null;
-  const panelBg = cs?.getPropertyValue("--panel").trim() || "Canvas";
+  const panelBg = cs?.getPropertyValue("--solid").trim() || "Canvas";
   const inkColor = cs?.getPropertyValue("--ink").trim() || "CanvasText";
   const mutedColor = cs?.getPropertyValue("--muted").trim() || "GrayText";
   const accentColor = cs?.getPropertyValue("--accent").trim() || "LinkText";
@@ -642,9 +647,9 @@ export function renderMailAccountsSectionHtml(): string {
           <button
             id="mail-toggle-eval-btn"
             type="button"
-            class="btn-text ${state.mailEvalOpen ? "pri" : ""}"
+            class="btn btn--ghost btn--s ${state.mailEvalOpen ?"on" : ""}"
           >${escapeHtml(t("mail.eval_mode_200"))}</button>
-          <button id="mail-sync-all-btn" type="button" class="btn-text" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>${escapeHtml(state.mailSyncing && !state.mailSyncingAccountId ? t("common.syncing") : t("mail.sync_now"))}</button>
+          <button id="mail-sync-all-btn" type="button" class="btn btn--ghost btn--s" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>${escapeHtml(state.mailSyncing && !state.mailSyncingAccountId ? t("common.syncing") : t("mail.sync_now"))}</button>
         </span>
       </div>
       ${state.mailEvalOpen ? renderMailEvalPanelHtml() : ""}
@@ -694,9 +699,9 @@ export function renderMailAccountsSectionHtml(): string {
                     <td class="num">${a.message_count ?? 0}</td>
                     <td><span class="status">${statusDot}<span>${statusText}</span></span></td>
                     <td>
-                      <button type="button" class="btn-text" data-mail-test-acct="${escapeHtml(a.id)}">${escapeHtml(t("mail.test_btn"))}</button>
-                      <button type="button" class="btn-text" data-mail-sync-acct="${escapeHtml(a.id)}" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>${escapeHtml(state.mailSyncing && state.mailSyncingAccountId === a.id ? t("common.syncing") : t("mail.sync_btn"))}</button>
-                      <button type="button" class="btn-text" data-mail-remove-acct="${escapeHtml(a.id)}">${escapeHtml(t("mail.remove_btn"))}</button>
+                      <button type="button" class="btn btn--ghost btn--s" data-mail-test-acct="${escapeHtml(a.id)}">${escapeHtml(t("mail.test_btn"))}</button>
+                      <button type="button" class="btn btn--ghost btn--s" data-mail-sync-acct="${escapeHtml(a.id)}" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>${escapeHtml(state.mailSyncing && state.mailSyncingAccountId === a.id ? t("common.syncing") : t("mail.sync_btn"))}</button>
+                      <button type="button" class="btn btn--ghost btn--s" data-mail-remove-acct="${escapeHtml(a.id)}">${escapeHtml(t("mail.remove_btn"))}</button>
                     </td>
                   </tr>
                 `;
@@ -717,12 +722,12 @@ export function renderMailAccountsSectionHtml(): string {
           state.googleOAuthStatus?.signed_in
             ? `<div class="form-row">
                 <span class="badge good">${escapeHtml(t("mail.google_signed_in", { email: state.googleOAuthStatus.email }))}</span>
-                <button id="mail-google-connect-btn" type="button" class="btn primary">${escapeHtml(t("mail.connect_gmail", { email: state.googleOAuthStatus.email }))}</button>
+                <button id="mail-google-connect-btn" type="button" class="btn btn--primary">${escapeHtml(t("mail.connect_gmail", { email: state.googleOAuthStatus.email }))}</button>
               </div>`
             : `<div class="form-row">
                 <input id="mail-google-client-id" class="input" type="text" spellcheck="false" autocomplete="off" placeholder="${escapeHtml(state.googleOAuthStatus?.configured ? t("mail.google_cid_saved_ph", { masked: state.googleOAuthStatus.masked_client_id }) : t("mail.google_cid_ph"))}" />
                 <input id="mail-google-client-secret" class="input" type="password" spellcheck="false" autocomplete="off" placeholder="${escapeHtml(state.googleOAuthStatus?.configured ? t("mail.google_csec_saved_ph") : t("mail.google_csec_ph"))}" />
-                <button id="mail-google-oauth-btn" type="button" class="btn primary">${escapeHtml(t("mail.google_signin_tab_btn"))}</button>
+                <button id="mail-google-oauth-btn" type="button" class="btn btn--primary">${escapeHtml(t("mail.google_signin_tab_btn"))}</button>
               </div>`
         }
         <div class="form-row">
@@ -758,7 +763,7 @@ export function renderMailAccountsSectionHtml(): string {
             <option value="ssl">SSL</option>
           </select>
           <button id="mail-form-test-btn" type="button" class="btn">${escapeHtml(t("mail.test_btn"))}</button>
-          <button id="mail-form-add-btn" type="button" class="btn primary">${escapeHtml(t("mail.add_account_btn"))}</button>
+          <button id="mail-form-add-btn" type="button" class="btn btn--primary">${escapeHtml(t("mail.add_account_btn"))}</button>
         </div>
       </div>
     </div>
@@ -1168,7 +1173,7 @@ function renderMailEvalPanelHtml(): string {
             })
           )}
         </span>
-        <span class="badge ${rep.gates_passed ? "" : "soft"}">${escapeHtml(rep.gates_passed ? t("mail.eval_gates_pass") : t("common.pending"))}</span>
+        <span class="badge ${rep.gates_passed ?"" : "soft"}">${escapeHtml(rep.gates_passed ? t("mail.eval_gates_pass") : t("common.pending"))}</span>
       </div>
       <div class="table-wrap">
         <table class="table">
@@ -1224,7 +1229,7 @@ function renderAcctBarHtml(
     <div class="acct-bar">
       <button
         type="button"
-        class="pill round ${state.mailActiveAccountId === null ? "on" : ""}"
+        class="chip ${state.mailActiveAccountId === null ?"on" : ""}"
         data-mail-acct-tab="all"
         aria-pressed="${state.mailActiveAccountId === null ? "true" : "false"}"
         title="${escapeHtml(t("mail.all_mail_title"))}"
@@ -1240,7 +1245,7 @@ function renderAcctBarHtml(
           return `
             <button
               type="button"
-              class="pill round ${isAcctSelected ? "on" : ""}"
+              class="chip ${isAcctSelected ?"on" : ""}"
               data-mail-acct-tab="${escapeHtml(acct.id)}"
               aria-pressed="${isAcctSelected ? "true" : "false"}"
               title="${escapeHtml(t("mail.filter_acct_title", { target: acct.email || acctName }))}"
@@ -1253,7 +1258,7 @@ function renderAcctBarHtml(
         .join("")}
       <button
         id="mail-add-account-btn"
-        class="pill round"
+        class="chip"
         type="button"
         title="${escapeHtml(t("mail.add_acct_bar_title"))}"
       >
@@ -1264,10 +1269,10 @@ function renderAcctBarHtml(
         <span>${escapeHtml(syncLabel)}</span>
         ${
           showOnboardingBtn
-            ? `<button id="mail-onboarding-toggle-btn" type="button" class="btn ${state.mailOnboardingOpen ? "primary" : ""}">${escapeHtml(t("mail.sort_10"))}</button>`
+            ? `<button id="mail-onboarding-toggle-btn" type="button" class="btn ${state.mailOnboardingOpen ?"primary" : ""}">${escapeHtml(t("mail.sort_10"))}</button>`
             : ""
         }
-        <button id="mail-contacts-toggle-btn" type="button" class="btn ${state.mailContactsOpen ? "primary" : ""}" title="${escapeHtml(t("mail.contacts_title"))}">
+        <button id="mail-contacts-toggle-btn" type="button" class="btn ${state.mailContactsOpen ?"primary" : ""}" title="${escapeHtml(t("mail.contacts_title"))}">
           ${icon("users", "ico-sm")}
           <span>${escapeHtml(t("mail.contacts_btn"))}</span>
           ${state.mailContactsCounts.suggested > 0 ? `<span class="badge soft">${state.mailContactsCounts.suggested}</span>` : ""}
@@ -1276,7 +1281,7 @@ function renderAcctBarHtml(
           ${icon("compose", "ico-sm")}
           <span>${escapeHtml(t("mail.compose_btn"))}</span>
         </button>
-        <button id="mail-lane-refresh-btn" type="button" class="btn${state.mailSyncing ? " is-syncing" : ""}" title="${escapeHtml(state.mailSyncing ? t("common.syncing") : t("mail.sync_all_title"))}" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>
+        <button id="mail-lane-refresh-btn" type="button" class="btn${state.mailSyncing ?" is-syncing" : ""}" title="${escapeHtml(state.mailSyncing ? t("common.syncing") : t("mail.sync_all_title"))}" ${state.mailSyncing ? 'disabled aria-busy="true"' : ""}>
           ${state.mailSyncing ? '<span class="satz-spinner" aria-hidden="true"></span>' : icon("reload", "ico-sm")}
           <span>${escapeHtml(state.mailSyncing ? t("common.syncing") : t("mail.sync_now"))}</span>
         </button>
@@ -1555,7 +1560,7 @@ export function renderEmailAccordionHtml(
                   <div><b>${escapeHtml(t("mail.action_date"))}</b> · ${escapeHtml(dueDate)}</div>
                   <button
                     type="button"
-                    class="btn primary"
+                    class="btn btn--primary"
                     data-email-rail-ask="extract dates and action items from this email: ${escapeHtml(subj)}"
                   >${escapeHtml(t("mail.add_to_calendar"))}</button>
                 </div>`
@@ -1568,7 +1573,7 @@ export function renderEmailAccordionHtml(
                   <div><b>${escapeHtml(t("mail.tracking"))}</b> · ${escapeHtml(trackingNo || t("mail.shipment_link"))}</div>
                   ${
                     trackingUrl
-                      ? `<button type="button" class="btn primary" data-open-site-url="${escapeHtml(trackingUrl)}" data-open-site-title="${escapeHtml(t("mail.track_package"))}">${escapeHtml(t("mail.track_btn"))}</button>`
+                      ? `<button type="button" class="btn btn--primary" data-open-site-url="${escapeHtml(trackingUrl)}" data-open-site-title="${escapeHtml(t("mail.track_package"))}">${escapeHtml(t("mail.track_btn"))}</button>`
                       : ""
                   }
                 </div>`
@@ -1592,7 +1597,7 @@ export function renderEmailAccordionHtml(
               ? `<div class="mail-acc-quote-wrap">
                   <button
                     type="button"
-                    class="btn-text mail-acc-quote-btn"
+                    class="btn btn--ghost btn--s mail-acc-quote-btn"
                     data-mail-acc-quote="${escapeHtml(quoteKey)}"
                     aria-expanded="${quoteOpen ? "true" : "false"}"
                   >${escapeHtml(quoteOpen ? t("mail.acc_hide_quoted") : t("mail.acc_show_quoted"))}</button>
@@ -1605,7 +1610,7 @@ export function renderEmailAccordionHtml(
 
       return `
         <div
-          class="mail-acc-item ${isExpanded ? "is-open" : ""}"
+          class="mail-acc-item ${isExpanded ?"is-open" : ""}"
           data-mail-acc-item="${escapeHtml(mid)}"
           data-mail-acc-key="${escapeHtml(expandKey)}"
           data-mail-acc-has-html="${item.has_html ? "1" : "0"}"
@@ -1669,12 +1674,39 @@ export function renderEmailAccordionHtml(
   `;
 }
 
+function bindMailOpenSiteUrlButton(
+  btn: Element,
+  onOpenSiteUrl: (url: string, title: string, activate?: boolean) => void,
+  fallbackTitle = ""
+): void {
+  const openSite = (e: Event, activate: boolean) => {
+    e.stopPropagation();
+    const el = btn as HTMLElement;
+    const url = el.getAttribute("data-open-site-url") ?? "";
+    const title = el.getAttribute("data-open-site-title") || fallbackTitle;
+    if (url) {
+      onOpenSiteUrl(url, title, activate);
+    }
+  };
+  btn.addEventListener("click", (e) => {
+    openSite(e, shouldActivateOnClick(e as MouseEvent));
+  });
+  btn.addEventListener("mousedown", (e) => {
+    if ((e as MouseEvent).button === 1) e.preventDefault();
+  });
+  btn.addEventListener("auxclick", (e) => {
+    if ((e as MouseEvent).button !== 1) return;
+    e.preventDefault();
+    openSite(e, false);
+  });
+}
+
 export function bindEmailAccordionEvents(
   container: HTMLElement,
   opts: {
     onRerender: () => void;
     onOpenEmailTab: (messageId: string, subject: string) => void;
-    onOpenSiteUrl: (url: string, title: string) => void;
+    onOpenSiteUrl: (url: string, title: string, activate?: boolean) => void;
     onOpenComposeTab?: (seed?: {
       to: string;
       cc?: string;
@@ -1791,15 +1823,7 @@ export function bindEmailAccordionEvents(
     });
 
     itemEl.querySelectorAll("[data-open-site-url]").forEach((siteBtn) => {
-      siteBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const b = siteBtn as HTMLElement;
-        const url = b.getAttribute("data-open-site-url") ?? "";
-        const title = b.getAttribute("data-open-site-title") ?? "";
-        if (url) {
-          opts.onOpenSiteUrl(url, title);
-        }
-      });
+      bindMailOpenSiteUrlButton(siteBtn, opts.onOpenSiteUrl);
     });
 
     const iframe = itemEl.querySelector("iframe.email-frame") as HTMLIFrameElement | null;
@@ -1897,10 +1921,10 @@ function renderMailContactsViewHtml(): string {
 
   const tabsHtml = `
     <div class="contacts-tabs">
-      <button type="button" class="pill ${tab === "active" ? "on" : ""}" data-contacts-tab="active">${escapeHtml(t("mail.contacts_tab_active", { count: counts.active }))}</button>
-      <button type="button" class="pill ${tab === "pinned" ? "on" : ""}" data-contacts-tab="pinned">${escapeHtml(t("mail.contacts_tab_pinned", { count: counts.pinned }))}</button>
-      <button type="button" class="pill ${tab === "suggested" ? "on" : ""}" data-contacts-tab="suggested">${escapeHtml(t("mail.contacts_tab_suggested", { count: counts.suggested }))}</button>
-      <button type="button" class="pill ${tab === "cleanup" ? "on" : ""}" data-contacts-tab="cleanup">${escapeHtml(t("mail.contacts_tab_cleanup", { count: cleanup ? cleanup.total_issues : 0 }))}</button>
+      <button type="button" class="chip ${tab ==="active" ? "on" : ""}" data-contacts-tab="active">${escapeHtml(t("mail.contacts_tab_active", { count: counts.active }))}</button>
+      <button type="button" class="chip ${tab ==="pinned" ? "on" : ""}" data-contacts-tab="pinned">${escapeHtml(t("mail.contacts_tab_pinned", { count: counts.pinned }))}</button>
+      <button type="button" class="chip ${tab ==="suggested" ? "on" : ""}" data-contacts-tab="suggested">${escapeHtml(t("mail.contacts_tab_suggested", { count: counts.suggested }))}</button>
+      <button type="button" class="chip ${tab ==="cleanup" ? "on" : ""}" data-contacts-tab="cleanup">${escapeHtml(t("mail.contacts_tab_cleanup", { count: cleanup ? cleanup.total_issues : 0 }))}</button>
     </div>
   `;
 
@@ -1918,12 +1942,12 @@ function renderMailContactsViewHtml(): string {
         <option value="personal" ${labelVal === "personal" ? "selected" : ""}>personal</option>
         <option value="other" ${labelVal === "other" ? "selected" : ""}>other</option>
       </select>
-      <label class="pill">
+      <label class="chip">
         <input type="radio" name="contact_primary_email" data-contact-email-primary ${isPrimary ? "checked" : ""} />
         <span>${escapeHtml(t("mail.contacts_primary_label"))}</span>
       </label>
       ${bouncedAt > 0 ? `<span class="badge bad">${escapeHtml(t("mail.contacts_bounced_badge"))}</span>` : ""}
-      <button type="button" class="icon-btn" data-contact-remove-email-row title="${escapeHtml(t("mail.contacts_remove_email_title"))}">${icon("x", "ico-sm")}</button>
+      <button type="button" class="ibtn" data-contact-remove-email-row title="${escapeHtml(t("mail.contacts_remove_email_title"))}">${icon("x", "ico-sm")}</button>
     </div>
   `;
 
@@ -1963,14 +1987,14 @@ function renderMailContactsViewHtml(): string {
           <span class="end mail-chip-row">
             ${
               ct && ct.primary_email
-                ? `<button type="button" class="btn primary" data-contact-quick-email="${escapeHtml(ct.id)}" data-contact-to="${escapeHtml(formatContactRecipient(ct.display_name, ct.primary_email))}" data-contact-acct="${escapeHtml(ct.preferred_account_id || "")}">${icon("send", "ico-sm")}<span>${escapeHtml(t("mail.contacts_email_btn"))}</span></button>`
+                ? `<button type="button" class="btn btn--primary" data-contact-quick-email="${escapeHtml(ct.id)}" data-contact-to="${escapeHtml(formatContactRecipient(ct.display_name, ct.primary_email))}" data-contact-acct="${escapeHtml(ct.preferred_account_id || "")}">${icon("send", "ico-sm")}<span>${escapeHtml(t("mail.contacts_email_btn"))}</span></button>`
                 : ""
             }
             ${
               ct
                 ? `<button type="button" class="btn" data-contact-pin-toggle="${escapeHtml(ct.id)}" data-contact-pinned="${ct.pinned ? "1" : "0"}">${escapeHtml(ct.pinned ? t("mail.contacts_unpin_btn") : t("mail.contacts_pin_btn"))}</button>
                    <button type="button" class="btn" data-contact-hide-action="${escapeHtml(ct.id)}">${escapeHtml(t("mail.contacts_hide_btn"))}</button>
-                   <button type="button" class="btn danger" data-contact-delete-action="${escapeHtml(ct.id)}">${escapeHtml(t("mail.contacts_delete_btn"))}</button>`
+                   <button type="button" class="btn btn--danger" data-contact-delete-action="${escapeHtml(ct.id)}">${escapeHtml(t("mail.contacts_delete_btn"))}</button>`
                 : ""
             }
           </span>
@@ -2028,7 +2052,7 @@ function renderMailContactsViewHtml(): string {
         <div class="contacts-field">
           <div class="card-h">
             <label>${escapeHtml(t("mail.contacts_field_emails"))}</label>
-            <button type="button" id="contact-add-email-row-btn" class="btn-text end">${escapeHtml(t("mail.contacts_add_email_btn"))}</button>
+            <button type="button" id="contact-add-email-row-btn" class="btn btn--ghost btn--s end">${escapeHtml(t("mail.contacts_add_email_btn"))}</button>
           </div>
           <div id="contact-emails-container" class="contacts-email-rows">
             ${emailRows
@@ -2056,7 +2080,7 @@ function renderMailContactsViewHtml(): string {
         </div>
 
         <div class="acts">
-          <button type="submit" class="btn primary">${escapeHtml(ct?.status === "suggested" ? t("mail.contacts_save_btn") : t("mail.contacts_save_changes_btn"))}</button>
+          <button type="submit" class="btn btn--primary">${escapeHtml(ct?.status === "suggested" ? t("mail.contacts_save_btn") : t("mail.contacts_save_changes_btn"))}</button>
           ${
             ct && otherMergeTargets.length > 0
               ? `<select class="select" id="contact-merge-source-select">
@@ -2203,7 +2227,7 @@ function renderMailContactsViewHtml(): string {
 
       contentHtml = `
         <div class="acts">
-          <button type="button" id="contacts-cleanup-apply-btn" class="btn primary">${escapeHtml(t("mail.contacts_cleanup_apply_btn", { count: rep.total_issues }))}</button>
+          <button type="button" id="contacts-cleanup-apply-btn" class="btn btn--primary">${escapeHtml(t("mail.contacts_cleanup_apply_btn", { count: rep.total_issues }))}</button>
         </div>
         <div class="mail-cards-stack">
           ${blocks.join("")}
@@ -2220,7 +2244,7 @@ function renderMailContactsViewHtml(): string {
               const hasBounced = (ct.emails ?? []).some((e) => Number(e.bounced_at || 0) > 0);
               const subLine = [ct.primary_email, ct.company || ct.role].filter(Boolean).join(" · ");
               return `
-                <div class="contacts-row ${isSel ? "on" : ""}" data-contact-select="${escapeHtml(ct.id)}">
+                <div class="contacts-row ${isSel ?"on" : ""}" data-contact-select="${escapeHtml(ct.id)}">
                   <span class="mail-avatar">${escapeHtml(getInitials(ct.display_name || ct.primary_email))}</span>
                   <div class="contacts-row-meta">
                     <b>${escapeHtml(ct.display_name || ct.primary_email)}</b>
@@ -2231,9 +2255,9 @@ function renderMailContactsViewHtml(): string {
                   ${
                     ct.status === "suggested"
                       ? `<button type="button" class="btn" data-contact-quick-save="${escapeHtml(ct.id)}">${escapeHtml(t("common.save"))}</button>
-                         <button type="button" class="btn-text" data-contact-quick-hide="${escapeHtml(ct.id)}">${escapeHtml(t("mail.contacts_hide_btn"))}</button>`
+                         <button type="button" class="btn btn--ghost btn--s" data-contact-quick-hide="${escapeHtml(ct.id)}">${escapeHtml(t("mail.contacts_hide_btn"))}</button>`
                       : ct.primary_email
-                        ? `<button type="button" class="btn-text" data-contact-quick-email="${escapeHtml(ct.id)}" data-contact-to="${escapeHtml(formatContactRecipient(ct.display_name, ct.primary_email))}" data-contact-acct="${escapeHtml(ct.preferred_account_id || "")}">${escapeHtml(t("mail.contacts_email_btn"))}</button>`
+                        ? `<button type="button" class="btn btn--ghost btn--s" data-contact-quick-email="${escapeHtml(ct.id)}" data-contact-to="${escapeHtml(formatContactRecipient(ct.display_name, ct.primary_email))}" data-contact-acct="${escapeHtml(ct.preferred_account_id || "")}">${escapeHtml(t("mail.contacts_email_btn"))}</button>`
                         : ""
                   }
                 </div>
@@ -2267,7 +2291,7 @@ function renderMailContactsViewHtml(): string {
           />
         </div>
         <div class="contacts-toolbar-actions">
-          <button type="button" id="contacts-add-btn" class="btn primary">${escapeHtml(t("mail.contacts_add_btn"))}</button>
+          <button type="button" id="contacts-add-btn" class="btn btn--primary">${escapeHtml(t("mail.contacts_add_btn"))}</button>
           <button type="button" id="contacts-import-btn" class="btn">${escapeHtml(t("mail.contacts_import_btn"))}</button>
           <input type="file" id="contacts-import-file" accept=".vcf,.vcard,.csv,text/vcard,text/csv" class="sr-only-copy" />
           <button type="button" id="contacts-export-btn" class="btn">${escapeHtml(t("mail.contacts_export_btn"))}</button>
@@ -2445,11 +2469,11 @@ function bindMailContactsEvents(
           <option value="personal">personal</option>
           <option value="other" selected>other</option>
         </select>
-        <label class="pill">
+        <label class="chip">
           <input type="radio" name="contact_primary_email" data-contact-email-primary />
           <span>${escapeHtml(t("mail.contacts_primary_label"))}</span>
         </label>
-        <button type="button" class="icon-btn" data-contact-remove-email-row title="${escapeHtml(t("mail.contacts_remove_email_title"))}">${icon("x", "ico-sm")}</button>
+        <button type="button" class="ibtn" data-contact-remove-email-row title="${escapeHtml(t("mail.contacts_remove_email_title"))}">${icon("x", "ico-sm")}</button>
       `;
       emailsContainer.appendChild(div);
       bindEmailRowRemove(div);
@@ -2817,7 +2841,7 @@ export function renderMailLaneView(
                 const isSelected = idx === state.mailSelectedRowIdx;
                 return `
                   <div
-                    class="card ${isSelected ? "selected" : ""}"
+                    class="card ${isSelected ?"selected" : ""}"
                     data-mail-msg-id="${escapeHtml(latestId)}"
                     data-mail-msg-subject="${escapeHtml(`${merchant} ${orderNo}`)}"
                   >
@@ -2833,7 +2857,7 @@ export function renderMailLaneView(
                             <div><b>${escapeHtml(t("mail.tracking"))}</b> · ${escapeHtml(trackingNo || t("mail.shipment_link"))}</div>
                             ${
                               trackingUrl
-                                ? `<button type="button" class="btn primary" data-open-site-url="${escapeHtml(trackingUrl)}">${escapeHtml(t("mail.track_btn"))}</button>`
+                                ? `<button type="button" class="btn btn--primary" data-open-site-url="${escapeHtml(trackingUrl)}">${escapeHtml(t("mail.track_btn"))}</button>`
                                 : ""
                             }
                           </div>`
@@ -2900,7 +2924,7 @@ export function renderMailLaneView(
                                 const valStr = String(c.discount_value ?? "");
                                 const expStr = String(c.expiry ?? "");
                                 return `
-                                  <button type="button" class="pill" data-copy-promo-code="${escapeHtml(codeStr)}" title="${escapeHtml(t("mail.copy_code_title"))}">
+                                  <button type="button" class="chip" data-copy-promo-code="${escapeHtml(codeStr)}" title="${escapeHtml(t("mail.copy_code_title"))}">
                                     <strong>${escapeHtml(codeStr)}</strong>
                                     ${valStr ? `<span>${escapeHtml(valStr)}</span>` : ""}
                                     ${expStr ? `<span class="muted">${escapeHtml(t("top.promo_exp", { expiry: expStr }))}</span>` : ""}
@@ -2961,7 +2985,7 @@ export function renderMailLaneView(
           <b>${escapeHtml(tCount("mail.help_sort_count", onboardingCands.length))}</b>
           <span class="muted">${escapeHtml(clf.status_text)}</span>
           <span class="end">
-            <button id="mail-onboarding-close-btn" type="button" class="btn-text">${escapeHtml(t("common.close"))}</button>
+            <button id="mail-onboarding-close-btn" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("common.close"))}</button>
           </span>
         </div>
         <div class="mail-cards-stack">
@@ -3021,7 +3045,7 @@ export function renderMailLaneView(
     state.mailSearchRows === null;
 
   container.innerHTML = `
-    <div class="mail-view ${isSplitView && !showEmptyAccountsSetupOnly && !state.mailContactsOpen ? "mail-view-split" : ""}">
+    <div class="mail-view ${isSplitView && !showEmptyAccountsSetupOnly && !state.mailContactsOpen ?"mail-view-split" : ""}">
       ${renderAcctBarHtml(showOnboardingBtn)}
       ${
         state.mailContactsOpen
@@ -3307,8 +3331,8 @@ export function renderMailLaneView(
       onOpenEmailTab: (mid, subj) => {
         actions.onOpenEmailMessage(mid, subj);
       },
-      onOpenSiteUrl: (url, title) => {
-        actions.onOpenSiteUrl(url, title);
+      onOpenSiteUrl: (url, title, activate) => {
+        actions.onOpenSiteUrl(url, title, activate);
       },
       onOpenComposeTab: (seed) => {
         actions.onOpenComposeTab(seed);
@@ -3331,25 +3355,7 @@ export function renderMailLaneView(
 
   container.querySelectorAll("[data-open-site-url]").forEach((btn) => {
     if ((btn as HTMLElement).closest(".mail-acc-panel")) return;
-    const openSite = (e: Event) => {
-      e.stopPropagation();
-      const el = btn as HTMLElement;
-      const url = el.getAttribute("data-open-site-url");
-      const title = el.getAttribute("data-open-site-title") || t("mail.track_package");
-      if (url) {
-        actions.onOpenSiteUrl(url, title);
-      }
-    };
-    btn.addEventListener("click", openSite);
-    btn.addEventListener("mousedown", (e) => {
-      if ((e as MouseEvent).button === 1) e.preventDefault();
-    });
-    btn.addEventListener("auxclick", (e) => {
-      if ((e as MouseEvent).button === 1) {
-        e.preventDefault();
-        openSite(e);
-      }
-    });
+    bindMailOpenSiteUrlButton(btn, actions.onOpenSiteUrl, t("mail.track_package"));
   });
 
   bindMailIframeInteractions(container, {
@@ -3358,7 +3364,7 @@ export function renderMailLaneView(
   });
 
   container.querySelectorAll(".mail-body a[href]").forEach((a) => {
-    const openMailBodyAnchor = (e: Event) => {
+    const openMailBodyAnchor = (e: Event, activate: boolean) => {
       e.preventDefault();
       e.stopPropagation();
       const rawHref = (a as HTMLAnchorElement).getAttribute("href") ?? "";
@@ -3372,15 +3378,17 @@ export function renderMailLaneView(
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 80);
-        actions.onOpenSiteUrl(webUrl, label);
+        actions.onOpenSiteUrl(webUrl, label, activate);
       }
     };
-    a.addEventListener("click", openMailBodyAnchor);
+    a.addEventListener("click", (e) => {
+      openMailBodyAnchor(e, shouldActivateOnClick(e as MouseEvent));
+    });
     a.addEventListener("mousedown", (e) => {
       if ((e as MouseEvent).button === 1) e.preventDefault();
     });
     a.addEventListener("auxclick", (e) => {
-      if ((e as MouseEvent).button === 1) openMailBodyAnchor(e);
+      if ((e as MouseEvent).button === 1) openMailBodyAnchor(e, false);
     });
   });
 
@@ -3436,7 +3444,7 @@ function renderInboxRowsHtml(rows: Array<Record<string, unknown>>): string {
 
       return `
         <div
-          class="mail-row ${unseen ? "unread" : "read"} ${isSelected ? "on selected" : ""}"
+          class="mail-row ${unseen ?"unread" : "read"} ${isSelected ? "on selected" : ""}"
           data-mail-msg-id="${escapeHtml(id)}"
           data-mail-row-idx="${idx}"
           data-mail-msg-subject="${escapeHtml(dispSubj)}"
@@ -3521,7 +3529,7 @@ export function renderEmailTabHeaderHtml(
         ${whenLabel ? `<span class="when">${escapeHtml(whenLabel)}</span>` : ""}
       </div>
       <div class="mail-read-actions">
-        <button type="button" class="btn primary" data-email-reply="${escapeHtml(mid)}">${icon("reply", "ico-sm")}<span>${escapeHtml(t("mail.reply_badge"))}</span></button>
+        <button type="button" class="btn btn--primary" data-email-reply="${escapeHtml(mid)}">${icon("reply", "ico-sm")}<span>${escapeHtml(t("mail.reply_badge"))}</span></button>
         <button type="button" class="btn" data-email-reply-all="${escapeHtml(mid)}">${escapeHtml(t("mail.reply_all"))}</button>
         <button type="button" class="btn" data-email-forward="${escapeHtml(mid)}">${escapeHtml(t("mail.forward"))}</button>
         ${
@@ -3549,7 +3557,7 @@ export function renderEmailTabHeaderHtml(
                     ? t("mail.tr_show_translated", { src: srcLang || "?", tgt: tgtLang })
                     : t("mail.tr_show_orig", { src: srcLang || "?" })
                 )}</button>`
-              : `<button type="button" class="${needsTranslateOffer ? "btn primary" : "btn"}" data-email-translate="${escapeHtml(mid)}">${escapeHtml(
+              : `<button type="button" class="${needsTranslateOffer ?"btn primary" : "btn"}" data-email-translate="${escapeHtml(mid)}">${escapeHtml(
                   t("mail.tr_translate_btn", { tgt: primaryLang })
                 )}</button>`
             : ""
@@ -3561,7 +3569,7 @@ export function renderEmailTabHeaderHtml(
         }
         ${
           includeOpenTabBtn
-            ? `<button type="button" class="btn-text" data-mail-open-tab="${escapeHtml(mid)}" data-mail-open-subject="${escapeHtml(dispSubj)}">${icon("external", "ico-sm")}<span>${escapeHtml(openTabLabel || t("mail.open_tab"))}</span></button>`
+            ? `<button type="button" class="btn btn--ghost btn--s" data-mail-open-tab="${escapeHtml(mid)}" data-mail-open-subject="${escapeHtml(dispSubj)}">${icon("external", "ico-sm")}<span>${escapeHtml(openTabLabel || t("mail.open_tab"))}</span></button>`
             : ""
         }
         <div class="end">
@@ -3598,11 +3606,11 @@ export function renderEmailTabHeaderHtml(
                   const isPrev = Boolean(state.previewedAttachments[attKey]);
                   return `
                     <span class="mail-att-group">
-                      <button type="button" class="pill" data-email-preview-att="${escapeHtml(mid)}" data-part-id="${escapeHtml(partId)}">
+                      <button type="button" class="chip" data-email-preview-att="${escapeHtml(mid)}" data-part-id="${escapeHtml(partId)}">
                         ${icon("doc", "ico-sm")}
                         <span>${isPrev ? escapeHtml(t("mail.att_hide")) : escapeHtml(fname)} (${escapeHtml(t("mail.att_kb", { size: sizeKb }))})</span>
                       </button>
-                      <button type="button" class="btn-text" data-email-save-att="${escapeHtml(mid)}" data-part-id="${escapeHtml(partId)}">${escapeHtml(t("common.save"))}</button>
+                      <button type="button" class="btn btn--ghost btn--s" data-email-save-att="${escapeHtml(mid)}" data-part-id="${escapeHtml(partId)}">${escapeHtml(t("common.save"))}</button>
                     </span>
                   `;
                 })
@@ -3669,7 +3677,7 @@ export function renderEmailAgentRailCardsHtml(
                   const valStr = String(v);
                   const webUrl = normalizeEmailLinkUrl(valStr);
                   return webUrl
-                    ? `<div class="rail-kv"><span>${escapeHtml(k)}</span><button type="button" class="btn-text inline-page-link" data-open-site-url="${escapeHtml(webUrl)}" data-open-site-title="${escapeHtml(k)}" title="${escapeHtml(t("mail.open_conv_link", { url: webUrl }))}">${escapeHtml(webUrl)} ↗</button></div>`
+                    ? `<div class="rail-kv"><span>${escapeHtml(k)}</span><button type="button" class="link inline-page-link" data-open-site-url="${escapeHtml(webUrl)}" data-open-site-title="${escapeHtml(k)}" title="${escapeHtml(t("mail.open_conv_link", { url: webUrl }))}">${escapeHtml(webUrl)} ↗</button></div>`
                     : `<div class="rail-kv"><span>${escapeHtml(k)}</span><span>${escapeHtml(valStr)}</span></div>`;
                 })
                 .join("")
@@ -4123,7 +4131,7 @@ export function renderComposeEditorHtml(
         <span class="end">
           <button
             type="button"
-            class="btn primary"
+            class="btn btn--primary"
             data-compose-send="${sc}"
             ${draft.ai_loading || isQueued ? "disabled" : ""}
             title="${escapeHtml(t("mail.prepare_send_title", { mod: MOD_LABEL }))}"
@@ -4132,7 +4140,7 @@ export function renderComposeEditorHtml(
             mode === "inline"
               ? `<button type="button" class="btn" data-compose-popout="${sc}" title="${escapeHtml(t("mail.popout_title"))}">${icon("external", "ico-sm")}<span>${escapeHtml(t("mail.popout_btn"))}</span></button>`
               : mode === "modal"
-                ? `<button type="button" class="icon-btn" data-compose-close="${sc}" title="${escapeHtml(t("mail.close_esc_title"))}">${icon("x", "ico-sm")}</button>`
+                ? `<button type="button" class="ibtn ibtn--s" data-compose-close="${sc}" title="${escapeHtml(t("mail.close_esc_title"))}">${icon("x", "ico-sm")}</button>`
                 : ""
           }
         </span>
@@ -4154,7 +4162,7 @@ export function renderComposeEditorHtml(
               <div class="gate">${escapeHtml(t("mail.send_gate_note"))}</div>
               <div>${escapeHtml(draft.confirm_line).replace(/\[new\]/g, `<span class="badge soft">${escapeHtml(t("mail.new_recipient_badge"))}</span>`)}</div>
               <div class="acts">
-                <button type="button" class="btn primary" data-compose-confirm-send="${sc}">${escapeHtml(t("mail.confirm_send_btn"))}</button>
+                <button type="button" class="btn btn--primary" data-compose-confirm-send="${sc}">${escapeHtml(t("mail.confirm_send_btn"))}</button>
                 <button type="button" class="btn" data-compose-cancel-send="${sc}">${escapeHtml(t("common.cancel"))}</button>
               </div>
             </div>`
@@ -4246,7 +4254,7 @@ export function renderComposeEditorHtml(
           />
         </div>
         <textarea
-          class="textarea ${mode === "inline" ? "compose-textarea-inline" : "compose-textarea"}"
+          class="textarea ${mode ==="inline" ? "compose-textarea-inline" : "compose-textarea"}"
           data-compose-field="body"
           data-compose-scope="${sc}"
           rows="${mode === "inline" ? 7 : 12}"
@@ -4425,7 +4433,7 @@ export function bindComposeEditorEvents(
           return `
             <button
               type="button"
-              class="compose-suggest-item ${isAct ? "active" : ""}"
+              class="compose-suggest-item ${isAct ?"active" : ""}"
               role="option"
               aria-selected="${isAct ? "true" : "false"}"
               data-suggest-idx="${idx}"
@@ -4923,7 +4931,7 @@ export function renderMailComposeModalOverlay(actions: {
 
   const scopeId = "modal-compose";
   overlay.innerHTML = `
-    <div class="card glass compose-modal" role="dialog" aria-label="${escapeHtml(t("mail.compose_heading"))}">
+    <div class="card compose-modal" role="dialog" aria-label="${escapeHtml(t("mail.compose_heading"))}">
       ${renderComposeEditorHtml(draft, scopeId, {
         mode: "modal",
         title: draft.reply_to_message_id ? t("mail.reply_badge") : t("mail.compose_heading"),

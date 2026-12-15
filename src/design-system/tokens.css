@@ -1,12 +1,12 @@
 /*
-  Satz design system: tokens (v1, 2026-11-18)
+  Satz design system: tokens (v2)
   Spec and usage rules: docs/design/DESIGN_SYSTEM.md
   Visual reference:     docs/design/satz-directions.html
 
   Theme:  <html data-theme="light|dark">  (no attribute = follow the OS)
   Layout: <html data-layout="floating|flush"> (default floating)
 
-  Rule: components read ONLY semantic tokens (--canvas, --panel, --ink ...).
+  Rule: components read ONLY semantic tokens (--ground, --solid, --field, --ink ...).
   Brand ramp tokens (--violet-*, --dither-*) are for the logo and charts.
 */
 
@@ -98,72 +98,135 @@
   --sp-8: 22px;
   --sp-9: 28px;
 
-  /* ---------- Radius ("mildly rounded") ---------- */
-  --r-xs: 4px;    /* citation chips [1] */
-  --r-sm: 7px;    /* pills, chips, small buttons, segmented items */
-  --r-md: 9px;    /* rows, inputs, icon buttons, address bar, send */
-  --r-lg: 12px;   /* composer, cards, floating panels, popovers */
-  --r-xl: 16px;   /* home command bar */
-  --r-pill: 999px;/* count badges, account pills */
+  /* ---------- Radii (6 / 8 / 10 / 12 / 16 / 18; pills retired) ---------- */
+  --r-6: 6px;
+  --r-8: 8px;
+  --r-10: 10px;
+  --r-12: 12px;
+  --r-16: 16px;
+  --r-18: 18px;
+  --r-chip: var(--r-6);
+  --r-sm: var(--r-8);
+  --r-ctl: var(--r-10);
+  --r-inner: var(--r-12);
+  --r-bubble: 14px;
+  --r-glass: var(--r-16);
+  --r-outer: var(--r-18);
 
-  /* ---------- Shell dimensions ---------- */
+  /* ---------- Shell & control dimensions (22 / 24 / 28 / 32) ---------- */
   --rail-w: 232px;
   --agent-w: 318px;
   --agent-folded-w: 44px;
-  --row-h: 30px;
-  --icon-btn: 28px;
+  --sz-22: 22px;
+  --sz-24: 24px;
+  --sz-28: 28px;
+  --sz-32: 32px;
   --icon: 16px;
   --icon-sm: 14px;
   --shell-gap: 8px; /* floating layout gutter */
+  --measure: 620px;
 
   /* ---------- Motion ---------- */
-  --ease: cubic-bezier(.2, .7, .2, 1);
-  --dur-fast: 120ms;
-  --dur: 220ms;
+  --dur-1: 180ms;
+  --dur-2: 280ms;
+  --dur-3: 420ms;
+  --dur-pulse: 1400ms;
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+  --ease-emph: cubic-bezier(.4, 0, .2, 1);
 
-  /* ---------- Semantic: LIGHT (paper) ---------- */
-  --canvas: #e9e4da;      /* app background behind floating panels */
-  --panel: #fbf8f2;       /* main surface: content, agent, composer */
-  --sunk: #f3efe7;        /* recessed: address bar, pills, quoted blocks */
-  --hover: #ede8de;
-  --line: #e2dbce;        /* hairlines and borders */
-  --ink: #1f1b22;         /* primary text */
-  --muted: #756d72;       /* secondary text */
-  --faint: #a8a09f;       /* labels, meta, placeholders (>= 10.5px, never body) */
-  --accent: #5b3f99;
-  --accent-ink: #ffffff;  /* text on --accent */
-  --accent-soft: #ebe3f3; /* selected row, active nav, cite chip bg */
+  /* ---------- Semantic: LIGHT ---------- */
+  --white: #fffefe;
+  --ink: #1a1a20;
+  --muted: #5a5a66;
+  --faint: #8c8c98;
+  --line: rgba(20, 20, 30, .09);
+  --ground: #e6e6ea;
+  --dot: rgba(40, 40, 52, .16);
+  --solid: #f8f8fa;
+  --field: rgba(20, 20, 30, .05);
+  --accent: #4d4173;
+  --accent-ink: #fffefe;
+  --accent-soft: rgba(77, 65, 115, .1);
+  --hover: #e9e4f4;
+  --lilac: #b8afd0;
+  --thumb: #ffffff;
+  --thumb-shadow: 0 1px 2px rgba(20, 20, 30, .12), 0 2px 8px -3px rgba(20, 20, 30, .14);
   --good: #2f8a5b;
-  --warn: #b07a1f;
-  --danger: #b23a3a;
-  --glass: rgba(251, 248, 242, .74);
-  --focus: #5b3f99;
-  --shadow-bar: 0 10px 30px -20px rgba(40, 20, 80, .35);
-  --shadow-pop: 0 18px 40px -18px rgba(20, 10, 40, .45);
-  --img-filter: none;     /* news thumbnails */
+  --warn: #a86f14;
+  --danger: #c04848;
+  --img-filter: none;
+
+  /* ---------- Glass material & specular rim ---------- */
+  --glass-fill: rgba(255, 255, 255, .42);
+  --glass-blur: blur(28px) saturate(170%);
+  --glass-inner: rgba(255, 255, 255, .55);
+  --glass-shadow: rgba(20, 20, 30, .16);
+  --spec: rgba(255, 255, 255, .95);
+  --rim-top: rgba(255, 255, 255, .85);
+  --rim-bot: rgba(20, 20, 30, .14);
+  --shadow-bar: inset 0 1px 0 var(--glass-inner), 0 14px 30px -16px var(--glass-shadow);
+  --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
 }
 
 /* ---------- Semantic: DARK ---------- */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --canvas: #0b0a0e; --panel: #16141b; --sunk: #1b1821; --hover: #221f29; --line: #2a2631;
-    --ink: #e9e6ef; --muted: #8e8899; --faint: #5f5a69;
-    --accent: #b79ef0; --accent-ink: #17121f; --accent-soft: #2a2238;
-    --good: #5fc28d; --warn: #e0a94a; --danger: #ef7d7d;
-    --glass: rgba(24, 21, 30, .66); --focus: #b79ef0;
-    --shadow-bar: 0 10px 30px -18px rgba(0, 0, 0, .7);
-    --shadow-pop: 0 18px 40px -16px rgba(0, 0, 0, .75);
+    --ink: #ececf0;
+    --muted: #a2a2ad;
+    --faint: #6c6c78;
+    --line: rgba(255, 255, 255, .08);
+    --ground: #0b0b0e;
+    --dot: rgba(255, 255, 255, .1);
+    --solid: #151519;
+    --field: rgba(255, 255, 255, .06);
+    --accent: #5a4a8a;
+    --accent-ink: #f6f4fb;
+    --accent-soft: rgba(157, 144, 196, .14);
+    --hover: rgba(122, 104, 170, .24);
+    --lilac: #7a68aa;
+    --thumb: rgba(255, 255, 255, .16);
+    --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+    --good: #5fc28d;
+    --warn: #e0a94a;
+    --danger: #ef7d7d;
+    --glass-fill: rgba(255, 255, 255, .07);
+    --glass-inner: rgba(255, 255, 255, .05);
+    --glass-shadow: rgba(0, 0, 0, .55);
+    --spec: rgba(255, 255, 255, .35);
+    --rim-top: rgba(255, 255, 255, .22);
+    --rim-bot: rgba(255, 255, 255, .04);
+    --shadow-bar: inset 0 1px 0 var(--glass-inner), 0 14px 30px -16px var(--glass-shadow);
+    --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --canvas: #0b0a0e; --panel: #16141b; --sunk: #1b1821; --hover: #221f29; --line: #2a2631;
-  --ink: #e9e6ef; --muted: #8e8899; --faint: #5f5a69;
-  --accent: #b79ef0; --accent-ink: #17121f; --accent-soft: #2a2238;
-  --good: #5fc28d; --warn: #e0a94a; --danger: #ef7d7d;
-  --glass: rgba(24, 21, 30, .66); --focus: #b79ef0;
-  --shadow-bar: 0 10px 30px -18px rgba(0, 0, 0, .7);
-  --shadow-pop: 0 18px 40px -16px rgba(0, 0, 0, .75);
+  --ink: #ececf0;
+  --muted: #a2a2ad;
+  --faint: #6c6c78;
+  --line: rgba(255, 255, 255, .08);
+  --ground: #0b0b0e;
+  --dot: rgba(255, 255, 255, .1);
+  --solid: #151519;
+  --field: rgba(255, 255, 255, .06);
+  --accent: #5a4a8a;
+  --accent-ink: #f6f4fb;
+  --accent-soft: rgba(157, 144, 196, .14);
+  --hover: rgba(122, 104, 170, .24);
+  --lilac: #7a68aa;
+  --thumb: rgba(255, 255, 255, .16);
+  --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  --good: #5fc28d;
+  --warn: #e0a94a;
+  --danger: #ef7d7d;
+  --glass-fill: rgba(255, 255, 255, .07);
+  --glass-inner: rgba(255, 255, 255, .05);
+  --glass-shadow: rgba(0, 0, 0, .55);
+  --spec: rgba(255, 255, 255, .35);
+  --rim-top: rgba(255, 255, 255, .22);
+  --rim-bot: rgba(255, 255, 255, .04);
+  --shadow-bar: inset 0 1px 0 var(--glass-inner), 0 14px 30px -16px var(--glass-shadow);
+  --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
   color-scheme: dark;
 }
 
@@ -173,5 +236,17 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :root { --dur-fast: 0ms; --dur: 0ms; }
+  :root {
+    --dur-1: 0ms;
+    --dur-2: 0ms;
+    --dur-3: 0ms;
+    --dur-pulse: 0ms;
+  }
+}
+
+:root[data-motion="reduce"] {
+  --dur-1: 0ms;
+  --dur-2: 0ms;
+  --dur-3: 0ms;
+  --dur-pulse: 0ms;
 }

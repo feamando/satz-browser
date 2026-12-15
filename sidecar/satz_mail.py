@@ -1021,7 +1021,8 @@ class SatzMailManager:
                 created_at REAL NOT NULL DEFAULT 0.0,
                 send_after REAL NOT NULL DEFAULT 0.0,
                 sent_at REAL NOT NULL DEFAULT 0.0,
-                ai_draft_id TEXT NOT NULL DEFAULT ''
+                ai_draft_id TEXT NOT NULL DEFAULT '',
+                attachments_json TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE TABLE IF NOT EXISTS ai_drafts (
@@ -1106,6 +1107,8 @@ class SatzMailManager:
         outbox_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(outbox)").fetchall()}
         if "ai_draft_id" not in outbox_cols:
             conn.execute("ALTER TABLE outbox ADD COLUMN ai_draft_id TEXT NOT NULL DEFAULT ''")
+        if "attachments_json" not in outbox_cols:
+            conn.execute("ALTER TABLE outbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
         acct_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
         if "updated_at" not in acct_cols:
             conn.execute("ALTER TABLE accounts ADD COLUMN updated_at REAL NOT NULL DEFAULT 0.0")
@@ -4876,6 +4879,7 @@ class SatzMailManager:
         """
         if not self.passwords.unlocked:
             return {"ok": False, "error": "Profile is locked."}
+        t0_draft = time.perf_counter()
         message_id = str(payload.get("message_id") or "").strip()
         instructions = str(payload.get("instructions") or payload.get("prompt") or "").strip()
         current_body = str(payload.get("current_body") or "").strip()
@@ -5119,6 +5123,21 @@ class SatzMailManager:
             if quoted_context and quoted_context.strip() not in draft_body
             else draft_body
         )
+        if hasattr(self.runtime, "record_eval_exchange"):
+            self.runtime.record_eval_exchange(
+                user_request=instructions or f"Draft reply ({subject or message_id or 'compose'})",
+                model_response=clean_draft_for_log,
+                model_id=chosen_model,
+                origin="mail",
+                exchange_kind="mail_draft",
+                conversation_id=message_id or draft_id,
+                messages_meta={
+                    "structured": structured,
+                    "has_quoted_context": bool(quoted_context),
+                    "style_applied": bool(style_ctx.get("applied")),
+                },
+                latency_ms=(time.perf_counter() - t0_draft) * 1000.0,
+            )
         return {
             "ok": True,
             "draft_id": draft_id,
@@ -5172,6 +5191,35 @@ class SatzMailManager:
         references = str(payload.get("references") or "").strip()
         reply_to_message_id = str(payload.get("reply_to_message_id") or "").strip()
         ai_draft_id = str(payload.get("ai_draft_id") or "").strip()
+        raw_attachments = payload.get("attachments") or []
+        clean_attachments: list[dict[str, Any]] = []
+        if isinstance(raw_attachments, list):
+            if len(raw_attachments) > 3:
+                return {"ok": False, "error": "At most 3 attachments are allowed per send."}
+            total_att_bytes = 0
+            for idx_a, raw_att in enumerate(raw_attachments):
+                if not isinstance(raw_att, dict):
+                    continue
+                raw_name = Path(str(raw_att.get("filename") or f"attachment-{idx_a + 1}.txt").replace("\x00", "")).name
+                safe_name = re.sub(r"[\r\n\t\"/\\]+", "_", raw_name).strip()[:120] or f"attachment-{idx_a + 1}.txt"
+                raw_mime = str(raw_att.get("mime_type") or "text/plain").strip().lower()
+                if not re.match(r"^[a-z0-9.+-]+/[a-z0-9.+-]+$", raw_mime):
+                    raw_mime = "text/plain"
+                content_str = raw_att.get("content")
+                if content_str is not None:
+                    text_val = str(content_str)
+                    att_bytes = len(text_val.encode("utf-8"))
+                    total_att_bytes += att_bytes
+                    clean_attachments.append(
+                        {
+                            "filename": safe_name,
+                            "mime_type": raw_mime,
+                            "content": text_val,
+                            "size_bytes": att_bytes,
+                        }
+                    )
+            if total_att_bytes > 2_000_000:
+                return {"ok": False, "error": "Attachments exceed 2 MB total plaintext limit."}
 
         with self.db_lock:
             conn = self._ensure_connection()
@@ -5252,8 +5300,8 @@ class SatzMailManager:
                 """
                 INSERT INTO outbox (
                     id, account_id, to_json, cc_json, bcc_json, subject, body,
-                    in_reply_to, "references", status, error, created_at, send_after, sent_at, ai_draft_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirm', '', ?, 0.0, 0.0, ?)
+                    in_reply_to, "references", status, error, created_at, send_after, sent_at, ai_draft_id, attachments_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirm', '', ?, 0.0, 0.0, ?, ?)
                 """,
                 (
                     outbox_id,
@@ -5267,6 +5315,7 @@ class SatzMailManager:
                     references,
                     now,
                     ai_draft_id,
+                    json.dumps(clean_attachments, ensure_ascii=False),
                 ),
             )
             conn.commit()
@@ -5284,7 +5333,16 @@ class SatzMailManager:
             f"{r} [new]" if r in new_recipients else r for r in to_list
         )
         cc_part = f", cc {len(cc_list)}" if cc_list else ""
-        confirm_line = f'send from {from_email} to {to_disp}{cc_part} · "{subject}" · {word_count} words'
+        att_part = (
+            " · "
+            + ", ".join(
+                f"{a['filename']} ({max(1, round(int(a['size_bytes']) / 1024))} KB)"
+                for a in clean_attachments
+            )
+            if clean_attachments
+            else ""
+        )
+        confirm_line = f'send from {from_email} to {to_disp}{cc_part} · "{subject}" · {word_count} words{att_part}'
 
         return {
             "ok": True,
@@ -5298,6 +5356,10 @@ class SatzMailManager:
             "new_recipients": new_recipients,
             "subject": subject,
             "word_count": word_count,
+            "attachments": [
+                {"filename": a["filename"], "mime_type": a["mime_type"], "size_bytes": a["size_bytes"]}
+                for a in clean_attachments
+            ],
             "confirm_line": confirm_line,
         }
 
@@ -5504,6 +5566,24 @@ class SatzMailManager:
         if ob_dict.get("references"):
             msg["References"] = ob_dict["references"]
         msg.set_content(ob_dict.get("body") or "")
+        try:
+            att_list = json.loads(ob_dict.get("attachments_json") or "[]")
+        except Exception:
+            att_list = []
+        if isinstance(att_list, list):
+            for att in att_list:
+                if not isinstance(att, dict):
+                    continue
+                fname = str(att.get("filename") or "attachment.txt")
+                mtype = str(att.get("mime_type") or "text/plain")
+                mt, st = mtype.split("/", 1) if "/" in mtype else ("text", "plain")
+                raw_txt = str(att.get("content") or "")
+                msg.add_attachment(
+                    raw_txt.encode("utf-8"),
+                    maintype=mt,
+                    subtype=st,
+                    filename=fname,
+                )
         raw_bytes = msg.as_bytes()
 
         try:

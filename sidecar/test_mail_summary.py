@@ -496,6 +496,12 @@ class TestMailSummaryM4(unittest.TestCase):
             self.assertEqual(sum_done["result_shape"]["kind"], "mail_summary")
             self.assertNotIn("cited_sources", sum_done)
             self.assertNotIn("findings", sum_done)
+            sum_ans = "".join(e.get("delta") or "" for e in sum_evs)
+            self.assertIn("**Inbox summary", sum_ans)
+            self.assertIn("\n- **", sum_ans)
+            self.assertRegex(sum_ans, r"\[\d+\]")
+            self.assertNotIn("\u2014", sum_ans)
+            self.assertNotIn("\u2013", sum_ans)
             promo_ids = {p["message_id"] for p in sum_done["result_shape"]["hidden_promotions"]}
             for sid in sum_done["source_ids"]:
                 self.assertNotIn(sid.replace("mail:", ""), promo_ids)

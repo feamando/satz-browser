@@ -159,7 +159,7 @@ function renderDigestItemsHtml(
 
       return `
         <div
-          class="digest ${mode === "overlay" ? "compact" : ""}"
+          class="digest ${mode ==="overlay" ? "compact" : ""}"
           data-digest-url="${escapeHtml(item.url)}"
           data-digest-title="${escapeHtml(item.title)}"
           ${item.conversation_id ? `data-digest-conv-id="${escapeHtml(item.conversation_id)}"` : ""}
@@ -188,7 +188,7 @@ function renderDigestItemsHtml(
           </div>
           ${
             leadImg
-              ? `<img class="digest-thumb ${mode === "overlay" ? "compact" : ""}" src="${escapeHtml(leadImg)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+              ? `<img class="digest-thumb ${mode ==="overlay" ? "compact" : ""}" src="${escapeHtml(leadImg)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
               : ""
           }
         </div>
@@ -289,16 +289,17 @@ function renderCommandModelSelectorHtml(mode: "start" | "overlay"): string {
     getModelPrivacySummary(state.selectedModel)
   );
   const menuOpen = state.commandModelMenuOpen === mode;
+  const isLocalModel = !state.selectedModel.includes(":");
   return `
     <div class="model-chip-anchor">
       <button
         id="${mode}-model-chip"
-        class="chip"
+        class="status ${isLocalModel ?"status--good" : ""}"
         type="button"
         title="${escapeHtml(privacyNote)}"
         aria-expanded="${menuOpen ? "true" : "false"}"
       >
-        ${icon("spark", "ico-sm")}
+        <i></i>
         <span class="truncate">${escapeHtml(curLabel)}</span>
         ${icon("chev", "ico-sm")}
       </button>
@@ -312,7 +313,7 @@ function renderCommandModelSelectorHtml(mode: "start" | "overlay"): string {
                   (m) => `
                 <button
                   type="button"
-                  class="menu-item ${state.selectedModel === m.id ? "active" : ""}"
+                  class="menu-item ${state.selectedModel === m.id ?"active" : ""}"
                   data-select-cmd-model="${escapeHtml(m.id)}"
                 >
                   <span class="truncate">${escapeHtml(m.label)}</span>
@@ -340,99 +341,102 @@ export function renderBigBarHtml(
     mode === "start" ? "start-routes-slot" : "overlay-routes-slot";
 
   return `
-    <div id="${boxId}" class="bigbar ${mode === "overlay" ? "cmd-bigbar" : ""}">
-      <div class="bigbar-in">
-        ${icon("cmd", "ico-sm")}
-        <input
-          id="${inputId}"
-          class="bigbar-input"
-          type="text"
-          spellcheck="false"
-          autocorrect="off"
-          autocapitalize="off"
-          placeholder="${escapeHtml(t("start.cmd_placeholder"))}"
-          value="${escapeHtml(state.commandBarInput)}"
-        />
-        ${
-          mode === "start"
-            ? `<span class="kbd">${escapeHtml(MOD_LABEL)}+K</span>`
-            : `<button id="command-bar-close-btn" class="icon-btn" type="button" title="${escapeHtml(t("start.cmd_close_title"))}">${icon("x", "ico-sm")}</button>`
-        }
-      </div>
+    <div id="${boxId}" class="cmd glass ${mode ==="overlay" ? "cmd-bigbar" : ""}" data-tier="2">
+      <div class="cmd-field">
+          ${icon("cmd", "ico-sm")}
+          <input
+            id="${inputId}"
+  
+            type="text"
+            spellcheck="false"
+            autocorrect="off"
+            autocapitalize="off"
+            placeholder="${escapeHtml(t("start.cmd_placeholder"))}"
+            value="${escapeHtml(state.commandBarInput)}"
+          />
+          ${
+            mode === "start"
+              ? `<span class="kbd">${escapeHtml(MOD_LABEL)}+K</span>`
+              : `<button id="command-bar-close-btn" class="ibtn ibtn--s" type="button" title="${escapeHtml(t("start.cmd_close_title"))}">${icon("x", "ico-sm")}</button>`
+          }
+        </div>
 
-      <div class="bigbar-ctl">
-        ${renderCommandModelSelectorHtml(mode)}
-        <button
-          id="${mode}-web-toggle"
-          type="button"
-          class="chip ${state.webSearchEnabled ? "on" : ""}"
-          aria-pressed="${state.webSearchEnabled ? "true" : "false"}"
-          title="${escapeHtml(t("start.toggle_web_title"))}"
-        >
-          ${icon("globe", "ico-sm")}
-          <span>${escapeHtml(t("common.web"))}</span>
-        </button>
+        <div class="cmd-foot">
+          <div class="chips">
+            ${renderCommandModelSelectorHtml(mode)}
+            <button
+              id="${mode}-web-toggle"
+              type="button"
+              class="btn btn--secondary btn--s ${state.webSearchEnabled ?"is-on" : ""}"
+              aria-pressed="${state.webSearchEnabled ? "true" : "false"}"
+              title="${escapeHtml(t("start.toggle_web_title"))}"
+            >
+              ${icon("globe", "ico-sm")}
+              <span>${escapeHtml(t("common.web"))}</span>
+            </button>
+            ${
+              mode === "overlay"
+                ? `
+                  <button id="command-bar-home-btn" class="btn btn--secondary btn--s" type="button" title="${escapeHtml(t("start.go_home_title"))}">
+                    ${icon("home", "ico-sm")}
+                    <span>${escapeHtml(t("rail.home"))}</span>
+                  </button>
+                  <button id="command-bar-refresh-btn" class="btn btn--secondary btn--s" type="button" title="${escapeHtml(t("start.refresh_digest_title"))}">
+                    ${icon("reload", "ico-sm")}
+                    <span>${escapeHtml(t("common.refresh"))}</span>
+                  </button>
+                `
+                : ""
+            }
+            <button
+              id="${mode}-mic-btn"
+              class="btn btn--ghost btn--s mic-btn ${
+                state.audioRecording &&
+                (state.audioRecording.mode === "command_prompt" ||
+                  state.audioVoiceTarget?.target ===
+                    (mode === "overlay" ? "command_overlay" : "command_start"))
+                  ? "is-on active rec"
+                  : ""
+              }"
+              type="button"
+              title="${escapeHtml(t("voice.cmd_mic_title", { mod: MOD_LABEL }))}"
+            >
+              ${icon("mic", "ico-sm")}
+            </button>
+          </div>
+          <button
+            id="${mode}-submit-btn"
+            class="btn btn--primary btn--s send"
+            type="button"
+            title="${escapeHtml(t("start.run_route_title"))}"
+          >
+            ${icon("send", "ico-sm")}
+            <span>${escapeHtml(t("common.send"))}</span>
+          </button>
+        </div>
+
+        <div id="${routesSlotId}">
+          ${renderRoutesListHtml(routes, selectedIdx, mode)}
+        </div>
+
         ${
           mode === "overlay"
             ? `
-              <button id="command-bar-home-btn" class="chip" type="button" title="${escapeHtml(t("start.go_home_title"))}">
-                ${icon("home", "ico-sm")}
-                <span>${escapeHtml(t("rail.home"))}</span>
-              </button>
-              <button id="command-bar-refresh-btn" class="chip" type="button" title="${escapeHtml(t("start.refresh_digest_title"))}">
-                ${icon("reload", "ico-sm")}
-                <span>${escapeHtml(t("common.refresh"))}</span>
-              </button>
-            `
-            : ""
-        }
-        <button
-          id="${mode}-mic-btn"
-          class="chip mic-btn ${
-            state.audioRecording &&
-            (state.audioRecording.mode === "command_prompt" ||
-              state.audioVoiceTarget?.target ===
-                (mode === "overlay" ? "command_overlay" : "command_start"))
-              ? "active rec"
-              : ""
-          }"
-          type="button"
-          title="${escapeHtml(t("voice.cmd_mic_title", { mod: MOD_LABEL }))}"
-        >
-          ${icon("mic", "ico-sm")}
-        </button>
-        <button
-          id="${mode}-submit-btn"
-          class="send"
-          type="button"
-          title="${escapeHtml(t("start.run_route_title"))}"
-        >
-          ${icon("send", "ico-sm")}
-        </button>
-      </div>
-
-      <div id="${routesSlotId}">
-        ${renderRoutesListHtml(routes, selectedIdx, mode)}
-      </div>
-
-      ${
-        mode === "overlay"
-          ? `
-            <div class="sep cmd-sep"></div>
-            <div class="cmd-foryou-head">
-              <div class="label">
-                <span>${escapeHtml(t("start.foryou"))}</span>
-                <span class="ct" id="overlay-foryou-count">(${state.digestItems.length}${state.digestRefreshing ? ` · ${escapeHtml(t("start.updating"))}` : ""})</span>
-                <button id="overlay-open-home-foryou-btn" class="btn-text end" type="button">${escapeHtml(t("start.view_all"))}</button>
-              </div>
-            </div>
-            <div id="overlay-foryou-slot" class="cmd-foryou-list">
-              ${renderDigestItemsHtml(state.digestItems, "overlay")}
-            </div>
-          `
-          : ""
-      }
-    </div>
+              <div class="sep cmd-sep"></div>
+              <div class="cmd-foryou-head">
+                <div class="label">
+                  <span>${escapeHtml(t("start.foryou"))}</span>
+                  <span class="ct" id="overlay-foryou-count">(${state.digestItems.length}${state.digestRefreshing ? ` · ${escapeHtml(t("start.updating"))}` : ""})</span>
+                  <button id="overlay-open-home-foryou-btn" class="btn btn--ghost btn--s end" type="button">${escapeHtml(t("start.view_all"))}</button>
+          </div>
+        </div>
+        <div id="overlay-foryou-slot" class="cmd-foryou-list">
+          ${renderDigestItemsHtml(state.digestItems, "overlay")}
+        </div>
+      `
+      : ""
+  }
+</div>
   `;
 }
 
@@ -507,7 +511,7 @@ export function renderStartScreen(
             : ""
         }
         <div class="form-row">
-          <button id="start-open-onboard-btn" class="btn primary" type="button" ${unlockDisabledAttr}>${escapeHtml(t("onboard.demo_setup_btn"))}</button>
+          <button id="start-open-onboard-btn" class="btn btn--primary" type="button" ${unlockDisabledAttr}>${escapeHtml(t("onboard.demo_setup_btn"))}</button>
           <button id="start-start-tour-btn" class="btn" type="button" ${unlockDisabledAttr}>${escapeHtml(t("onboard.demo_tour_btn"))}</button>
         </div>
         ${renderProfileUploadSectionHtml("start")}
@@ -551,7 +555,7 @@ export function renderStartScreen(
             placeholder="${escapeHtml(t("profile.pin_placeholder"))}"
             ${unlockDisabledAttr}
           />
-          <button id="start-unlock-profile-btn" class="btn primary" type="button" ${unlockDisabledAttr}>${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
+          <button id="start-unlock-profile-btn" class="btn btn--primary" type="button" ${unlockDisabledAttr}>${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
           ${deviceUnlockButtonHtml("start-unlock-device-btn", startUnlockDefaultPid, unlockDisabledAttr)}
         </div>
         <div class="sep"></div>
@@ -609,7 +613,7 @@ export function renderStartScreen(
           <div class="label home-section-head">
             <span>${escapeHtml(t("start.foryou"))}</span>
             <span class="ct" id="start-foryou-meta">${escapeHtml(foryouMeta)}</span>
-            <button id="start-refresh-digest-btn" class="btn-text end" type="button">${escapeHtml(t("common.refresh"))}</button>
+            <button id="start-refresh-digest-btn" class="btn btn--ghost btn--s end" type="button">${escapeHtml(t("common.refresh"))}</button>
           </div>
           <div id="start-foryou-slot">
             ${renderDigestItemsHtml(state.digestItems, "start")}
@@ -1071,7 +1075,7 @@ export function renderPostUnlockGlassOverlay(): void {
   overlay.id = "post-unlock-glass-overlay";
   overlay.className = "glass-load-backdrop";
   overlay.innerHTML = `
-    <div class="glass-load-panel glass" role="status" aria-live="polite">
+    <div class="glass-load-panel" role="status" aria-live="polite">
       <canvas id="post-unlock-dither-canvas" aria-hidden="true"></canvas>
       <div id="post-unlock-profile-title" class="glass-load-title">${escapeHtml(activeName)}</div>
       <div id="post-unlock-status-text" class="glass-load-status">${escapeHtml(labelText)}</div>
@@ -1133,7 +1137,7 @@ export function renderProfileUnlockOverlay(actions: {
       <div class="card-h">
         ${icon("lock", "ico-sm")}
         <b>${escapeHtml(t("profile.unlock_modal_title"))}</b>
-        <button id="profile-modal-dismiss-btn" class="btn-text end" type="button" ${disabledAttr}>${escapeHtml(t("profile.skip"))}</button>
+        <button id="profile-modal-dismiss-btn" class="btn btn--ghost btn--s end" type="button" ${disabledAttr}>${escapeHtml(t("profile.skip"))}</button>
       </div>
       ${
         unlockBusy
@@ -1171,7 +1175,7 @@ export function renderProfileUnlockOverlay(actions: {
                   placeholder="${escapeHtml(t("profile.pin_placeholder"))}"
                   ${disabledAttr}
                 />
-                <button id="profile-modal-unlock-btn" class="btn primary" type="button" ${disabledAttr}>${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
+                <button id="profile-modal-unlock-btn" class="btn btn--primary" type="button" ${disabledAttr}>${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
                 ${deviceUnlockButtonHtml("profile-modal-device-btn", modalUnlockDefaultPid, disabledAttr)}
               </div>
             </div>

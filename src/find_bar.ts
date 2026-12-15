@@ -82,10 +82,10 @@ function barHtml(query: string): string {
         placeholder="${escapeAttr(t("find.placeholder"))}" aria-label="${escapeAttr(t("find.placeholder"))}"
         value="${escapeAttr(query)}" />
       <span id="${BAR_ID}-count" class="find-count" aria-live="polite"></span>
-      <button id="${BAR_ID}-case" type="button" class="icon-btn find-case" title="${escapeAttr(t("find.match_case"))}" aria-pressed="false">Aa</button>
-      <button id="${BAR_ID}-prev" type="button" class="icon-btn" title="${escapeAttr(t("find.previous"))}">${icon("up", "ico-sm")}</button>
-      <button id="${BAR_ID}-next" type="button" class="icon-btn" title="${escapeAttr(t("find.next"))}">${icon("chev", "ico-sm")}</button>
-      <button id="${BAR_ID}-close" type="button" class="icon-btn" title="${escapeAttr(t("find.close"))}">${icon("x", "ico-sm")}</button>
+      <button id="${BAR_ID}-case" type="button" class="ibtn ibtn--s find-case" title="${escapeAttr(t("find.match_case"))}" aria-pressed="false">Aa</button>
+      <button id="${BAR_ID}-prev" type="button" class="ibtn ibtn--s" title="${escapeAttr(t("find.previous"))}">${icon("up", "ico-sm")}</button>
+      <button id="${BAR_ID}-next" type="button" class="ibtn ibtn--s" title="${escapeAttr(t("find.next"))}">${icon("chev", "ico-sm")}</button>
+      <button id="${BAR_ID}-close" type="button" class="ibtn ibtn--s" title="${escapeAttr(t("find.close"))}">${icon("x", "ico-sm")}</button>
     </div>
   `;
 }

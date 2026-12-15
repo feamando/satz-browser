@@ -66,18 +66,18 @@ function renderSourceRowHtml(
   const safeUrl = safeHttpUrl(s.url);
   if (status === "needs_user") {
     if (s.tab_id) {
-      actionBtn = `<button type="button" class="btn-text" data-ca-select-tab="${escapeHtml(s.tab_id)}">${escapeHtml(t("shop.open_tab_continue"))}</button>`;
+      actionBtn = `<button type="button" class="btn btn--ghost btn--s" data-ca-select-tab="${escapeHtml(s.tab_id)}">${escapeHtml(t("shop.open_tab_continue"))}</button>`;
     } else if (safeUrl) {
-      actionBtn = `<button type="button" class="btn-text" data-ca-open-url="${escapeHtml(safeUrl)}" data-ca-open-title="${escapeHtml(s.domain)}">${escapeHtml(t("shop.open_tab_continue"))}</button>`;
+      actionBtn = `<button type="button" class="btn btn--ghost btn--s" data-ca-open-url="${escapeHtml(safeUrl)}" data-ca-open-title="${escapeHtml(s.domain)}">${escapeHtml(t("shop.open_tab_continue"))}</button>`;
     }
   } else if (safeUrl) {
-    actionBtn = `<button type="button" class="btn-text" data-ca-open-url="${escapeHtml(safeUrl)}" data-ca-open-title="${escapeHtml(s.domain)}">${escapeHtml(t("mail.open_tab"))}</button>`;
+    actionBtn = `<button type="button" class="btn btn--ghost btn--s" data-ca-open-url="${escapeHtml(safeUrl)}" data-ca-open-title="${escapeHtml(s.domain)}">${escapeHtml(t("mail.open_tab"))}</button>`;
   }
 
-  const dismissBtn = `<button type="button" class="btn-text" data-ca-dismiss-domain="${escapeHtml(s.domain)}" data-ca-art-id="${escapeHtml(artId)}" data-ca-msg-id="${escapeHtml(msgId)}" title="${escapeHtml(t("shop.hide_source"))}">${escapeHtml(t("shop.hide_source"))}</button>`;
+  const dismissBtn = `<button type="button" class="btn btn--ghost btn--s" data-ca-dismiss-domain="${escapeHtml(s.domain)}" data-ca-art-id="${escapeHtml(artId)}" data-ca-msg-id="${escapeHtml(msgId)}" title="${escapeHtml(t("shop.hide_source"))}">${escapeHtml(t("shop.hide_source"))}</button>`;
 
   return `
-    <div class="ca-shop-src-row">
+    <div class="ca-shop-src-row src-row">
       <span class="ca-shop-src-dom">${escapeHtml(s.domain)}</span>
       <span class="${pillCls}">${escapeHtml(status)}${escapeHtml(countNote)}</span>
       <span class="ca-shop-src-meta">${timeNote}</span>
@@ -108,40 +108,42 @@ export function renderProductGridArtifactHtml(
   }
   const curBadge = Array.isArray(facets.currencies) && facets.currencies[0] ? facets.currencies[0] : "";
 
+  const refineChipBase = "chip ";
+  const refineActiveCls = " is-on";
   const refineChips: string[] = [];
   for (const col of colors.slice(0, 6)) {
     const active = ctx.filterState?.color === col;
     refineChips.push(
-      `<button type="button" class="btn pill clarify-chip${active ? " primary" : ""}" data-ca-refine-art="${escapeHtml(art.id)}" data-ca-refine-msg="${escapeHtml(ctx.msgId)}" data-ca-refine-kind="color" data-ca-refine-val="${escapeHtml(col)}" aria-pressed="${active}">${escapeHtml(col)}</button>`
+      `<button type="button" class="${refineChipBase}${active ? refineActiveCls :""}" data-ca-refine-art="${escapeHtml(art.id)}" data-ca-refine-msg="${escapeHtml(ctx.msgId)}" data-ca-refine-kind="color" data-ca-refine-val="${escapeHtml(col)}" aria-pressed="${active}">${escapeHtml(col)}</button>`
     );
   }
   for (const sz of sizes.slice(0, 5)) {
     const active = ctx.filterState?.size === sz;
     refineChips.push(
-      `<button type="button" class="btn pill clarify-chip${active ? " primary" : ""}" data-ca-refine-art="${escapeHtml(art.id)}" data-ca-refine-msg="${escapeHtml(ctx.msgId)}" data-ca-refine-kind="size" data-ca-refine-val="${escapeHtml(sz)}" aria-pressed="${active}">${escapeHtml(t("shop.size_label", { size: sz }))}</button>`
+      `<button type="button" class="${refineChipBase}${active ? refineActiveCls :""}" data-ca-refine-art="${escapeHtml(art.id)}" data-ca-refine-msg="${escapeHtml(ctx.msgId)}" data-ca-refine-kind="size" data-ca-refine-val="${escapeHtml(sz)}" aria-pressed="${active}">${escapeHtml(t("shop.size_label", { size: sz }))}</button>`
     );
   }
   for (const cap of priceCaps.slice(0, 2)) {
     const active = ctx.filterState?.maxPrice === cap;
     const lbl = curBadge ? `<=${cap} ${curBadge}` : `<=${cap}`;
     refineChips.push(
-      `<button type="button" class="btn pill clarify-chip${active ? " primary" : ""}" data-ca-refine-art="${escapeHtml(art.id)}" data-ca-refine-msg="${escapeHtml(ctx.msgId)}" data-ca-refine-kind="maxPrice" data-ca-refine-val="${cap}" aria-pressed="${active}">${escapeHtml(lbl)}</button>`
+      `<button type="button" class="${refineChipBase}${active ? refineActiveCls :""}" data-ca-refine-art="${escapeHtml(art.id)}" data-ca-refine-msg="${escapeHtml(ctx.msgId)}" data-ca-refine-kind="maxPrice" data-ca-refine-val="${cap}" aria-pressed="${active}">${escapeHtml(lbl)}</button>`
     );
   }
 
   const controlsHtml = `
     <div class="ca-shop-toolbar">
-      ${refineChips.length > 0 ? `<div class="clarify-chips">${refineChips.join("")}</div>` : ""}
+      ${refineChips.length > 0 ? `<div class="chips clarify-chips">${refineChips.join("")}</div>` : ""}
       <div class="ca-shop-bar-right end">
         ${d.cache_hit ? `<span class="badge soft">${escapeHtml(t("shop.cached_badge"))}</span>` : ""}
-        <button type="button" class="btn" data-ca-search-again="${escapeHtml(d.query || art.title || "")}">${escapeHtml(t("shop.search_again"))}</button>
+        <button type="button" class="btn btn--secondary btn--s" data-ca-search-again="${escapeHtml(d.query || art.title || "")}">${escapeHtml(t("shop.search_again"))}</button>
       </div>
     </div>
   `;
 
   const gridHtml =
     filtered.length > 0
-      ? `<div class="ca-shop-grid">${filtered
+      ? `<div class="ca-shop-grid grid-products">${filtered
           .slice(0, 36)
           .map((p) => {
             const pUrl = safeHttpUrl(p.product_url);
@@ -158,16 +160,17 @@ export function renderProductGridArtifactHtml(
               ? `<span class="ca-shop-avail">${escapeHtml(p.availability)}</span>`
               : "";
             const domTxt = escapeHtml(p.domain || "");
-            const openBtn = pUrl
-              ? `<button type="button" class="btn primary ca-shop-open-btn" data-ca-open-url="${escapeHtml(pUrl)}" data-ca-open-title="${title}">${escapeHtml(t("shop.open_store"))}</button>`
-              : "";
+            const tileTag = pUrl ? "button" : "div";
+            const tileAttrs = pUrl
+              ? `type="button" class="tile ca-shop-tile" data-ca-open-url="${escapeHtml(pUrl)}" data-ca-open-title="${title}"`
+              : `class="tile ca-shop-tile"`;
             return `
-              <div class="card ca-shop-tile">
-                <div class="ca-shop-media">${renderNoReferrerImageHtml(p.image_url, p.title, "ca-shop-img")}</div>
-                <div class="ca-shop-body">
+              <${tileTag} ${tileAttrs}>
+                <div class="tile-img">${renderNoReferrerImageHtml(p.image_url, p.title, "ca-shop-img")}</div>
+                <div class="tile-body">
                   <div class="ca-shop-title" title="${title}">${title}</div>
                   <div class="ca-shop-price-row">
-                    <span class="ca-shop-price">${priceTxt}</span>
+                    <span class="price">${priceTxt}</span>
                     ${origHtml}
                   </div>
                   <div class="ca-shop-meta-row">
@@ -175,9 +178,8 @@ export function renderProductGridArtifactHtml(
                     ${availHtml}
                     ${alsoHtml}
                   </div>
-                  <div class="ca-shop-tile-foot">${openBtn}</div>
                 </div>
-              </div>
+              </${tileTag}>
             `;
           })
           .join("")}</div>`
@@ -187,8 +189,8 @@ export function renderProductGridArtifactHtml(
             <div class="settings-card-note">${escapeHtml(t("shop.empty_state"))}</div>
             ${
               Array.isArray(d.empty_suggestions) && d.empty_suggestions.length > 0
-                ? `<div class="clarify-chips">${d.empty_suggestions
-                    .map((sug) => `<button type="button" class="btn pill clarify-chip" data-ca-search-again="${escapeHtml(sug)}">${escapeHtml(sug)}</button>`)
+                ? `<div class="chips clarify-chips">${d.empty_suggestions
+                    .map((sug) => `<button type="button" class="chip" data-ca-search-again="${escapeHtml(sug)}">${escapeHtml(sug)}</button>`)
                     .join("")}</div>`
                 : ""
             }
@@ -203,7 +205,7 @@ export function renderProductGridArtifactHtml(
       : "";
 
   return `
-    <div class="card inset ca-card ca-shop" data-artifact-id="${escapeHtml(art.id)}" data-artifact-msg="${escapeHtml(ctx.msgId)}" data-artifact-type="product_grid">
+    <div class="card inset ca-card ca-shop artifact" data-artifact-id="${escapeHtml(art.id)}" data-artifact-msg="${escapeHtml(ctx.msgId)}" data-artifact-type="product_grid">
       ${renderArtifactStateHeaderHtml(art)}
       ${controlsHtml}
       ${gridHtml}

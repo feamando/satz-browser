@@ -1,6 +1,7 @@
 import { sidecarClearErrors } from "./api";
 import { t, tCount } from "./i18n";
 import { escapeHtml, getActiveTabSources, state } from "./state";
+import { scheduleWebviewLayoutSync } from "./tabs";
 
 const CONTEXT_CHAR_BUDGET = 24000;
 
@@ -30,7 +31,7 @@ export function renderStatusLine(): void {
   const dotEl = document.getElementById("rail-telemetry-dot");
   if (dotEl) {
     const dotState = !state.sidecar.online
-      ? "err"
+      ? "danger"
       : errCount > 0 || queueLen > 0
         ? "warn"
         : "live";
@@ -43,71 +44,80 @@ export function renderStatusLine(): void {
     telBtn.setAttribute("aria-expanded", state.telemetryOpen ? "true" : "false");
   }
 
-  const telemetryRegion = document.getElementById("region-telemetry");
-  if (telemetryRegion) {
-    if (!state.telemetryOpen) {
-      telemetryRegion.innerHTML = "";
-    } else {
-      const statusBadgeClass = !state.sidecar.online
-        ? "err"
-        : errCount > 0
-          ? "warn"
-          : "good";
-      const statusLabel = !state.sidecar.online
-        ? t("common.offline")
-        : errCount > 0
-          ? tCount("status.notice_count", errCount)
-          : t("common.online");
-      const learningLabel = state.knowledge.pause_learning
-        ? t("status.paused")
-        : t("status.learning");
+  const existingPopover = document.getElementById("telemetry-popover");
+  if (!state.telemetryOpen) {
+    existingPopover?.remove();
+  } else {
+    const statusBadgeClass = !state.sidecar.online
+      ? "danger"
+      : errCount > 0
+        ? "warn"
+        : "good";
+    const statusLabel = !state.sidecar.online
+      ? t("common.offline")
+      : errCount > 0
+        ? tCount("status.notice_count", errCount)
+        : t("common.online");
+    const learningLabel = state.knowledge.pause_learning
+      ? t("status.paused")
+      : t("status.learning");
 
-      telemetryRegion.innerHTML = `
-        <div class="telemetry-pop" id="telemetry-popover" role="dialog" aria-label="${escapeHtml(t("status.telemetry_aria"))}">
-          <div class="telemetry-pop-head">
-            <span class="label">${escapeHtml(t("status.telemetry"))}</span>
-            <span class="badge ${statusBadgeClass}">${escapeHtml(statusLabel)}</span>
-          </div>
-          <div class="kv">
-            <span>${escapeHtml(t("status.model"))}</span>
-            <strong class="truncate" title="${escapeHtml(activeModel)}">${escapeHtml(activeModel)}</strong>
-            <span>${escapeHtml(t("status.runtime"))}</span>
-            <span>${escapeHtml(t("status.ready_frac", { ready: readyCount, total: totalCount }))}</span>
-            <span>${escapeHtml(t("status.context"))}</span>
-            <span>${escapeHtml(t("status.open_chars", { open: checkedCount, sent: totalCharsSent.toLocaleString(), budget: CONTEXT_CHAR_BUDGET.toLocaleString() }))}</span>
-            <span>${escapeHtml(t("status.queue"))}</span>
-            <span>${escapeHtml(t("status.pending_n", { count: queueLen }))}</span>
-            <span>${escapeHtml(t("status.memory"))}</span>
-            <span>${escapeHtml(learningLabel)}</span>
-          </div>
-          <div class="meter" title="${escapeHtml(t("status.budget_title", { pct, budget: CONTEXT_CHAR_BUDGET.toLocaleString() }))}">
-            <i style="width:${pct}%"></i>
-          </div>
-          <div class="telemetry-pop-foot">
-            <button id="status-error-log-btn" class="btn-text" type="button">
-              ${escapeHtml(t("status.logs_n", { count: errCount }))}
-            </button>
-            <button id="telemetry-close-btn" class="btn-text" type="button">${escapeHtml(t("common.close"))}</button>
-          </div>
-        </div>
-      `;
-
-      document
-        .getElementById("status-error-log-btn")
-        ?.addEventListener("click", (e) => {
-          e.stopPropagation();
-          state.showErrorLog = !state.showErrorLog;
-          renderErrorLogOverlay();
-        });
-
-      document
-        .getElementById("telemetry-close-btn")
-        ?.addEventListener("click", (e) => {
-          e.stopPropagation();
-          state.telemetryOpen = false;
-          renderStatusLine();
-        });
+    let popover = existingPopover;
+    if (!popover || popover.parentElement !== document.body) {
+      existingPopover?.remove();
+      popover = document.createElement("div");
+      popover.id = "telemetry-popover";
+      popover.className = "telemetry-pop telemetry-pop-fixed";
+      popover.setAttribute("role", "dialog");
+      document.body.appendChild(popover);
     }
+    popover.setAttribute("aria-label", t("status.telemetry_aria"));
+
+    popover.innerHTML = `
+      <div class="telemetry-pop-head">
+        <span class="label">${escapeHtml(t("status.telemetry"))}</span>
+        <span class="badge ${statusBadgeClass}">${escapeHtml(statusLabel)}</span>
+      </div>
+      <div class="kv">
+        <span>${escapeHtml(t("status.model"))}</span>
+        <strong class="truncate" title="${escapeHtml(activeModel)}">${escapeHtml(activeModel)}</strong>
+        <span>${escapeHtml(t("status.runtime"))}</span>
+        <span>${escapeHtml(t("status.ready_frac", { ready: readyCount, total: totalCount }))}</span>
+        <span>${escapeHtml(t("status.context"))}</span>
+        <span>${escapeHtml(t("status.open_chars", { open: checkedCount, sent: totalCharsSent.toLocaleString(), budget: CONTEXT_CHAR_BUDGET.toLocaleString() }))}</span>
+        <span>${escapeHtml(t("status.queue"))}</span>
+        <span>${escapeHtml(t("status.pending_n", { count: queueLen }))}</span>
+        <span>${escapeHtml(t("status.memory"))}</span>
+        <span>${escapeHtml(learningLabel)}</span>
+      </div>
+      <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" title="${escapeHtml(t("status.budget_title", { pct, budget: CONTEXT_CHAR_BUDGET.toLocaleString() }))}">
+        <b style="--v:${pct}%"></b>
+      </div>
+      <div class="telemetry-pop-foot">
+        <button id="status-error-log-btn" class="btn btn--ghost btn--s" type="button">
+          ${escapeHtml(t("status.logs_n", { count: errCount }))}
+        </button>
+        <button id="telemetry-close-btn" class="btn btn--ghost btn--s" type="button">${escapeHtml(t("common.close"))}</button>
+      </div>
+    `;
+
+    document
+      .getElementById("status-error-log-btn")
+      ?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.showErrorLog = !state.showErrorLog;
+        renderErrorLogOverlay();
+        scheduleWebviewLayoutSync();
+      });
+
+    document
+      .getElementById("telemetry-close-btn")
+      ?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.telemetryOpen = false;
+        renderStatusLine();
+        scheduleWebviewLayoutSync();
+      });
   }
 
   renderErrorLogOverlay();
@@ -151,7 +161,7 @@ export function renderErrorLogOverlay(): void {
     <div class="err-log-pop-head">
       <span class="label">${escapeHtml(t("status.diag_logs_n", { count: allErrors.length }))}</span>
       <div class="err-log-pop-actions">
-        <button id="error-log-report-btn" class="btn primary" type="button">${escapeHtml(t("status.report_bug_btn"))}</button>
+        <button id="error-log-report-btn" class="btn btn--primary" type="button">${escapeHtml(t("status.report_bug_btn"))}</button>
         <button id="error-log-clear-btn" class="btn" type="button">${escapeHtml(t("common.clear"))}</button>
         <button id="error-log-close-btn" class="btn" type="button">${escapeHtml(t("common.close"))}</button>
       </div>
@@ -170,6 +180,7 @@ export function renderErrorLogOverlay(): void {
       state.telemetryOpen = false;
       renderErrorLogOverlay();
       errorReportHandler?.(seed);
+      scheduleWebviewLayoutSync();
     });
 
   document
@@ -188,5 +199,6 @@ export function renderErrorLogOverlay(): void {
     ?.addEventListener("click", () => {
       state.showErrorLog = false;
       renderErrorLogOverlay();
+      scheduleWebviewLayoutSync();
     });
 }

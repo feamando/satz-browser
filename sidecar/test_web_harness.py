@@ -2024,6 +2024,191 @@ class TestCloudWebSearchHarness(unittest.TestCase):
         self.assertIn("en.zalando.de", comp["recommendation_md"])
         self.assertIn("asos.com", comp["recommendation_md"])
 
+    def test_extract_openai_text_content_strips_magistral_thinking_blocks(self) -> None:
+        self.assertEqual(swh.extract_openai_text_content(None), "")
+        self.assertEqual(swh.extract_openai_text_content("plain reply"), "plain reply")
+        magistral_blocks = [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "internal chain of thought"}]},
+            {"type": "text", "text": "Verified news summary [1]."},
+        ]
+        self.assertEqual(swh.extract_openai_text_content(magistral_blocks), "Verified news summary [1].")
+        delta_blocks = [
+            {"type": "reasoning", "text": "hidden step"},
+            {"type": "output_text", "text": {"value": "Part A "}},
+            {"type": "text", "text": "Part B"},
+        ]
+        self.assertEqual(swh.extract_openai_text_content(delta_blocks), "Part A Part B")
+
+    def test_mistral_followup_empty_response_recovery_and_sse_errors(self) -> None:
+        # 1. Pure retry prompts ("try again?") resolve to the substantive prior query instead of searching "try again"
+        prior_hist = [
+            {"role": "user", "content": "Who is Thailand's prime minister Anutin Charnvirakul?"},
+            {"role": "assistant", "content": "Anutin Charnvirakul is Thailand's prime minister [1]."},
+            {"role": "user", "content": "and now he's facing a no confidence vote?"},
+            {"role": "assistant", "content": "(no response)"},
+        ]
+        self.assertEqual(
+            resolve_web_search_query("try again?", prior_hist),
+            "and now he's facing a no confidence vote",
+        )
+        self.assertEqual(
+            resolve_web_search_query("try again?", prior_hist[:2]),
+            "Who is Thailand's prime minister Anutin Charnvirakul",
+        )
+
+        # 2. build_ordered_chat_messages skips failed "(no response)" / "[err]" assistant placeholders
+        ordered = self.rt.build_ordered_chat_messages(
+            user_msg="try again?",
+            brain_context="",
+            context_str="",
+            prior_messages=prior_hist,
+        )
+        self.assertNotIn("(no response)", ordered[1]["content"])
+        self.assertIn("and now he's facing a no confidence vote?", ordered[1]["content"])
+
+        # 3. Follow-up with Mistral: if final forced round returns empty text / extra tool call,
+        #    _run_openai_compat_with_tools synthesizes from tool results instead of returning "" -> "(no response)".
+        mis_payloads: list[dict] = []
+
+        def fake_mis_post(self_h, url, payload, headers, timeout=20.0):
+            mis_payloads.append(dict(payload))
+            n = len(mis_payloads)
+            if n == 1:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_m_f1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "web_search",
+                                            "arguments": '{"query": "Anutin Charnvirakul no confidence vote"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            if n == 2:
+                # Simulate model emitting another tool_call / empty content on forced final round
+                return {
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_m_f2",
+                                        "type": "function",
+                                        "function": {"name": "fetch_webpage", "arguments": '{"url": "https://example.org/th"}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Anutin Charnvirakul faces a parliamentary no-confidence vote [1].",
+                        },
+                    }
+                ]
+            }
+
+        with mock.patch.object(self.rt, "_resolve_provider_api_key", return_value=("fake-mis", "vault")), \
+             mock.patch.object(
+                 self.rt.web,
+                 "search",
+                 return_value=[
+                     {
+                         "url": "https://example.org/th",
+                         "title": "Thailand Vote Update",
+                         "snippet": "PM Anutin Charnvirakul faces a no-confidence motion.",
+                         "domain": "example.org",
+                     }
+                 ],
+             ), \
+             mock.patch.object(self.rt.web, "fetch", return_value={"url": "https://example.org/th", "status": 403, "html": ""}), \
+             mock.patch.object(swh, "_using_patched_urlopen", return_value=False), \
+             mock.patch.object(swh.WebSearchSessionHarness, "_json_post", new=fake_mis_post):
+            h_mis = self._new_harness(allow_web_tools=True)
+            out_mis = h_mis._run_openai_compat_with_tools(
+                "mistral",
+                "mistral-medium-latest",
+                "fake-mis",
+                "System",
+                "and now he's facing a no confidence vote?",
+                allow_web_tools=True,
+                effort_level="minimal",
+                max_tool_rounds=1,
+            )
+        self.assertIn("no-confidence vote", out_mis)
+        self.assertEqual(mis_payloads[1].get("tool_choice"), "none")
+        self.assertNotIn("tools", mis_payloads[2])
+        self.assertGreaterEqual(mis_payloads[2]["max_tokens"], 2048)
+
+        # 4. If synthesis fallback still returns empty content, raise RuntimeError rather than returning ""
+        with mock.patch.object(swh, "_using_patched_urlopen", return_value=False), \
+             mock.patch.object(
+                 swh.WebSearchSessionHarness,
+                 "_json_post",
+                 return_value={"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": ""}}]},
+             ):
+            h_empty = self._new_harness()
+            with self.assertRaises(RuntimeError) as ctx:
+                h_empty._run_openai_compat_with_tools(
+                    "mistral",
+                    "mistral-medium-latest",
+                    "fake-mis",
+                    "System",
+                    "try again?",
+                    allow_web_tools=False,
+                    effort_level="minimal",
+                    max_tool_rounds=1,
+                )
+            self.assertIn("empty response", str(ctx.exception).lower())
+
+        # 5. In-stream SSE error events without choices raise RuntimeError instead of returning empty ""
+        class _FakeSseResp:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def iter_lines(self):
+                yield 'data: {"object":"error","error":{"message":"rate limit exceeded"}}'
+                yield "data: [DONE]"
+
+        class _FakeClient:
+            def stream(self, *_a, **_kw):
+                return _FakeSseResp()
+
+        with mock.patch.object(swh, "get_shared_http_client", return_value=_FakeClient()):
+            h_sse = self._new_harness()
+            with self.assertRaises(RuntimeError) as sse_ctx:
+                h_sse._stream_openai_compat_sse(
+                    "https://api.mistral.ai/v1/chat/completions",
+                    {"model": "mistral-medium-latest", "messages": []},
+                    {},
+                    timeout=10.0,
+                )
+            self.assertIn("rate limit exceeded", str(sse_ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

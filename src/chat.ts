@@ -1,9 +1,11 @@
 import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { sidecarEnrichUrlPreviews } from "./api";
 import { icon } from "./design-system/icons";
+import { renderDisclosureHtml } from "./design-system/disclosure";
 import { getConfiguredDriveProviders } from "./drives";
 import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount, tDynamic } from "./i18n";
+import { isNewTabModClick, shouldActivateOnClick } from "./keys";
 import {
   bindComposeEditorEvents,
   bindEmailAccordionEvents,
@@ -526,7 +528,7 @@ function renderLinkPreviewPopoverDom(
   if (!pop) {
     pop = document.createElement("div");
     pop.id = LINK_PREVIEW_POPOVER_ID;
-    pop.className = "link-preview-popover";
+    pop.className = "link-preview-popover cite-pop glass";
     pop.setAttribute("role", "tooltip");
     pop.addEventListener("mouseenter", () => {
       if (linkPreviewCloseTimer !== null) {
@@ -588,9 +590,9 @@ function renderLinkPreviewPopoverDom(
     );
   }
 
-  pop.onclick = () => {
+  pop.onclick = (e) => {
     if (payload.url) {
-      activeHoverActions?.onOpenUrlAsTab(payload.url, payload.title, true);
+      activeHoverActions?.onOpenUrlAsTab(payload.url, payload.title, shouldActivateOnClick(e));
     } else if (payload.kind === "brain" && payload.brainSlug) {
       activeHoverActions?.onClickBrainCitation?.(payload.brainSlug, payload.brainLabel || "");
     } else if (typeof payload.citationIndex === "number") {
@@ -960,7 +962,7 @@ export function renderChatImagePreviewOverlay(): void {
         <b class="truncate">${escapeHtml(imgName + metaLabel)}</b>
         <button
           id="chat-image-preview-close"
-          class="icon-btn end"
+          class="ibtn end"
           type="button"
           title="${escapeHtml(t("chat.img_close_preview_esc"))}"
           aria-label="${escapeHtml(t("chat.img_close_preview"))}"
@@ -1191,7 +1193,7 @@ export function renderChatPanel(
                 </button>
                 <button
                   type="button"
-                  class="composer-img-remove"
+                  class="ibtn ibtn--s"
                   data-remove-pending-img="${escapeHtml(img.id)}"
                   title="${escapeHtml(t("chat.remove_img"))}"
                   aria-label="${escapeHtml(t("chat.remove_img"))}"
@@ -1235,8 +1237,8 @@ export function renderChatPanel(
       ? `
         <div class="composer-ctx-warn">
           <span>${escapeHtml(t("chat.ctx_empty_warn"))}</span>
-          <button id="chat-recapture-all-btn" class="btn-text" type="button">${escapeHtml(t("sources.recapture"))}</button>
-          <button id="chat-enable-web-banner-btn" class="btn-text" type="button">${escapeHtml(t("chat.enable_web_search"))}</button>
+          <button id="chat-recapture-all-btn" class="btn btn--ghost btn--s" type="button">${escapeHtml(t("sources.recapture"))}</button>
+          <button id="chat-enable-web-banner-btn" class="btn btn--ghost btn--s" type="button">${escapeHtml(t("chat.enable_web_search"))}</button>
         </div>
       `
       : "";
@@ -1276,7 +1278,7 @@ export function renderChatPanel(
 
     return `
       <div
-        class="pill ${isActive ? "accent" : ""} ${isEmpty ? "muted" : ""}"
+        class="chip ${isActive ?"is-on" : ""} ${isEmpty ? "muted" : ""}"
         data-pill-tab-id="${escapeHtml(item.tab.id)}"
         title="${escapeHtml(tooltipText)}"
       >
@@ -1284,7 +1286,7 @@ export function renderChatPanel(
         <span class="truncate">${escapeHtml(item.domain)}${isEmpty ? escapeHtml(t("chat.pill_empty_suffix")) : ""}</span>
         ${
           isEmpty
-            ? `<button class="btn-text" type="button" data-pill-recapture-tab-id="${escapeHtml(item.tab.id)}" title="${escapeHtml(t("chat.recapture_page"))}">${escapeHtml(t("common.retry"))}</button>`
+            ? `<button class="btn btn--ghost btn--s" type="button" data-pill-recapture-tab-id="${escapeHtml(item.tab.id)}" title="${escapeHtml(t("chat.recapture_page"))}">${escapeHtml(t("common.retry"))}</button>`
             : ""
         }
         <button
@@ -1301,7 +1303,7 @@ export function renderChatPanel(
     .map(
       (sf) => `
       <div
-        class="pill accent"
+        class="chip is-on"
         data-staged-id="${escapeHtml(sf.staging_id)}"
         title="${escapeHtml(t("chat.staged_file_title", { filename: sf.filename, kind: sf.detected_kind }))}"
       >
@@ -1319,6 +1321,7 @@ export function renderChatPanel(
     .join("");
 
   const visibleSourcesInComposer = isSettingsConv ? [] : visibleContextSources;
+  const ctxActionBtnCls = "btn btn--secondary btn--s";
   const contextPillsHtml =
     (isSettingsConv ? 0 : activeTabSources.length) === 0 && pendingStagedFiles.length === 0
       ? ""
@@ -1328,19 +1331,19 @@ export function renderChatPanel(
           ${visibleSourcesInComposer.map(renderContextPillHtml).join("")}
           ${
             !isSettingsConv && collapsedExtraCount > 0
-              ? `<button id="chat-context-expand-btn" class="pill" type="button">${escapeHtml(t("chat.ctx_more", { count: collapsedExtraCount }))}</button>`
+              ? `<button id="chat-context-expand-btn" class="${ctxActionBtnCls}" type="button">${escapeHtml(t("chat.ctx_more", { count: collapsedExtraCount }))}</button>`
               : !isSettingsConv && activeTabSources.length > 2
-                ? `<button id="chat-context-expand-btn" class="pill" type="button">${escapeHtml(t("chat.ctx_fewer"))}</button>`
+                ? `<button id="chat-context-expand-btn" class="${ctxActionBtnCls}" type="button">${escapeHtml(t("chat.ctx_fewer"))}</button>`
                 : ""
           }
           ${
             !isSettingsConv
-              ? `<button id="chat-context-add-tab-btn" class="pill" type="button" title="${escapeHtml(t("chat.ctx_add_tab_title"))}">${icon("plus", "ico-sm")}<span>${escapeHtml(t("chat.tab_label"))}</span></button>`
+              ? `<button id="chat-context-add-tab-btn" class="${ctxActionBtnCls}" type="button" title="${escapeHtml(t("chat.ctx_add_tab_title"))}">${icon("plus", "ico-sm")}<span>${escapeHtml(t("chat.tab_label"))}</span></button>`
               : ""
           }
           ${
             !isSettingsConv && activeTabSources.length >= 2
-              ? `<button id="chat-compare-these-btn" class="pill" type="button" title="${escapeHtml(t("top.compare_these_title"))}">${icon("compare", "ico-sm")}<span>${escapeHtml(t("common.compare"))}</span></button>`
+              ? `<button id="chat-compare-these-btn" class="${ctxActionBtnCls}" type="button" title="${escapeHtml(t("top.compare_these_title"))}">${icon("compare", "ico-sm")}<span>${escapeHtml(t("common.compare"))}</span></button>`
               : ""
           }
         </div>
@@ -1365,21 +1368,21 @@ export function renderChatPanel(
     isMailConv && !isStreamingHere
       ? `
         <div class="sugg">
-          <button class="pill" type="button" data-chat-suggest="what do I need to deal with today?">${escapeHtml(t("chat.sugg_mail_today"))}</button>
-          <button class="pill" type="button" data-chat-suggest="summarize unread">${escapeHtml(t("chat.sugg_mail_unread"))}</button>
-          <button class="pill" type="button" data-chat-suggest="draft a reply to [1]">${escapeHtml(t("chat.sugg_mail_reply"))}</button>
-          <button class="pill" type="button" data-chat-compose-inline="1">${icon("compose", "ico-sm")}<span>${escapeHtml(t("mail.compose_heading"))}</span></button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="what do I need to deal with today?">${escapeHtml(t("chat.sugg_mail_today"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="summarize unread">${escapeHtml(t("chat.sugg_mail_unread"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="draft a reply to [1]">${escapeHtml(t("chat.sugg_mail_reply"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-compose-inline="1">${icon("compose", "ico-sm")}<span>${escapeHtml(t("mail.compose_heading"))}</span></button>
         </div>
       `
       : isNewsConv && !isStreamingHere
         ? `
         <div class="sugg">
-          <button class="pill" type="button" data-chat-suggest="What are today's top corroborated European news stories?">${escapeHtml(t("chat.sugg_news_eu"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Compare perspectives on current global energy &amp; grid policy news">${escapeHtml(t("chat.sugg_news_persp"))}</button>
-          <button class="pill" type="button" data-news-jump-lane="stories">${escapeHtml(t("chat.sugg_news_stories"))}</button>
-          <button class="pill" type="button" data-news-jump-lane="tracked">${escapeHtml(t("chat.sugg_news_tracked"))}</button>
-          <button class="pill" type="button" data-news-jump-lane="perspectives">${escapeHtml(t("chat.sugg_news_persp_open"))}</button>
-          <button class="pill" type="button" data-open-news-settings="chat">${escapeHtml(t("chat.sugg_news_settings"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="What are today's top corroborated European news stories?">${escapeHtml(t("chat.sugg_news_eu"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Compare perspectives on current global energy &amp; grid policy news">${escapeHtml(t("chat.sugg_news_persp"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-news-jump-lane="stories">${escapeHtml(t("chat.sugg_news_stories"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-news-jump-lane="tracked">${escapeHtml(t("chat.sugg_news_tracked"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-news-jump-lane="perspectives">${escapeHtml(t("chat.sugg_news_persp_open"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-open-news-settings="chat">${escapeHtml(t("chat.sugg_news_settings"))}</button>
         </div>
       `
         : isDrivesConv && !isStreamingHere
@@ -1403,40 +1406,40 @@ export function renderChatPanel(
                     });
               return `
         <div class="sugg">
-          <button class="pill" type="button" data-chat-suggest="Summarize my most recent documents">${escapeHtml(t("chat.sugg_drives_recent"))}</button>
-          <button class="pill" type="button" data-chat-suggest="What documents were shared with me recently?">${escapeHtml(t("chat.sugg_drives_shared"))}</button>
-          <button class="pill" type="button" data-chat-suggest="${escapeHtml(sheetPrompt)}">${escapeHtml(sheetLabel)}</button>
-          <button class="pill" type="button" data-drives-jump-files="1">${icon("folder", "ico-sm")}<span>${escapeHtml(t("chat.sugg_drives_browse"))}</span></button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Summarize my most recent documents">${escapeHtml(t("chat.sugg_drives_recent"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="What documents were shared with me recently?">${escapeHtml(t("chat.sugg_drives_shared"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="${escapeHtml(sheetPrompt)}">${escapeHtml(sheetLabel)}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-drives-jump-files="1">${icon("folder", "ico-sm")}<span>${escapeHtml(t("chat.sugg_drives_browse"))}</span></button>
         </div>
       `;
             })()
           : isNotesConv && !isStreamingHere
             ? `
         <div class="sugg">
-          <button class="pill" type="button" data-chat-suggest="Summarize my recent meeting notes">${escapeHtml(t("chat.sugg_notes_recent"))}</button>
-          <button class="pill" type="button" data-chat-suggest="What open action items do I have across my notes?">${escapeHtml(t("chat.sugg_notes_actions"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Search my voice notes">${escapeHtml(t("chat.sugg_notes_search"))}</button>
-          <button class="pill" type="button" data-notes-jump-list="1">${icon("doc", "ico-sm")}<span>${escapeHtml(t("chat.sugg_notes_browse"))}</span></button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Summarize my recent meeting notes">${escapeHtml(t("chat.sugg_notes_recent"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="What open action items do I have across my notes?">${escapeHtml(t("chat.sugg_notes_actions"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Search my voice notes">${escapeHtml(t("chat.sugg_notes_search"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-notes-jump-list="1">${icon("doc", "ico-sm")}<span>${escapeHtml(t("chat.sugg_notes_browse"))}</span></button>
         </div>
       `
             : isNewsSettingsConv && !isStreamingHere
             ? `
         <div class="sugg">
-          <button class="pill" type="button" data-chat-suggest="Suggest news topics to follow">${escapeHtml(t("chat.sugg_ns_topics"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Suggest trusted news sources and feeds">${escapeHtml(t("chat.sugg_ns_sources"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Suggest German and European news sources">${escapeHtml(t("chat.sugg_ns_de_eu"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Show my current news topics and sources">${escapeHtml(t("chat.sugg_ns_status"))}</button>
-          <button class="pill" type="button" data-open-news-settings="news-settings-manual">${escapeHtml(t("chat.ns_open_manual"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Suggest news topics to follow">${escapeHtml(t("chat.sugg_ns_topics"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Suggest trusted news sources and feeds">${escapeHtml(t("chat.sugg_ns_sources"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Suggest German and European news sources">${escapeHtml(t("chat.sugg_ns_de_eu"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Show my current news topics and sources">${escapeHtml(t("chat.sugg_ns_status"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-open-news-settings="news-settings-manual">${escapeHtml(t("chat.ns_open_manual"))}</button>
         </div>
       `
             : isSettingsOrigin && !isStreamingHere
           ? `
         <div class="sugg">
-          <button class="pill" type="button" data-chat-suggest="Connect a Google account">${escapeHtml(t("chat.sugg_settings_google"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Check Cloud Drives configuration status">${escapeHtml(t("chat.sugg_settings_drives"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Create a new profile">${escapeHtml(t("chat.sugg_settings_profile"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Add an API key for cloud models">${escapeHtml(t("chat.sugg_settings_apikey"))}</button>
-          <button class="pill" type="button" data-chat-suggest="Configure a mail account">${escapeHtml(t("chat.sugg_settings_mail"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Connect a Google account">${escapeHtml(t("chat.sugg_settings_google"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Check Cloud Drives configuration status">${escapeHtml(t("chat.sugg_settings_drives"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Create a new profile">${escapeHtml(t("chat.sugg_settings_profile"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Add an API key for cloud models">${escapeHtml(t("chat.sugg_settings_apikey"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Configure a mail account">${escapeHtml(t("chat.sugg_settings_mail"))}</button>
         </div>
       `
           : "";
@@ -1450,9 +1453,9 @@ export function renderChatPanel(
     : "";
 
   container.innerHTML = `
-    <div class="chat-stage">
+    <div class="chat-stage stage">
       <div class="thread-scroll" id="chat-messages-list">
-        <div class="thread ${isSettingsConv ? "settings-thread" : ""}">
+        <div class="thread ${isSettingsConv ?"settings-thread" : ""} enter-stack">
           ${watchNoticeHtml}
           ${
             isMailConv && state.mailTriageOverview
@@ -1475,7 +1478,7 @@ export function renderChatPanel(
                     ? `<div class="card inset news-onboard-banner">
                         <div class="card-h">
                           <b>${escapeHtml(t("news.empty_onboard_banner_title"))}</b>
-                          <button type="button" class="btn primary sm" data-open-news-settings="chat">${escapeHtml(t("news.open_settings_btn"))}</button>
+                          <button type="button" class="btn btn--primary btn--s" data-open-news-settings="chat">${escapeHtml(t("news.open_settings_btn"))}</button>
                         </div>
                         <div class="settings-card-note">${escapeHtml(t("news.empty_onboard_banner_sub"))}</div>
                       </div>`
@@ -1512,14 +1515,11 @@ export function renderChatPanel(
           ${
             isStreamingHere && convStream
               ? `
-            <div class="msg-bot" id="streaming-msg-block" data-streaming-conv-id="${escapeHtml(convId)}">
-              <div class="msg-meta">
-                <span>${escapeHtml(t("chat.assistant"))}</span>
-                <span>· ${escapeHtml(convStream.model)}</span>
-                <span>· <span id="streaming-phase-badge">${escapeHtml(phaseLabel)}</span></span>
-                <span>· <span id="streaming-elapsed-timer">${escapeHtml(t("chat.elapsed_s", { sec: elapsedSec }))}</span></span>
+            <div class="msg msg-bot asst stream-box" id="streaming-msg-block" data-streaming-conv-id="${escapeHtml(convId)}">
+              <div class="asst-head">
+                <span class="mark" aria-hidden="true"></span><span class="meta">${escapeHtml(convStream.model)} · <span id="streaming-phase-badge">${escapeHtml(phaseLabel)}</span> · <span id="streaming-elapsed-timer">${escapeHtml(t("chat.elapsed_s", { sec: elapsedSec }))}</span></span>
               </div>
-              <div class="stream" id="streaming-status-box">
+              <div class="stream stream-live" id="streaming-status-box">
                 <div class="stream-now">
                   <span class="dot live"></span>
                   <span id="streaming-status-current" class="truncate">${escapeHtml(statusLineText)}</span>
@@ -1535,168 +1535,173 @@ export function renderChatPanel(
         </div>
       </div>
 
-      <div class="composer">
-        ${mailSuggestionsHtml}
-        <div id="chat-composer-box" class="cbox">
-          ${contextPillsHtml}
-          ${pendingImagesHtml}
-          ${imageNoticeHtml}
-          <input
-            id="chat-image-file-input"
-            type="file"
-            accept="${isSettingsConv ? "image/*,.json,.env,.txt,.toml,.conf" : "image/*"}"
-            multiple
-            class="hidden"
-          />
-          <textarea
-            id="chat-composer-input"
-            class="cbox-input"
-            rows="1"
-            spellcheck="false"
-            autocorrect="off"
-            autocapitalize="off"
-            placeholder="${escapeHtml(offlineNotice)}"
-            ${isStreamingHere ? "disabled" : ""}
-          ></textarea>
-          <div class="cbox-foot">
-            <div class="chips">
-              <div class="model-chip-anchor">
-                ${(() => {
-                  const models = getAvailableModelsForPicker();
-                  const cur = models.find((m) => m.id === state.selectedModel);
-                  const curLabel = cur?.label || state.selectedModel;
-                  const privacyNote = getModelPrivacySummary(state.selectedModel);
-                  return `
-                    <button
-                      id="chat-model-chip"
-                      class="chip"
-                      type="button"
-                      title="${escapeHtml(privacyNote)}"
-                      aria-expanded="${state.composerModelMenuOpen ? "true" : "false"}"
-                    >
-                      ${icon("spark", "ico-sm")}
-                      <span class="truncate">${escapeHtml(curLabel)}</span>
-                      ${icon("chev", "ico-sm")}
-                    </button>
-                    ${
-                      state.composerModelMenuOpen
-                        ? `
-                          <div class="menu" id="chat-model-menu" role="menu">
-                            <div class="model-menu-note">${escapeHtml(privacyNote)}</div>
-                            ${models
-                              .map(
-                                (m) => `
-                              <button
-                                type="button"
-                                class="menu-item ${state.selectedModel === m.id ? "active" : ""}"
-                                data-select-model="${escapeHtml(m.id)}"
-                              >
-                                <span class="truncate">${escapeHtml(m.label)}</span>
-                                ${state.selectedModel === m.id ? icon("check", "ico-sm") : ""}
-                              </button>
-                            `
-                              )
-                              .join("")}
-                          </div>
-                        `
-                        : ""
-                    }
-                  `;
-                })()}
-              </div>
-              ${
-                !isSettingsConv
-                  ? `
-              <button
-                id="chat-web-toggle"
-                type="button"
-                class="chip ${chatWebEnabled ? "on" : ""}"
-                aria-pressed="${chatWebEnabled ? "true" : "false"}"
-                title="${escapeHtml(t("chat.web_toggle_title"))}"
-              >
-                ${icon("globe", "ico-sm")}
-                <span>${escapeHtml(t("common.web"))}</span>
-              </button>
-              <button
-                id="chat-mail-toggle"
-                type="button"
-                class="chip ${mailEffectiveOn ? "on" : ""}"
-                title="${escapeHtml(t("chat.mail_toggle_title"))}"
-              >
-                ${icon("mail", "ico-sm")}
-                <span>${escapeHtml(t("common.mail"))}</span>
-              </button>
-              <button
-                id="chat-drives-toggle"
-                type="button"
-                class="chip ${drivesEffectiveOn ? "on" : ""}"
-                title="${escapeHtml(t("chat.drives_toggle_title"))}"
-              >
-                ${icon("drive", "ico-sm")}
-                <span>${escapeHtml(t("common.drives"))}</span>
-              </button>
-              ${
-                mailEffectiveOn
-                  ? `<button id="chat-compose-inline-btn" type="button" class="chip" title="${escapeHtml(t("chat.compose_inline_title"))}">${icon("compose", "ico-sm")}<span>${escapeHtml(t("mail.compose_btn"))}</span></button>`
-                  : ""
-              }
-              ${
-                activeTabSources.length === 0
-                  ? `<button id="chat-context-add-tab-btn" type="button" class="chip" title="${escapeHtml(t("chat.add_tab_ctx_title"))}">${icon("plus", "ico-sm")}<span>${escapeHtml(t("chat.tab_label"))}</span></button>`
-                  : ""
-              }
-                  `
-                  : ""
-              }
-              <button
-                id="chat-add-image-btn"
-                type="button"
-                class="chip ${pendingImages.length > 0 || pendingStagedFiles.length > 0 ? "on" : ""}"
-                ${isStreamingHere ? "disabled" : ""}
-                title="${escapeHtml(isSettingsConv ? t("chat.attach_cfg_title") : t("chat.add_img_title", { mod: MOD_LABEL }))}"
-                aria-label="${escapeHtml(isSettingsConv ? t("chat.attach_cfg_aria") : t("chat.add_img_aria"))}"
-              >
-                ${icon(isSettingsConv ? "attach" : "image", "ico-sm")}
-                <span>${escapeHtml(
-                  isSettingsConv
-                    ? pendingStagedFiles.length + pendingImages.length > 0
-                      ? t("chat.attach_n", { count: pendingStagedFiles.length + pendingImages.length })
-                      : t("chat.attach")
-                    : pendingImages.length > 0
-                      ? t("chat.image_n", { count: pendingImages.length })
-                      : t("chat.image")
-                )}</span>
-              </button>
-            </div>
-            <div class="composer-end-btns">
-              <button
-                id="chat-mic-btn"
-                type="button"
-                class="chip mic-btn ${
-                  state.audioRecording && state.audioVoiceTarget?.target === "chat"
-                    ? "active rec"
+      ${(() => {
+        const models = getAvailableModelsForPicker();
+              const cur = models.find((m) => m.id === state.selectedModel);
+              const curLabel = cur?.label || state.selectedModel;
+              const privacyNote = getModelPrivacySummary(state.selectedModel);
+              const isLocalModel = !state.selectedModel.includes(":");
+              const isRecordingChat = Boolean(
+                state.audioRecording && state.audioVoiceTarget?.target === "chat"
+              );
+              return `
+      <div class="dock">
+        <div class="dock-inner">
+          ${mailSuggestionsHtml}
+          <div id="chat-composer-box" class="composer glass" data-tier="2">
+            ${contextPillsHtml}
+            ${pendingImagesHtml}
+            ${imageNoticeHtml}
+            <input
+              id="chat-image-file-input"
+              type="file"
+              accept="${isSettingsConv ? "image/*,.json,.env,.txt,.toml,.conf" : "image/*"}"
+              multiple
+              class="hidden"
+            />
+            <textarea
+              id="chat-composer-input"
+              class="composer-text"
+              rows="1"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="off"
+              placeholder="${escapeHtml(offlineNotice)}"
+              ${isStreamingHere ? "disabled" : ""}
+            ></textarea>
+            <div class="composer-foot">
+              <div class="chips">
+                ${
+                  !isSettingsConv && activeTabSources.length === 0
+                    ? `<button id="chat-context-add-tab-btn" type="button" class="btn btn--secondary btn--s" title="${escapeHtml(t("chat.add_tab_ctx_title"))}">${icon("plus", "ico-sm")}<span>${escapeHtml(t("chat.tab_label"))}</span></button>`
                     : ""
-                }"
-                ${isStreamingHere ? "disabled" : ""}
-                title="${escapeHtml(t("voice.chat_mic_title", { mod: MOD_LABEL }))}"
-                aria-label="${escapeHtml(t("voice.chat_mic_aria"))}"
-              >
-                ${icon("mic", "ico-sm")}
-              </button>
-              <button
-                id="chat-send-btn"
-                type="button"
-                class="send ${isStreamingHere ? "stop" : ""}"
-                ${isStreamingHere ? "disabled" : ""}
-                title="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_title"))}"
-                aria-label="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_aria"))}"
-              >
-                ${isStreamingHere ? `<span class="stop-sq"></span>` : icon("send", "ico-sm")}
-              </button>
+                }
+                ${
+                  !isSettingsConv
+                    ? `
+                <button
+                  id="chat-web-toggle"
+                  type="button"
+                  class="btn btn--secondary btn--s ${chatWebEnabled ?"is-on" : ""}"
+                  aria-pressed="${chatWebEnabled ? "true" : "false"}"
+                  title="${escapeHtml(t("chat.web_toggle_title"))}"
+                >
+                  ${icon("globe", "ico-sm")}
+                  <span>${escapeHtml(t("common.web"))}</span>
+                </button>
+                <button
+                  id="chat-mail-toggle"
+                  type="button"
+                  class="btn btn--secondary btn--s ${mailEffectiveOn ?"is-on" : ""}"
+                  aria-pressed="${mailEffectiveOn ? "true" : "false"}"
+                  title="${escapeHtml(t("chat.mail_toggle_title"))}"
+                >
+                  ${icon("mail", "ico-sm")}
+                  <span>${escapeHtml(t("common.mail"))}</span>
+                </button>
+                <button
+                  id="chat-drives-toggle"
+                  type="button"
+                  class="btn btn--secondary btn--s ${drivesEffectiveOn ?"is-on" : ""}"
+                  aria-pressed="${drivesEffectiveOn ? "true" : "false"}"
+                  title="${escapeHtml(t("chat.drives_toggle_title"))}"
+                >
+                  ${icon("drive", "ico-sm")}
+                  <span>${escapeHtml(t("common.drives"))}</span>
+                </button>
+                ${
+                  mailEffectiveOn
+                    ? `<button id="chat-compose-inline-btn" type="button" class="btn btn--secondary btn--s" title="${escapeHtml(t("chat.compose_inline_title"))}">${icon("compose", "ico-sm")}<span>${escapeHtml(t("mail.compose_btn"))}</span></button>`
+                    : ""
+                }
+                    `
+                    : ""
+                }
+                <button
+                  id="chat-add-image-btn"
+                  type="button"
+                  class="btn btn--secondary btn--s ${pendingImages.length > 0 || pendingStagedFiles.length > 0 ?"is-on" : ""}"
+                  ${isStreamingHere ? "disabled" : ""}
+                  title="${escapeHtml(isSettingsConv ? t("chat.attach_cfg_title") : t("chat.add_img_title", { mod: MOD_LABEL }))}"
+                  aria-label="${escapeHtml(isSettingsConv ? t("chat.attach_cfg_aria") : t("chat.add_img_aria"))}"
+                >
+                  ${icon(isSettingsConv ? "attach" : "image", "ico-sm")}
+                  <span>${escapeHtml(
+                    isSettingsConv
+                      ? pendingStagedFiles.length + pendingImages.length > 0
+                        ? t("chat.attach_n", { count: pendingStagedFiles.length + pendingImages.length })
+                        : t("chat.attach")
+                      : pendingImages.length > 0
+                        ? t("chat.image_n", { count: pendingImages.length })
+                        : t("chat.image")
+                  )}</span>
+                </button>
+                <button
+                  id="chat-mic-btn"
+                  type="button"
+                  class="btn btn--ghost btn--s mic-btn ${isRecordingChat ?"is-on active rec" : ""}"
+                  ${isStreamingHere ? "disabled" : ""}
+                  title="${escapeHtml(t("voice.chat_mic_title", { mod: MOD_LABEL }))}"
+                  aria-label="${escapeHtml(t("voice.chat_mic_aria"))}"
+                >
+                  ${icon("mic", "ico-sm")}
+                </button>
+              </div>
+              <div class="composer-end-btns">
+                <div class="model-chip-anchor">
+                  <button
+                    id="chat-model-chip"
+                    class="status ${isLocalModel ?"status--good" : ""}"
+                    type="button"
+                    title="${escapeHtml(privacyNote)}"
+                    aria-expanded="${state.composerModelMenuOpen ? "true" : "false"}"
+                  >
+                    <i></i>
+                    <span class="truncate">${escapeHtml(curLabel)}</span>
+                    ${icon("chev", "ico-sm")}
+                  </button>
+                  ${
+                    state.composerModelMenuOpen
+                      ? `
+                        <div class="menu" id="chat-model-menu" role="menu">
+                          <div class="model-menu-note">${escapeHtml(privacyNote)}</div>
+                          ${models
+                            .map(
+                              (m) => `
+                            <button
+                              type="button"
+                              class="menu-item ${state.selectedModel === m.id ?"active" : ""}"
+                              data-select-model="${escapeHtml(m.id)}"
+                            >
+                              <span class="truncate">${escapeHtml(m.label)}</span>
+                              ${state.selectedModel === m.id ? icon("check", "ico-sm") : ""}
+                            </button>
+                          `
+                            )
+                            .join("")}
+                        </div>
+                      `
+                      : ""
+                  }
+                </div>
+                <span class="hint">${escapeHtml(t("chat.enter_to_send"))}</span>
+                <button
+                  id="chat-send-btn"
+                  type="button"
+                  class="btn btn--primary btn--s send ${isStreamingHere ?"stop" : ""}"
+                  ${isStreamingHere ? "disabled" : ""}
+                  title="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_title"))}"
+                  aria-label="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_aria"))}"
+                >
+                  ${isStreamingHere ? `<span class="stop-sq"></span>` : `${icon("send", "ico-sm")}<span>${escapeHtml(t("common.send"))}</span>`}
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
+              `;
+      })()}
     </div>
   `;
 
@@ -1884,7 +1889,7 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="profile_create_card">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <span class="pill end">vault.enc</span>
+            <span class="badge soft end">vault.enc</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           ${cardErrHtml}
@@ -1892,7 +1897,7 @@ function renderSettingsUiCardsHtml(
             <input type="text" class="input" data-sc-prof-name="${escapeHtml(c.id)}" value="${escapeHtml(defName)}" placeholder="${escapeHtml(t("profile.name_placeholder"))}" spellcheck="false" ${profBusy ? "disabled" : ""} />
             <input type="password" class="input pin" data-sc-prof-pin1="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${profBusy ? "disabled" : ""} />
             <input type="password" class="input pin" data-sc-prof-pin2="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("chat.sc_pin_confirm_ph"))}" ${profBusy ? "disabled" : ""} />
-            <button type="button" class="btn primary" data-sc-create-profile="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(profBusy ? t("profile.creating") : t("profile.create_unlock"))}</button>
+            <button type="button" class="btn btn--primary" data-sc-create-profile="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(profBusy ? t("profile.creating") : t("profile.create_unlock"))}</button>
           </div>
           <div class="settings-card-note">${escapeHtml(t("chat.sc_argon_note"))}</div>
         </div>
@@ -1918,13 +1923,13 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="profile_unlock_card">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <span class="pill end">${escapeHtml(pid || t("settings.locked_lower"))}</span>
+            <span class="badge soft end">${escapeHtml(pid || t("settings.locked_lower"))}</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           ${cardErrHtml}
           <div class="form-row">
             <input type="password" class="input pin" data-sc-unlock-pin="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${profBusy ? "disabled" : ""} />
-            <button type="button" class="btn primary" data-sc-unlock-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(t("profile.unlock_btn"))}</button>
+            <button type="button" class="btn btn--primary" data-sc-unlock-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(t("profile.unlock_btn"))}</button>
             ${
               deviceUnlockReady(pid)
                 ? `<button type="button" class="btn" data-sc-keychain-btn="${escapeHtml(c.id)}" data-sc-prof-id="${escapeHtml(pid)}" data-sc-msg="${escapeHtml(msgId)}" ${profBusy ? "disabled" : ""}>${escapeHtml(deviceUnlockLabel())}</button>`
@@ -1949,10 +1954,10 @@ function renderSettingsUiCardsHtml(
             <span class="end">
               ${
                 signedIn
-                  ? `<span class="pill"><i class="dot"></i><span>${escapeHtml(email || t("chat.sc_signed_in"))}</span></span>`
+                  ? `<span class="badge soft"><i class="dot"></i><span>${escapeHtml(email || t("chat.sc_signed_in"))}</span></span>`
                   : configured
-                    ? `<span class="pill"><i class="dot"></i><span>${escapeHtml(t("chat.sc_client_ready"))}</span></span>`
-                    : `<span class="pill"><i class="dot warn"></i><span>${escapeHtml(t("chat.sc_needs_secret"))}</span></span>`
+                    ? `<span class="badge soft"><i class="dot"></i><span>${escapeHtml(t("chat.sc_client_ready"))}</span></span>`
+                    : `<span class="badge soft"><i class="dot warn"></i><span>${escapeHtml(t("chat.sc_needs_secret"))}</span></span>`
               }
             </span>
           </div>
@@ -1978,7 +1983,7 @@ function renderSettingsUiCardsHtml(
               : signedIn
                 ? `
                   <div class="settings-card-actions">
-                    <button type="button" class="btn primary" data-sc-google-gmail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("settings.google_connect_gmail_btn"))}</button>
+                    <button type="button" class="btn btn--primary" data-sc-google-gmail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("settings.google_connect_gmail_btn"))}</button>
                     <button type="button" class="btn" data-sc-google-refresh="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("settings.google_refresh_btn"))}</button>
                   </div>
                 `
@@ -1986,7 +1991,7 @@ function renderSettingsUiCardsHtml(
                   <div class="settings-card-actions">
                     <button
                       type="button"
-                      class="btn primary"
+                      class="btn btn--primary"
                       data-sc-google-signin="${escapeHtml(c.id)}"
                       data-sc-msg="${escapeHtml(msgId)}"
                       data-sc-auth-url="${escapeHtml(authUrl)}"
@@ -2010,7 +2015,7 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="vault_secret_input_card">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <span class="pill end">vault.enc</span>
+            <span class="badge soft end">vault.enc</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           ${cardErrHtml}
@@ -2022,7 +2027,7 @@ function renderSettingsUiCardsHtml(
               <option value="mistral" ${prov === "mistral" ? "selected" : ""}>${escapeHtml(t("chat.sc_prov_mistral"))}</option>
             </select>
             <input type="password" class="input" data-sc-apikey-val="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_paste_apikey_ph"))}" autocomplete="off" spellcheck="false" ${isCardBusy ? "disabled" : ""} />
-            <button type="button" class="btn primary" data-sc-save-apikey="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_save_vault"))}</button>
+            <button type="button" class="btn btn--primary" data-sc-save-apikey="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_save_vault"))}</button>
           </div>
         </div>
       `;
@@ -2049,7 +2054,7 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="mail_account_card">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <span class="pill end">${escapeHtml(hint.replace(/_/g, " ").toUpperCase())}</span>
+            <span class="badge soft end">${escapeHtml(hint.replace(/_/g, " ").toUpperCase())}</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           ${cardErrHtml}
@@ -2058,7 +2063,7 @@ function renderSettingsUiCardsHtml(
               ? `
                 <div class="banner">
                   <span>${escapeHtml(t("chat.sc_google_ready", { target: googleEmail || t("chat.sc_google_auth_fallback") }))}</span>
-                  <button type="button" class="btn primary" data-sc-google-gmail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_connect_xoauth2"))}</button>
+                  <button type="button" class="btn btn--primary" data-sc-google-gmail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_connect_xoauth2"))}</button>
                 </div>
               `
               : ""
@@ -2079,7 +2084,7 @@ function renderSettingsUiCardsHtml(
           <div class="form-row">
             <input type="text" class="input" data-sc-mail-inhost="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_imap_opt_ph"))}" spellcheck="false" ${isCardBusy ? "disabled" : ""} />
             <input type="text" class="input" data-sc-mail-smtphost="${escapeHtml(c.id)}" placeholder="${escapeHtml(t("chat.sc_smtp_opt_ph"))}" spellcheck="false" ${isCardBusy ? "disabled" : ""} />
-            <button type="button" class="btn primary" data-sc-add-mail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_test_add_mail"))}</button>
+            <button type="button" class="btn btn--primary" data-sc-add-mail="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_test_add_mail"))}</button>
           </div>
         </div>
       `;
@@ -2098,7 +2103,7 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="provider_preview_card">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <span class="pill end">${escapeHtml(modeVal)}</span>
+            <span class="badge soft end">${escapeHtml(modeVal)}</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           ${cardErrHtml}
@@ -2114,7 +2119,7 @@ function renderSettingsUiCardsHtml(
                 .join("")}
             </select>
             <input type="text" class="input" data-sc-prov-name="${escapeHtml(c.id)}" value="${escapeHtml(dispName)}" placeholder="${escapeHtml(t("chat.sc_provider_name_ph"))}" ${isCardBusy ? "disabled" : ""} />
-            <button type="button" class="btn primary" data-sc-save-prov="${escapeHtml(c.id)}" data-sc-tpl="${escapeHtml(tpl)}" data-sc-mode="${escapeHtml(modeVal)}" data-sc-dom="${escapeHtml(doms.join(","))}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_save_provider"))}</button>
+            <button type="button" class="btn btn--primary" data-sc-save-prov="${escapeHtml(c.id)}" data-sc-tpl="${escapeHtml(tpl)}" data-sc-mode="${escapeHtml(modeVal)}" data-sc-dom="${escapeHtml(doms.join(","))}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("chat.sc_save_provider"))}</button>
           </div>
         </div>
       `;
@@ -2147,7 +2152,7 @@ function renderSettingsUiCardsHtml(
                   .slice(0, 12)
                   .map(
                     ([k, v]) =>
-                      `<span class="pill"><b>${escapeHtml(k)}</b><span>${escapeHtml(v)}</span></span>`
+                      `<span class="badge soft"><b>${escapeHtml(k)}</b><span>${escapeHtml(v)}</span></span>`
                   )
                   .join("")}</div>`
               : ""
@@ -2158,7 +2163,7 @@ function renderSettingsUiCardsHtml(
                 ? `<input type="password" class="input pin" data-sc-gate-pin="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${isCardBusy ? "disabled" : ""} />`
                 : ""
             }
-            <button type="button" class="btn ${isDanger ? "danger" : "primary"}" data-sc-gate-confirm="${escapeHtml(c.id)}" data-sc-gate-token="${escapeHtml(c.confirm_token || "")}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("common.confirm"))}</button>
+            <button type="button" class="btn ${isDanger ?"danger" : "primary"}" data-sc-gate-confirm="${escapeHtml(c.id)}" data-sc-gate-token="${escapeHtml(c.confirm_token || "")}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("common.confirm"))}</button>
             <button type="button" class="btn" data-sc-gate-cancel="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("common.cancel"))}</button>
           </div>
         </div>
@@ -2186,7 +2191,7 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="locale_translate_card">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <span class="pill end">${escapeHtml(targetLang)}${targetDir === "rtl" ? ` · ${escapeHtml(t("i18n.rtl_badge"))}` : ""}</span>
+            <span class="badge soft end">${escapeHtml(targetLang)}${targetDir === "rtl" ? ` · ${escapeHtml(t("i18n.rtl_badge"))}` : ""}</span>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           ${privacyDesc ? `<div class="settings-card-note">${escapeHtml(privacyDesc)}</div>` : ""}
@@ -2206,7 +2211,7 @@ function renderSettingsUiCardsHtml(
           <div class="settings-card-actions mt-2">
             ${
               targetLang !== "en" && !isTranslatingHere
-                ? `<button type="button" class="btn primary" data-sc-translate-lang="${escapeHtml(c.id)}" data-sc-lang="${escapeHtml(targetLang)}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(missingCt > 0 && translatedCt > 0 ? t("i18n.sync_missing_n", { count: missingCt }) : t("i18n.translate_apply"))}</button>`
+                ? `<button type="button" class="btn btn--primary" data-sc-translate-lang="${escapeHtml(c.id)}" data-sc-lang="${escapeHtml(targetLang)}" data-sc-msg="${escapeHtml(msgId)}">${escapeHtml(missingCt > 0 && translatedCt > 0 ? t("i18n.sync_missing_n", { count: missingCt }) : t("i18n.translate_apply"))}</button>`
                 : ""
             }
             ${
@@ -2250,7 +2255,7 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-kind="${escapeHtml(c.kind)}">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <button type="button" class="btn sm" data-open-news-settings="news-settings-manual">${escapeHtml(t("chat.ns_open_manual"))}</button>
+            <button type="button" class="btn btn--s" data-open-news-settings="news-settings-manual">${escapeHtml(t("chat.ns_open_manual"))}</button>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           <div class="ns-card-stats">
@@ -2287,7 +2292,7 @@ function renderSettingsUiCardsHtml(
                         String(st.title ?? "")
                       )}</div><div class="ns-row-meta">${escapeHtml(
                         tCount("chat.ns_story_updates", Number(st.update_count ?? 0))
-                      )}</div></div><div class="ns-row-acts"><button type="button" class="btn sm" data-ns-open-persp="${escapeHtml(
+                      )}</div></div><div class="ns-row-acts"><button type="button" class="btn btn--s" data-ns-open-persp="${escapeHtml(
                         String(st.title ?? "")
                       )}" data-ns-persp-story="${escapeHtml(String(st.story_id ?? ""))}">${escapeHtml(
                         t("chat.ns_open_perspectives")
@@ -2354,7 +2359,7 @@ function renderSettingsUiCardsHtml(
                       ${
                         isTracked
                           ? `<span class="badge ok">${escapeHtml(t("chat.ns_tracked_badge"))}</span>`
-                          : `<button type="button" class="btn sm primary" data-ns-track-topic="${escapeHtml(name)}" data-ns-topic-kw="${escapeHtml(keywords.join(","))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(isPending ? t("chat.ns_tracking_pending") : t("chat.ns_track_topic"))}</button>`
+                          : `<button type="button" class="btn btn--s btn--primary" data-ns-track-topic="${escapeHtml(name)}" data-ns-topic-kw="${escapeHtml(keywords.join(","))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(isPending ? t("chat.ns_tracking_pending") : t("chat.ns_track_topic"))}</button>`
                       }
                     </div>
                   </div>
@@ -2427,7 +2432,7 @@ function renderSettingsUiCardsHtml(
                     <div class="ns-row-acts">
                       ${
                         hasRss
-                          ? `<button type="button" class="btn sm ${isEnabled ? "" : "primary"}" data-ns-toggle-feed="${escapeHtml(dom)}" data-ns-feed-enable="${isEnabled ? "0" : "1"}" data-ns-feed-url="${escapeHtml(feedUrl)}" data-ns-feed-title="${escapeHtml(title)}" data-ns-feed-lang="${escapeHtml(lang)}" data-ns-feed-topics="${escapeHtml(matchedTopics.join("|"))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(
+                          ? `<button type="button" class="btn btn--s ${isEnabled ?"" : "primary"}" data-ns-toggle-feed="${escapeHtml(dom)}" data-ns-feed-enable="${isEnabled ? "0" : "1"}" data-ns-feed-url="${escapeHtml(feedUrl)}" data-ns-feed-title="${escapeHtml(title)}" data-ns-feed-lang="${escapeHtml(lang)}" data-ns-feed-topics="${escapeHtml(matchedTopics.join("|"))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(
                               isPending ? t("chat.ns_saving") : isEnabled ? t("chat.ns_disable_feed") : t("chat.ns_add_enable_feed")
                             )}</button>`
                           : `<span class="badge soft">${escapeHtml(`${eff.toFixed(1)}/10`)}</span>`
@@ -2455,7 +2460,7 @@ function renderSettingsUiCardsHtml(
             <b>${escapeHtml(cardTitle)}</b>
             ${
               topic
-                ? `<button type="button" class="btn sm primary" data-ns-open-persp="${escapeHtml(topic)}" data-ns-persp-cluster="${escapeHtml(
+                ? `<button type="button" class="btn btn--s btn--primary" data-ns-open-persp="${escapeHtml(topic)}" data-ns-persp-cluster="${escapeHtml(
                     String(d.cluster_id ?? "")
                   )}" data-ns-persp-story="${escapeHtml(String(d.story_id ?? ""))}">${escapeHtml(t("chat.ns_open_perspectives"))}</button>`
                 : ""
@@ -2527,8 +2532,8 @@ function renderSettingsUiCardsHtml(
               ${isPending ? "disabled" : ""}
             />
             <div class="chat-audit-row">
-              <button type="button" class="btn primary sm" data-ns-save-trust="${escapeHtml(c.id)}" data-ns-domain="${escapeHtml(dom)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(isPending ? t("chat.ns_saving") : t("chat.ns_apply_trust"))}</button>
-              <button type="button" class="btn sm" data-ns-reset-trust="${escapeHtml(c.id)}" data-ns-domain="${escapeHtml(dom)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(t("chat.ns_reset_trust"))}</button>
+              <button type="button" class="btn btn--primary btn--s" data-ns-save-trust="${escapeHtml(c.id)}" data-ns-domain="${escapeHtml(dom)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(isPending ? t("chat.ns_saving") : t("chat.ns_apply_trust"))}</button>
+              <button type="button" class="btn btn--s" data-ns-reset-trust="${escapeHtml(c.id)}" data-ns-domain="${escapeHtml(dom)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(t("chat.ns_reset_trust"))}</button>
             </div>
           </div>
         </div>
@@ -2555,7 +2560,7 @@ function renderSettingsUiCardsHtml(
           <div class="ns-add-feed-form">
             <input type="url" class="settings-card-input" placeholder="https://example.com/rss.xml" data-ns-feed-url-input="${escapeHtml(c.id)}" ${isPending ? "disabled" : ""} />
             <input type="text" class="settings-card-input" placeholder="Source title (optional)" value="${escapeHtml(titleVal)}" data-ns-feed-title-input="${escapeHtml(c.id)}" ${isPending ? "disabled" : ""} />
-            <button type="button" class="btn primary sm" data-ns-submit-feed="${escapeHtml(c.id)}" data-ns-domain="${escapeHtml(dom)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(isPending ? t("chat.ns_saving") : t("chat.ns_add_enable_feed"))}</button>
+            <button type="button" class="btn btn--primary btn--s" data-ns-submit-feed="${escapeHtml(c.id)}" data-ns-domain="${escapeHtml(dom)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(isPending ? t("chat.ns_saving") : t("chat.ns_add_enable_feed"))}</button>
           </div>
           ${
             suggs.length > 0
@@ -2566,7 +2571,7 @@ function renderSettingsUiCardsHtml(
                       const sgDom = String(sg.domain ?? "");
                       const sgKey = sgDom.trim().toLowerCase().replace(/^www\./, "");
                       const sgPending = Boolean(state.newsPendingFeedKeys[sgKey]);
-                      return `<button type="button" class="pill" data-ns-toggle-feed="${escapeHtml(sgDom)}" data-ns-feed-enable="1" data-ns-feed-url="${escapeHtml(String(sg.feed_url ?? ""))}" data-ns-feed-title="${escapeHtml(String(sg.title || sgDom || ""))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${sgPending ? "disabled" : ""}>${escapeHtml(String(sg.title || sgDom || ""))}</button>`;
+                      return `<button type="button" class="chip" data-ns-toggle-feed="${escapeHtml(sgDom)}" data-ns-feed-enable="1" data-ns-feed-url="${escapeHtml(String(sg.feed_url ?? ""))}" data-ns-feed-title="${escapeHtml(String(sg.title || sgDom || ""))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${sgPending ? "disabled" : ""}>${escapeHtml(String(sg.title || sgDom || ""))}</button>`;
                     }
                   )
                   .join("")}</div>`
@@ -2612,7 +2617,7 @@ function renderSettingsUiCardsHtml(
               <input type="checkbox" data-sc-update-auto-check="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoCheck ? "checked" : ""} />
               <span>${escapeHtml(t("settings.app_auto_check_label"))}</span>
             </label>
-            <label class="kb-tel-toggle ${!autoCheck ? "muted" : ""}">
+            <label class="kb-tel-toggle ${!autoCheck ?"muted" : ""}">
               <input type="checkbox" data-sc-update-auto-download="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoDownload ? "checked" : ""} ${!autoCheck ? "disabled" : ""} />
               <span>${escapeHtml(t("settings.app_auto_download_label"))}</span>
             </label>
@@ -2621,7 +2626,7 @@ function renderSettingsUiCardsHtml(
             <button type="button" class="btn" data-sc-update-check="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${up.checking || up.installing ? "disabled" : ""}>${escapeHtml(up.checking ? t("settings.app_checking_update") : t("settings.app_check_update_btn"))}</button>
             ${
               targetVer
-                ? `<button type="button" class="btn primary" data-sc-update-install="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${up.installing ? "disabled" : ""}>${escapeHtml(installLabel)}</button>`
+                ? `<button type="button" class="btn btn--primary" data-sc-update-install="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${up.installing ? "disabled" : ""}>${escapeHtml(installLabel)}</button>`
                 : ""
             }
           </div>
@@ -2668,16 +2673,16 @@ function renderSettingsUiCardsHtml(
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="telemetry_feedback_card">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <span class="badge ${hostedOn ? "good" : "soft"} end">${escapeHtml(hostedOn ? t("chat.sc_telemetry_hosted_on") : t("chat.sc_telemetry_hosted_off"))}</span>
+            <span class="badge ${hostedOn ?"good" : "soft"} end">${escapeHtml(hostedOn ? t("chat.sc_telemetry_hosted_on") : t("chat.sc_telemetry_hosted_off"))}</span>
           </div>
           <div class="kb-tel-meta-row">
             <span class="badge soft">${escapeHtml(t("settings.telemetry_total"))}: ${totalEv}</span>
-            <span class="badge ${errEv > 0 ? "warn" : "soft"}">${escapeHtml(t("settings.telemetry_errors"))}: ${errEv}</span>
+            <span class="badge ${errEv > 0 ?"warn" : "soft"}">${escapeHtml(t("settings.telemetry_errors"))}: ${errEv}</span>
             <span class="badge soft">${escapeHtml(t("settings.telemetry_pending"))}: ${pendingEv}</span>
             <span>${escapeHtml(t("chat.sc_telemetry_routing_line", { signals: routingSigs, rules: routingRules }))}</span>
           </div>
           <div class="settings-card-actions mt-2">
-            <button type="button" class="btn primary" data-sc-open-feedback="${escapeHtml(c.id)}" data-sc-fb-kind="${escapeHtml(fbKind)}" data-sc-fb-subj="${escapeHtml(fbSubj)}">${escapeHtml(t("settings.telemetry_feedback_btn"))}</button>
+            <button type="button" class="btn btn--primary" data-sc-open-feedback="${escapeHtml(c.id)}" data-sc-fb-kind="${escapeHtml(fbKind)}" data-sc-fb-subj="${escapeHtml(fbSubj)}">${escapeHtml(t("settings.telemetry_feedback_btn"))}</button>
             <button type="button" class="btn" data-sc-tel-action="refresh" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${state.telemetryBusy ? "disabled" : ""}>${escapeHtml(t("settings.telemetry_refresh_btn"))}</button>
             ${
               hostedOn
@@ -2707,15 +2712,15 @@ function renderSettingsUiCardsHtml(
             <span>${escapeHtml(t("chat.sc_tr_known_badge", { langs: knownLangs.map((k) => k.toUpperCase()).join(", ") }))}</span>
           </div>
           <div class="kb-update-toggles mt-2">
-            <label class="kb-tel-toggle ${!unlocked ? "muted" : ""}">
+            <label class="kb-tel-toggle ${!unlocked ?"muted" : ""}">
               <input type="checkbox" data-sc-ctr-field="auto_translate_mail" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoMail ? "checked" : ""} ${!unlocked ? "disabled" : ""} />
               <span>${escapeHtml(t("settings.tr_mail_auto"))}</span>
             </label>
-            <label class="kb-tel-toggle ${!unlocked ? "muted" : ""}">
+            <label class="kb-tel-toggle ${!unlocked ?"muted" : ""}">
               <input type="checkbox" data-sc-ctr-field="mail_include_promos_pings" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoPromos ? "checked" : ""} ${!unlocked ? "disabled" : ""} />
               <span>${escapeHtml(t("settings.tr_mail_promos"))}</span>
             </label>
-            <label class="kb-tel-toggle ${!unlocked ? "muted" : ""}">
+            <label class="kb-tel-toggle ${!unlocked ?"muted" : ""}">
               <input type="checkbox" data-sc-ctr-field="auto_translate_news" data-sc-card="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${autoNews ? "checked" : ""} ${!unlocked ? "disabled" : ""} />
               <span>${escapeHtml(t("settings.tr_news_auto"))}</span>
             </label>
@@ -2745,7 +2750,7 @@ function renderSettingsUiCardsHtml(
                     const lbl = String(ch?.label ?? ch?.value ?? "").trim();
                     const val = String(ch?.value ?? lbl).trim();
                     if (!lbl) return "";
-                    return `<button type="button" class="btn pill clarify-chip" data-sc-clarify-chip="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" data-sc-choice-val="${escapeHtml(val)}" data-sc-choice-lbl="${escapeHtml(lbl)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(lbl)}</button>`;
+                    return `<button type="button" class="chip" data-sc-clarify-chip="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" data-sc-choice-val="${escapeHtml(val)}" data-sc-choice-lbl="${escapeHtml(lbl)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(lbl)}</button>`;
                   })
                   .join("")}</div>`
               : "";
@@ -2789,6 +2794,44 @@ function renderSettingsUiCardsHtml(
   `;
 }
 
+function renderChatNewsStoriesSectionHtml(
+  msgId: string,
+  resultShape: ChatResultShape | undefined
+): string {
+  if (resultShape?.kind !== "news_stories" || !(resultShape.stories?.length ?? 0)) {
+    return "";
+  }
+  const allStories = resultShape.stories ?? [];
+  const shown = allStories.slice(0, 6);
+  const totalAvail = Math.max(
+    shown.length,
+    resultShape.total_available ?? shown.length
+  );
+  const isOpen = Boolean(msgId && state.expandedNewsStoryLists[msgId]);
+  const showMoreBtn =
+    totalAvail > 6 || shown.length >= 6
+      ? `<div class="news-chat-more-row">
+          <button type="button" class="btn" data-chat-show-more-news="${escapeHtml(resultShape.query ?? "")}">${escapeHtml(t("news.show_more_in_news"))}</button>
+        </div>`
+      : "";
+  const bodyHtml = isOpen
+    ? `<div class="news-story-list">
+        ${shown
+          .map((st) => renderNewsStoryCardHtml(st, { inChat: true }))
+          .join("")}
+      </div>
+      ${showMoreBtn}`
+    : "";
+  return renderDisclosureHtml({
+    open: isOpen,
+    title: t("news.chat_stories_label"),
+    count: shown.length,
+    triggerAttrs: `data-toggle-news-stories="${escapeHtml(msgId)}"`,
+    bodyHtml,
+    extraClass: "chat-section-block news-chat-stories chat-news-stories",
+  });
+}
+
 export function renderMessageBlock(
   msgId: string,
   role: string,
@@ -2823,9 +2866,11 @@ export function renderMessageBlock(
   const trimmed = content.trim();
   const isErrorMsg =
     role === "assistant" &&
-    (trimmed.startsWith("[err]") ||
+    (trimmed === "(no response)" ||
+      trimmed.startsWith("[err]") ||
       trimmed.startsWith("[error:") ||
       trimmed.startsWith("gemma stopped responding after 30 s.") ||
+      trimmed.startsWith("model stopped responding after 30 s.") ||
       trimmed.startsWith("models [offline]"));
 
   const plainErr = isErrorMsg ? formatPlainErrorMessage(content) : null;
@@ -2838,14 +2883,14 @@ export function renderMessageBlock(
     const attached = Array.isArray(images) ? images : [];
     const attachedStaged = Array.isArray(stagedFiles) ? stagedFiles : [];
     if (attached.length === 0 && attachedStaged.length === 0) {
-      return `<div class="msg-you">${formattedBody}</div>`;
+      return `<div class="msg user"><div class="bubble">${formattedBody}</div></div>`;
     }
     const stagedBadgesHtml =
       attachedStaged.length > 0
         ? `<div class="composer-ctx">${attachedStaged
             .map(
               (sf) =>
-                `<span class="pill accent">${icon("doc", "ico-sm")}<span class="truncate">${escapeHtml(sf.filename)} · ${escapeHtml(sf.summary)}</span></span>`
+                `<span class="badge accent">${icon("doc", "ico-sm")}<span class="truncate">${escapeHtml(sf.filename)} · ${escapeHtml(sf.summary)}</span></span>`
             )
             .join("")}</div>`
         : "";
@@ -2871,7 +2916,7 @@ export function renderMessageBlock(
     const textHtml = trimmedContent
       ? `<div class="msg-you-text">${formattedBody}</div>`
       : "";
-    return `<div class="msg-you ${attached.length > 0 ? "has-images" : ""}">${stagedBadgesHtml}${imgsHtml}${textHtml}</div>`;
+    return `<div class="msg user"><div class="bubble msg-you ${attached.length > 0 ?"has-images" : ""}">${stagedBadgesHtml}${imgsHtml}${textHtml}</div></div>`;
   }
 
   const modelLabel = model ? escapeHtml(model) : "";
@@ -2917,12 +2962,31 @@ export function renderMessageBlock(
     if (cutCount > 0 || (manifestCount === 0 && expandedCount === 0)) {
       tierNotes.push(t("chat.tier_cut", { count: cutCount }));
     }
-    readFooterHtml = `<div class="msg-sources">${escapeHtml(
-      tCount("chat.read_sources_footer", sourceIds.length, {
-        chars: totalSent.toLocaleString(),
-        tiers: tierNotes.join(" · "),
+    const sourceRowsHtml = sourceIds
+      .map((sid, idx) => {
+        const st = state.sourceStats[sid];
+        const dbSrc = findSourceAcrossDetails(sid);
+        const url = (dbSrc?.url || (sid.startsWith("http") ? sid : "")).trim();
+        const label = (dbSrc?.title || dbSrc?.domain || url || sid).trim();
+        const sentChars = st ? st.chars_sent || st.chars_captured || 0 : dbSrc?.text_chars ?? 0;
+        const stText =
+          sentChars > 0
+            ? t("chat.chars_count", { count: sentChars.toLocaleString() })
+            : "";
+        const inner = `<span class="n">${idx + 1}</span><span class="u">${escapeHtml(label)}</span>${stText ? `<span class="st">${escapeHtml(stText)}</span>` : ""}`;
+        return url.startsWith("http")
+          ? `<button type="button" class="src-row" data-open-tab-url="${escapeHtml(url)}" data-open-tab-title="${escapeHtml(label)}">${inner}</button>`
+          : `<div class="src-row">${inner}</div>`;
       })
-    )}</div>`;
+      .join("");
+    readFooterHtml = renderDisclosureHtml({
+      open: Boolean(msgId && state.expandedReadSourcesByMsg[msgId]),
+      title: tCount("chat.read_sources_head", sourceIds.length),
+      subtitle: `${t("chat.chars_count", { count: totalSent.toLocaleString() })}${tierNotes.length > 0 ? ` · ${tierNotes.join(" · ")}` : ""}`,
+      triggerAttrs: `data-toggle-read-sources="${escapeHtml(msgId)}"`,
+      bodyHtml: sourceRowsHtml,
+      extraClass: "msg-sources",
+    });
   }
 
   const originNow = state.activeDetail?.conversation.origin ?? "chat";
@@ -2936,7 +3000,7 @@ export function renderMessageBlock(
       <div class="chat-audit-row">
         ${
           lastPromptHere
-            ? `<button type="button" class="btn ${isErrorMsg ? "primary" : ""}" data-retry-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("common.retry"))}</button>
+            ? `<button type="button" class="btn ${isErrorMsg ?"primary" : ""}" data-retry-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("common.retry"))}</button>
                ${!isSettingsConv ? `<button type="button" class="btn" data-use-planck-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("chat.use_planck"))}</button>` : ""}`
             : ""
         }
@@ -3007,7 +3071,7 @@ export function renderMessageBlock(
               ></iframe>
               <div class="card-h">
                 <span class="truncate" title="${escapeHtml(v.title)}">${escapeHtml(v.title)}</span>
-                <button type="button" class="btn-text end" data-open-tab-url="${escapeHtml(v.url)}" data-open-tab-title="${escapeHtml(v.title)}">${escapeHtml(t("mail.open_tab"))}</button>
+                <button type="button" class="btn btn--ghost btn--s end" data-open-tab-url="${escapeHtml(v.url)}" data-open-tab-title="${escapeHtml(v.title)}">${escapeHtml(t("mail.open_tab"))}</button>
               </div>
             </div>
           `
@@ -3105,7 +3169,7 @@ export function renderMessageBlock(
                     ${renderSiteFaviconHtml(cs.url, pv.favicon_url, "globe")}
                     <span class="preview-card-dom">${escapeHtml(dom)}</span>
                     ${trustHtml}
-                    <button type="button" class="btn-text end" data-open-tab-url="${escapeHtml(cs.url)}" data-open-tab-title="${escapeHtml(pv.title)}">${escapeHtml(t("mail.open_tab"))}</button>
+                    <button type="button" class="btn btn--ghost btn--s end" data-open-tab-url="${escapeHtml(cs.url)}" data-open-tab-title="${escapeHtml(pv.title)}">${escapeHtml(t("mail.open_tab"))}</button>
                   </div>
                   <div class="preview-card-title" title="${escapeHtml(pv.title)}">${escapeHtml(pv.title)}</div>
                   ${snippetHtml}
@@ -3140,7 +3204,7 @@ export function renderMessageBlock(
                   <span class="badge soft">${escapeHtml(t("chat.store_badge"))}</span>
                   <b>${escapeHtml(p.type)}: ${escapeHtml(p.name)}</b>
                   <span class="end">
-                    <button type="button" class="btn primary" data-accept-proposal="${escapeHtml(p.proposal_id)}" data-proposal-msg="${escapeHtml(msgId)}">${escapeHtml(t("brain.accept"))}</button>
+                    <button type="button" class="btn btn--primary" data-accept-proposal="${escapeHtml(p.proposal_id)}" data-proposal-msg="${escapeHtml(msgId)}">${escapeHtml(t("brain.accept"))}</button>
                     <button type="button" class="btn" data-reject-proposal="${escapeHtml(p.proposal_id)}" data-proposal-msg="${escapeHtml(msgId)}">${escapeHtml(t("brain.reject"))}</button>
                   </span>
                 </div>
@@ -3192,34 +3256,7 @@ export function renderMessageBlock(
     sourceIds,
     resultShape
   );
-  const newsStoriesHtml =
-    resultShape?.kind === "news_stories" && (resultShape.stories?.length ?? 0) > 0
-      ? (() => {
-          const allStories = resultShape.stories ?? [];
-          const shown = allStories.slice(0, 6);
-          const totalAvail = Math.max(
-            shown.length,
-            resultShape.total_available ?? shown.length
-          );
-          const showMoreBtn =
-            totalAvail > 6 || shown.length >= 6
-              ? `<div class="news-chat-more-row">
-                  <button type="button" class="btn" data-chat-show-more-news="${escapeHtml(resultShape.query ?? "")}">${escapeHtml(t("news.show_more_in_news"))}</button>
-                </div>`
-              : "";
-          return `
-            <div class="chat-section-block news-chat-stories">
-              <div class="label">${escapeHtml(t("news.chat_stories_label"))} <span class="ct">${shown.length}</span></div>
-              <div class="news-story-list">
-                ${shown
-                  .map((st) => renderNewsStoryCardHtml(st, { inChat: true }))
-                  .join("")}
-              </div>
-              ${showMoreBtn}
-            </div>
-          `;
-        })()
-      : "";
+  const newsStoriesHtml = renderChatNewsStoriesSectionHtml(msgId, resultShape);
   const inlineComposeHtml =
     emailDraft && !isErrorMsg
       ? (() => {
@@ -3269,31 +3306,18 @@ export function renderMessageBlock(
     `
       : "";
 
-  const watchBtnHtml =
-    role === "assistant" &&
-    !isErrorMsg &&
-    !isSettingsConv &&
-    originNow !== "news_perspectives" &&
-    !state.activeTabId.startsWith("news-lane:perspectives") &&
-    msgId !== "mail-triage-overview"
-      ? `<button type="button" class="btn-text" data-watch-msg="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.watch_title"))}">${icon("watch", "ico-sm")}<span>${escapeHtml(t("chat.watch"))}</span></button>`
-      : "";
   const isMultiStepTurn =
     role === "assistant" &&
     !isErrorMsg &&
     msgId !== "mail-triage-overview" &&
     (sourceIds.length >= 2 || (emailCards && emailCards.length > 0) || Boolean(answerMeta));
-  const saveSkillMsgBtnHtml = isMultiStepTurn
-    ? `<button type="button" class="btn-text" data-save-msg-skill="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.save_as_skill_title"))}">${escapeHtml(t("chat.save_as_skill"))}</button>`
-    : "";
   const savedEvalId = state.savedEvalByMsgId[msgId] ?? "";
   const saveEvalBtnHtml =
     role === "assistant" && msgId !== "mail-triage-overview"
       ? savedEvalId
         ? `<span class="badge soft" title="${escapeHtml(t("chat.saved_eval_title", { id: savedEvalId }))}">${escapeHtml(t("chat.saved_eval"))}</span>`
-        : `<button type="button" class="btn-text" data-save-failure-eval="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.save_failure_eval_title"))}">${escapeHtml(t("chat.save_failure_eval"))}</button>`
+        : `<button type="button" class="btn btn--ghost btn--s" data-save-failure-eval="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.save_failure_eval_title"))}">${escapeHtml(t("chat.save_failure_eval"))}</button>`
       : "";
-  const msgActBtns = [saveSkillMsgBtnHtml, saveEvalBtnHtml, watchBtnHtml].filter(Boolean).join("");
 
   const answerAuditHtml = renderAnswerMetaSectionHtml(msgId, answerMeta);
 
@@ -3313,28 +3337,97 @@ export function renderMessageBlock(
     `;
   }
 
+  const hideSummaryEmptyText =
+    resultShape?.kind === "mail_summary" &&
+    (resultShape.empty_reason === "no_actionable_mail" ||
+      ((resultShape.topics?.length ?? 0) === 0 &&
+        (resultShape.messages?.length ?? 0) === 0));
+
+  const msgsList = state.activeDetail?.messages ?? [];
+  const curIdx = msgsList.findIndex((m) => m.id === msgId);
+  let regenPrompt = "";
+  if (curIdx > 0) {
+    for (let i = curIdx - 1; i >= 0; i--) {
+      if (msgsList[i].role === "user" && msgsList[i].content.trim()) {
+        regenPrompt = msgsList[i].content;
+        break;
+      }
+    }
+  }
+  if (!regenPrompt) regenPrompt = lastPromptHere;
+
+  const metaParts = [
+    escapeHtml(modelLabel || t("chat.assistant")),
+    srcCountLabel ? escapeHtml(srcCountLabel) : "",
+    citeStatsLabel ? escapeHtml(citeStatsLabel) : "",
+  ].filter(Boolean);
+
+  const moreOpen = state.openMsgMoreId === msgId;
+  const moreSkillBtn = isMultiStepTurn
+    ? `<button class="menu-item" role="menuitem" type="button" data-save-msg-skill="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.save_as_skill_title"))}">${escapeHtml(t("chat.save_as_skill"))}</button>`
+    : "";
+  const moreEvalBtn =
+    role === "assistant" && msgId !== "mail-triage-overview"
+      ? savedEvalId
+        ? `<div class="menu-item" role="menuitem" aria-disabled="true" title="${escapeHtml(t("chat.saved_eval_title", { id: savedEvalId }))}">${escapeHtml(t("chat.saved_eval"))}<span class="meta">${escapeHtml(savedEvalId)}</span></div>`
+        : `<button class="menu-item" role="menuitem" type="button" data-save-failure-eval="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.save_failure_eval_title"))}">${escapeHtml(t("chat.save_failure_test"))}</button>`
+      : "";
+  const moreWatchBtn =
+    role === "assistant" &&
+    !isErrorMsg &&
+    !isSettingsConv &&
+    originNow !== "news_perspectives" &&
+    !state.activeTabId.startsWith("news-lane:perspectives") &&
+    msgId !== "mail-triage-overview"
+      ? `<button class="menu-item" role="menuitem" type="button" data-watch-msg="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.watch_title"))}">${escapeHtml(t("chat.watch_topic"))}</button>`
+      : "";
+  const topMoreItems = [moreSkillBtn, moreEvalBtn].filter(Boolean).join("");
+  const hasMoreMenu = Boolean(topMoreItems || moreWatchBtn);
+
+  const v2ActionsBarHtml =
+    role === "assistant" && msgId !== "mail-triage-overview"
+      ? `
+        <div class="msg-actions">
+          <button class="act" type="button" data-copy-msg="${escapeHtml(msgId)}">${escapeHtml(t("common.copy"))}</button>
+          ${regenPrompt ? `<button class="act" type="button" data-retry-prompt="${escapeHtml(regenPrompt)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("chat.regenerate"))}</button>` : ""}
+          ${
+            hasMoreMenu
+              ? `<div class="more-wrap">
+                  <button class="act act-icon" type="button" data-toggle-msg-more="${escapeHtml(msgId)}" aria-haspopup="menu" aria-expanded="${moreOpen ? "true" : "false"}" aria-label="${escapeHtml(t("common.more_actions"))}" title="${escapeHtml(t("common.more_actions"))}">${icon("more", "ico-sm")}</button>
+                  <div class="menu glass${moreOpen ?" is-open" : ""}" role="menu" data-msg-more-menu="${escapeHtml(msgId)}">
+                    ${topMoreItems}
+                    ${topMoreItems && moreWatchBtn ? `<div class="menu-sep"></div>` : ""}
+                    ${moreWatchBtn}
+                  </div>
+                </div>`
+              : ""
+          }
+        </div>
+      `
+      : "";
+
   return `
-    <div class="msg-bot" data-msg-id="${escapeHtml(msgId)}">
-      <div class="msg-meta">
-        <span>${escapeHtml(t("chat.assistant"))}</span>
-        ${modelLabel ? `<span>· ${modelLabel}</span>` : ""}
-        ${srcCountLabel ? `<span>${escapeHtml(srcCountLabel)}</span>` : ""}
-        ${citeStatsLabel ? `<span>${escapeHtml(citeStatsLabel)}</span>` : ""}
-        ${msgActBtns ? `<span class="msg-meta-acts">${msgActBtns}</span>` : ""}
+    <div class="msg msg-bot asst" data-msg-id="${escapeHtml(msgId)}" data-more-open="${moreOpen ? "true" : "false"}">
+      <div class="asst-head">
+        <span class="mark" aria-hidden="true"></span>
+        <span class="meta">${metaParts.join(" · ")}</span>
+        ${v2ActionsBarHtml}
       </div>
-      ${resultShape?.kind === "mail_summary" ? "" : `<div class="msg-text">${formattedBody}</div>`}
-      ${answerAuditHtml}
-      ${readFooterHtml}
-      ${brainCitationsListHtml}
-      ${embeddedVideosHtml}
-      ${emailCardsHtml}
-      ${newsStoriesHtml}
-      ${inlineComposeHtml}
-      ${renderSettingsUiCardsHtml(msgId, uiCards)}
-      ${renderChatArtifactsHtml(msgId, chatArtifacts)}
-      ${findingsHtml}
-      ${pagePreviewCardsHtml}
-      ${proposalsHtml}
+      <div class="asst-body">
+        ${formattedBody.trim() && !hideSummaryEmptyText ? `<div class="msg-text">${formattedBody}</div>` : ""}
+        ${answerAuditHtml}
+        ${readFooterHtml}
+        ${brainCitationsListHtml}
+        ${embeddedVideosHtml}
+        ${emailCardsHtml}
+        ${newsStoriesHtml}
+        ${inlineComposeHtml}
+        ${renderSettingsUiCardsHtml(msgId, uiCards)}
+        ${renderChatArtifactsHtml(msgId, chatArtifacts)}
+        ${findingsHtml}
+        ${pagePreviewCardsHtml}
+        ${proposalsHtml}
+      </div>
     </div>
   `;
 }
@@ -3392,7 +3485,7 @@ function renderAnswerMetaSectionHtml(
                   const st = s.trust;
                   const youStr = st.personal !== null && st.personal !== undefined ? st.personal.toFixed(1) : "-";
                   const confFlag = st.conflict ? ` <span class="badge soft">${escapeHtml(t("news.conflict_badge"))}</span>` : "";
-                  return `<tr><td>${escapeHtml(s.role)}</td><td><button type="button" class="btn-text" data-open-tab-url="${escapeHtml(s.url)}" data-open-tab-title="${escapeHtml(s.title)}">${escapeHtml(s.domain)}</button>${confFlag}</td><td>${escapeHtml(st.family)}</td><td class="num">${st.system.toFixed(0)}</td><td class="num">${escapeHtml(youStr)}</td><td class="num"><b>${st.effective.toFixed(1)}</b></td><td>${escapeHtml(st.category)}</td><td><button type="button" class="btn-text" data-news-trust-msg="${escapeHtml(msgId)}" data-news-trust-dom="${escapeHtml(s.domain)}" data-news-trust-delta="2">+</button> <button type="button" class="btn-text" data-news-trust-msg="${escapeHtml(msgId)}" data-news-trust-dom="${escapeHtml(s.domain)}" data-news-trust-delta="-2">-</button></td></tr>`;
+                  return `<tr><td>${escapeHtml(s.role)}</td><td><button type="button" class="btn btn--ghost btn--s" data-open-tab-url="${escapeHtml(s.url)}" data-open-tab-title="${escapeHtml(s.title)}">${escapeHtml(s.domain)}</button>${confFlag}</td><td>${escapeHtml(st.family)}</td><td class="num">${st.system.toFixed(0)}</td><td class="num">${escapeHtml(youStr)}</td><td class="num"><b>${st.effective.toFixed(1)}</b></td><td>${escapeHtml(st.category)}</td><td><button type="button" class="btn btn--ghost btn--s" data-news-trust-msg="${escapeHtml(msgId)}" data-news-trust-dom="${escapeHtml(s.domain)}" data-news-trust-delta="2">+</button> <button type="button" class="btn btn--ghost btn--s" data-news-trust-msg="${escapeHtml(msgId)}" data-news-trust-dom="${escapeHtml(s.domain)}" data-news-trust-delta="-2">-</button></td></tr>`;
                 })
                 .join("")}</tbody></table></div>`
             : ""
@@ -3411,7 +3504,7 @@ function renderAnswerMetaSectionHtml(
           <div class="source-row">
             <div class="source-row-top">
               <b class="t">${escapeHtml(p.domain)}</b>
-              <button type="button" class="btn-text" data-open-tab-url="${escapeHtml(p.url)}" data-open-tab-title="${escapeHtml(p.title || p.domain)}">${escapeHtml(t("mail.open_tab"))}</button>
+              <button type="button" class="btn btn--ghost btn--s" data-open-tab-url="${escapeHtml(p.url)}" data-open-tab-title="${escapeHtml(p.title || p.domain)}">${escapeHtml(t("mail.open_tab"))}</button>
             </div>
             <div class="muted">${escapeHtml(p.text)}</div>
           </div>`
@@ -3424,16 +3517,16 @@ function renderAnswerMetaSectionHtml(
   return `
     <div class="chat-audit">
       <div class="chat-audit-row">
-        <span class="conf ${isLowBand ? "low" : ""}" style="--c:${pct}%"><i></i>${conf10.toFixed(1)}/10 · ${escapeHtml(meta.band_label)}</span>
+        <span class="conf ${isLowBand ?"low" : ""}" style="--c:${pct}%"><i></i>${conf10.toFixed(1)}/10 · ${escapeHtml(meta.band_label)}</span>
         ${rolesLine ? `<span>${escapeHtml(rolesLine)}</span>` : ""}
       </div>
       ${divHtml}
       ${meta.privacy_disclosure ? `<div class="muted">${escapeHtml(meta.privacy_disclosure)}</div>` : ""}
       <div class="chat-audit-row">
-        <button type="button" class="btn-text" data-toggle-explain-msg="${escapeHtml(msgId)}">${escapeHtml(explainOpen ? t("chat.hide_how") : t("chat.show_how"))}</button>
+        <button type="button" class="btn btn--ghost btn--s" data-toggle-explain-msg="${escapeHtml(msgId)}">${escapeHtml(explainOpen ? t("chat.hide_how") : t("chat.show_how"))}</button>
         ${
           meta.passages && meta.passages.length > 0
-            ? `<button type="button" class="btn-text" data-toggle-indepth-msg="${escapeHtml(msgId)}">${escapeHtml(inDepthOpen ? tCount("chat.hide_in_depth", meta.passages.length) : tCount("chat.show_in_depth", meta.passages.length))}</button>`
+            ? `<button type="button" class="btn btn--ghost btn--s" data-toggle-indepth-msg="${escapeHtml(msgId)}">${escapeHtml(inDepthOpen ? tCount("chat.hide_in_depth", meta.passages.length) : tCount("chat.show_in_depth", meta.passages.length))}</button>`
             : ""
         }
       </div>
@@ -3497,21 +3590,14 @@ function renderReferencedEmailsSectionHtml(
         showMoreButton: false,
       })
     : "";
-  return `
-    <div class="chat-section-block chat-ref-emails ${isOpen ? "open" : "closed"}">
-      <button
-        type="button"
-        class="chat-ref-emails-toggle"
-        data-toggle-ref-emails="${escapeHtml(msgId)}"
-        aria-expanded="${isOpen ? "true" : "false"}"
-      >
-        <span class="chat-ref-emails-label">${escapeHtml(t("chat.referenced_emails"))}</span>
-        <span class="ct">${items.length}</span>
-        <span class="chat-ref-emails-chevron">${icon("chev", "ico-sm")}</span>
-      </button>
-      ${accordionHtml}
-    </div>
-  `;
+  return renderDisclosureHtml({
+    open: isOpen,
+    title: t("chat.referenced_emails"),
+    count: items.length,
+    triggerAttrs: `data-toggle-ref-emails="${escapeHtml(msgId)}"`,
+    bodyHtml: accordionHtml,
+    extraClass: "chat-section-block chat-ref-emails",
+  });
 }
 
 function renderChatMailResultHtml(
@@ -3579,12 +3665,12 @@ function renderChatMailResultHtml(
         <div class="mail-sum-head-acts">
           ${
             hiddenPromos.length > 0
-              ? `<button type="button" class="btn-text" data-mail-sum-toggle-hidden="${escapeHtml(msgId)}" aria-expanded="${showHidden ? "true" : "false"}">${escapeHtml(showHidden ? t("mail.sum_hide_hidden") : t("mail.sum_show_hidden"))}</button>`
+              ? `<button type="button" class="btn btn--ghost btn--s" data-mail-sum-toggle-hidden="${escapeHtml(msgId)}" aria-expanded="${showHidden ? "true" : "false"}">${escapeHtml(showHidden ? t("mail.sum_hide_hidden") : t("mail.sum_show_hidden"))}</button>`
               : ""
           }
           ${
             whyThese
-              ? `<button type="button" class="btn-text" data-mail-sum-toggle-why="${escapeHtml(msgId)}" aria-expanded="${showWhy ? "true" : "false"}">${escapeHtml(t("mail.sum_why_these"))}</button>`
+              ? `<button type="button" class="btn btn--ghost btn--s" data-mail-sum-toggle-why="${escapeHtml(msgId)}" aria-expanded="${showWhy ? "true" : "false"}">${escapeHtml(t("mail.sum_why_these"))}</button>`
               : ""
           }
         </div>
@@ -3649,13 +3735,18 @@ function renderChatMailResultHtml(
             const uniqMids = Array.from(new Set(tp.message_ids ?? [])).filter(
               (mid) => Boolean(mid)
             );
+            const seenSenders = new Set<string>();
             const chipsHtml = uniqMids
               .map((mid) => {
                 const m = msgById.get(mid);
                 const senderLabel =
                   m?.from_name || m?.from_addr || mid;
-                return `<button type="button" class="pill mail-sum-chip" data-mail-focus-msg="${escapeHtml(msgId)}" data-mail-focus-mid="${escapeHtml(mid)}">${escapeHtml(t("mail.sum_from_chip", { sender: senderLabel }))}</button>`;
+                const senderKey = senderLabel.trim().toLowerCase();
+                if (seenSenders.has(senderKey)) return "";
+                seenSenders.add(senderKey);
+                return `<button type="button" class="chip mail-sum-chip" data-mail-focus-msg="${escapeHtml(msgId)}" data-mail-focus-mid="${escapeHtml(mid)}">${escapeHtml(t("mail.sum_from_chip", { sender: senderLabel }))}</button>`;
               })
+              .filter(Boolean)
               .join("");
             return `
               <div class="mail-sum-topic">
@@ -3697,22 +3788,35 @@ function renderChatMailResultHtml(
         )}</span>
         ${
           whyThese
-            ? `<button type="button" class="btn-text" data-mail-sum-toggle-why="${escapeHtml(msgId)}" aria-expanded="${showWhy ? "true" : "false"}">${escapeHtml(t("mail.sum_why_these"))}</button>`
+            ? `<button type="button" class="btn btn--ghost btn--s" data-mail-sum-toggle-why="${escapeHtml(msgId)}" aria-expanded="${showWhy ? "true" : "false"}">${escapeHtml(t("mail.sum_why_these"))}</button>`
             : ""
         }
       </div>
       ${showWhy && whyThese ? `<div class="banner">${escapeHtml(whyThese)}</div>` : ""}
     `;
 
-    return `
-      <div class="chat-section-block mail-sum-card">
+    const isCardsOpen = Boolean(msgId && state.expandedMailSummaryCards[msgId]);
+    const cardsCount = summaryMsgs.length || topics.length;
+    const cardBodyHtml = isCardsOpen
+      ? `
+      <div class="mail-sum-card">
         ${headHtml}
         ${hiddenListHtml}
         ${topicsHtml}
         ${emailsHtml}
         ${footerHtml}
       </div>
-    `;
+    `
+      : "";
+
+    return renderDisclosureHtml({
+      open: isCardsOpen,
+      title: t("mail.sum_cards_label"),
+      count: cardsCount,
+      triggerAttrs: `data-toggle-mail-summary="${escapeHtml(msgId)}"`,
+      bodyHtml: cardBodyHtml,
+      extraClass: "chat-section-block chat-mail-summary",
+    });
   }
 
   if (msgId === "mail-triage-overview") return "";
@@ -3744,7 +3848,7 @@ function renderTaskCardBlock(task: AgentTaskCard): string {
               <div class="acts">
                 <button
                   type="button"
-                  class="btn primary"
+                  class="btn btn--primary"
                   data-task-confirm="${escapeHtml(task.id)}"
                   data-step-id="${escapeHtml(step.id)}"
                   data-confirm-token="${escapeHtml(step.confirm_token ?? "")}"
@@ -3757,7 +3861,7 @@ function renderTaskCardBlock(task: AgentTaskCard): string {
                 }
                 ${
                   apMid
-                    ? `<button type="button" class="btn-text" data-chat-open-email-tab="${escapeHtml(apMid)}" data-email-subj="${escapeHtml(apSubj)}">${escapeHtml(t("chat.open_email"))}</button>`
+                    ? `<button type="button" class="btn btn--ghost btn--s" data-chat-open-email-tab="${escapeHtml(apMid)}" data-email-subj="${escapeHtml(apSubj)}">${escapeHtml(t("chat.open_email"))}</button>`
                     : ""
                 }
                 <button
@@ -3936,14 +4040,14 @@ export function formatCitationsInText(
     .replace(
       /\[([^\][]+)\]\((satzmail:\/\/message\/([A-Za-z0-9_.-]+)[^\s)]*)\)/g,
       (_m, labelTxt, _fullUrl, mid) =>
-        `<button type="button" class="btn-text inline-page-link" data-chat-open-email-tab="${mid}" data-email-subj="${labelTxt}" title="${escapeHtml(t("chat.open_email_tab_title"))}">${labelTxt} ↗</button>`
+        `<button type="button" class="link inline-page-link" data-chat-open-email-tab="${mid}" data-email-subj="${labelTxt}" title="${escapeHtml(t("chat.open_email_tab_title"))}">${labelTxt} ↗</button>`
     )
     .replace(
       /\[([^\][]+)\]\((https?:\/\/[^\s)]+)\)/g,
       (_m, labelTxt, urlTxt) =>
-        `<button type="button" class="btn-text inline-page-link" data-open-tab-url="${urlTxt}" data-open-tab-title="${labelTxt}" aria-label="${escapeHtml(t("chat.open_url_tab_title", { url: urlTxt }))}">${labelTxt} ↗</button>`
+        `<button type="button" class="link inline-page-link" data-open-tab-url="${urlTxt}" data-open-tab-title="${labelTxt}" aria-label="${escapeHtml(t("chat.open_url_tab_title", { url: urlTxt }))}">${labelTxt} ↗</button>`
     )
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    .replace(/\*\*((?:[^*\n]|\*(?!\*))+?)\*\*/g, "<strong>$1</strong>");
   return renderMarkdownTablesInHtml(withMdLinksAndBold);
 }
 
@@ -4372,8 +4476,8 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
     onOpenEmailTab: (mid, subj) => {
       actions.onOpenEmailTab?.(mid, subj);
     },
-    onOpenSiteUrl: (url, title) => {
-      actions.onOpenUrlAsTab(url, title, true);
+    onOpenSiteUrl: (url, title, activate = true) => {
+      actions.onOpenUrlAsTab(url, title, activate);
     },
     onOpenComposeTab: actions.onOpenComposeTab,
     onBindEmailReader: actions.onBindEmailReader,
@@ -4416,6 +4520,7 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       const msgId = el.getAttribute("data-mail-focus-msg") ?? "";
       const mid = el.getAttribute("data-mail-focus-mid") ?? "";
       if (!msgId || !mid) return;
+      state.expandedMailSummaryCards[msgId] = true;
       state.expandedRefEmailLists[msgId] = true;
       state.expandedChatEmails[`${msgId}:${mid}`] = true;
       renderChatPanel(container, actions);
@@ -4974,8 +5079,28 @@ export function bindChatThreadEvents(
   });
 
   container.querySelectorAll("[data-citation-idx]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    const openCitationInNewTab = (el: HTMLElement, activate: boolean): boolean => {
+      const srcId = el.getAttribute("data-citation-src") || "";
+      const matched =
+        getSources().find((s) => s.id === srcId) ??
+        findSourceAcrossDetails(srcId) ??
+        (srcId && /^https?:\/\//i.test(srcId)
+          ? { url: srcId, title: extractDomain(srcId) }
+          : null);
+      if (matched && /^https?:\/\//i.test(matched.url)) {
+        actions.onOpenUrlAsTab(matched.url, matched.title || "", activate);
+        return true;
+      }
+      return false;
+    };
+    btn.addEventListener("click", (e) => {
       const el = btn as HTMLElement;
+      const me = e as MouseEvent;
+      if (isNewTabModClick(me) && openCitationInNewTab(el, shouldActivateOnClick(me))) {
+        me.preventDefault();
+        me.stopPropagation();
+        return;
+      }
       const idx = Number(el.getAttribute("data-citation-idx"));
       const srcId = el.getAttribute("data-citation-src") || null;
       if (el.classList.contains("flagged") && actions.onFlaggedCitationClick) {
@@ -4992,17 +5117,7 @@ export function bindChatThreadEvents(
       if (me.button !== 1) return;
       me.preventDefault();
       me.stopPropagation();
-      const el = btn as HTMLElement;
-      const srcId = el.getAttribute("data-citation-src") || "";
-      const matched =
-        getSources().find((s) => s.id === srcId) ??
-        findSourceAcrossDetails(srcId) ??
-        (srcId && /^https?:\/\//i.test(srcId)
-          ? { url: srcId, title: extractDomain(srcId) }
-          : null);
-      if (matched && /^https?:\/\//i.test(matched.url)) {
-        actions.onOpenUrlAsTab(matched.url, matched.title || "", false);
-      }
+      openCitationInNewTab(btn as HTMLElement, false);
     });
   });
 
@@ -5037,10 +5152,10 @@ export function bindChatThreadEvents(
         title: el.getAttribute("data-open-tab-title") ?? "",
       };
     };
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
       closeChatLinkPreviewPopover();
       const { url, title } = getUrlTitle();
-      if (url) actions.onOpenUrlAsTab(url, title, true);
+      if (url) actions.onOpenUrlAsTab(url, title, shouldActivateOnClick(e as MouseEvent));
     });
     btn.addEventListener("mousedown", (e) => {
       if ((e as MouseEvent).button === 1) e.preventDefault();
@@ -5133,8 +5248,44 @@ export function bindChatThreadEvents(
       actions.onRunComparer?.();
     });
 
+  container.querySelectorAll("[data-copy-msg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mid = (btn as HTMLElement).getAttribute("data-copy-msg") ?? "";
+      const msgObj = getMessages().find((m) => m.id === mid);
+      const rawText = (msgObj?.content ?? "").replace(/\[cite:[^\]]+\]/g, "").trim();
+      if (!rawText) return;
+      void navigator.clipboard?.writeText(rawText).catch(() => {});
+      const el = btn as HTMLElement;
+      const orig = t("common.copy");
+      el.textContent = t("common.copied");
+      window.setTimeout(() => {
+        if (el.isConnected) el.textContent = orig;
+      }, 1500);
+    });
+  });
+
+  container.querySelectorAll("[data-toggle-msg-more]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = btn as HTMLElement;
+      const mid = el.getAttribute("data-toggle-msg-more") ?? "";
+      if (!mid) return;
+      const nextOpen = state.openMsgMoreId !== mid;
+      state.openMsgMoreId = nextOpen ? mid : null;
+      container.querySelectorAll(".msg-bot.asst").forEach((card) => {
+        const isTarget = (card as HTMLElement).getAttribute("data-msg-id") === mid && nextOpen;
+        (card as HTMLElement).setAttribute("data-more-open", isTarget ? "true" : "false");
+        const menu = card.querySelector("[data-msg-more-menu]");
+        const toggle = card.querySelector("[data-toggle-msg-more]");
+        menu?.classList.toggle("is-open", isTarget);
+        toggle?.setAttribute("aria-expanded", isTarget ? "true" : "false");
+      });
+    });
+  });
+
   container.querySelectorAll("[data-watch-msg]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      state.openMsgMoreId = null;
       const mid = (btn as HTMLElement).getAttribute("data-watch-msg") ?? "";
       const msgObj = getMessages().find((m) => m.id === mid);
       if (mid && actions.onWatchAnswer) {
@@ -5145,6 +5296,7 @@ export function bindChatThreadEvents(
 
   container.querySelectorAll("[data-save-msg-skill]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      state.openMsgMoreId = null;
       const el = btn as HTMLElement;
       const mid = el.getAttribute("data-save-msg-skill") ?? "";
       if (mid && actions.onSaveAsSkill) {
@@ -5156,6 +5308,7 @@ export function bindChatThreadEvents(
 
   container.querySelectorAll("[data-save-failure-eval]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      state.openMsgMoreId = null;
       const el = btn as HTMLElement;
       const mid = el.getAttribute("data-save-failure-eval") ?? "";
       if (mid && actions.onSaveFailureAsEval) {
@@ -5230,24 +5383,33 @@ export function bindChatThreadEvents(
     return;
   }
   container.setAttribute("data-hover-preview-bound", "1");
-  container.addEventListener("mousedown", (e) => {
-    if (e.button !== 1) return;
-    const anchor = (e.target as HTMLElement | null)?.closest("a[href]") as HTMLAnchorElement | null;
-    if (anchor && /^https?:\/\//i.test(anchor.href)) {
-      e.preventDefault();
-    }
-  });
-  container.addEventListener("auxclick", (e) => {
-    if (e.button !== 1) return;
+  const openPlainAnchor = (e: MouseEvent, activate: boolean) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest("[data-open-tab-url]")) return;
     const anchor = target?.closest("a[href]") as HTMLAnchorElement | null;
-    if (!anchor || !/^https?:\/\//i.test(anchor.href)) return;
+    if (!anchor) return;
+    const rawHref = (anchor.getAttribute("href") ?? "").trim();
+    if (!rawHref || rawHref.startsWith("#") || !/^https?:\/\//i.test(anchor.href)) return;
     e.preventDefault();
     e.stopPropagation();
     const label = (anchor.textContent || anchor.title || "").replace(/\s+/g, " ").trim().slice(0, 80);
     const curActions = hoverContainerActions.get(container) ?? actions;
-    curActions.onOpenUrlAsTab(anchor.href, label, false);
+    curActions.onOpenUrlAsTab(anchor.href, label, activate);
+  };
+  container.addEventListener("mousedown", (e) => {
+    if (e.button !== 1) return;
+    const anchor = (e.target as HTMLElement | null)?.closest("a[href]") as HTMLAnchorElement | null;
+    const rawHref = (anchor?.getAttribute("href") ?? "").trim();
+    if (anchor && rawHref && !rawHref.startsWith("#") && /^https?:\/\//i.test(anchor.href)) {
+      e.preventDefault();
+    }
+  });
+  container.addEventListener("click", (e) => {
+    openPlainAnchor(e, shouldActivateOnClick(e));
+  });
+  container.addEventListener("auxclick", (e) => {
+    if (e.button !== 1) return;
+    openPlainAnchor(e, false);
   });
   const findHoverTarget = (rawTarget: EventTarget | null): HTMLElement | null => {
     if (!(rawTarget instanceof HTMLElement)) return null;
@@ -5319,6 +5481,43 @@ export function bindChatThreadEvents(
     if (activeHoverTrigger === trigger) {
       scheduleCloseLinkPreviewPopover(130);
     }
+  });
+
+  container.querySelectorAll("[data-toggle-read-sources]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const msgId = (btn as HTMLElement).getAttribute("data-toggle-read-sources") ?? "";
+      if (!msgId) return;
+      const nextOpen = !state.expandedReadSourcesByMsg[msgId];
+      state.expandedReadSourcesByMsg[msgId] = nextOpen;
+      const disc = (btn as HTMLElement).closest(".disc");
+      if (disc) {
+        disc.classList.toggle("is-open", nextOpen);
+        (btn as HTMLElement).setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      } else {
+        reRender();
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-toggle-mail-summary]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const msgId = (btn as HTMLElement).getAttribute("data-toggle-mail-summary") ?? "";
+      if (!msgId) return;
+      state.expandedMailSummaryCards[msgId] = !state.expandedMailSummaryCards[msgId];
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-toggle-news-stories]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const msgId = (btn as HTMLElement).getAttribute("data-toggle-news-stories") ?? "";
+      if (!msgId) return;
+      state.expandedNewsStoryLists[msgId] = !state.expandedNewsStoryLists[msgId];
+      reRender();
+    });
   });
 
   container.querySelectorAll("[data-chat-show-more-news]").forEach((btn) => {

@@ -233,7 +233,7 @@ function renderOnboardingDownloadsHtml(downloads: HfDownloadJob[]): string {
                 )}</span>
                 ${
                   isActive
-                    ? `<button type="button" class="btn danger sm" data-onboard-hf-cancel="${escapeHtml(dl.download_id)}">${escapeHtml(t("settings.lm_hf_cancel_btn"))}</button>`
+                    ? `<button type="button" class="btn btn--danger btn--s" data-onboard-hf-cancel="${escapeHtml(dl.download_id)}">${escapeHtml(t("settings.lm_hf_cancel_btn"))}</button>`
                     : ""
                 }
               </div>
@@ -309,7 +309,7 @@ function renderWelcomeStepHtml(): string {
           />
         </div>
         <div class="onboard-actions-row">
-          <button id="onboard-create-submit-btn" type="button" class="btn primary" ${dis}>
+          <button id="onboard-create-submit-btn" type="button" class="btn btn--primary" ${dis}>
             ${busy ? `<span class="satz-spinner" aria-hidden="true"></span>` : ""}
             <span>${escapeHtml(busy ? t("profile.creating") : t("onboard.create_btn"))}</span>
           </button>
@@ -328,7 +328,7 @@ function renderWelcomeStepHtml(): string {
       <div class="section onboard-pane">
         <div class="muted">${escapeHtml(t("onboard.demo_desc"))}</div>
         <div class="onboard-actions-row">
-          <button id="onboard-demo-start-btn" type="button" class="btn primary" ${dis}>
+          <button id="onboard-demo-start-btn" type="button" class="btn btn--primary" ${dis}>
             ${icon("spark", "ico-sm")}
             <span>${escapeHtml(t("onboard.demo_btn"))}</span>
           </button>
@@ -426,7 +426,7 @@ function renderModelSetupStepHtml(): string {
             ${dis}
           />
           <button id="onboard-cloud-vis-btn" type="button" class="btn" ${dis}>${escapeHtml(t("settings.show_key"))}</button>
-          <button id="onboard-cloud-connect-btn" type="button" class="btn primary" ${dis}>
+          <button id="onboard-cloud-connect-btn" type="button" class="btn btn--primary" ${dis}>
             ${onboardingCloudConnecting ? `<span class="satz-spinner" aria-hidden="true"></span>` : ""}
             <span>${escapeHtml(onboardingCloudConnecting ? t("onboard.cloud_connecting") : t("onboard.cloud_connect_btn"))}</span>
           </button>
@@ -496,7 +496,7 @@ function renderModelSetupStepHtml(): string {
             : ""
         }
         <div class="onboard-actions-row">
-          <button id="onboard-local-download-btn" type="button" class="btn primary">
+          <button id="onboard-local-download-btn" type="button" class="btn btn--primary">
             ${icon("upload", "ico-sm")}
             <span>${escapeHtml(t("onboard.local_download_btn"))}</span>
           </button>
@@ -539,10 +539,10 @@ function renderModelSetupStepHtml(): string {
     <div class="onboard-footer">
       ${
         hasModelConfigured || hasActiveDownload
-          ? `<button id="onboard-models-skip-btn" type="button" class="btn-text">${escapeHtml(t("onboard.models_skip_btn"))}</button>`
+          ? `<button id="onboard-models-skip-btn" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("onboard.models_skip_btn"))}</button>`
           : `<span></span>`
       }
-      <button id="onboard-models-finish-btn" type="button" class="btn ${hasModelConfigured || hasActiveDownload ? "primary" : ""}">
+      <button id="onboard-models-finish-btn" type="button" class="btn ${hasModelConfigured || hasActiveDownload ?"primary" : ""}">
         <span>${escapeHtml(finishLabel)}</span>
       </button>
     </div>
@@ -874,14 +874,14 @@ export function renderOnboardingTourPopover(
     </div>
     <p class="onboard-tour-body">${escapeHtml(t(step.bodyKey, { mod: MOD_LABEL.toUpperCase() }))}</p>
     <div class="onboard-tour-foot">
-      <button id="onboard-tour-skip-btn" type="button" class="btn-text">${escapeHtml(t("onboard.tour_skip"))}</button>
+      <button id="onboard-tour-skip-btn" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("onboard.tour_skip"))}</button>
       <div class="end onboard-tour-nav">
         ${
           stepIdx > 0
-            ? `<button id="onboard-tour-prev-btn" type="button" class="btn sm">${escapeHtml(t("onboard.tour_back"))}</button>`
+            ? `<button id="onboard-tour-prev-btn" type="button" class="btn btn--s">${escapeHtml(t("onboard.tour_back"))}</button>`
             : ""
         }
-        <button id="onboard-tour-next-btn" type="button" class="btn primary sm">${escapeHtml(isLast ? t("onboard.tour_done") : t("onboard.tour_next"))}</button>
+        <button id="onboard-tour-next-btn" type="button" class="btn btn--primary btn--s">${escapeHtml(isLast ? t("onboard.tour_done") : t("onboard.tour_next"))}</button>
       </div>
     </div>
   `;
