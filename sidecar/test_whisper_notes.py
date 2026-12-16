@@ -224,7 +224,7 @@ class TestWhisperAndNotes(unittest.TestCase):
 
         # Poll briefly for worker flush into Markdown/SQLite before stopping
         time.sleep(0.35)
-        det_live = self._http_json("GET", f"/notes/detail?note_id={note_id}")
+        det_live = self._http_json("GET", f"/notes/v2/detail?note_id={note_id}")
         self.assertTrue(det_live["ok"])
         self.assertGreaterEqual(len(det_live["note"]["transcript"]), 1)
 
@@ -243,7 +243,7 @@ class TestWhisperAndNotes(unittest.TestCase):
         self.assertEqual(leaked, [], f"Audio files must never be written to disk, found: {leaked}")
 
         # Verify voice_prompt mode returns transcript text WITHOUT creating a Note entry
-        count_before_vp = self._http_json("GET", "/notes")["total"]
+        count_before_vp = self._http_json("GET", "/notes/v2/list")["total"]
         self.rt.whisper.set_custom_transcribe_fn(lambda _a, _c: "What are the open tasks from Acme Launch?")
         vp_start = self._http_json("POST", "/audio/session/start", {"mode": "voice_prompt"})
         vp_sid = vp_start["session"]["session_id"]
@@ -251,7 +251,7 @@ class TestWhisperAndNotes(unittest.TestCase):
         self._http_pcm_chunk(vp_sid, "mic", _sine_pcm16(520.0, 1.5, amp=7000), 16000)
         vp_stop = self._http_json("POST", "/audio/session/stop", {"session_id": vp_sid, "summarize": False})
         self.assertIn("Acme Launch", vp_stop.get("transcript_text") or "")
-        self.assertEqual(self._http_json("GET", "/notes")["total"], count_before_vp)
+        self.assertEqual(self._http_json("GET", "/notes/v2/list")["total"], count_before_vp)
 
         # Verify Settings -> whisper_model & LocalModels whisper linking
         from satz_web_harness import WebSearchSessionHarness
@@ -278,7 +278,7 @@ class TestWhisperAndNotes(unittest.TestCase):
         # Verify lock scrubbing clears notes exposure and active status
         self.rt.passwords.lock_profile()
         self.rt._refresh_active_profile_brain()
-        locked_list = self._http_json("GET", "/notes")
+        locked_list = self._http_json("GET", "/notes/v2/list")
         self.assertTrue(locked_list.get("locked"))
         self.assertEqual(locked_list.get("notes"), [])
 

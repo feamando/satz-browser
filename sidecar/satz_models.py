@@ -6450,6 +6450,67 @@ class SatzSidecarRuntime:
         except Exception:
             pass
 
+    def _build_chat_brain_context_with_pinned_notes(
+        self,
+        query: str,
+        open_sources: list[dict[str, Any]] | None = None,
+        max_chars: int = 3400,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Merges user chat-pinned notes cleanly into Brain context `[B1]..[Bn]` citations."""
+        ctx, b_sources = self.brain.build_model_context_with_citations(
+            query,
+            open_sources,
+            max_chars=max_chars,
+        )
+        notes_mgr = getattr(self, "notes", None)
+        if notes_mgr is None or not notes_mgr._is_unlocked():
+            return ctx, b_sources
+        pinned = notes_mgr.get_chat_pinned_notes(max_notes=4)
+        if not pinned:
+            return ctx, b_sources
+
+        existing_by_slug = {str(bs.get("slug") or ""): bs for bs in b_sources}
+        add_blocks: list[str] = []
+        next_idx = len(b_sources) + 1
+        for pn in pinned:
+            pslug = str(pn.get("slug") or "")
+            if pslug in existing_by_slug:
+                existing_by_slug[pslug]["chat_pinned"] = True
+                continue
+            lbl = f"B{next_idx}"
+            next_idx += 1
+            body_snip = str(pn.get("content") or pn.get("summary") or "").strip()[:750]
+            block = (
+                f"[{lbl}] (pinned_note) {pn['title']} - {pn.get('summary') or 'Pinned note'}\n"
+                f"Attributes: {json.dumps({'note_id': pn['note_id'], 'chat_pinned': True}, ensure_ascii=False)}\n"
+                f"Details: {body_snip}"
+            )
+            add_blocks.append(block)
+            b_sources.append(
+                {
+                    "id": f"brain:note:{pn['note_id']}",
+                    "citation": lbl,
+                    "cite_label": lbl,
+                    "b_index": next_idx - 1,
+                    "slug": f"note:{pn['note_id']}",
+                    "name": str(pn["title"]),
+                    "type": "pinned_note",
+                    "chat_pinned": True,
+                    "summary": str(pn.get("summary") or ""),
+                    "path": "",
+                    "source_url": "",
+                    "attributes": {"note_id": pn["note_id"], "chat_pinned": True},
+                    "body": body_snip,
+                    "text": f"{pn['title']} {body_snip}"[:1200],
+                    "full_text": f"{pn['title']} {body_snip}",
+                }
+            )
+        if not add_blocks:
+            return ctx, b_sources
+        extra = "\n\n".join(add_blocks)
+        merged = f"{ctx}\n\n# PINNED NOTES IN CHAT CONTEXT:\n{extra}".strip() if ctx else extra
+        return merged[: max(max_chars, len(ctx) + 1600)], b_sources
+
     def stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -6467,6 +6528,7 @@ class SatzSidecarRuntime:
         drives_enabled: bool = False,
         effort_override: str = "",
         min_effort: str = "",
+        in_tab_panel: bool = False,
     ):
         """Generator yielding SSE dicts: {'delta': ...} then {'done': True, 'source_ids': [...], 'ms': ...}."""
         t_wrap = time.perf_counter()
@@ -6496,6 +6558,7 @@ class SatzSidecarRuntime:
                 drives_enabled=drives_enabled,
                 effort_override=effort_override,
                 min_effort=min_effort,
+                in_tab_panel=in_tab_panel,
                 _eval_ctx=capture_ctx,
             ):
                 if isinstance(ev, dict):
@@ -6578,6 +6641,7 @@ class SatzSidecarRuntime:
         drives_enabled: bool = False,
         effort_override: str = "",
         min_effort: str = "",
+        in_tab_panel: bool = False,
         _eval_ctx: dict[str, Any] | None = None,
     ):
         """Internal SSE generator implementation for `/chat`."""
@@ -7232,6 +7296,18 @@ class SatzSidecarRuntime:
                         has_live_search_tab = True
                         break
 
+        has_active_http_tab = any(
+            isinstance(t, dict) and t.get("is_active") and str(t.get("url") or "").startswith(("http://", "https://"))
+            for t in (open_tabs or [])
+        ) or (
+            bool(in_tab_panel)
+            and any(
+                isinstance(s, dict) and s.get("is_open_tab", True) and str(s.get("url") or "").startswith(("http://", "https://"))
+                for s in combined_sources
+            )
+        )
+        active_tab_interactive_mode = bool(in_tab_panel and has_active_http_tab and not explicit_web_req)
+
         should_run_web = (
             bool(web_enabled)
             if is_settings_origin
@@ -7239,9 +7315,10 @@ class SatzSidecarRuntime:
             if is_news_settings_origin
             else (
                 explicit_web_req
-                or (web_enabled and not (is_personal_or_tab_query and len(combined_sources) > 0))
+                or (web_enabled and not (is_personal_or_tab_query and len(combined_sources) > 0) and not active_tab_interactive_mode)
                 or (
                     is_site_discovery_query
+                    and not active_tab_interactive_mode
                     and not active_images
                     and not is_personal_or_tab_query
                     and not has_live_search_tab
@@ -7397,11 +7474,13 @@ class SatzSidecarRuntime:
             query_type=qt_eff,
             mail_enabled=bool(mail_enabled),
             is_bare_url_summary=is_bare_url_fast,
+            in_tab_panel=bool(in_tab_panel),
         )
 
         should_spec_presearch = bool(
             cloud_parsed is not None
             and should_run_web
+            and not active_tab_interactive_mode
             and not is_any_settings_origin
             and not is_personal_or_tab_query
             and (explicit_web_req or qt_eff in ("factual_web", "comparison_research"))
@@ -7423,7 +7502,7 @@ class SatzSidecarRuntime:
             def _build_brain_bg() -> tuple[str, list[dict[str, Any]]]:
                 if is_any_settings_origin:
                     return "", []
-                return self.brain.build_model_context_with_citations(
+                return self._build_chat_brain_context_with_pinned_notes(
                     context_rank_q,
                     brain_src_snap,
                     max_chars=brain_char_budget,
@@ -7455,7 +7534,7 @@ class SatzSidecarRuntime:
             if is_any_settings_origin:
                 brain_context, brain_sources = "", []
             else:
-                brain_context, brain_sources = self.brain.build_model_context_with_citations(
+                brain_context, brain_sources = self._build_chat_brain_context_with_pinned_notes(
                     context_rank_q,
                     hydrated_sources or combined_sources,
                     max_chars=brain_char_budget,
@@ -7787,9 +7866,9 @@ class SatzSidecarRuntime:
                     if (is_bare_url_fast and not str(effort_override or "").strip() and not str(min_effort or "").strip())
                     else str(route_decision.get("effort_level") or "low")
                 )
-                if is_bare_url_fast:
+                if is_bare_url_fast and not active_tab_interactive_mode:
                     eff_max_rounds = 0
-                elif is_any_settings_origin or qt_eff in ("comparison_research", "coding_technical"):
+                elif active_tab_interactive_mode or is_any_settings_origin or qt_eff in ("comparison_research", "coding_technical"):
                     eff_max_rounds = 4
                 elif qt_eff in ("factual_web", "mail_query", "tab_qa") or bool(prior) or bool(should_run_web):
                     eff_max_rounds = 2
@@ -7945,6 +8024,11 @@ class SatzSidecarRuntime:
                         "source_stats": source_stats_list,
                         "brain_sources": brain_sources,
                         "tab_list_updated": session_harness.tab_list_updated,
+                        **(
+                            {"client_tab_commands": session_harness.client_tab_commands}
+                            if getattr(session_harness, "client_tab_commands", None)
+                            else {}
+                        ),
                     }
                 fence_or_tag = re.search(
                     r"(?:```(?:xml|json|html)?\s*)?<brain_store\b",
@@ -8704,6 +8788,9 @@ class SatzSidecarRuntime:
             done_payload["chat_artifacts"] = chat_artifacts_out
         if session_harness.tab_list_updated:
             done_payload["tab_list_updated"] = True
+        client_cmds_out = getattr(session_harness, "client_tab_commands", None)
+        if client_cmds_out:
+            done_payload["client_tab_commands"] = client_cmds_out
         if getattr(self, "telemetry", None) is not None:
             try:
                 self.telemetry.record(
@@ -13363,14 +13450,55 @@ def make_sidecar_server(
                 ev_q = runtime.whisper.subscribe_session_events(sid)
                 self._stream_sse_queue(ev_q, keepalive_secs=1.0)
                 return
-            if route_path == "/notes":
+            if route_path == "/notes/v2/list":
                 runtime.passwords.touch_activity()
                 q = query_params.get("q", "")
                 mode = query_params.get("mode", "all")
+                kind = query_params.get("kind", "")
+                tag = query_params.get("tag", "")
+                pinned_only = query_params.get("pinned", "0") in ("1", "true")
                 lim = int(query_params.get("limit", "40") or 40)
                 off = int(query_params.get("offset", "0") or 0)
-                return self._json({"ok": True, **runtime.notes.list_notes(query=q, mode=mode, limit=lim, offset=off)})
-            if route_path == "/notes/detail":
+                return self._json(
+                    {
+                        "ok": True,
+                        **runtime.notes.list_notes(
+                            query=q,
+                            mode=mode,
+                            kind=kind,
+                            tag=tag,
+                            pinned_only=pinned_only,
+                            limit=lim,
+                            offset=off,
+                        ),
+                    }
+                )
+            if route_path == "/notes/v2/search":
+                runtime.passwords.touch_activity()
+                q = query_params.get("q", "")
+                raw_types = query_params.get("types", "")
+                types_list = [t.strip() for t in raw_types.split(",") if t.strip()] if raw_types else None
+                mode = query_params.get("mode", "all")
+                kind = query_params.get("kind", "")
+                tag = query_params.get("tag", "")
+                pinned_only = query_params.get("pinned", "0") in ("1", "true")
+                sort = query_params.get("sort", "relevance")
+                lim = int(query_params.get("limit", "40") or 40)
+                off = int(query_params.get("offset", "0") or 0)
+                return self._json(
+                    runtime.notes.unified_search(
+                        query=q,
+                        types=types_list,
+                        mode=mode,
+                        kind=kind,
+                        tag=tag,
+                        pinned_only=pinned_only,
+                        sort=sort,
+                        limit=lim,
+                        offset=off,
+                    )
+                )
+            if route_path == "/notes/v2/detail":
                 runtime.passwords.touch_activity()
                 nid = query_params.get("id") or query_params.get("note_id") or query_params.get("slug") or ""
                 if not runtime.notes._is_unlocked():
@@ -13379,6 +13507,48 @@ def make_sidecar_server(
                 if not detail:
                     return self._json({"ok": False, "error": "Note not found."}, 404)
                 return self._json({"ok": True, "note": detail})
+            if route_path == "/notes/v2/versions":
+                runtime.passwords.touch_activity()
+                nid = query_params.get("id") or query_params.get("note_id") or query_params.get("slug") or ""
+                if not runtime.notes._is_unlocked():
+                    return self._json({"ok": False, "error": "Profile is locked."}, 403)
+                return self._json({"ok": True, "versions": runtime.notes.list_versions(nid)})
+            if route_path == "/notes/v2/connections":
+                runtime.passwords.touch_activity()
+                nid = query_params.get("id") or query_params.get("note_id") or query_params.get("slug") or ""
+                try:
+                    return self._json(runtime.notes.get_connections(nid))
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+            if route_path == "/notes/v2/assets/usage":
+                runtime.passwords.touch_activity()
+                if not runtime.notes._is_unlocked():
+                    return self._json({"ok": False, "error": "Profile is locked."}, 403)
+                return self._json({"ok": True, **runtime.notes.assets.get_usage()})
+            if route_path == "/notes/v2/assets/file":
+                runtime.passwords.touch_activity()
+                nid = query_params.get("note_id") or ""
+                aid = query_params.get("asset_id") or ""
+                thumb = query_params.get("thumb", "0") in ("1", "true")
+                try:
+                    mime, raw_bytes = runtime.notes.assets.read_asset_bytes(nid, aid, thumb=thumb)
+                    self.send_response(200)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Content-Length", str(len(raw_bytes)))
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(raw_bytes)
+                    return
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except (KeyError, FileNotFoundError) as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
             if route_path == "/sources/previews":
                 cid = query_params.get("conversation_id", "")
                 return self._json(runtime.get_conversation_source_previews(cid))
@@ -13658,7 +13828,7 @@ def make_sidecar_server(
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
-            if post_route == "/notes":
+            if post_route == "/notes/v2/save":
                 try:
                     runtime.passwords.touch_activity()
                     nid = str(data.get("note_id") or data.get("slug") or "").strip()
@@ -13667,6 +13837,10 @@ def make_sidecar_server(
                             nid,
                             title=data.get("title") if "title" in data else None,
                             mode=data.get("mode") if "mode" in data else None,
+                            kind=data.get("kind") if "kind" in data else None,
+                            tags=data.get("tags") if "tags" in data else None,
+                            blocks=data.get("blocks") if "blocks" in data else None,
+                            schema_version=data.get("schema_version") if "schema_version" in data else None,
                             summary=data.get("summary") if "summary" in data else None,
                             action_items=data.get("action_items") if "action_items" in data else None,
                             notes_body=data.get("notes_body") if "notes_body" in data else None,
@@ -13675,11 +13849,16 @@ def make_sidecar_server(
                             source_title=data.get("source_title") if "source_title" in data else None,
                             conversation_id=data.get("conversation_id") if "conversation_id" in data else None,
                             pinned=data.get("pinned") if "pinned" in data else None,
+                            chat_pinned=data.get("chat_pinned") if "chat_pinned" in data else None,
                         )
                         return self._json({"ok": True, "note": updated})
                     created = runtime.notes.create_note(
                         title=str(data.get("title") or ""),
                         mode=str(data.get("mode") or "manual"),
+                        kind=str(data.get("kind") or "note"),
+                        tags=data.get("tags") if isinstance(data.get("tags"), list) else None,
+                        blocks=data.get("blocks") if isinstance(data.get("blocks"), list) else None,
+                        schema_version=int(data.get("schema_version") or 2),
                         summary=str(data.get("summary") or ""),
                         action_items=data.get("action_items") if isinstance(data.get("action_items"), list) else None,
                         notes_body=str(data.get("notes_body") or ""),
@@ -13688,6 +13867,7 @@ def make_sidecar_server(
                         source_title=str(data.get("source_title") or ""),
                         conversation_id=str(data.get("conversation_id") or ""),
                         pinned=bool(data.get("pinned", False)),
+                        chat_pinned=bool(data.get("chat_pinned", False)),
                     )
                     return self._json({"ok": True, "note": created})
                 except PermissionError as pe:
@@ -13697,11 +13877,28 @@ def make_sidecar_server(
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
-            if post_route == "/notes/summarize":
+            if post_route in ("/notes/v2/links/parse", "/notes/v2/links/retry"):
+                try:
+                    runtime.passwords.touch_activity()
+                    res = runtime.notes.links.parse_link(
+                        str(data.get("url") or ""),
+                        note_id=str(data.get("note_id") or ""),
+                        force_refresh=bool(data.get("force_refresh", post_route.endswith("/retry"))),
+                    )
+                    status_code = 403 if res.get("blocked") else 200
+                    return self._json(res, status_code)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/versions/restore":
                 try:
                     runtime.passwords.touch_activity()
                     nid = str(data.get("note_id") or data.get("slug") or "").strip()
-                    return self._json(runtime.whisper.summarize_note(nid, force=bool(data.get("force", True))))
+                    vid = str(data.get("version_id") or "").strip()
+                    restored = runtime.notes.restore_version(nid, vid)
+                    return self._json({"ok": True, "note": restored})
                 except PermissionError as pe:
                     return self._json({"ok": False, "error": str(pe)}, 403)
                 except KeyError as ke:
@@ -13709,14 +13906,177 @@ def make_sidecar_server(
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
-            if post_route == "/notes/delete":
+            if post_route == "/notes/v2/assets/import":
                 try:
                     runtime.passwords.touch_activity()
                     nid = str(data.get("note_id") or data.get("slug") or "").strip()
-                    deleted = runtime.notes.delete_note(nid)
-                    return self._json({"ok": deleted, "deleted": deleted})
+                    filename = str(data.get("filename") or "attachment").strip()
+                    b64 = str(data.get("data_b64") or "")
+                    if not b64:
+                        return self._json({"ok": False, "error": "Empty attachment payload"}, 400)
+                    raw_bytes = base64.b64decode(b64, validate=True)
+                    res = runtime.notes.assets.import_asset(
+                        note_id=nid,
+                        filename=filename,
+                        raw_bytes=raw_bytes,
+                        alt=str(data.get("alt") or ""),
+                        keep_original=bool(data.get("keep_original", False)),
+                    )
+                    return self._json(res)
                 except PermissionError as pe:
                     return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/capture":
+                try:
+                    runtime.passwords.touch_activity()
+                    origin = str(data.get("origin") or "chat").strip().lower()
+                    user_action = bool(data.get("user_action", False))
+                    target_note = str(data.get("note_id") or data.get("slug") or "").strip()
+                    note_title = str(data.get("title") or data.get("note_title") or "").strip()
+                    source_url = str(data.get("source_url") or data.get("url") or "").strip()
+                    source_title = str(data.get("source_title") or "").strip()
+                    tags = data.get("tags") if isinstance(data.get("tags"), list) else None
+                    if origin == "tab" or bool(data.get("tab_id")):
+                        res = runtime.notes.capture.clip_active_tab(
+                            tab_id=str(data.get("tab_id") or ""),
+                            is_active_tab=bool(data.get("is_active_tab", False)),
+                            user_action=user_action,
+                            source_url=source_url,
+                            source_title=source_title,
+                            article_text=str(data.get("article_text") or data.get("quote") or ""),
+                            selection_text=str(data.get("selection_text") or ""),
+                            note_id_or_slug=target_note,
+                            note_title=note_title,
+                            blocked_reason=str(data.get("blocked_reason") or ""),
+                            tags=tags,
+                        )
+                        status_code = 422 if res.get("blocked") else 200
+                        return self._json(res, status_code)
+                    res = runtime.notes.capture.save_capture(
+                        origin=origin or "chat",
+                        source_url=source_url,
+                        source_title=source_title,
+                        quote=str(data.get("quote") or ""),
+                        note_id_or_slug=target_note,
+                        note_title=note_title,
+                        kind=str(data.get("kind") or "capture"),
+                        tags=tags,
+                        user_action=user_action,
+                    )
+                    return self._json(res)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/bulk":
+                try:
+                    runtime.passwords.touch_activity()
+                    ids = data.get("note_ids") if isinstance(data.get("note_ids"), list) else []
+                    action = str(data.get("action") or "").strip()
+                    value = data.get("value")
+                    return self._json(runtime.notes.bulk_action(ids, action, value))
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/undo-delete":
+                try:
+                    runtime.passwords.touch_activity()
+                    ids = data.get("note_ids") if isinstance(data.get("note_ids"), list) else []
+                    return self._json(runtime.notes.undo_delete(ids))
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/assist/preview":
+                try:
+                    runtime.passwords.touch_activity()
+                    return self._json(
+                        runtime.notes.assist.preview_action(
+                            action=str(data.get("action") or "summarize"),
+                            note_id=str(data.get("note_id") or data.get("slug") or ""),
+                            prompt=str(data.get("prompt") or data.get("query") or ""),
+                            model_id=str(data.get("model_id") or ""),
+                            use_cloud=bool(data.get("use_cloud", False)),
+                            style=str(data.get("style") or "clearer"),
+                            target_lang=str(data.get("target_lang") or "German"),
+                        )
+                    )
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/assist/run":
+                try:
+                    runtime.passwords.touch_activity()
+                    return self._json(
+                        runtime.notes.assist.run_action(
+                            action=str(data.get("action") or "summarize"),
+                            note_id=str(data.get("note_id") or data.get("slug") or ""),
+                            prompt=str(data.get("prompt") or data.get("query") or ""),
+                            model_id=str(data.get("model_id") or ""),
+                            use_cloud=bool(data.get("use_cloud", False)),
+                            cloud_confirmed=bool(data.get("cloud_confirmed", False)),
+                            cloud_text_hash=str(data.get("cloud_text_hash") or ""),
+                            style=str(data.get("style") or "clearer"),
+                            target_lang=str(data.get("target_lang") or "German"),
+                            insert_block=bool(data.get("insert_block", True)),
+                        )
+                    )
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/assist/decide":
+                try:
+                    runtime.passwords.touch_activity()
+                    return self._json(
+                        runtime.notes.assist.decide_block(
+                            str(data.get("note_id") or data.get("slug") or ""),
+                            str(data.get("block_id") or ""),
+                            str(data.get("decision") or ""),
+                        )
+                    )
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/ask":
+                try:
+                    runtime.passwords.touch_activity()
+                    return self._json(
+                        runtime.notes.assist.ask(
+                            query=str(data.get("query") or data.get("prompt") or ""),
+                            note_id=str(data.get("note_id") or data.get("slug") or ""),
+                            scope=str(data.get("scope") or ("note" if data.get("note_id") else "all")),
+                            model_id=str(data.get("model_id") or ""),
+                            use_cloud=bool(data.get("use_cloud", False)),
+                            cloud_confirmed=bool(data.get("cloud_confirmed", False)),
+                            cloud_text_hash=str(data.get("cloud_text_hash") or ""),
+                        )
+                    )
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
@@ -15639,6 +15999,7 @@ def make_sidecar_server(
                 conversation_id = str(data.get("conversation_id") or "")
                 top_images = data.get("images") or None
                 open_tabs = data.get("open_tabs") if isinstance(data.get("open_tabs"), list) else None
+                in_tab_panel = bool(data.get("in_tab_panel", False))
                 user_overrode_model = bool(data.get("user_overrode_model", False))
                 origin = str(data.get("origin") or "chat")
                 staged_files = data.get("staged_files") if isinstance(data.get("staged_files"), list) else None
@@ -15669,6 +16030,7 @@ def make_sidecar_server(
                         drives_enabled=drives_enabled,
                         effort_override=effort_override,
                         min_effort=min_effort,
+                        in_tab_panel=in_tab_panel,
                     ):
                         line = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                         self.wfile.write(line.encode("utf-8"))

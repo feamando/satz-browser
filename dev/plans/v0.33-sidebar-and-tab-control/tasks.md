@@ -1,0 +1,25 @@
+# Tasks: v0.33 Sidebar Order, Row Menu Actions & RHS Open-Tab Control (0.7.3)
+
+- [x] **Plan & Alignment**
+  - [x] Author `dev/plans/v0.33-sidebar-and-tab-control/v1.md` and `tasks.md`
+- [x] **Track 1: LHS Sidebar Ordering, Collapsible Accordions & Scrollbar**
+  - [x] Remove `.seg.seg-sm` `[data-rail-conv-filter]` switcher from `src/rail.ts`
+  - [x] Restore accordion order below `WORK`: `Pinned` -> `Saved` -> `Conversations` -> `Archived`
+  - [x] Add thin token-styled scrollbar on `#region-rail .rail-scroll` in `src/design-system/components.css`
+- [x] **Track 2: Three-Dot Conversation Row Menu (`Pin tab`, `Bookmark`, `Archive`, `Rename`, `Delete`)**
+  - [x] Add `common.pin_tab`, `common.unpin_tab`, `common.bookmark`, `rail.bookmark_tab_unavailable` to `src/i18n/catalog.ts`
+  - [x] Update `.row-menu-pop` in `src/rail.ts` with `Pin tab`/`Unpin tab`, `Bookmark`, `Archive`/`Restore`, `Rename`, `Delete`, `.is-hover` retention, `stopPropagation()`, and `scrollIntoView({ block: "nearest" })`
+  - [x] Constrain `#region-rail .row-menu-pop` width and hover retention in `src/design-system/components.css`
+  - [x] Wire `onBookmarkConversation` + `handleBookmarkConversation` in `src/main.ts`
+- [x] **Track 3: RHS Open-Tab Control & YouTube Card Fix**
+  - [x] Add `POST /tab/action` and `POST /tab/control`, preserve `visible_tabs` + refresh affordances in `POST /tab/open_and_capture`, and add `submit`/`press_enter`/`fill_submit` + `contenteditable` support to `build_tab_action_js` in `src-tauri/src/webview_manager.rs`
+  - [x] Add `navigate_active_tab`, `control_open_tab`, `in_tab_panel`, and active-tab routing/guardrails in `sidecar/satz_web_harness.py` and `sidecar/satz_models.py`
+  - [x] Send `in_tab_panel`, handle `client_tab_commands` + `tab_list_updated` in `src/api.ts` and `src/main.ts`
+  - [x] Replace `youtube-nocookie.com/embed/...` iframes in `src/chat.ts` with `.chat-video-thumb` cards and register classes in `docs/design/COMPONENTS.yaml`
+- [x] **Track 4: Automated Tests, Release 0.7.3 & Verification Preparation**
+  - [x] Add Rust unit tests in `src-tauri/src/webview_manager.rs`
+  - [x] Add Python tests in `sidecar/test_web_harness.py`
+  - [x] Extend `scripts/design_probe.mjs` for sidebar order, accordions, 3-dot menu (`Pin tab`, `Bookmark`, `Archive`), and YouTube card checks
+  - [x] Bump version to `0.7.3` via `scripts/release_version.py bump 0.7.3` (no git commit/tag)
+  - [x] Write `dev/versions/NOTES_v0.33.md`
+  - [x] Execute post-edit verification checks (build, lint, registry, Chrome CDP, Rust, sidecar, release gate, dev brain)

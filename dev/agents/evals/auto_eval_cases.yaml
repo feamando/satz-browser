@@ -100,3 +100,14 @@ cases:
   description: 'Created At: 2026-12-14T16:05:51+01:00 Completed At: 2026-12-14T16:05:51+01:00
     Encountered error in step execution: file does not exist'
   check_type: runtime_regression
+- id: auto-err-6491686c
+  captured_at: '2026-12-15T18:07:00Z'
+  source_event: stop_error
+  description: PLANNER_RESPONSE
+  check_type: runtime_regression
+- id: auto-err-5695e7e1
+  captured_at: '2026-12-15T18:24:47Z'
+  source_event: stop_error
+  description: 'Created At: 2026-12-15T19:23:05+01:00 Completed At: 2026-12-15T19:23:06+01:00
+    Encountered error in step execution: cannot kill task "2a54afe5-1dc3-4f13-85e2-4761fdc24c12/task-3045"'
+  check_type: runtime_regression

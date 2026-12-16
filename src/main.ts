@@ -9,12 +9,14 @@ import {
 } from "./device_unlock";
 import { listen } from "@tauri-apps/api/event";
 import {
+  type ClientTabCommand,
   apiAddBookmark,
   apiAddMessage,
   apiArchiveConversation,
   apiApplyTabTranslationSegments,
   apiAutofillTabCredentials,
   apiCaptureOpenTabs,
+  apiClipActiveTabArticle,
   apiCloseTab,
   apiControlTab,
   apiCreateConversation,
@@ -58,6 +60,7 @@ import {
   sidecarCancelHfDownload,
   sidecarCancelTaskStep,
   sidecarCaptureFailureEval,
+  sidecarCaptureToNote,
   sidecarCancelI18nTranslate,
   sidecarCompleteTask,
   sidecarConfirmSettingsGate,
@@ -183,9 +186,9 @@ import {
   sidecarUpsertProvider,
   sidecarUpsertProviderCategory,
   apiAudioStopCapture,
-  sidecarDeleteNote,
-  sidecarGetNoteDetail,
-  sidecarSaveNote,
+  sidecarBulkNotesAction,
+  sidecarGetNoteDetailV2,
+  sidecarSaveNoteV2,
 } from "./api";
 import {
   closeWhisperSetupModal,
@@ -305,6 +308,7 @@ import {
   hasAnyActiveStream,
   isConvStreaming,
   isEffectiveWebEnabledForConv,
+  isNotesV2Enabled,
   isPrivateChatOrigin,
   markTabOpening,
   MAX_AGENT_WIDTH_PX,
@@ -318,6 +322,7 @@ import {
   setAutoUpdateCheckPref,
   setAutoUpdateDownloadPref,
   setOnboardingTourDonePref,
+  setRailAccordionPref,
   setUiAgentFoldedPref,
   setUiLayoutPref,
   setUiSidebarWidthPref,
@@ -2858,6 +2863,18 @@ async function initApp(): Promise<void> {
       resetToNewConversation(true);
     },
     onFilterConversations: () => {
+      if (
+        isNotesV2Enabled() &&
+        state.activeDetail?.conversation.origin === "notes" &&
+        !state.commandBarOpen
+      ) {
+        const notesSearch = document.getElementById("nv2-cmd-input") as HTMLInputElement | null;
+        if (notesSearch && document.activeElement !== notesSearch) {
+          notesSearch.focus();
+          notesSearch.select();
+          return;
+        }
+      }
       handleToggleCommandBar();
     },
     onNewTab: () => {
@@ -4500,6 +4517,9 @@ function renderRailRegion(): void {
       }
       renderRailRegion();
     },
+    onBookmarkConversation: (id) => {
+      void handleBookmarkConversation(id);
+    },
     onRenameConversation: async (id, newTitle) => {
       await apiRenameConversation(id, newTitle);
       await refreshLists();
@@ -4515,6 +4535,7 @@ function renderRailRegion(): void {
         state.activeDetail = null;
       }
       renderAllRegions();
+      scheduleWebviewLayoutSync();
     },
     onDeleteConversation: async (id) => {
       await apiDeleteConversation(id);
@@ -4523,6 +4544,7 @@ function renderRailRegion(): void {
         state.activeDetail = null;
       }
       renderAllRegions();
+      scheduleWebviewLayoutSync();
     },
     onOpenBookmark: (url) => {
       void startDirectBrowsing(url);
@@ -4748,7 +4770,7 @@ async function openNotesWorkspace(noteId?: string): Promise<void> {
     state.notesSelectedId = noteId;
   }
   await selectConversation(notesConv.id, {
-    targetTabId: "notes-lane:list",
+    targetTabId: "chat",
     skipRender: true,
   });
   await refreshNotesWorkspace(true);
@@ -4797,8 +4819,10 @@ function getNotesViewActions() {
       renderViewportRegion();
     },
     onCreateManualNote: async () => {
-      const res = await sidecarSaveNote({
+      const res = await sidecarSaveNoteV2({
         mode: "manual",
+        kind: "note",
+        schema_version: 2,
         title: "",
       });
       if (res.ok && res.note) {
@@ -4808,9 +4832,8 @@ function getNotesViewActions() {
         renderRailRegion();
         renderTabStripRegion();
         renderViewportRegion();
-        const titleEl = document.getElementById("notes-title-input") as HTMLInputElement | null;
-        titleEl?.focus();
-        titleEl?.select();
+        const bodyEl = document.getElementById("notes-body-editor") as HTMLTextAreaElement | null;
+        bodyEl?.focus();
       } else {
         showAppToast(res.error || t("notes.status_error"), "danger");
       }
@@ -4820,16 +4843,30 @@ function getNotesViewActions() {
         conversationId: state.activeDetail?.conversation.id ?? "",
       });
     },
+    onPauseResumeRecording: () => {
+      void pauseOrResumeRecordingFlow(getAudioUiCallbacks());
+    },
+    onStopRecording: () => {
+      void stopRecordingFlow(getAudioUiCallbacks());
+    },
+    onClipActivePageToNote: (noteId: string) => {
+      const openSite = state.activeDetail?.tabs.find((tab) => tab.kind === "site" && tab.is_open);
+      if (!openSite) {
+        showAppToast(t("notes.empty_search"), "info");
+        return;
+      }
+      void handleClipTabToNote(openSite.id, noteId);
+    },
     onSelectNote: async (noteId: string) => {
       state.notesSelectedId = noteId;
-      const res = await sidecarGetNoteDetail(noteId);
+      const res = await sidecarGetNoteDetailV2(noteId);
       if (res.ok && res.note) {
         state.notesActiveDetail = res.note;
       }
       renderViewportRegion();
     },
     onDeleteNote: async (noteId: string) => {
-      const res = await sidecarDeleteNote(noteId);
+      const res = await sidecarBulkNotesAction({ note_ids: [noteId], action: "soft_delete" });
       if (res.ok) {
         if (state.notesSelectedId === noteId) {
           state.notesSelectedId = null;
@@ -4944,6 +4981,9 @@ function renderTopBarRegion(): void {
           tab.title || extractDomain(tab.url)
         );
       }
+    },
+    onClipTabToNote: (tabId) => {
+      void handleClipTabToNote(tabId);
     },
     onAutofillTab: (tabId) => {
       void apiAutofillTabCredentials(tabId, false);
@@ -5532,14 +5572,6 @@ function renderTabStripRegion(): void {
         state.drivesLoading = true;
         renderWorkspaceRegions();
         void refreshDrivesState(true, { showLoading: true, renderImmediately: false });
-        return;
-      }
-      if (tabId.startsWith("notes-lane:")) {
-        state.notesLoading = true;
-        renderWorkspaceRegions();
-        void refreshNotesWorkspace(true).then(() => {
-          renderWorkspaceRegions();
-        });
         return;
       }
       renderWorkspaceRegions();
@@ -6884,7 +6916,7 @@ function renderViewportRegionInner(): void {
     return;
   }
 
-  if (state.activeTabId.startsWith("notes-lane:")) {
+  if (state.activeTabId === "chat" && state.activeDetail.conversation.origin === "notes") {
     clearAgentPanel();
     renderNotesView(viewport, getNotesViewActions());
     scheduleWebviewLayoutSync();
@@ -7449,7 +7481,7 @@ function getChatActions() {
       void refreshDrivesState(true, { showLoading: true, renderImmediately: false });
     },
     onOpenNotesList: () => {
-      state.activeTabId = "notes-lane:list";
+      state.activeTabId = "chat";
       state.compareMode = false;
       renderWorkspaceRegions();
       void refreshNotesWorkspace(true).then(() => {
@@ -7480,6 +7512,12 @@ function getChatActions() {
     },
     onClickBrainCitation: (slug: string) => {
       void (async () => {
+        if (slug.startsWith("note:")) {
+          state.showBrainView = false;
+          state.showKnowledgeView = false;
+          await openNotesWorkspace(slug.slice(5));
+          return;
+        }
         state.highlightedBrainSlug = slug;
         state.showBrainView = true;
         state.showKnowledgeView = false;
@@ -7576,6 +7614,36 @@ function getChatActions() {
         primarySrc?.title ||
         state.activeDetail.conversation.title;
       void handleWatchTarget(convId, target, title, content.slice(0, 120));
+    },
+    onSaveMsgToNote: (msgId: string) => {
+      const msg = state.activeDetail?.messages.find((m) => m.id === msgId);
+      if (!msg || !msg.content.trim()) return;
+      const msgs = state.activeDetail?.messages ?? [];
+      const idx = msgs.findIndex((m) => m.id === msgId);
+      let userPrompt = "";
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        if (msgs[i].role === "user") {
+          userPrompt = msgs[i].content.trim();
+          break;
+        }
+      }
+      const primarySrc = state.activeDetail?.sources?.[0];
+      void handleSaveChatCaptureToNote({
+        origin: "chat",
+        noteTitle: (userPrompt || msg.content.split("\n")[0] || "Chat Note").slice(0, 80),
+        sourceUrl: primarySrc?.url || "",
+        sourceTitle: primarySrc?.title || state.activeDetail?.conversation.title || "",
+        quote: msg.content,
+      });
+    },
+    onSaveSourceToNote: (payload: { url: string; title: string; quote: string }) => {
+      void handleSaveChatCaptureToNote({
+        origin: "chat",
+        noteTitle: (payload.title || extractDomain(payload.url) || "Captured Source").slice(0, 80),
+        sourceUrl: payload.url,
+        sourceTitle: payload.title,
+        quote: payload.quote || payload.title,
+      });
     },
     onSaveAsSkill: (payload: { taskId?: string; msgId?: string }) => {
       void (async () => {
@@ -8418,6 +8486,98 @@ async function handleWatchTarget(
   }
 }
 
+async function handleSaveChatCaptureToNote(opts: {
+  origin: "chat" | "tab" | "selection";
+  noteId?: string;
+  noteTitle?: string;
+  sourceUrl?: string;
+  sourceTitle?: string;
+  quote: string;
+}): Promise<void> {
+  const res = await sidecarCaptureToNote({
+    origin: opts.origin,
+    note_id: opts.noteId || "",
+    title: opts.noteTitle || "",
+    source_url: opts.sourceUrl || "",
+    source_title: opts.sourceTitle || "",
+    quote: opts.quote,
+    kind: "capture",
+    user_action: true,
+  });
+  if (res.ok && res.note) {
+    state.notesSelectedId = res.note.note_id;
+    state.notesActiveDetail = res.note;
+    await refreshNotesWorkspace(true);
+    renderWorkspaceRegions();
+    showAppToast(
+      t("main.toast_note_captured", { title: res.note.title || "Note" }),
+      "info"
+    );
+  } else if (res.blocked) {
+    showAppToast(
+      t("main.toast_note_capture_blocked", { reason: res.blocked_reason || "blocked" }),
+      "danger"
+    );
+  } else {
+    showAppToast(
+      t("main.toast_note_capture_failed", { error: res.error || "failed" }),
+      "danger"
+    );
+  }
+}
+
+async function handleClipTabToNote(tabId: string, targetNoteId = ""): Promise<void> {
+  if (!tabId) return;
+  const clip = await apiClipActiveTabArticle(tabId);
+  if (!clip.ok) {
+    if (clip.blocked_reason) {
+      showAppToast(
+        t("main.toast_note_capture_blocked", { reason: clip.blocked_reason }),
+        "danger"
+      );
+      return;
+    }
+    showAppToast(
+      t("main.toast_note_capture_failed", { error: clip.error || "unavailable" }),
+      "danger"
+    );
+    return;
+  }
+  const tab = state.activeDetail?.tabs.find((t) => t.id === tabId);
+  const res = await sidecarCaptureToNote({
+    origin: "tab",
+    note_id: targetNoteId || undefined,
+    tab_id: tabId,
+    is_active_tab: true,
+    user_action: true,
+    source_url: clip.url || tab?.url || "",
+    source_title: clip.title || tab?.title || "",
+    selection_text: clip.selection_text || "",
+    article_text: clip.article_text || "",
+    title: clip.title || tab?.title || "",
+  });
+  if (res.ok && res.note) {
+    state.notesSelectedId = res.note.note_id;
+    state.notesActiveDetail = res.note;
+    await refreshNotesWorkspace(true);
+    renderWorkspaceRegions();
+    showAppToast(
+      t("main.toast_note_captured", { title: res.note.title || "Note" }),
+      "info"
+    );
+  } else if (res.blocked) {
+    showAppToast(
+      t("main.toast_note_capture_blocked", { reason: res.blocked_reason || "blocked" }),
+      "danger"
+    );
+  } else {
+    showAppToast(
+      t("main.toast_note_capture_failed", { error: res.error || "failed" }),
+      "danger"
+    );
+  }
+}
+
 async function handleRunComparer(goal = "compare these"): Promise<void> {
   if (!state.activeDetail) return;
   const convId = state.activeDetail.conversation.id;
@@ -8772,7 +8932,7 @@ async function selectConversation(
       state.activeTabId = "chat";
       syncDefaultAgentRailForActiveView();
     } else if (detail.conversation.origin === "notes") {
-      state.activeTabId = "notes-lane:list";
+      state.activeTabId = "chat";
       syncDefaultAgentRailForActiveView();
     } else if (
       detail.conversation.origin === "settings" ||
@@ -9416,15 +9576,21 @@ function handleToggleCompareMode(): void {
   }
 }
 
-async function handleBookmarkCurrentPage(): Promise<void> {
-  if (!state.activeDetail) return;
-  const activeTab = state.activeDetail.tabs.find(
-    (t) => t.id === state.activeTabId && t.is_open
-  );
-  const fallbackSource = state.activeDetail.sources[0];
-  const url = activeTab?.url ?? fallbackSource?.url;
-  const title = activeTab?.title ?? fallbackSource?.title ?? "";
-  if (!url) return;
+function showBookmarkNotice(notice: string): void {
+  state.railAccordion.sources = true;
+  setRailAccordionPref(state.railAccordion);
+  state.bookmarkTooltipNotice = notice;
+  renderRailRegion();
+  setTimeout(() => {
+    if (state.bookmarkTooltipNotice === notice) {
+      state.bookmarkTooltipNotice = "";
+      renderRailRegion();
+    }
+  }, 5000);
+}
+
+async function bookmarkUrlIntoSaved(url: string, title: string): Promise<void> {
+  if (!/^https?:\/\//i.test(url)) return;
   const dom = extractDomain(url);
   const origin = getOriginFromUrl(url);
   const knownFavicon =
@@ -9434,15 +9600,92 @@ async function handleBookmarkCurrentPage(): Promise<void> {
   const validKnownFavicon =
     knownFavicon && !state.failedFaviconSrcs[knownFavicon] ? knownFavicon : null;
   await apiAddBookmark(title || dom, url, validKnownFavicon);
-  state.bookmarkTooltipNotice = t("main.bookmark_hooked", { domain: dom });
   await refreshLists();
-  renderRailRegion();
-  setTimeout(() => {
-    if (state.bookmarkTooltipNotice.includes(dom)) {
-      state.bookmarkTooltipNotice = "";
-      renderRailRegion();
+  showBookmarkNotice(t("main.bookmark_hooked", { domain: dom }));
+}
+
+async function handleBookmarkCurrentPage(): Promise<void> {
+  if (!state.activeDetail) return;
+  const activeTab = state.activeDetail.tabs.find(
+    (t) => t.id === state.activeTabId && t.is_open && /^https?:\/\//i.test(t.url)
+  );
+  const fallbackTab = state.activeDetail.tabs.find(
+    (t) => t.is_open && t.kind === "site" && /^https?:\/\//i.test(t.url)
+  );
+  const fallbackSource = state.activeDetail.sources.find((s) => /^https?:\/\//i.test(s.url));
+  const url = activeTab?.url ?? fallbackTab?.url ?? fallbackSource?.url;
+  const title = activeTab?.title ?? fallbackTab?.title ?? fallbackSource?.title ?? "";
+  if (!url) {
+    showBookmarkNotice(t("rail.bookmark_tab_unavailable"));
+    return;
+  }
+  await bookmarkUrlIntoSaved(url, title);
+}
+
+async function handleBookmarkConversation(convId: string): Promise<void> {
+  const detail =
+    state.activeDetail?.conversation.id === convId
+      ? state.activeDetail
+      : await apiGetConversation(convId);
+  const preferredActive =
+    state.activeDetail?.conversation.id === convId
+      ? detail?.tabs.find((t) => t.id === state.activeTabId && t.is_open && /^https?:\/\//i.test(t.url))
+      : undefined;
+  const openSiteTab = detail?.tabs.find(
+    (t) => t.is_open && t.kind === "site" && /^https?:\/\//i.test(t.url)
+  );
+  const anySiteTab = detail?.tabs.find(
+    (t) => t.kind === "site" && /^https?:\/\//i.test(t.url)
+  );
+  const firstSource = detail?.sources.find((s) => /^https?:\/\//i.test(s.url));
+  const url = preferredActive?.url ?? openSiteTab?.url ?? anySiteTab?.url ?? firstSource?.url;
+  const title =
+    preferredActive?.title ??
+    openSiteTab?.title ??
+    anySiteTab?.title ??
+    firstSource?.title ??
+    detail?.conversation.title ??
+    "";
+  if (!url) {
+    showBookmarkNotice(t("rail.bookmark_tab_unavailable"));
+    return;
+  }
+  await bookmarkUrlIntoSaved(url, title);
+}
+
+async function executeClientTabCommands(
+  cid: string,
+  cmds: ClientTabCommand[],
+  alreadyExecuted: Set<number>
+): Promise<void> {
+  for (let i = 0; i < cmds.length; i += 1) {
+    if (alreadyExecuted.has(i)) continue;
+    alreadyExecuted.add(i);
+    const c = cmds[i];
+    const targetTid =
+      c.tab_id ||
+      (state.activeDetail?.conversation.id === cid && state.activeTabId !== "chat"
+        ? state.activeTabId
+        : "");
+    if (!targetTid) continue;
+    if (c.cmd === "navigate" && c.url) {
+      await apiNavigateAndCaptureTab(targetTid, c.url, 2400).catch(() => null);
+    } else if (c.cmd === "control" && c.action) {
+      await apiControlTab(targetTid, c.action).catch(() => null);
+    } else if (c.cmd === "action") {
+      await apiExecuteTabAction(targetTid, {
+        expected_origin: c.expected_origin,
+        eid: c.eid,
+        action_kind: c.action_kind || "click",
+        value: c.value,
+        element_label: c.element_label,
+        selector_hint: c.selector_hint,
+      }).catch(() => null);
     }
-  }, 5000);
+  }
+  if (state.activeDetail?.conversation.id === cid) {
+    await refreshTabsAndActivateAdded(cid);
+  }
 }
 
 async function refreshTabsAndActivateAdded(cid: string): Promise<void> {
@@ -9472,8 +9715,11 @@ async function refreshTabsAndActivateAdded(cid: string): Promise<void> {
     renderAllRegions();
     return;
   }
+  renderTopBarRegion();
+  renderRailRegion();
   renderTabStripRegion();
   renderViewportRegion();
+  scheduleWebviewLayoutSync();
 }
 
 async function handleOpenUrlAsTab(
@@ -10406,6 +10652,9 @@ async function handleSendChatMessage(
         is_sleeping: Boolean(t.suspended),
       }));
 
+    const executedClientCmdIdxs = new Set<number>();
+    const inTabPanelNow = activeTabSnap !== "chat" && isTabsAgentContext();
+
     const streamRes = await sidecarStreamChat(
       chosenModel,
       historyPayload,
@@ -10443,11 +10692,19 @@ async function handleSendChatMessage(
       },
       (artifacts) => {
         updateStreamingArtifacts(convId, artifacts);
+      },
+      inTabPanelNow,
+      (cmds) => {
+        void executeClientTabCommands(convId, cmds, executedClientCmdIdxs);
       }
     );
 
     if (streamRes.routing_info?.effort_level) {
       state.lastEffortByConv[convId] = streamRes.routing_info.effort_level;
+    }
+
+    if (streamRes.client_tab_commands && streamRes.client_tab_commands.length > 0) {
+      await executeClientTabCommands(convId, streamRes.client_tab_commands, executedClientCmdIdxs);
     }
 
     if (streamRes.tab_list_updated && state.activeDetail?.conversation.id === convId) {

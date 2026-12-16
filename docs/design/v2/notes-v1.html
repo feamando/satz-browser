@@ -1,0 +1,1223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Satz Notes v2 Prototype</title>
+<style>
+:root {
+  --white: #fffefe;
+  --ink: #1a1a20;
+  --muted: #5a5a66;
+  --faint: #8c8c98;
+  --line: rgba(20, 20, 30, .09);
+  --ground: #e6e6ea;
+  --dot: rgba(40, 40, 52, .16);
+  --solid: #f8f8fa;
+  --field: rgba(20, 20, 30, .05);
+  --accent: #4d4173;
+  --accent-ink: #fffefe;
+  --accent-soft: rgba(77, 65, 115, .1);
+  --hover: #e9e4f4;
+  --lilac: #b8afd0;
+  --thumb: #ffffff;
+  --thumb-shadow: 0 1px 2px rgba(20, 20, 30, .12), 0 2px 8px -3px rgba(20, 20, 30, .14);
+  --good: #2f8a5b;
+  --warn: #a86f14;
+  --danger: #c04848;
+
+  --glass-fill: rgba(255, 255, 255, .42);
+  --glass-blur: blur(28px) saturate(170%);
+  --glass-inner: rgba(255, 255, 255, .55);
+  --glass-shadow: rgba(20, 20, 30, .16);
+  --spec: rgba(255, 255, 255, .95);
+  --rim-top: rgba(255, 255, 255, .85);
+  --rim-bot: rgba(20, 20, 30, .14);
+
+  --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Besley", "Clarendon", Georgia, serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --r-6: 6px;
+  --r-8: 8px;
+  --r-10: 10px;
+  --r-12: 12px;
+  --r-16: 16px;
+  --r-18: 18px;
+  --measure: 780px;
+
+  --dur-1: 180ms;
+  --dur-2: 280ms;
+  --dur-3: 420ms;
+  --dur-pulse: 1400ms;
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+  --ease-emph: cubic-bezier(.4, 0, .2, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ink: #ececf0;
+    --muted: #a2a2ad;
+    --faint: #6c6c78;
+    --line: rgba(255, 255, 255, .08);
+    --ground: #0b0b0e;
+    --dot: rgba(255, 255, 255, .1);
+    --solid: #151519;
+    --field: rgba(255, 255, 255, .06);
+    --accent: #5a4a8a;
+    --accent-ink: #f6f4fb;
+    --accent-soft: rgba(157, 144, 196, .14);
+    --hover: rgba(157, 144, 196, .18);
+    --lilac: #8f7ec2;
+    --thumb: rgba(255, 255, 255, .16);
+    --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+    --good: #5fc28d;
+    --warn: #e0a94a;
+    --danger: #ef7d7d;
+    --glass-fill: rgba(255, 255, 255, .07);
+    --glass-inner: rgba(255, 255, 255, .05);
+    --glass-shadow: rgba(0, 0, 0, .55);
+    --spec: rgba(255, 255, 255, .35);
+    --rim-top: rgba(255, 255, 255, .22);
+    --rim-bot: rgba(255, 255, 255, .04);
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --ink: #ececf0;
+  --muted: #a2a2ad;
+  --faint: #6c6c78;
+  --line: rgba(255, 255, 255, .08);
+  --ground: #0b0b0e;
+  --dot: rgba(255, 255, 255, .1);
+  --solid: #151519;
+  --field: rgba(255, 255, 255, .06);
+  --accent: #5a4a8a;
+  --accent-ink: #f6f4fb;
+  --accent-soft: rgba(157, 144, 196, .14);
+  --hover: rgba(157, 144, 196, .18);
+  --lilac: #8f7ec2;
+  --thumb: rgba(255, 255, 255, .16);
+  --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  --good: #5fc28d;
+  --warn: #e0a94a;
+  --danger: #ef7d7d;
+  --glass-fill: rgba(255, 255, 255, .07);
+  --glass-inner: rgba(255, 255, 255, .05);
+  --glass-shadow: rgba(0, 0, 0, .55);
+  --spec: rgba(255, 255, 255, .35);
+  --rim-top: rgba(255, 255, 255, .22);
+  --rim-bot: rgba(255, 255, 255, .04);
+  color-scheme: dark;
+}
+
+:root[data-motion="reduce"] {
+  --dur-1: 0ms;
+  --dur-2: 0ms;
+  --dur-3: 0ms;
+  --dur-pulse: 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-1: 0ms;
+    --dur-2: 0ms;
+    --dur-3: 0ms;
+    --dur-pulse: 0ms;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; max-width: 100%; overflow-x: hidden; }
+body {
+  background-color: var(--ground);
+  background-image: radial-gradient(var(--dot) 1px, transparent 1.25px);
+  background-size: 16px 16px;
+  color: var(--ink);
+  font: 400 13.5px/1.55 var(--font-ui);
+}
+button, input, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.page {
+  width: 100%;
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.proto-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-radius: var(--r-16);
+  background: var(--solid);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.proto-bar h1 {
+  margin: 0;
+  font: 700 18px/1.2 var(--font-display);
+}
+.proto-bar .sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+.proto-controls {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.glass {
+  position: relative;
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-radius: var(--r-16);
+  box-shadow: inset 0 1px 0 var(--glass-inner), 0 14px 30px -16px var(--glass-shadow);
+  isolation: isolate;
+}
+.glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background:
+    radial-gradient(160px 110px at var(--lx, 18%) var(--ly, 0%), var(--spec), transparent 70%),
+    linear-gradient(180deg, var(--rim-top), transparent 38%, transparent 66%, var(--rim-bot));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.ico { width: 15px; height: 15px; flex: none; }
+.ico-sm { width: 13px; height: 13px; flex: none; }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--r-10);
+  background: var(--field);
+  color: var(--ink);
+  font: 500 12.5px/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-2) var(--ease-out), transform var(--dur-1) var(--ease-out);
+}
+.btn:hover { background: var(--hover); }
+.btn:active { transform: scale(.97); }
+.btn--primary { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.btn--primary:hover { background: var(--accent); }
+.btn--secondary { background: var(--field); color: var(--ink); }
+.btn--secondary:hover { background: var(--hover); }
+.btn--ghost { background: transparent; color: var(--muted); }
+.btn--ghost:hover { background: var(--hover); color: var(--ink); }
+.btn--danger { background: transparent; color: var(--danger); }
+.btn--danger:hover { background: var(--hover); }
+.btn--s { height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: var(--r-8); }
+
+.ibtn {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--r-8);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out), transform var(--dur-1) var(--ease-out);
+}
+.ibtn:hover { background: var(--hover); color: var(--ink); }
+.ibtn:active { transform: scale(.94); }
+.ibtn--s { width: 22px; height: 22px; border-radius: var(--r-6); }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-6);
+  background: var(--field);
+  color: var(--muted);
+  font: 500 12px/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out);
+}
+.chip:hover { background: var(--hover); color: var(--ink); }
+.chip[aria-pressed="true"], .chip.is-on {
+  background: var(--thumb);
+  color: var(--ink);
+  box-shadow: var(--thumb-shadow);
+}
+
+.count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  border-radius: var(--r-6);
+  background: var(--field);
+  color: var(--faint);
+  font: 500 10.5px/1 var(--font-mono);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--r-6);
+  background: var(--field);
+  color: var(--muted);
+  font: 500 10.5px/1.2 var(--font-mono);
+  white-space: nowrap;
+}
+.badge.good { color: var(--good); }
+.badge.warn { color: var(--warn); }
+.badge.danger { color: var(--danger); }
+
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--r-6);
+  background: var(--field);
+  color: var(--faint);
+  font: 500 10px/1 var(--font-mono);
+}
+
+.dot { width: 7px; height: 7px; border-radius: 50%; flex: none; display: inline-block; }
+.dot.rec { background: var(--danger); animation: pulse-rec var(--dur-pulse) var(--ease-out) infinite; }
+@keyframes pulse-rec { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+
+/* ---------- Shell layout ---------- */
+.app-frame {
+  display: grid;
+  grid-template-columns: 276px minmax(0, 1fr);
+  gap: 10px;
+  min-height: 760px;
+  width: 100%;
+  min-width: 0;
+}
+
+/* Left glass rail / library group */
+.library-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  min-width: 0;
+}
+.rail-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.rail-head strong {
+  font: 600 14px/1.2 var(--font-ui);
+}
+.rail-head-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rec-menu-wrap { position: relative; }
+.rec-btn {
+  height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-10);
+  background: var(--field);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 12px/1 var(--font-ui);
+  cursor: pointer;
+}
+.rec-btn:hover { background: var(--hover); }
+.menu-pop {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  min-width: 200px;
+  padding: 6px;
+  border-radius: var(--r-12);
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+.menu-pop.is-open { display: flex; }
+.menu-item {
+  width: 100%;
+  border: 0;
+  border-radius: var(--r-8);
+  background: transparent;
+  padding: 7px 9px;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.menu-item:hover { background: var(--hover); }
+.menu-item .meta { margin-left: auto; font: 500 10.5px/1 var(--font-mono); color: var(--faint); }
+
+.filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tag-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 2px;
+}
+.tag-pill {
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--r-6);
+  background: var(--field);
+  color: var(--muted);
+  font: 500 11px/1 var(--font-mono);
+  cursor: pointer;
+}
+.tag-pill:hover { background: var(--hover); color: var(--ink); }
+.tag-pill.is-on { background: var(--thumb); color: var(--ink); box-shadow: var(--thumb-shadow); }
+
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 7px 9px;
+  border-radius: var(--r-10);
+  background: var(--solid);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 12px;
+}
+.bulk-bar[hidden] { display: none; }
+
+.note-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow-y: auto;
+}
+.note-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: var(--r-10);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  width: 100%;
+  transition: background var(--dur-2) var(--ease-out);
+}
+.note-row:hover { background: var(--hover); }
+.note-row.is-selected {
+  background: var(--thumb);
+  box-shadow: var(--thumb-shadow);
+}
+.note-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.note-row-date {
+  margin-left: auto;
+  font: 500 10.5px/1 var(--font-mono);
+  color: var(--faint);
+}
+.note-row-title {
+  font: 600 13px/1.3 var(--font-ui);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.note-row-snip {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.note-row-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Main content column */
+.main-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* Top glass command field */
+.command-shell {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--r-10);
+  background: var(--field);
+  min-width: 0;
+}
+.cmd-row input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font-size: 13px;
+}
+.cmd-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.cmd-results {
+  border-radius: var(--r-12);
+  background: var(--solid);
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cmd-results[hidden] { display: none; }
+.cmd-hit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-8);
+  border: 0;
+  background: transparent;
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+  min-width: 0;
+}
+.cmd-hit:hover, .cmd-hit.is-active { background: var(--hover); }
+.cmd-hit .ttl { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12.5px; }
+.cmd-hit .cite-btn {
+  padding: 2px 6px;
+  border-radius: var(--r-6);
+  background: var(--field);
+  font: 600 10.5px/1 var(--font-mono);
+}
+
+/* Solid editor sheet */
+.editor-sheet {
+  background: var(--solid);
+  border-radius: var(--r-18);
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: 20px 24px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.editor-inner {
+  width: 100%;
+  max-width: var(--measure);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.editor-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.save-pill {
+  font: 500 11px/1 var(--font-mono);
+  color: var(--muted);
+}
+.save-pill.is-err { color: var(--danger); }
+.editor-actions {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-rec-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--r-12);
+  background: var(--field);
+  font-size: 12.5px;
+}
+
+.editor-title {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font: 700 24px/1.2 var(--font-display);
+  color: var(--ink);
+  padding: 0;
+}
+.editor-body {
+  width: 100%;
+  min-height: 84px;
+  border: 0;
+  background: transparent;
+  outline: none;
+  resize: vertical;
+  font: 400 14.5px/1.6 var(--font-ui);
+  color: var(--ink);
+  padding: 0;
+}
+
+.inline-tags-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Blocks */
+.block-card {
+  border-radius: var(--r-12);
+  background: var(--field);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.link-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: var(--r-12);
+  background: var(--field);
+  min-width: 0;
+}
+.link-card-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.link-card-site { font: 500 11px/1 var(--font-mono); color: var(--faint); }
+.link-card-title { font: 600 13.5px/1.3 var(--font-ui); overflow-wrap: anywhere; }
+.link-card-desc { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.link-card-thumb {
+  width: 92px;
+  height: 62px;
+  border-radius: var(--r-8);
+  background: var(--solid);
+  box-shadow: inset 0 0 0 1px var(--line);
+  display: grid;
+  place-items: center;
+  font: 500 10.5px/1 var(--font-mono);
+  color: var(--faint);
+}
+
+.media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.tile {
+  border-radius: var(--r-12);
+  background: var(--field);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.tile-thumb {
+  height: 82px;
+  background: var(--solid);
+  box-shadow: inset 0 -1px 0 var(--line);
+  display: grid;
+  place-items: center;
+  font: 500 11px/1 var(--font-mono);
+  color: var(--muted);
+}
+.tile-meta { padding: 8px 10px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.tile-meta b { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile-meta span { font: 500 10.5px/1 var(--font-mono); color: var(--faint); }
+
+.capture-quote {
+  border-left: 3px solid var(--accent);
+  padding: 8px 12px;
+  border-radius: 0 var(--r-10) var(--r-10) 0;
+  background: var(--field);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.capture-quote p { margin: 0; font-size: 13.5px; }
+.capture-quote .src { font: 500 11px/1.3 var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
+
+.generated-block {
+  border-radius: var(--r-12);
+  background: var(--field);
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.generated-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.generated-head .prov { font: 500 11px/1 var(--font-mono); color: var(--muted); }
+.generated-head .gen-acts { margin-left: auto; display: flex; gap: 6px; }
+
+.task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.task-row input[type="checkbox"] { accent-color: var(--accent); }
+
+/* Insert bar */
+.insert-wrap {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.insert-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--r-12);
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: inset 0 1px 0 var(--glass-inner), 0 10px 24px -14px var(--glass-shadow);
+}
+.insert-bar[hidden] { display: none; }
+
+/* Disclosures for transcript, history, backlinks */
+.disc {
+  border-radius: var(--r-12);
+  background: var(--field);
+  min-width: 0;
+}
+.disc-trigger {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 12.5px/1.3 var(--font-ui);
+  cursor: pointer;
+  text-align: left;
+  border-radius: var(--r-12);
+}
+.disc-trigger:hover { background: var(--hover); }
+.disc-trigger .sub { font: 500 11px/1 var(--font-mono); color: var(--muted); }
+.disc-trigger .chev { margin-left: auto; transition: transform var(--dur-2) var(--ease-out); }
+.disc.is-open .disc-trigger .chev { transform: rotate(180deg); }
+.disc-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--dur-3) var(--ease-emph);
+}
+.disc.is-open .disc-body { grid-template-rows: 1fr; }
+.disc-inner { min-height: 0; overflow: hidden; }
+.disc-content { padding: 0 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+
+.seg-row {
+  display: grid;
+  grid-template-columns: 46px 68px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  font-size: 12.5px;
+}
+.seg-ts { font: 500 11px/1 var(--font-mono); color: var(--faint); }
+
+.hist-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.hist-row:first-child { border-top: 0; }
+.hist-row .meta { font: 500 11px/1 var(--font-mono); color: var(--muted); }
+.hist-row .btn { margin-left: auto; }
+
+.toast-undo {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 40;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.toast-undo[hidden] { display: none; }
+
+@media (max-width: 760px) {
+  .page { padding: 8px; gap: 12px; }
+  .app-frame { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  .editor-sheet { padding: 14px; }
+  .link-card { grid-template-columns: minmax(0, 1fr); }
+  .link-card-thumb { width: 100%; height: 84px; }
+  .seg-row { grid-template-columns: 42px 60px minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="proto-bar">
+    <div>
+      <h1>Satz Notes v2 Prototype</h1>
+      <div class="sub">Brain-connected capture hub: library, single-page editor, insert bar, command search and ask, history, live transcript</div>
+    </div>
+    <div class="proto-controls">
+      <button class="chip is-on" type="button" data-theme-set="light" aria-pressed="true">Light</button>
+      <button class="chip" type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      <button class="chip" type="button" id="toggle-motion-btn" aria-pressed="false">Reduced motion</button>
+      <button class="chip" type="button" id="toggle-bulk-btn" aria-pressed="false">Bulk select</button>
+    </div>
+  </header>
+
+  <div class="app-frame">
+    <!-- Library sidebar group (glass) -->
+    <aside class="glass library-rail" id="n-library" aria-label="Notes library">
+      <div class="rail-head">
+        <strong>Notes</strong>
+        <span class="count">6</span>
+        <div class="rail-head-actions">
+          <div class="rec-menu-wrap">
+            <button class="rec-btn" id="proto-rec-btn" type="button" aria-expanded="false">
+              <span class="dot rec" aria-hidden="true"></span>
+              <span>Record</span>
+            </button>
+            <div class="menu-pop glass" id="proto-rec-menu" role="menu">
+              <button class="menu-item" type="button" role="menuitem">Meeting <span class="meta">Mic + Tab</span></button>
+              <button class="menu-item" type="button" role="menuitem">Voice <span class="meta">Mic only</span></button>
+            </div>
+          </div>
+          <button class="btn btn--primary btn--s" type="button">New note</button>
+        </div>
+      </div>
+
+      <div class="filter-pills" role="group" aria-label="Filter notes">
+        <button class="chip is-on" type="button" aria-pressed="true">All <span class="count">6</span></button>
+        <button class="chip" type="button" aria-pressed="false">Note</button>
+        <button class="chip" type="button" aria-pressed="false">Meeting</button>
+        <button class="chip" type="button" aria-pressed="false">Voice</button>
+        <button class="chip" type="button" aria-pressed="false">Link</button>
+        <button class="chip" type="button" aria-pressed="false">Capture</button>
+        <button class="chip" type="button" aria-pressed="false">Pinned</button>
+      </div>
+
+      <div class="tag-pills" aria-label="Tag filters">
+        <button class="tag-pill is-on" type="button">#roadmap</button>
+        <button class="tag-pill" type="button">#alpine</button>
+        <button class="tag-pill" type="button">#architecture</button>
+      </div>
+
+      <div class="bulk-bar" id="proto-bulk-bar" hidden>
+        <span>2 selected</span>
+        <button class="btn btn--s" type="button">Tag</button>
+        <button class="btn btn--s" type="button">Pin</button>
+        <button class="btn btn--danger btn--s" id="proto-bulk-del" type="button">Delete</button>
+      </div>
+
+      <div class="note-list" role="list">
+        <button class="note-row is-selected" type="button">
+          <div class="note-row-top">
+            <span class="badge">Meeting</span>
+            <span class="dot rec" title="Recording active"></span>
+            <span class="note-row-date">2m</span>
+          </div>
+          <div class="note-row-title">Q4 Release and Notes v2 Architecture</div>
+          <div class="note-row-snip">Keep Markdown canonical on disk and verify SSRF redirect checks.</div>
+          <div class="note-row-foot">
+            <span class="badge">2 open</span>
+            <span class="badge">#roadmap</span>
+            <span class="badge">Pinned</span>
+          </div>
+        </button>
+
+        <button class="note-row" type="button">
+          <div class="note-row-top">
+            <span class="badge">Link</span>
+            <span class="note-row-date">1h</span>
+          </div>
+          <div class="note-row-title">Local-first SQLite FTS5 indexing patterns</div>
+          <div class="note-row-snip">sqlite.org - Prefix queries and BM25 column weights.</div>
+          <div class="note-row-foot">
+            <span class="badge">#architecture</span>
+          </div>
+        </button>
+
+        <button class="note-row" type="button">
+          <div class="note-row-top">
+            <span class="badge">Capture</span>
+            <span class="note-row-date">1d</span>
+          </div>
+          <div class="note-row-title">Dolomites hut traverse packing list</div>
+          <div class="note-row-snip">Clipped from active tab with waterproof shell requirements.</div>
+          <div class="note-row-foot">
+            <span class="badge">1 open</span>
+            <span class="badge">#alpine</span>
+          </div>
+        </button>
+
+        <button class="note-row" type="button">
+          <div class="note-row-top">
+            <span class="badge">Voice</span>
+            <span class="note-row-date">3d</span>
+          </div>
+          <div class="note-row-title">Evening walk thought on local embeddings</div>
+          <div class="note-row-snip">RAM-only PCM transcription with Planck13 similarity cache.</div>
+          <div class="note-row-foot">
+            <span class="badge">0:48</span>
+          </div>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main area: command field + solid editor -->
+    <main class="main-col">
+      <!-- Command field (glass) -->
+      <section class="glass command-shell" id="n-command" aria-label="Search and ask notes">
+        <div class="cmd-row">
+          <span>Search</span>
+          <input id="proto-cmd-input" type="text" value="Ask: what did we decide on redirects and cloud privacy?" aria-label="Search or ask across notes">
+          <span class="badge good">Local model</span>
+          <button class="btn btn--primary btn--s" id="proto-ask-btn" type="button">Ask</button>
+          <span class="kbd">Cmd+K</span>
+        </div>
+        <div class="cmd-scopes" role="group" aria-label="Search scopes">
+          <button class="chip is-on" type="button" aria-pressed="true">All</button>
+          <button class="chip" type="button" aria-pressed="false">Notes</button>
+          <button class="chip" type="button" aria-pressed="false">Links</button>
+          <button class="chip" type="button" aria-pressed="false">Captures</button>
+          <button class="chip" type="button" aria-pressed="false">Media</button>
+          <button class="chip" type="button" aria-pressed="false">Transcripts</button>
+          <button class="chip" type="button" aria-pressed="false">Brain</button>
+        </div>
+        <div class="cmd-results" id="proto-cmd-results">
+          <button class="cmd-hit is-active" type="button">
+            <span class="badge">Answer</span>
+            <span class="ttl">Redirects re-run host guards before fetching <span class="cite-btn">[1]</span>; cloud calls require selection and preview <span class="cite-btn">[2]</span>.</span>
+          </button>
+          <button class="cmd-hit" type="button">
+            <span class="badge">Link</span>
+            <span class="ttl">OWASP SSRF Prevention Cheat Sheet</span>
+            <span class="count">sqlite.org</span>
+          </button>
+          <button class="cmd-hit" type="button">
+            <span class="badge">Brain</span>
+            <span class="ttl">[[Security Invariants]]</span>
+            <span class="count">Tier 1</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Single-page solid editor -->
+      <article class="editor-sheet" id="n-editor">
+        <div class="editor-inner">
+          <div class="editor-meta-bar">
+            <span class="badge">Meeting</span>
+            <span class="save-pill">Saved</span>
+            <div class="editor-actions">
+              <button class="btn btn--secondary btn--s" type="button">Pin to chat</button>
+              <button class="btn btn--secondary btn--s" type="button">Pin note</button>
+              <button class="btn btn--secondary btn--s" id="proto-history-jump" type="button">History</button>
+              <button class="btn btn--danger btn--s" type="button">Delete</button>
+            </div>
+          </div>
+
+          <div class="live-rec-strip">
+            <span class="dot rec" aria-hidden="true"></span>
+            <strong>REC 04:12</strong>
+            <span class="sub">Mic + Tab</span>
+            <button class="btn btn--s" type="button">Pause</button>
+            <button class="btn btn--danger btn--s" type="button">Stop</button>
+          </div>
+
+          <input class="editor-title" type="text" value="Q4 Release and Notes v2 Architecture" aria-label="Note title">
+
+          <textarea class="editor-body" aria-label="Note body">Cursor opens directly in the body with zero required fields. Type / to insert a block, paste any URL to create an offline link card, or reference [[Security Invariants]] to link Brain notes. #roadmap #architecture</textarea>
+
+          <div class="inline-tags-row">
+            <span class="badge">#roadmap</span>
+            <span class="badge">#architecture</span>
+            <button class="btn btn--ghost btn--s" type="button">+ Add tag</button>
+          </div>
+
+          <!-- Insert bar -->
+          <div class="insert-wrap" id="n-insert">
+            <button class="btn btn--secondary btn--s" id="proto-insert-toggle" type="button" aria-expanded="true">+ Insert</button>
+            <div class="insert-bar" id="proto-insert-bar" role="toolbar" aria-label="Insert block">
+              <button class="btn btn--ghost btn--s" type="button">Link</button>
+              <button class="btn btn--ghost btn--s" type="button">Image or file</button>
+              <button class="btn btn--ghost btn--s" type="button">Capture from web</button>
+              <button class="btn btn--ghost btn--s" type="button">Assistant</button>
+              <button class="btn btn--ghost btn--s" type="button">Action item</button>
+              <button class="btn btn--ghost btn--s" type="button">Transcript</button>
+              <button class="btn btn--ghost btn--s" type="button">Table</button>
+              <button class="btn btn--ghost btn--s" type="button">Divider</button>
+            </div>
+          </div>
+
+          <!-- Link card block -->
+          <div class="link-card">
+            <div class="link-card-main">
+              <span class="link-card-site">sqlite.org · Offline snapshot cached</span>
+              <span class="link-card-title">SQLite FTS5 Extension: Full-Text Search and BM25 Ranking</span>
+              <span class="link-card-desc">Prefix token queries and multi-column ranking weights stored locally.</span>
+            </div>
+            <div class="link-card-thumb">OG image</div>
+          </div>
+
+          <!-- Media drop-in tiles -->
+          <div class="media-grid">
+            <div class="tile">
+              <div class="tile-thumb">PNG 1280x720</div>
+              <div class="tile-meta">
+                <b>notes-layout-sketch.png</b>
+                <span>image/png · 240 KB · EXIF stripped</span>
+              </div>
+            </div>
+            <div class="tile">
+              <div class="tile-thumb">PDF · 8 pp</div>
+              <div class="tile-meta">
+                <b>security-checklist.pdf</b>
+                <span>application/pdf · 412 KB</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Web capture block -->
+          <blockquote class="capture-quote">
+            <p>"Visible article text of the active tab is clipped only when the user selects Save to note or Clip page."</p>
+            <div class="src">Source: Active Tab Capture · https://docs.satz.example/guardrails · 2026-12-15 18:10 UTC</div>
+          </blockquote>
+
+          <!-- Generated assistant block -->
+          <section class="generated-block" aria-label="Generated assistant block">
+            <div class="generated-head">
+              <span class="badge good">Generated</span>
+              <span class="prov">gemma-4-e4b (local) · from this note</span>
+              <div class="gen-acts">
+                <button class="btn btn--s" type="button">Keep</button>
+                <button class="btn btn--ghost btn--s" type="button">Discard</button>
+                <button class="btn btn--ghost btn--s" type="button">Undo</button>
+              </div>
+            </div>
+            <div>Summary: Keep Markdown files canonical, enforce redirect host checks, and strip EXIF metadata on media drop.</div>
+          </section>
+
+          <!-- Action item block -->
+          <div class="block-card">
+            <label class="task-row"><input type="checkbox" checked><span>Run 10,000-note synthetic search benchmark</span></label>
+            <label class="task-row"><input type="checkbox"><span>Verify redirect-to-private guard tests</span></label>
+          </div>
+
+          <!-- Transcript disclosure -->
+          <div class="disc is-open" id="n-transcript" data-disc>
+            <button class="disc-trigger" type="button" aria-expanded="true">
+              <span>Live Transcript</span>
+              <span class="sub">2 segments · 04:12</span>
+              <span class="chev">v</span>
+            </button>
+            <div class="disc-body"><div class="disc-inner"><div class="disc-content">
+              <div class="seg-row"><span class="seg-ts">00:12</span><span class="badge">Meeting</span><span>Let us keep plain Markdown as source of truth so notes remain portable.</span></div>
+              <div class="seg-row"><span class="seg-ts">00:28</span><span class="badge">You</span><span>Agreed, and every redirect hop gets checked before reading bytes.</span></div>
+            </div></div></div>
+          </div>
+
+          <!-- Version history disclosure -->
+          <div class="disc" id="n-history" data-disc>
+            <button class="disc-trigger" type="button" aria-expanded="false">
+              <span>Version History</span>
+              <span class="sub">2 of 20 hourly snapshots</span>
+              <span class="chev">v</span>
+            </button>
+            <div class="disc-body"><div class="disc-inner"><div class="disc-content">
+              <div class="hist-row"><span class="meta">2026-12-15 18:00</span><span>Added SSRF redirect check notes</span><button class="btn btn--s" type="button">Restore</button></div>
+              <div class="hist-row"><span class="meta">2026-12-15 17:00</span><span>Initial meeting capture</span><button class="btn btn--s" type="button">Restore</button></div>
+            </div></div></div>
+          </div>
+
+          <!-- Brain backlinks & semantic related -->
+          <div class="disc is-open" id="n-brain" data-disc>
+            <button class="disc-trigger" type="button" aria-expanded="true">
+              <span>Brain Connections</span>
+              <span class="sub">1 linked from · 2 related</span>
+              <span class="chev">v</span>
+            </button>
+            <div class="disc-body"><div class="disc-inner"><div class="disc-content">
+              <div class="hist-row"><span class="badge">Linked from</span><span>Security Architecture Overview</span><button class="btn btn--ghost btn--s" type="button">Open</button></div>
+              <div class="hist-row"><span class="badge">Related</span><span>Privacy Invariants for Web Capture</span><button class="btn btn--ghost btn--s" type="button">Link</button></div>
+            </div></div></div>
+          </div>
+        </div>
+      </article>
+    </main>
+  </div>
+</div>
+
+<div class="glass toast-undo" id="proto-undo-toast" hidden role="status">
+  <span>Deleted 2 notes</span>
+  <button class="btn btn--primary btn--s" id="proto-undo-btn" type="button">Undo (10s)</button>
+</div>
+
+<script>
+(function () {
+  const root = document.documentElement;
+  document.querySelectorAll("[data-theme-set]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const th = btn.getAttribute("data-theme-set");
+      root.setAttribute("data-theme", th);
+      document.querySelectorAll("[data-theme-set]").forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    });
+  });
+
+  const motionBtn = document.getElementById("toggle-motion-btn");
+  motionBtn?.addEventListener("click", () => {
+    const on = root.getAttribute("data-motion") !== "reduce";
+    root.setAttribute("data-motion", on ? "reduce" : "full");
+    motionBtn.classList.toggle("is-on", on);
+    motionBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+
+  const bulkBtn = document.getElementById("toggle-bulk-btn");
+  const bulkBar = document.getElementById("proto-bulk-bar");
+  bulkBtn?.addEventListener("click", () => {
+    const show = Boolean(bulkBar?.hidden);
+    if (bulkBar) bulkBar.hidden = !show;
+    bulkBtn.classList.toggle("is-on", show);
+    bulkBtn.setAttribute("aria-pressed", show ? "true" : "false");
+  });
+
+  const undoToast = document.getElementById("proto-undo-toast");
+  document.getElementById("proto-bulk-del")?.addEventListener("click", () => {
+    if (undoToast) undoToast.hidden = false;
+  });
+  document.getElementById("proto-undo-btn")?.addEventListener("click", () => {
+    if (undoToast) undoToast.hidden = true;
+  });
+
+  const recBtn = document.getElementById("proto-rec-btn");
+  const recMenu = document.getElementById("proto-rec-menu");
+  recBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = !recMenu?.classList.contains("is-open");
+    recMenu?.classList.toggle("is-open", open);
+    recBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  document.addEventListener("click", () => {
+    recMenu?.classList.remove("is-open");
+    recBtn?.setAttribute("aria-expanded", "false");
+  });
+
+  const insToggle = document.getElementById("proto-insert-toggle");
+  const insBar = document.getElementById("proto-insert-bar");
+  insToggle?.addEventListener("click", () => {
+    const show = Boolean(insBar?.hidden);
+    if (insBar) insBar.hidden = !show;
+    insToggle.setAttribute("aria-expanded", show ? "true" : "false");
+  });
+
+  document.querySelectorAll("[data-disc]").forEach((disc) => {
+    const trg = disc.querySelector(".disc-trigger");
+    trg?.addEventListener("click", () => {
+      const open = !disc.classList.contains("is-open");
+      disc.classList.toggle("is-open", open);
+      trg.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+  });
+
+  document.getElementById("proto-history-jump")?.addEventListener("click", () => {
+    const hist = document.getElementById("n-history");
+    const trg = hist?.querySelector(".disc-trigger");
+    hist?.classList.add("is-open");
+    trg?.setAttribute("aria-expanded", "true");
+    hist?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+})();
+</script>
+</body>
+</html>

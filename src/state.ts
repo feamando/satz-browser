@@ -17,9 +17,14 @@ import type {
   AudioRecordingSession,
   AudioStatusResponse,
   BookmarkItem,
+  NoteAssistPreview,
+  NoteAssistResult,
   NoteDetail,
   NoteFilterMode,
+  NoteKind,
+  NoteSearchHit,
   NoteSummary,
+  NoteVersionItem,
   BrainCitationItem,
   BrainProposalItem,
   BrainSearchResponse,
@@ -148,6 +153,33 @@ export function setChatArtifactsEnabled(enabled: boolean): void {
   try {
     if (typeof window !== "undefined") {
       window.localStorage.setItem(CHAT_ARTIFACTS_FLAG_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+const NOTES_V2_FLAG_KEY = "notes.v2";
+let notesV2FlagOverride: boolean | null = null;
+
+export function isNotesV2Enabled(): boolean {
+  if (notesV2FlagOverride !== null) return notesV2FlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(NOTES_V2_FLAG_KEY);
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function setNotesV2Enabled(enabled: boolean): void {
+  notesV2FlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(NOTES_V2_FLAG_KEY, enabled ? "true" : "false");
     }
   } catch {
     // Ignore storage access errors
@@ -801,6 +833,43 @@ export interface AppState {
   notesSummarizing: boolean;
   notesSaveStatus: string;
   notesDeleteConfirmId: string | null;
+  notesKindFilter: "all" | NoteKind | "pinned";
+  notesTagFilter: string;
+  notesTypeFilter: "all" | "note" | "link" | "capture" | "asset" | "transcript" | "tag" | "brain";
+  notesSearchHits: NoteSearchHit[];
+  notesSearchTypeCounts: Record<string, number>;
+  notesAvailableTags: Array<{ tag: string; count: number }>;
+  notesBulkSelectedIds: string[];
+  notesBulkMode: boolean;
+  notesUndoDeleteIds: string[];
+  notesUndoExpiresAt: number;
+  notesInsertBarOpen: boolean;
+  notesInsertMode: "" | "link" | "assist" | "table" | "tag";
+  notesRecMenuOpen: boolean;
+  notesCmdSelectedIdx: number;
+  notesAskResult: NoteAssistResult | null;
+  notesCloudPreview: (NoteAssistPreview & {
+    pending_payload?: {
+      action: string;
+      note_id?: string;
+      prompt?: string;
+      model_id?: string;
+      style?: string;
+      target_lang?: string;
+      insert_block?: boolean;
+      is_ask?: boolean;
+    };
+  }) | null;
+  notesVersions: NoteVersionItem[];
+  notesHistoryOpen: boolean;
+  notesTranscriptOpen: boolean;
+  notesBrainOpen: boolean;
+  notesExternalEditBanner: string;
+  notesPhonePane: "library" | "editor";
+  notesBrainConnections: {
+    backlinks: Array<{ note_id: string; slug: string; title: string; anchor: string; kind: string }>;
+    related: Array<{ note_id: string; slug: string; title: string; kind: string; score: number }>;
+  } | null;
 }
 
 export const state: AppState = {
@@ -1135,6 +1204,29 @@ export const state: AppState = {
   notesSummarizing: false,
   notesSaveStatus: "",
   notesDeleteConfirmId: null,
+  notesKindFilter: "all",
+  notesTagFilter: "",
+  notesTypeFilter: "all",
+  notesSearchHits: [],
+  notesSearchTypeCounts: {},
+  notesAvailableTags: [],
+  notesBulkSelectedIds: [],
+  notesBulkMode: false,
+  notesUndoDeleteIds: [],
+  notesUndoExpiresAt: 0,
+  notesInsertBarOpen: false,
+  notesInsertMode: "",
+  notesRecMenuOpen: false,
+  notesCmdSelectedIdx: 0,
+  notesAskResult: null,
+  notesCloudPreview: null,
+  notesVersions: [],
+  notesHistoryOpen: false,
+  notesTranscriptOpen: false,
+  notesBrainOpen: true,
+  notesExternalEditBanner: "",
+  notesPhonePane: "editor",
+  notesBrainConnections: null,
 };
 
 export function escapeHtml(str: string): string {

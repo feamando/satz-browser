@@ -23,6 +23,7 @@ export interface RailActions {
   onSelectMailAccount?: (convId: string, accountId: string | null) => void;
   onNewConversation: () => void;
   onTogglePin: (id: string) => void;
+  onBookmarkConversation?: (id: string) => void;
   onRenameConversation: (id: string, newTitle: string) => void;
   onToggleArchive: (id: string, archived: boolean) => void;
   onDeleteConversation: (id: string) => void;
@@ -267,22 +268,6 @@ export function renderRail(actions: RailActions): void {
           })
           .join("");
 
-  const isAlertConv = (c: Conversation): boolean =>
-    state.watchBadgeConvIds.includes(c.id) ||
-    Boolean(state.sidecar.watch_badges?.includes(c.id)) ||
-    state.audibleConvIds.includes(c.id) ||
-    isConvStreaming(c.id);
-
-  const userAllConvs = [...userPinned, ...recent];
-  const hasAlertConvs = userAllConvs.some(isAlertConv);
-  const convFilter =
-    state.railConvFilter === "alerts" && !hasAlertConvs ? "all" : state.railConvFilter;
-  const filteredUserConvs = userAllConvs.filter((c) => {
-    if (convFilter === "pinned") return Boolean(c.pinned);
-    if (convFilter === "alerts") return isAlertConv(c);
-    return true;
-  });
-
   container.innerHTML = `
     <div class="side-top">
         <div class="brand">
@@ -307,37 +292,28 @@ export function renderRail(actions: RailActions): void {
         <div class="group-label">${escapeHtml(t("rail.work_group"))}</div>
         ${systemPinned.map((c) => renderV2WorkNavRow(c)).join("")}
 
-        <section class="sec-block disc ${acc.conversations ? "is-open" : ""}" data-acc="conversations">
+        <section class="sec-block disc ${acc.pinned ? "is-open" : ""}" data-acc="pinned">
           <div class="sec-head-row">
-            <button class="disc-trigger" type="button" data-acc-toggle="conversations" data-onboard-anchor="conversations" aria-expanded="${acc.conversations ? "true" : "false"}" title="${escapeHtml(t("rail.your_conversations_title"))}">
-              <span class="sec-label">${escapeHtml(t("rail.your_conversations"))}</span>
-              <span class="sec-count">${filteredUserConvs.length}</span>
+            <button class="disc-trigger" type="button" data-acc-toggle="pinned" aria-expanded="${acc.pinned ? "true" : "false"}">
+              <span class="sec-label">${escapeHtml(t("rail.pinned"))}</span>
+              <span class="sec-count">${userPinned.length}</span>
               <span class="chev" aria-hidden="true">${icon("chev", "ico-sm")}</span>
             </button>
           </div>
           <div class="disc-body">
             <div class="disc-inner">
               <div class="disc-list">
-                <div class="seg seg-sm" role="group" aria-label="${escapeHtml(t("rail.your_conversations"))}">
-                  <button type="button" data-rail-conv-filter="all" aria-pressed="${convFilter === "all" ? "true" : "false"}" title="${escapeHtml(t("rail.filter_all_title"))}">${escapeHtml(t("rail.filter_all"))}</button>
-                  ${
-                    hasAlertConvs || convFilter === "alerts"
-                      ? `<button type="button" data-rail-conv-filter="alerts" aria-pressed="${convFilter === "alerts" ? "true" : "false"}" title="${escapeHtml(t("rail.filter_alerts_title"))}">${escapeHtml(t("rail.filter_alerts"))}</button>`
-                      : ""
-                  }
-                  <button type="button" data-rail-conv-filter="pinned" aria-pressed="${convFilter === "pinned" ? "true" : "false"}" title="${escapeHtml(t("rail.filter_pinned_title"))}">${escapeHtml(t("rail.filter_pinned"))}</button>
-                </div>
                 ${
-                  filteredUserConvs.length === 0
-                    ? `<div class="muted" id="rail-empty-recent">${escapeHtml(t("common.none"))}</div>`
-                    : filteredUserConvs.map((c) => renderConversationRow(c, c.id === activeId)).join("")
+                  userPinned.length === 0
+                    ? `<div class="muted">${escapeHtml(t("common.none"))}</div>`
+                    : userPinned.map((c) => renderConversationRow(c, c.id === activeId)).join("")
                 }
               </div>
             </div>
           </div>
         </section>
 
-        <section class="sec-block disc ${acc.sources ?"is-open" : ""}" data-acc="sources">
+        <section class="sec-block disc ${acc.sources ? "is-open" : ""}" data-acc="sources">
           <div class="sec-head-row">
             <button class="disc-trigger" type="button" data-acc-toggle="sources" data-onboard-anchor="bookmarks" aria-expanded="${acc.sources ? "true" : "false"}" title="${escapeHtml(t("rail.bookmarks_title"))}">
               <span class="sec-label">${escapeHtml(t("rail.saved"))}</span>
@@ -351,7 +327,7 @@ export function renderRail(actions: RailActions): void {
                 ${renderBookmarksRowsHtml()}
                 <button
                   id="rail-bookmark-current-btn"
-                  class="btn btn--secondary btn--s btn--s rail-bm-action"
+                  class="btn btn--secondary btn--s rail-bm-action"
                   type="button"
                   title="${escapeHtml(t("rail.bookmark_current_title", { mod: MOD_LABEL }))}"
                 >
@@ -368,7 +344,28 @@ export function renderRail(actions: RailActions): void {
           </div>
         </section>
 
-        <section class="sec-block disc ${acc.archived ?"is-open" : ""}" data-acc="archived">
+        <section class="sec-block disc ${acc.conversations ? "is-open" : ""}" data-acc="conversations">
+          <div class="sec-head-row">
+            <button class="disc-trigger" type="button" data-acc-toggle="conversations" data-onboard-anchor="conversations" aria-expanded="${acc.conversations ? "true" : "false"}" title="${escapeHtml(t("rail.your_conversations_title"))}">
+              <span class="sec-label">${escapeHtml(t("rail.conversations"))}</span>
+              <span class="sec-count">${recent.length}</span>
+              <span class="chev" aria-hidden="true">${icon("chev", "ico-sm")}</span>
+            </button>
+          </div>
+          <div class="disc-body">
+            <div class="disc-inner">
+              <div class="disc-list">
+                ${
+                  recent.length === 0
+                    ? `<div class="muted" id="rail-empty-recent">${escapeHtml(t("common.none"))}</div>`
+                    : recent.map((c) => renderConversationRow(c, c.id === activeId)).join("")
+                }
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec-block disc ${acc.archived ? "is-open" : ""}" data-acc="archived">
           <div class="sec-head-row">
             <button class="disc-trigger" id="rail-toggle-archived" type="button" data-acc-toggle="archived" aria-expanded="${acc.archived ? "true" : "false"}">
               <span class="sec-label">${escapeHtml(t("rail.archived"))}</span>
@@ -623,8 +620,8 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
       : "";
 
   const isRowSelected = isCommonMailActive || isNormalConvActive;
-  const rowCls = `conv-row ${isRowSelected ? "on" : ""}`;
-  const pinLabel = c.pinned ? t("common.unpin") : t("common.pin");
+  const rowCls = `conv-row ${isRowSelected ? "on" : ""} ${menuOpen ? "is-hover" : ""}`.trim();
+  const pinLabel = c.pinned ? t("common.unpin_tab") : t("common.pin_tab");
   const titleHtml = isRenaming
     ? `<input id="rail-rename-input-${escapeHtml(c.id)}" class="input row-rename-input" type="text" value="${escapeHtml(c.title)}" />`
     : `<span class="lbl row-title">${escapeHtml(displayTitle)}</span>`;
@@ -635,7 +632,7 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
         <span class="row-meta">${escapeHtml(countLabel)}</span>
         <span class="row-acts">
           <button class="ibtn ibtn--s" type="button" data-action-pin="${escapeHtml(c.id)}" aria-label="${escapeHtml(pinLabel)}" title="${escapeHtml(pinLabel)}">${icon("pin", "ico-sm")}</button>
-          <button class="ibtn ibtn--s" type="button" data-menu-conv-id="${escapeHtml(c.id)}" aria-label="${escapeHtml(t("rail.actions"))}" title="${escapeHtml(t("rail.actions"))}">${icon("more", "ico-sm")}</button>
+          <button class="ibtn ibtn--s" type="button" data-menu-conv-id="${escapeHtml(c.id)}" aria-label="${escapeHtml(t("rail.actions"))}" aria-expanded="${menuOpen ? "true" : "false"}" title="${escapeHtml(t("rail.actions"))}">${icon("more", "ico-sm")}</button>
         </span>
       </span>
     `;
@@ -661,11 +658,12 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
       ${
         menuOpen
           ? `
-            <div class="menu row-menu-pop">
-              <button class="menu-item" type="button" data-action-pin="${escapeHtml(c.id)}">${escapeHtml(c.pinned ? t("common.unpin") : t("common.pin"))}</button>
-              <button class="menu-item" type="button" data-action-rename="${escapeHtml(c.id)}">${escapeHtml(t("common.rename"))}</button>
-              <button class="menu-item" type="button" data-action-archive="${escapeHtml(c.id)}" data-archived="${c.status === "archived" ? "1" : "0"}" title="${escapeHtml(c.status === "archived" ? t("rail.restore_title") : t("rail.archive_title", { mod: MOD_LABEL.toUpperCase() }))}"><span>${escapeHtml(c.status === "archived" ? t("common.restore") : t("common.archive"))}</span>${c.status === "archived" ? "" : `<span class="end">${escapeHtml(MOD_LABEL.toUpperCase())}+W</span>`}</button>
-              <button class="menu-item" type="button" data-action-delete="${escapeHtml(c.id)}">${escapeHtml(t("common.delete"))}</button>
+            <div class="menu row-menu-pop" role="menu">
+              <button class="menu-item" type="button" role="menuitem" data-action-pin="${escapeHtml(c.id)}">${icon("pin", "ico-sm")}<span>${escapeHtml(pinLabel)}</span></button>
+              <button class="menu-item" type="button" role="menuitem" data-action-bookmark="${escapeHtml(c.id)}">${icon("star", "ico-sm")}<span>${escapeHtml(t("common.bookmark"))}</span></button>
+              <button class="menu-item" type="button" role="menuitem" data-action-archive="${escapeHtml(c.id)}" data-archived="${c.status === "archived" ? "1" : "0"}" title="${escapeHtml(c.status === "archived" ? t("rail.restore_title") : t("rail.archive_title", { mod: MOD_LABEL.toUpperCase() }))}">${icon(c.status === "archived" ? "reload" : "archive", "ico-sm")}<span>${escapeHtml(c.status === "archived" ? t("common.restore") : t("common.archive"))}</span>${c.status === "archived" ? "" : `<span class="end">${escapeHtml(MOD_LABEL.toUpperCase())}+W</span>`}</button>
+              <button class="menu-item" type="button" role="menuitem" data-action-rename="${escapeHtml(c.id)}">${icon("compose", "ico-sm")}<span>${escapeHtml(t("common.rename"))}</span></button>
+              <button class="menu-item danger" type="button" role="menuitem" data-action-delete="${escapeHtml(c.id)}">${icon("trash", "ico-sm")}<span>${escapeHtml(t("common.delete"))}</span></button>
             </div>
           `
           : ""
@@ -691,19 +689,6 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       next.focus();
       next.setSelectionRange(pos, pos);
     }
-  });
-
-  container.querySelectorAll("[data-rail-conv-filter]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const f = (btn as HTMLElement).getAttribute("data-rail-conv-filter") as
-        | "all"
-        | "alerts"
-        | "pinned"
-        | null;
-      if (!f) return;
-      state.railConvFilter = f;
-      renderRail(actions);
-    });
   });
 
   container.querySelectorAll("[data-acc-toggle]").forEach((btn) => {
@@ -817,6 +802,7 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     row.addEventListener("click", (e) => {
       const target = e.target as HTMLElement;
       if (
+        target.closest(".row-acts") ||
         target.closest("[data-menu-conv-id]") ||
         target.closest("[data-action-pin]") ||
         target.tagName.toLowerCase() === "input"
@@ -879,6 +865,12 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     });
   });
 
+  container.querySelectorAll(".row-acts button, .row-menu-pop, .row-menu-pop button").forEach((el) => {
+    el.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+    });
+  });
+
   container.querySelectorAll("[data-menu-conv-id]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -886,6 +878,12 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       if (!id) return;
       state.openMenuConvId = state.openMenuConvId === id ? null : id;
       renderRail(actions);
+      if (state.openMenuConvId) {
+        const pop = document.querySelector("#region-rail .row-menu-pop") as HTMLElement | null;
+        if (pop && typeof pop.scrollIntoView === "function") {
+          pop.scrollIntoView({ block: "nearest" });
+        }
+      }
     });
   });
 
@@ -898,8 +896,22 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     });
   });
 
+  container.querySelectorAll("[data-action-bookmark]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = (btn as HTMLElement).getAttribute("data-action-bookmark");
+      state.openMenuConvId = null;
+      if (id && actions.onBookmarkConversation) {
+        actions.onBookmarkConversation(id);
+      } else {
+        renderRail(actions);
+      }
+    });
+  });
+
   container.querySelectorAll("[data-action-rename]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
       const id = (btn as HTMLElement).getAttribute("data-action-rename");
       state.openMenuConvId = null;
       state.renamingConvId = id;
@@ -941,7 +953,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
   }
 
   container.querySelectorAll("[data-action-archive]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
       const el = btn as HTMLElement;
       const id = el.getAttribute("data-action-archive");
       const isArchived = el.getAttribute("data-archived") === "1";
@@ -951,7 +964,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
   });
 
   container.querySelectorAll("[data-action-delete]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
       const id = (btn as HTMLElement).getAttribute("data-action-delete");
       state.openMenuConvId = null;
       if (id) actions.onDeleteConversation(id);

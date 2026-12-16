@@ -2209,6 +2209,137 @@ class TestCloudWebSearchHarness(unittest.TestCase):
                 )
             self.assertIn("rate limit exceeded", str(sse_ctx.exception).lower())
 
+    def test_rhs_open_tab_control_and_guardrails(self) -> None:
+        import os
+
+        yt_tab = {
+            "tab_id": "tab-yt-1",
+            "source_id": "tab-yt-1",
+            "url": "https://www.youtube.com/watch?v=abc123def45",
+            "title": "SKAI Channel Video",
+            "domain": "youtube.com",
+            "is_active": True,
+        }
+        h_yt = self._new_harness(
+            user_msg="find other clips from SKAI",
+            allow_web_tools=False,
+            open_tabs=[dict(yt_tab)],
+            in_tab_panel=True,
+        )
+        yt_tools = {t["name"] for t in h_yt._active_tools_spec(allow_web_tools=False, allow_actor_tools=True)}
+        self.assertIn("get_page_controls", yt_tools)
+        self.assertIn("control_open_tab", yt_tools)
+        self.assertIn("navigate_active_tab", yt_tools)
+        self.assertIn("open_and_read_url", yt_tools)
+
+        # Bridge execution flow: GET controls ("elements" field from Rust), fill_submit search bar, back, and navigate in place
+        seen_bridge: list[tuple[str, str, object]] = []
+
+        def fake_yt_bridge(method: str, path: str, payload=None):
+            seen_bridge.append((method, path, payload))
+            if path == "/tabs":
+                return {"ok": True, "tabs": [dict(yt_tab)]}
+            if path == "/tab/affordances":
+                return {
+                    "ok": True,
+                    "tab_id": "tab-yt-1",
+                    "elements": [
+                        {"eid": "e1", "role": "searchbox", "type": "search", "label": "Search"},
+                        {"eid": "e2", "role": "button", "type": "button", "label": "Buy Merch"},
+                        {"eid": "e3", "role": "input", "type": "password", "label": "Password"},
+                    ],
+                }
+            if path == "/tab/action":
+                return {
+                    "ok": True,
+                    "status": "submitted",
+                    "action_kind": payload.get("action_kind"),
+                    "clicked_label": "Search",
+                    "url": "https://www.youtube.com/results?search_query=SKAI",
+                    "title": "SKAI - YouTube",
+                    "excerpt": "SKAI Official Music Videos results list",
+                    "elements": [{"eid": "e10", "role": "link", "type": "link", "label": "SKAI - Next Clip"}],
+                }
+            if path == "/tab/control":
+                return {
+                    "ok": True,
+                    "action": payload.get("action"),
+                    "tab_id": "tab-yt-1",
+                    "url": yt_tab["url"],
+                    "title": yt_tab["title"],
+                    "excerpt": "Returned to watch page",
+                    "elements": [],
+                }
+            if path == "/tab/open_and_capture":
+                return {
+                    "ok": True,
+                    "tab_id": payload.get("tab_id") or "tab-yt-1",
+                    "url": payload.get("url"),
+                    "title": "SKAI Results",
+                    "visible_text": "Loaded SKAI search results on active tab",
+                    "elements": [{"eid": "e11", "role": "link", "type": "link", "label": "SKAI Live Session"}],
+                }
+            return {"ok": False}
+
+        with mock.patch.dict(os.environ, {"SATZ_WEBVIEW_BRIDGE_URL": "http://127.0.0.1:19999"}), mock.patch.object(
+            self.rt, "webview_bridge_hook", new=fake_yt_bridge, create=True
+        ):
+            ctrl_res = h_yt.execute_get_page_controls("tab-yt-1")
+            self.assertTrue(ctrl_res["ok"])
+            self.assertEqual(ctrl_res["count"], 2)  # password element stripped by sanitize_affordances
+
+            # Sensitive / purchase actions on current page are blocked from direct execution and directed to propose_tab_action
+            blocked_buy = h_yt.execute_control_open_tab("click", eid="e2")
+            self.assertFalse(blocked_buy["ok"])
+            self.assertTrue(blocked_buy.get("requires_confirm"))
+            blocked_lbl = h_yt.execute_control_open_tab("click", element_label="Checkout now")
+            self.assertFalse(blocked_lbl["ok"])
+            self.assertTrue(blocked_lbl.get("requires_confirm"))
+
+            act_res = h_yt.execute_control_open_tab("fill", element_label="Search", value="SKAI", submit=True)
+            self.assertTrue(act_res["ok"])
+            self.assertEqual(act_res["url"], "https://www.youtube.com/results?search_query=SKAI")
+            self.assertTrue(h_yt.tab_list_updated)
+
+            back_res = h_yt.execute_control_open_tab("back")
+            self.assertTrue(back_res["ok"])
+            self.assertEqual(back_res["action"], "back")
+
+            nav_res = h_yt.execute_navigate_active_tab("https://www.youtube.com/results?search_query=SKAI")
+            self.assertTrue(nav_res["ok"])
+            self.assertEqual(nav_res["tab_id"], "tab-yt-1")
+
+        # Verify explicit active tab_id was passed to /tab/open_and_capture and /tab/action received expected_origin
+        nav_call = next(p for _, path, p in seen_bridge if path == "/tab/open_and_capture")
+        self.assertEqual(nav_call["tab_id"], "tab-yt-1")
+        act_call = next(p for _, path, p in seen_bridge if path == "/tab/action")
+        self.assertEqual(act_call["expected_origin"], "https://www.youtube.com")
+        self.assertEqual(act_call["action_kind"], "fill_submit")
+
+        # Offline / bridge-unavailable fallback queues client_tab_commands instead of failing silently
+        h_q = self._new_harness(
+            user_msg="go back and open trending on youtube",
+            allow_web_tools=False,
+            open_tabs=[dict(yt_tab)],
+            in_tab_panel=True,
+        )
+        with mock.patch.dict(os.environ, {"SATZ_WEBVIEW_BRIDGE_URL": ""}):
+            q_back = h_q.execute_control_open_tab("back")
+        self.assertTrue(q_back["ok"])
+        self.assertTrue(q_back.get("client_queued"))
+        self.assertEqual(h_q.client_tab_commands, [{"cmd": "control", "tab_id": "tab-yt-1", "action": "back"}])
+
+        # Passive summary prompt does NOT unlock control_open_tab (Read/Act boundary preserved)
+        h_passive = self._new_harness(
+            user_msg="Summarize what this page says.",
+            allow_web_tools=False,
+            open_tabs=[dict(yt_tab)],
+            in_tab_panel=True,
+        )
+        passive_tools = {t["name"] for t in h_passive._active_tools_spec(allow_web_tools=False, allow_actor_tools=True)}
+        self.assertNotIn("control_open_tab", passive_tools)
+        self.assertTrue(h_passive.execute_control_open_tab("click", element_label="Play").get("blocked"))
+
 
 if __name__ == "__main__":
     unittest.main()

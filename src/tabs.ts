@@ -11,6 +11,7 @@ export interface TopBarActions {
   onNavigateAddress: (tabId: string, url: string) => void;
   onTranslateTab?: (tabId: string, force?: boolean) => void;
   onWatchTab: (tabId: string) => void;
+  onClipTabToNote?: (tabId: string) => void;
   onAutofillTab: (tabId: string) => void;
   onToggleCodesPopover: (tabId: string) => void;
   onRunComparer: () => void;
@@ -369,7 +370,7 @@ export function renderTopBar(actions: TopBarActions): void {
       }
       ${
         siteTab
-          ? `<button class="${topIconBtnCls}" type="button" data-watch-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.watch_title"))}">${icon("watch")}</button>`
+          ? `<button class="${topIconBtnCls}" type="button" data-clip-tab-note="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.clip_note_title"))}">${icon("doc")}</button><button class="${topIconBtnCls}" type="button" data-watch-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.watch_title"))}">${icon("watch")}</button>`
           : ""
       }
       ${recControlsHtml}
@@ -508,6 +509,15 @@ export function renderTopBar(actions: TopBarActions): void {
     });
   });
 
+  container.querySelectorAll("[data-clip-tab-note]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tabId = (btn as HTMLElement).getAttribute("data-clip-tab-note");
+      if (tabId) {
+        actions.onClipTabToNote?.(tabId);
+      }
+    });
+  });
+
   container.querySelectorAll("[data-codes-pill-tab]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -639,20 +649,6 @@ export function renderTabStrip(actions: TabStripActions): void {
     `
     : "";
 
-  const isNotesListActive =
-    !state.compareMode && state.activeTabId === "notes-lane:list";
-  const notesTotalCount =
-    state.notesTotalCount || (state.sidecar.notes?.total_notes ?? 0);
-  const notesLaneTabsHtml = isNotesConv
-    ? `
-      <button type="button" class="tab tab-pinned ${isNotesListActive ?"active on" : ""}" aria-selected="${isNotesListActive ? "true" : "false"}" data-notes-lane-tab="list" title="${escapeHtml(t("top.notes_list_title"))}">
-        ${icon("doc", "ico-sm")}
-        <span>${escapeHtml(t("common.notes"))}</span>
-        ${notesTotalCount > 0 ? `<span class="count">${notesTotalCount}</span>` : ""}
-      </button>
-    `
-    : "";
-
   const isManualSettingsActive =
     !state.compareMode && state.activeTabId === "settings-manual";
   const isManualNewsSettingsActive =
@@ -679,13 +675,12 @@ export function renderTabStrip(actions: TabStripActions): void {
 
   const laneTabsContentHtml = `
     <button type="button" class="${isChatActive ?"active on" : ""}" aria-selected="${isChatActive ? "true" : "false"}" data-tab-id="chat">
-      ${icon("chat", "ico-sm")}
-      <span>${escapeHtml(t("common.chat"))}</span>
+      ${icon(isNotesConv ? "doc" : "chat", "ico-sm")}
+      <span>${escapeHtml(isNotesConv ? t("common.notes") : t("common.chat"))}</span>
     </button>
     ${mailLaneTabsHtml}
     ${newsLaneTabsHtml}
     ${drivesLaneTabsHtml}
-    ${notesLaneTabsHtml}
     ${settingsLaneTabsHtml}
   `;
 
@@ -780,15 +775,6 @@ export function renderTabStrip(actions: TabStripActions): void {
       const lane = (el as HTMLElement).getAttribute("data-drives-lane-tab");
       if (lane) {
         actions.onSelectTab(`drives-lane:${lane}`);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-notes-lane-tab]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const lane = (el as HTMLElement).getAttribute("data-notes-lane-tab");
-      if (lane) {
-        actions.onSelectTab(`notes-lane:${lane}`);
       }
     });
   });
@@ -893,8 +879,7 @@ export async function syncWebviewsNow(): Promise<void> {
         state.activeTabId === "news-settings-manual" ||
         state.activeTabId.startsWith("lane:") ||
         state.activeTabId.startsWith("news-lane:") ||
-        state.activeTabId.startsWith("drives-lane:") ||
-        state.activeTabId.startsWith("notes-lane:")))
+        state.activeTabId.startsWith("drives-lane:")))
   ) {
     await apiSyncTabWebviews([]);
     return;

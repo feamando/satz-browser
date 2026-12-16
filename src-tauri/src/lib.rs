@@ -19,12 +19,12 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use webview_manager::{
     apply_tab_translation_segments_impl, autofill_tab_credentials_impl,
-    capture_open_tabs_for_conversation, close_tab_webview, control_tab_webview_impl,
-    extract_tab_translation_dom_impl, focus_webview_impl, get_audio_state_snapshot,
-    navigate_and_capture_tab_impl, navigate_tab_webview_impl, resync_fullscreen_webview_bounds,
-    run_tab_action_impl, run_tab_unsubscribe_actor_impl, start_webview_bridge,
-    sync_tab_webviews_impl, AudioStateChangedPayload, TabActionPayload, TabBoundsSpec,
-    WebviewManagerState,
+    capture_open_tabs_for_conversation, clip_active_tab_article_impl, close_tab_webview,
+    control_tab_webview_impl, extract_tab_translation_dom_impl, focus_webview_impl,
+    get_audio_state_snapshot, navigate_and_capture_tab_impl, navigate_tab_webview_impl,
+    resync_fullscreen_webview_bounds, run_tab_action_impl, run_tab_unsubscribe_actor_impl,
+    start_webview_bridge, sync_tab_webviews_impl, AudioStateChangedPayload, TabActionPayload,
+    TabBoundsSpec, WebviewManagerState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +376,21 @@ async fn navigate_and_capture_tab(
 }
 
 #[tauri::command]
+async fn clip_active_tab_article(
+    app: AppHandle,
+    tab_id: String,
+    user_action: bool,
+) -> Result<serde_json::Value, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let wv = app_clone.state::<WebviewManagerState>();
+        clip_active_tab_article_impl(&app_clone, &wv, &tab_id, user_action)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn execute_tab_unsubscribe_actor(
     app: AppHandle,
     tab_id: String,
@@ -658,6 +673,177 @@ fn decode_base64_bytes(raw: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+const MAX_NOTES_ASSET_BYTES: usize = 25 * 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct NotesDropAssetPayload {
+    filename: String,
+    mime: String,
+    bytes: usize,
+    data_b64: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct NotesFileDropEvent {
+    kind: String,
+    paths: Vec<String>,
+}
+
+fn encode_base64_bytes(raw: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
+    for chunk in raw.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) & 0x3f] as char);
+        out.push(TABLE[(triple >> 12) & 0x3f] as char);
+        out.push(if chunk.len() > 1 { TABLE[(triple >> 6) & 0x3f] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[triple & 0x3f] as char } else { '=' });
+    }
+    out
+}
+
+fn sniff_notes_asset_mime(filename: &str, raw: &[u8]) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("Attachment is empty.".to_string());
+    }
+    if raw.len() > MAX_NOTES_ASSET_BYTES {
+        return Err("Attachment exceeds 25 MB limit.".to_string());
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let sniffed: Option<&str> = if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if raw.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if raw.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
+        Some("audio/wav")
+    } else if raw.starts_with(b"ID3") || (raw.len() >= 2 && raw[0] == 0xff && (raw[1] & 0xe0) == 0xe0) {
+        Some("audio/mpeg")
+    } else if raw.starts_with(b"OggS") {
+        Some("audio/ogg")
+    } else if raw.starts_with(b"fLaC") {
+        Some("audio/flac")
+    } else if raw.starts_with(b"\x1a\x45\xdf\xa3") {
+        Some("video/webm")
+    } else if raw.len() >= 12 && &raw[4..8] == b"ftyp" {
+        let brand = &raw[8..12];
+        if brand == b"qt  " {
+            Some("video/quicktime")
+        } else if brand == b"M4A " {
+            Some("audio/mp4")
+        } else {
+            Some("video/mp4")
+        }
+    } else if raw.starts_with(b"MZ")
+        || raw.starts_with(b"\x7fELF")
+        || raw.starts_with(b"PK\x03\x04")
+        || raw.starts_with(b"\xca\xfe\xba\xbe")
+        || raw.starts_with(b"\xcf\xfa\xed\xfe")
+    {
+        None
+    } else {
+        let head = std::str::from_utf8(&raw[..raw.len().min(512)])
+            .unwrap_or("")
+            .trim_start()
+            .to_ascii_lowercase();
+        if head.starts_with("#!")
+            || head.starts_with("<!doctype html")
+            || head.starts_with("<html")
+            || head.starts_with("<script")
+            || head.starts_with("<svg")
+            || head.starts_with("<?xml")
+        {
+            None
+        } else if raw[..raw.len().min(8192)].contains(&0) || std::str::from_utf8(raw).is_err() {
+            None
+        } else if matches!(ext.as_str(), "md" | "markdown") {
+            Some("text/markdown")
+        } else if matches!(ext.as_str(), "txt" | "log" | "csv" | "") {
+            Some("text/plain")
+        } else {
+            None
+        }
+    };
+
+    let mime = sniffed.ok_or_else(|| format!("Unsupported or unsafe attachment type for {filename}"))?;
+    let ext_matches = match ext.as_str() {
+        "" => true,
+        "png" => mime == "image/png",
+        "jpg" | "jpeg" => mime == "image/jpeg",
+        "gif" => mime == "image/gif",
+        "webp" => mime == "image/webp",
+        "pdf" => mime == "application/pdf",
+        "txt" | "log" | "csv" => mime == "text/plain",
+        "md" | "markdown" => mime == "text/markdown" || mime == "text/plain",
+        "wav" => mime == "audio/wav",
+        "mp3" => mime == "audio/mpeg",
+        "ogg" => mime == "audio/ogg",
+        "flac" => mime == "audio/flac",
+        "m4a" => mime == "audio/mp4" || mime == "video/mp4",
+        "mp4" => mime == "video/mp4" || mime == "audio/mp4",
+        "webm" => mime == "video/webm",
+        "mov" => mime == "video/quicktime" || mime == "video/mp4",
+        _ => false,
+    };
+    if !ext_matches {
+        return Err(format!("Extension .{ext} does not match detected MIME {mime}"));
+    }
+    Ok(mime.to_string())
+}
+
+fn read_notes_drop_asset_impl(path: &Path) -> Result<NotesDropAssetPayload, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot inspect dropped file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Only regular files can be attached to notes.".to_string());
+    }
+    if meta.len() > MAX_NOTES_ASSET_BYTES as u64 {
+        return Err("Dropped file exceeds 25 MB limit.".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read dropped file: {e}"))?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    let mime = sniff_notes_asset_mime(&filename, &bytes)?;
+    Ok(NotesDropAssetPayload {
+        filename,
+        mime,
+        bytes: bytes.len(),
+        data_b64: encode_base64_bytes(&bytes),
+    })
+}
+
+#[tauri::command]
+fn read_notes_drop_asset(path: String) -> Result<NotesDropAssetPayload, String> {
+    read_notes_drop_asset_impl(Path::new(&path))
+}
+
+#[tauri::command]
+fn validate_notes_paste_asset(filename: String, data_b64: String) -> Result<NotesDropAssetPayload, String> {
+    let bytes = decode_base64_bytes(&data_b64)?;
+    let mime = sniff_notes_asset_mime(&filename, &bytes)?;
+    Ok(NotesDropAssetPayload {
+        filename,
+        mime,
+        bytes: bytes.len(),
+        data_b64,
+    })
 }
 
 fn normalize_export_extension(ext: &str) -> String {
@@ -1942,6 +2128,7 @@ pub fn run() {
             reorder_tabs,
             navigate_tab,
             navigate_and_capture_tab,
+            clip_active_tab_article,
             execute_tab_unsubscribe_actor,
             execute_tab_action,
             extract_tab_translation_dom,
@@ -1968,6 +2155,8 @@ pub fn run() {
             get_db_path,
             get_audio_state,
             save_exported_file,
+            read_notes_drop_asset,
+            validate_notes_paste_asset,
             open_external_mailto,
             get_sidecar_config,
             prepare_for_update,
@@ -1988,6 +2177,24 @@ pub fn run() {
                 ..
             } if label == "main" => {
                 resync_fullscreen_webview_bounds(app_handle);
+            }
+            RunEvent::WindowEvent {
+                ref label,
+                event: tauri::WindowEvent::DragDrop(ref drop_ev),
+                ..
+            } if label == "main" => match drop_ev {
+                tauri::DragDropEvent::Enter { paths, .. } => {
+                    let p_strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                    let _ = app_handle.emit("satz://notes-file-drop", NotesFileDropEvent { kind: "enter".to_string(), paths: p_strs });
+                }
+                tauri::DragDropEvent::Drop { paths, .. } => {
+                    let p_strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                    let _ = app_handle.emit("satz://notes-file-drop", NotesFileDropEvent { kind: "drop".to_string(), paths: p_strs });
+                }
+                tauri::DragDropEvent::Leave => {
+                    let _ = app_handle.emit("satz://notes-file-drop", NotesFileDropEvent { kind: "leave".to_string(), paths: Vec::new() });
+                }
+                _ => {}
             }
             RunEvent::Exit => {
                 if let Some(audio) = app_handle.try_state::<AudioCaptureState>() {
@@ -2175,6 +2382,38 @@ mod tests {
         .unwrap();
         assert!(crash_log.contains("\"event\":\"sidecar_exit\""));
         assert!(crash_log.contains("\"code\":1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_notes_asset_drop_limits_and_mime_sniffing() {
+        let tmp = std::env::temp_dir().join(format!("satz_notes_drop_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let png_path = tmp.join("résumé-📷.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let ok_res = read_notes_drop_asset_impl(&png_path).expect("valid PNG should pass");
+        assert_eq!(ok_res.mime, "image/png");
+        assert_eq!(ok_res.bytes, png_bytes.len());
+        assert_eq!(decode_base64_bytes(&ok_res.data_b64).unwrap(), png_bytes);
+
+        // Type spoofing: EXE bytes with .png extension refused
+        let spoof_path = tmp.join("evil.png");
+        std::fs::write(&spoof_path, b"MZ\x90\x00\x03\x00").unwrap();
+        assert!(read_notes_drop_asset_impl(&spoof_path).is_err());
+
+        // HTML script disguised as .txt refused
+        let html_path = tmp.join("trap.txt");
+        std::fs::write(&html_path, b"<script>alert(1)</script>").unwrap();
+        assert!(read_notes_drop_asset_impl(&html_path).is_err());
+
+        // Oversize (> 25 MB) refused
+        let big_path = tmp.join("huge.txt");
+        std::fs::write(&big_path, vec![b'a'; MAX_NOTES_ASSET_BYTES + 1]).unwrap();
+        assert!(read_notes_drop_asset_impl(&big_path).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -61,11 +61,19 @@ import type {
   NewsSourceEntry,
   NewsStoryCluster,
   NewsTopicItem,
+  NoteAssetItem,
+  NoteAssistPreview,
+  NoteAssistResult,
+  NoteBlock,
+  NoteCaptureItem,
   NoteDetail,
-  NoteFilterMode,
+  NoteKind,
+  NoteLinkCard,
   NoteMode,
+  NoteSearchResponse,
   NotesListResponse,
   NoteSummary,
+  NoteVersionItem,
   PageTranslationBlock,
   ProfileStatusSummary,
   ProviderRegistryState,
@@ -1751,6 +1759,19 @@ async function consumeSseStream<T extends Record<string, unknown>>(
   return { stalled, streamError };
 }
 
+export interface ClientTabCommand {
+  cmd: "navigate" | "control" | "action";
+  tab_id?: string;
+  url?: string;
+  action?: "back" | "forward" | "reload";
+  action_kind?: string;
+  expected_origin?: string;
+  eid?: string;
+  element_label?: string;
+  value?: string;
+  selector_hint?: unknown;
+}
+
 export async function sidecarStreamChat(
   model: LocalModelId,
   messages: Array<{ role: string; content: string; images?: ChatImageAttachment[] }>,
@@ -1771,7 +1792,9 @@ export async function sidecarStreamChat(
   stagedFiles?: StagedSettingsFile[],
   drives?: boolean,
   effortOpts?: { effortOverride?: string; minEffort?: string },
-  onArtifacts?: (artifacts: import("./chat_artifacts/types").ChatArtifact[]) => void
+  onArtifacts?: (artifacts: import("./chat_artifacts/types").ChatArtifact[]) => void,
+  inTabPanel = false,
+  onClientTabCommands?: (cmds: ClientTabCommand[]) => void
 ): Promise<{
   source_ids: string[];
   cited_sources?: CitedSourcePreview[];
@@ -1794,6 +1817,7 @@ export async function sidecarStreamChat(
   routing_info?: RoutingDecisionInfo;
   tools_used?: string[];
   tab_list_updated?: boolean;
+  client_tab_commands?: ClientTabCommand[];
   error?: string;
   stalled?: boolean;
 }> {
@@ -1811,6 +1835,7 @@ export async function sidecarStreamChat(
       conversation_id: conversationId ?? "",
       user_overrode_model: Boolean(userOverrodeModel),
       open_tabs: openTabs ?? [],
+      in_tab_panel: Boolean(inTabPanel),
       origin: origin ?? "chat",
       staged_files: stagedFiles ?? [],
       ...(effortOpts?.effortOverride ? { effort_override: effortOpts.effortOverride } : {}),
@@ -1842,6 +1867,7 @@ export async function sidecarStreamChat(
   let routingInfo: RoutingDecisionInfo | undefined;
   let toolsUsed: string[] | undefined;
   let tabListUpdated = false;
+  let clientTabCommands: ClientTabCommand[] | undefined;
   let streamError: string | undefined;
 
   type ChatSseEvent = {
@@ -1871,6 +1897,7 @@ export async function sidecarStreamChat(
     routing_info?: RoutingDecisionInfo;
     tools_used?: string[];
     tab_list_updated?: boolean;
+    client_tab_commands?: ClientTabCommand[];
   };
 
   const { stalled, streamError: stallErr } = await consumeSseStream<ChatSseEvent>(
@@ -1879,6 +1906,10 @@ export async function sidecarStreamChat(
     (payload) => {
       if (payload.phase === "heartbeat") {
         return;
+      }
+      if (payload.client_tab_commands && Array.isArray(payload.client_tab_commands) && payload.client_tab_commands.length > 0) {
+        clientTabCommands = payload.client_tab_commands;
+        if (onClientTabCommands) onClientTabCommands(payload.client_tab_commands);
       }
       if (payload.tab_list_updated) {
         tabListUpdated = true;
@@ -1984,6 +2015,7 @@ export async function sidecarStreamChat(
     routing_info: routingInfo,
     tools_used: toolsUsed,
     tab_list_updated: tabListUpdated,
+    client_tab_commands: clientTabCommands,
     error: streamError,
     stalled,
   };
@@ -5764,56 +5796,15 @@ export async function sidecarStreamAudioSession(
   }
 }
 
-export async function sidecarListNotes(params?: {
-  query?: string;
-  mode?: NoteFilterMode;
-  limit?: number;
-  offset?: number;
-}): Promise<NotesListResponse> {
-  try {
-    const qs = new URLSearchParams({
-      q: params?.query ?? "",
-      mode: params?.mode ?? "all",
-      limit: String(params?.limit ?? 60),
-      offset: String(params?.offset ?? 0),
-    });
-    const res = await sidecarFetch(`/notes?${qs.toString()}`);
-    if (!res.ok) {
-      return {
-        notes: [],
-        total: 0,
-        counts: { all: 0, meeting: 0, thought: 0, manual: 0, pinned: 0 },
-        locked: res.status === 403,
-      };
-    }
-    return await res.json();
-  } catch {
-    return {
-      notes: [],
-      total: 0,
-      counts: { all: 0, meeting: 0, thought: 0, manual: 0, pinned: 0 },
-      locked: false,
-    };
-  }
-}
-
-export async function sidecarGetNoteDetail(
-  idOrSlug: string
-): Promise<{ ok: boolean; note?: NoteDetail; error?: string }> {
-  try {
-    const qs = new URLSearchParams({ id: idOrSlug });
-    const res = await sidecarFetch(`/notes/detail?${qs.toString()}`);
-    return await res.json();
-  } catch (e) {
-    return { ok: false, error: String(e) };
-  }
-}
-
-export async function sidecarSaveNote(payload: {
+export async function sidecarSaveNoteV2(payload: {
   note_id?: string;
   slug?: string;
   title?: string;
   mode?: NoteMode;
+  kind?: NoteKind;
+  tags?: string[];
+  blocks?: NoteBlock[];
+  schema_version?: number;
   summary?: string;
   action_items?: NoteSummary["action_items"];
   notes_body?: string;
@@ -5822,9 +5813,10 @@ export async function sidecarSaveNote(payload: {
   source_title?: string;
   conversation_id?: string;
   pinned?: boolean;
+  chat_pinned?: boolean;
 }): Promise<{ ok: boolean; note?: NoteDetail; error?: string }> {
   try {
-    const res = await sidecarFetch("/notes", {
+    const res = await sidecarFetch("/notes/v2/save", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -5835,15 +5827,16 @@ export async function sidecarSaveNote(payload: {
   }
 }
 
-export async function sidecarSummarizeNote(
-  noteIdOrSlug: string,
-  force = true
-): Promise<{ ok: boolean; note?: NoteDetail; engine?: string; error?: string }> {
+export async function sidecarParseNoteLink(payload: {
+  note_id?: string;
+  url: string;
+  force_refresh?: boolean;
+}): Promise<{ ok: boolean; blocked?: boolean; reused?: boolean; link?: NoteLinkCard; error?: string }> {
   try {
-    const res = await sidecarFetch("/notes/summarize", {
+    const res = await sidecarFetch(payload.force_refresh ? "/notes/v2/links/retry" : "/notes/v2/links/parse", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ note_id: noteIdOrSlug, force }),
+      body: JSON.stringify(payload),
     });
     return await res.json();
   } catch (e) {
@@ -5851,18 +5844,63 @@ export async function sidecarSummarizeNote(
   }
 }
 
-export async function sidecarDeleteNote(
-  noteIdOrSlug: string
-): Promise<{ ok: boolean; deleted?: boolean; error?: string }> {
+export async function apiReadNotesDropAsset(path: string): Promise<{
+  filename: string;
+  mime: string;
+  bytes: number;
+  data_b64: string;
+}> {
+  return invoke("read_notes_drop_asset", { path });
+}
+
+export async function apiValidateNotesPasteAsset(
+  filename: string,
+  dataB64: string
+): Promise<{
+  filename: string;
+  mime: string;
+  bytes: number;
+  data_b64: string;
+}> {
+  return invoke("validate_notes_paste_asset", { filename, dataB64 });
+}
+
+export async function sidecarImportNoteAsset(payload: {
+  note_id: string;
+  filename: string;
+  data_b64: string;
+  alt?: string;
+  keep_original?: boolean;
+}): Promise<{ ok: boolean; asset?: NoteAssetItem; note?: NoteDetail; error?: string }> {
   try {
-    const res = await sidecarFetch("/notes/delete", {
+    const res = await sidecarFetch("/notes/v2/assets/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ note_id: noteIdOrSlug }),
+      body: JSON.stringify(payload),
     });
     return await res.json();
   } catch (e) {
-    return { ok: false, deleted: false, error: String(e) };
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarFetchNoteAssetUrl(
+  noteId: string,
+  assetId: string,
+  thumb = false
+): Promise<string> {
+  try {
+    const qs = new URLSearchParams({
+      note_id: noteId,
+      asset_id: assetId,
+      thumb: thumb ? "1" : "0",
+    });
+    const res = await sidecarFetch(`/notes/v2/assets/file?${qs.toString()}`);
+    if (!res.ok) return "";
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  } catch {
+    return "";
   }
 }
 
@@ -5995,6 +6033,297 @@ export async function sidecarSetEvalLogsConfig(payload: {
     return await res.json();
   } catch (e) {
     return { ok: false, enabled: true, retention_days: 30, max_db_bytes: 104857600, error: String(e) };
+  }
+}
+
+export async function apiClipActiveTabArticle(
+  tabId: string
+): Promise<{
+  ok: boolean;
+  is_active_tab?: boolean;
+  tab_id?: string;
+  url?: string;
+  title?: string;
+  selection_text?: string;
+  article_text?: string;
+  blocked_reason?: string;
+  error?: string;
+}> {
+  try {
+    return await invoke("clip_active_tab_article", { tabId, userAction: true });
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarCaptureToNote(payload: {
+  origin: "chat" | "tab" | "selection";
+  note_id?: string;
+  title?: string;
+  kind?: string;
+  tags?: string[];
+  source_url?: string;
+  source_title?: string;
+  quote?: string;
+  article_text?: string;
+  selection_text?: string;
+  tab_id?: string;
+  is_active_tab?: boolean;
+  blocked_reason?: string;
+  user_action?: boolean;
+}): Promise<{
+  ok: boolean;
+  blocked?: boolean;
+  blocked_reason?: string;
+  note?: NoteDetail;
+  capture?: NoteCaptureItem;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/notes/v2/capture", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...payload,
+        user_action: payload.user_action ?? true,
+      }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarSearchNotesV2(params: {
+  query?: string;
+  types?: string[];
+  mode?: string;
+  kind?: string;
+  tag?: string;
+  pinned?: boolean;
+  sort?: "relevance" | "recent";
+  limit?: number;
+  offset?: number;
+}): Promise<NoteSearchResponse> {
+  try {
+    const qs = new URLSearchParams();
+    if (params.query) qs.set("q", params.query);
+    if (params.types?.length) qs.set("types", params.types.join(","));
+    if (params.mode) qs.set("mode", params.mode);
+    if (params.kind) qs.set("kind", params.kind);
+    if (params.tag) qs.set("tag", params.tag);
+    if (params.pinned) qs.set("pinned", "1");
+    if (params.sort) qs.set("sort", params.sort);
+    qs.set("limit", String(params.limit ?? 50));
+    qs.set("offset", String(params.offset ?? 0));
+    const res = await sidecarFetch(`/notes/v2/search?${qs.toString()}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as NoteSearchResponse;
+  } catch {
+    return {
+      notes: [],
+      hits: [],
+      total: 0,
+      counts: { all: 0, meeting: 0, thought: 0, manual: 0, pinned: 0 },
+      type_counts: {},
+      locked: false,
+    };
+  }
+}
+
+export async function sidecarBulkNotesAction(payload: {
+  note_ids: string[];
+  action: "pin" | "unpin" | "add_tag" | "remove_tag" | "set_kind" | "soft_delete";
+  value?: string;
+}): Promise<{
+  ok: boolean;
+  action?: string;
+  affected_ids?: string[];
+  undo_expires_at?: number;
+  notes?: NoteDetail[];
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/notes/v2/bulk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarUndoDeleteNotes(noteIds: string[]): Promise<{
+  ok: boolean;
+  restored_ids?: string[];
+  notes?: NoteDetail[];
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/notes/v2/undo-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note_ids: noteIds }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarPreviewNoteAssist(payload: {
+  action: string;
+  note_id?: string;
+  prompt?: string;
+  model_id?: string;
+  use_cloud?: boolean;
+  style?: string;
+  target_lang?: string;
+}): Promise<NoteAssistPreview> {
+  try {
+    const res = await sidecarFetch("/notes/v2/assist/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return {
+      ok: false,
+      action: payload.action,
+      note_id: payload.note_id || "",
+      model: "local:extractive",
+      is_cloud: false,
+      requires_cloud_confirm: false,
+      outgoing_text: "",
+      outgoing_hash: "",
+      char_count: 0,
+      sources: [],
+      error: String(e),
+    };
+  }
+}
+
+export async function sidecarRunNoteAssist(payload: {
+  action: string;
+  note_id?: string;
+  prompt?: string;
+  model_id?: string;
+  use_cloud?: boolean;
+  cloud_confirmed?: boolean;
+  cloud_text_hash?: string;
+  style?: string;
+  target_lang?: string;
+  insert_block?: boolean;
+}): Promise<NoteAssistResult> {
+  try {
+    const res = await sidecarFetch("/notes/v2/assist/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarDecideNoteAssistBlock(payload: {
+  note_id: string;
+  block_id: string;
+  decision: "keep" | "discard" | "undo";
+}): Promise<NoteAssistResult> {
+  try {
+    const res = await sidecarFetch("/notes/v2/assist/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarAskNotes(payload: {
+  query: string;
+  note_id?: string;
+  scope?: "note" | "all";
+  model_id?: string;
+  use_cloud?: boolean;
+  cloud_confirmed?: boolean;
+  cloud_text_hash?: string;
+}): Promise<NoteAssistResult> {
+  try {
+    const res = await sidecarFetch("/notes/v2/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarGetNoteDetailV2(
+  noteIdOrSlug: string
+): Promise<{ ok: boolean; note?: NoteDetail; error?: string }> {
+  try {
+    const qs = new URLSearchParams({ id: noteIdOrSlug });
+    const res = await sidecarFetch(`/notes/v2/detail?${qs.toString()}`);
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarFetchNoteVersions(
+  noteIdOrSlug: string
+): Promise<{ ok: boolean; versions: NoteVersionItem[]; error?: string }> {
+  try {
+    const qs = new URLSearchParams({ id: noteIdOrSlug });
+    const res = await sidecarFetch(`/notes/v2/versions?${qs.toString()}`);
+    if (!res.ok) return { ok: false, versions: [] };
+    return await res.json();
+  } catch (e) {
+    return { ok: false, versions: [], error: String(e) };
+  }
+}
+
+export async function sidecarRestoreNoteVersion(
+  noteId: string,
+  versionId: string
+): Promise<{ ok: boolean; note?: NoteDetail; error?: string }> {
+  try {
+    const res = await sidecarFetch("/notes/v2/versions/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note_id: noteId, version_id: versionId }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarFetchNoteConnections(
+  noteIdOrSlug: string
+): Promise<{
+  ok: boolean;
+  backlinks: Array<{ note_id: string; slug: string; title: string; anchor: string; kind: string }>;
+  related: Array<{ note_id: string; slug: string; title: string; kind: string; score: number }>;
+  error?: string;
+}> {
+  try {
+    const qs = new URLSearchParams({ id: noteIdOrSlug });
+    const res = await sidecarFetch(`/notes/v2/connections?${qs.toString()}`);
+    if (!res.ok) return { ok: false, backlinks: [], related: [] };
+    return await res.json();
+  } catch (e) {
+    return { ok: false, backlinks: [], related: [], error: String(e) };
   }
 }
 

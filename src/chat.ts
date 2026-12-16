@@ -1098,6 +1098,8 @@ export interface ChatActions {
   onRejectProposal?: (proposalId: string, msgId: string) => void;
   onRunComparer?: () => void;
   onWatchAnswer?: (msgId: string, content: string) => void;
+  onSaveMsgToNote?: (msgId: string) => void;
+  onSaveSourceToNote?: (payload: { url: string; title: string; quote: string }) => void;
   onSaveAsSkill?: (payload: { taskId?: string; msgId?: string }) => void;
   onSaveFailureAsEval?: (msgId: string) => void;
   onStopTask?: (taskId: string, stopToken: string) => void;
@@ -3062,13 +3064,16 @@ export function renderMessageBlock(
             .map(
               (v) => `
             <div class="card chat-video-card">
-              <iframe
-                src="https://www.youtube-nocookie.com/embed/${escapeHtml(v.videoId)}"
+              <button
+                type="button"
+                class="chat-video-thumb"
+                data-open-tab-url="${escapeHtml(v.url)}"
+                data-open-tab-title="${escapeHtml(v.title)}"
                 title="${escapeHtml(v.title)}"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowfullscreen
-                loading="lazy"
-              ></iframe>
+              >
+                <img src="https://i.ytimg.com/vi/${escapeHtml(v.videoId)}/hqdefault.jpg" alt="${escapeHtml(v.title)}" loading="lazy" />
+                <span class="badge accent chat-video-play">${icon("external", "ico-sm")}</span>
+              </button>
               <div class="card-h">
                 <span class="truncate" title="${escapeHtml(v.title)}">${escapeHtml(v.title)}</span>
                 <button type="button" class="btn btn--ghost btn--s end" data-open-tab-url="${escapeHtml(v.url)}" data-open-tab-title="${escapeHtml(v.title)}">${escapeHtml(t("mail.open_tab"))}</button>
@@ -3381,7 +3386,11 @@ export function renderMessageBlock(
     msgId !== "mail-triage-overview"
       ? `<button class="menu-item" role="menuitem" type="button" data-watch-msg="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.watch_title"))}">${escapeHtml(t("chat.watch_topic"))}</button>`
       : "";
-  const topMoreItems = [moreSkillBtn, moreEvalBtn].filter(Boolean).join("");
+  const moreSaveNoteBtn =
+    role === "assistant" && !isErrorMsg && msgId !== "mail-triage-overview"
+      ? `<button class="menu-item" role="menuitem" type="button" data-save-msg-note="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.save_to_note_title"))}">${escapeHtml(t("chat.save_to_note"))}</button>`
+      : "";
+  const topMoreItems = [moreSaveNoteBtn, moreSkillBtn, moreEvalBtn].filter(Boolean).join("");
   const hasMoreMenu = Boolean(topMoreItems || moreWatchBtn);
 
   const v2ActionsBarHtml =
@@ -5076,6 +5085,9 @@ export function bindChatThreadEvents(
     onDismissShopSource: (msgId, artifactId, domain) => {
       actions.onDismissShopSource?.(msgId, artifactId, domain);
     },
+    onSaveSourceToNote: (payload) => {
+      actions.onSaveSourceToNote?.(payload);
+    },
   });
 
   container.querySelectorAll("[data-citation-idx]").forEach((btn) => {
@@ -5290,6 +5302,17 @@ export function bindChatThreadEvents(
       const msgObj = getMessages().find((m) => m.id === mid);
       if (mid && actions.onWatchAnswer) {
         actions.onWatchAnswer(mid, msgObj?.content ?? "");
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-save-msg-note]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.openMsgMoreId = null;
+      const el = btn as HTMLElement;
+      const mid = el.getAttribute("data-save-msg-note") ?? "";
+      if (mid && actions.onSaveMsgToNote) {
+        actions.onSaveMsgToNote(mid);
       }
     });
   });
@@ -5557,4 +5580,14 @@ export function bindChatThreadEvents(
         },
       });
     });
+
+  container.querySelectorAll<HTMLImageElement>(".chat-video-thumb > img").forEach((img) => {
+    img.addEventListener(
+      "error",
+      () => {
+        img.style.display = "none";
+      },
+      { once: true }
+    );
+  });
 }

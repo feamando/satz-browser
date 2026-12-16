@@ -35,6 +35,8 @@ export function renderAnswerSourcesArtifactHtml(
               ? `<button type="button" class="btn btn--ghost btn--s" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${title}">${escapeHtml(t("mail.open_tab"))}</button>`
               : "";
             const readBtn = `<button type="button" class="btn btn--ghost btn--s" data-ca-read-cite="${Number(s.index || 1)}" data-ca-source-id="${escapeHtml(s.source_id || "")}" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${title}">${escapeHtml(t("chat.art_read_btn"))}</button>`;
+            const quoteText = escapeHtml(s.relevance || s.title || s.domain || url);
+            const saveNoteBtn = `<button type="button" class="btn btn--ghost btn--s" data-ca-save-note="1" data-ca-open-url="${escapeHtml(url)}" data-ca-open-title="${title}" data-ca-note-quote="${quoteText}">${escapeHtml(t("chat.art_save_note_btn"))}</button>`;
             return `
               <div class="ca-source-row src-row">
                 <div class="ca-source-head">
@@ -42,7 +44,7 @@ export function renderAnswerSourcesArtifactHtml(
                   ${renderSiteFaviconHtml(url || s.domain, safeHttpUrl(s.favicon_url) || undefined, "globe")}
                   <span class="ca-source-dom">${dom}</span>
                   ${readBadge}
-                  <div class="ca-source-btns end">${openBtn}${readBtn}</div>
+                  <div class="ca-source-btns end">${openBtn}${readBtn}${saveNoteBtn}</div>
                 </div>
                 <div class="ca-source-title" title="${title}">${title}</div>
                 ${rel}

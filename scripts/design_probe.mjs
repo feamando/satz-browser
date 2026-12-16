@@ -432,19 +432,28 @@ function startStaticServer(rootDir, { allScreens = false } = {}) {
           json(res, { targets: [{ id: "gd-doc", provider: "gdrive", provider_label: "Google Drive", label: "New Doc", url: "https://docs.new" }] });
           return;
         }
-        if (reqUrl === "/notes") {
+        if (reqUrl === "/notes/v2/search" || reqUrl === "/notes/v2/list") {
+          const mockNotes = [
+            { note_id: "note-1", slug: "trail-sync", entity_type: "meeting_note", mode: "meeting", kind: "meeting", schema_version: 2, tags: ["alpine", "roadmap"], title: "Trail Route Sync and Gear Check", md_rel_path: "Notes/Meetings/trail-sync.md", summary: "Confirmed 3-day loop & wide-fit boots test.", action_items: [{ text: "Order gaiters", done: false }], action_items_count: 1, source_url: "", source_title: "", conversation_id: "conv-1", duration_secs: 420, word_count: 180, pinned: true, chat_pinned: true, created_at: nowSec - 900, updated_at: nowSec - 300, created_iso: nowIso, updated_iso: nowIso, snippet: "Confirmed 3-day loop and wide-fit boots test." },
+            { note_id: "note-2", slug: "quick-gear", entity_type: "note", mode: "thought", kind: "voice", schema_version: 2, tags: ["alpine"], title: "Ultraleicht Sock Note", md_rel_path: "Notes/quick-gear.md", summary: "Pack merino liner socks for wet crossings.", action_items: [], action_items_count: 0, source_url: "", source_title: "", conversation_id: "", duration_secs: 48, word_count: 42, pinned: false, chat_pinned: false, created_at: nowSec - 4000, updated_at: nowSec - 4000, created_iso: nowIso, updated_iso: nowIso, snippet: "Pack merino liner socks for wet crossings." },
+          ];
           json(res, {
             ok: true,
-            notes: [
-              { note_id: "note-1", slug: "trail-sync", entity_type: "meeting_note", mode: "meeting", title: "Trail Route Sync", md_rel_path: "notes/trail-sync.md", summary: "Confirmed 3-day loop & wide-fit boots test.", action_items: [{ text: "Order gaiters", done: false }], action_items_count: 1, source_url: "", source_title: "", conversation_id: "conv-1", duration_secs: 420, word_count: 180, pinned: true, created_at: nowSec - 900, updated_at: nowSec - 300, created_iso: nowIso },
-              { note_id: "note-2", slug: "quick-gear", entity_type: "note", mode: "thought", title: "Ultraleicht Sock Note", md_rel_path: "notes/quick-gear.md", summary: "Pack merino liner socks for wet crossings.", action_items: [], action_items_count: 0, source_url: "", source_title: "", conversation_id: "", duration_secs: 0, word_count: 42, pinned: false, created_at: nowSec - 4000, updated_at: nowSec - 4000, created_iso: nowIso },
-            ],
+            notes: mockNotes,
             total: 2,
             counts: { all: 2, meeting: 1, thought: 1, manual: 0, pinned: 1 },
+            kind_counts: { all: 2, note: 0, meeting: 1, voice: 1, capture: 0, pinned: 1 },
+            tags: [{ tag: "alpine", count: 2 }, { tag: "roadmap", count: 1 }],
+            hits: [
+              { hit_id: "note:note-1", hit_type: "note", note_id: "note-1", slug: "trail-sync", title: "Trail Route Sync and Gear Check", excerpt: "Confirmed 3-day loop", badge: "meeting", url: "", tags: ["alpine"], kind: "meeting", pinned: true, updated_at: nowSec - 300, score: 1.0 },
+              { hit_id: "link:lnk-1", hit_type: "link", note_id: "note-1", slug: "trail-sync", title: "Dolomites Hut Reservation Guide", excerpt: "Refuge booking window opens March 1", badge: "alpenverein.org", url: "https://alpenverein.org/huts", tags: [], kind: "meeting", pinned: true, updated_at: nowSec - 300, score: 0.9 },
+            ],
+            type_counts: { note: 2, link: 1 },
+            locked: false,
           });
           return;
         }
-        if (reqUrl === "/notes/detail") {
+        if (reqUrl === "/notes/v2/detail" || reqUrl === "/notes/v2/save") {
           json(res, {
             ok: true,
             note: {
@@ -452,9 +461,12 @@ function startStaticServer(rootDir, { allScreens = false } = {}) {
               slug: "trail-sync",
               entity_type: "meeting_note",
               mode: "meeting",
-              title: "Trail Route Sync",
-              md_rel_path: "notes/trail-sync.md",
-              abs_path: "~/.satz/notes/trail-sync.md",
+              kind: "meeting",
+              schema_version: 2,
+              tags: ["alpine", "roadmap"],
+              title: "Trail Route Sync and Gear Check",
+              md_rel_path: "Notes/Meetings/trail-sync.md",
+              abs_path: "~/.satz/brain/Notes/Meetings/trail-sync.md",
               summary: "Confirmed 3-day loop & wide-fit boots test.",
               action_items: [{ text: "Order gaiters", done: false }],
               action_items_count: 1,
@@ -464,15 +476,53 @@ function startStaticServer(rootDir, { allScreens = false } = {}) {
               duration_secs: 420,
               word_count: 180,
               pinned: true,
+              chat_pinned: true,
               created_at: nowSec - 900,
               updated_at: nowSec - 300,
               created_iso: nowIso,
-              notes_body: "Focus on wet granite grip.",
-              transcript: [{ start_s: 0, end_s: 12, speaker: "Alex", text: "Let's test wide toe box boots first." }],
-              transcript_text: "Let's test wide toe box boots first.",
+              updated_iso: nowIso,
+              notes_body: "Focus on wet granite grip and [[Ultraleicht Sock Note]]. #alpine #roadmap",
+              transcript: [{ ts_secs: 12, ts_label: "00:12", speaker: "You", text: "Test wide toe box boots first." }],
+              transcript_text: "Test wide toe box boots first.",
               raw_markdown: "# Trail Route Sync",
+              blocks: [
+                { type: "text", text: "Focus on wet granite grip." },
+                { type: "generated", block_id: "gen-1", action: "summarize", model: "local:gemma-4-e4b", source: "local", created_at: nowSec - 200, kept: false, content: "Key focus: wet granite outsole grip and gaiter order." },
+              ],
+              links: [
+                { link_id: "lnk-1", url: "https://alpenverein.org/huts", canonical_url: "https://alpenverein.org/huts", site: "alpenverein.org", title: "Dolomites Hut Reservation Guide", description: "Refuge booking window opens March 1.", image_rel_path: "", status: "ready" },
+              ],
+              captures: [
+                { capture_id: "cap-1", origin: "tab", source_url: "https://alpenverein.org/weather", source_title: "Alpine Forecast", quote: "Afternoon clearing above 2400m.", captured_at: nowSec - 500 },
+              ],
+              assets: [
+                { asset_id: "ast-1", rel_path: "Notes/assets/note-1/map.png", original_name: "route-elevation-profile.png", mime: "image/png", bytes: 245000, alt: "Elevation", thumb_rel_path: "" },
+              ],
+              versions: [],
+              wiki_links: ["Ultraleicht Sock Note"],
             },
           });
+          return;
+        }
+        if (reqUrl === "/notes/v2/versions") {
+          json(res, {
+            ok: true,
+            versions: [
+              { version_id: "ver-1", note_id: "note-1", saved_at: nowSec - 3600, saved_iso: nowIso, markdown_rel_path: "Notes/versions/note-1/v1.md", summary: "Initial route checklist" },
+            ],
+          });
+          return;
+        }
+        if (reqUrl === "/notes/v2/connections") {
+          json(res, {
+            ok: true,
+            backlinks: [{ note_id: "note-2", slug: "quick-gear", title: "Ultraleicht Sock Note", anchor: "Trail Route Sync", kind: "voice" }],
+            related: [{ note_id: "note-2", slug: "quick-gear", title: "Ultraleicht Sock Note", kind: "voice", score: 0.72 }],
+          });
+          return;
+        }
+        if (reqUrl === "/notes/v2/ask" || reqUrl === "/notes/v2/assist/run") {
+          json(res, { ok: true, model: "local:gemma-4-e4b", is_cloud: false, content: "Order gaiters and test wide toe box boots [1].", citations: [{ index: 1, note_id: "note-1", slug: "trail-sync", title: "Trail Route Sync", block_type: "note", excerpt: "Order gaiters" }] });
           return;
         }
         if (reqUrl === "/audio/status") {
@@ -634,12 +684,14 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
         { id: "sys-notes", title: "Notes", origin: "notes", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
         { id: "sys-settings", title: "Settings", origin: "settings", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
         { id: "conv-1", title: "Compare hiking boots across EU outdoor stores with wide toe boxes", origin: "chat", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 2, source_count: 4 },
+        { id: "conv-2", title: "youtube.com", origin: "chat", pinned: false, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 1 },
         { id: "conv-arch", title: "Winter layering research", origin: "chat", pinned: false, status: "archived", created_at: now, updated_at: now, tab_count: 0, source_count: 1 },
       ]
     : [
         { id: "sys-mail", title: "Mail", origin: "mail", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 0 },
         { id: "sys-news", title: "News", origin: "news", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 0 },
         { id: "conv-1", title: "Compare hiking boots across EU outdoor stores with wide toe boxes", origin: "chat", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 2, source_count: 4 },
+        { id: "conv-2", title: "youtube.com", origin: "chat", pinned: false, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 1 },
       ];
   const sampleBookmarks = allScreens
     ? [
@@ -727,7 +779,7 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
                 id: "msg-a1",
                 conversation_id: convMeta.id,
                 role: "assistant",
-                content: "Two top zero-drop wide-toe boots stand out for wet alpine terrain [1][2].",
+                content: "Two top zero-drop wide-toe boots stand out for wet alpine terrain [1][2]. Clip: https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 model: "planck3 (web)",
                 source_ids_json: JSON.stringify(["src-1", "src-2"]),
                 citations_ok: 2,
@@ -740,6 +792,31 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
         }
         if (cmd === "list_conversations") return convs;
         if (cmd === "list_bookmarks") return bookmarks;
+        if (cmd === "pin_conversation") {
+          const cid = (args && (args.conversationId || args.conversation_id)) || "";
+          const c = convs.find(x => x.id === cid);
+          if (c) c.pinned = !c.pinned;
+          return c || null;
+        }
+        if (cmd === "archive_conversation") {
+          const cid = (args && (args.conversationId || args.conversation_id)) || "";
+          const archived = Boolean(args && args.archived);
+          const c = convs.find(x => x.id === cid);
+          if (c) c.status = archived ? "archived" : "active";
+          return c || null;
+        }
+        if (cmd === "add_bookmark") {
+          const bm = {
+            id: "bm-" + (bookmarks.length + 1),
+            title: (args && args.title) || "Saved Tab",
+            url: (args && args.url) || "https://trail.example",
+            favicon_url: (args && args.faviconUrl) || null,
+            position: bookmarks.length,
+            created_at: ${JSON.stringify(now)},
+          };
+          bookmarks.push(bm);
+          return bm;
+        }
         if (cmd === "get_audio_state") return { audible_tab_ids: [], audible_conversation_ids: [] };
         if (cmd === "audio_check_capabilities") return { supported: false, reason: "probe" };
         if (cmd === "find_in_tab") return { total: 3, index: 1, capped: false, skipped_frames: 0 };
@@ -1070,6 +1147,89 @@ async function run() {
           await client.send("Runtime.evaluate", {
             expression: `document.querySelector('#region-rail .conv-row[data-conv-id="conv-1"]')?.classList.remove("is-hover")`,
           });
+
+          // v0.33 / 0.7.3: verify sidebar section order, removal of switcher pills, accordion collapsing, and 3-dot row menu actions
+          const sidebarV33Check = await client.send("Runtime.evaluate", {
+            awaitPromise: true,
+            returnByValue: true,
+            expression: `(async () => {
+              const rail = document.getElementById("region-rail");
+              const accOrder = Array.from(rail?.querySelectorAll(".rail-scroll > section[data-acc]") || []).map(el => el.getAttribute("data-acc"));
+              const expectedOrder = ["pinned", "sources", "conversations", "archived"];
+              const orderOk = accOrder.length === 4 && expectedOrder.every((k, i) => accOrder[i] === k);
+              const noFilterSwitcher = (rail?.querySelectorAll("[data-rail-conv-filter]").length ?? 0) === 0;
+
+              // Collapse & restore Pinned accordion
+              const pinToggle = rail?.querySelector('[data-acc-toggle="pinned"]');
+              pinToggle?.click();
+              const pinClosedAfter = !rail?.querySelector('[data-acc="pinned"]')?.classList.contains("is-open");
+              rail?.querySelector('[data-acc-toggle="pinned"]')?.click();
+              const pinOpenRestored = Boolean(rail?.querySelector('[data-acc="pinned"]')?.classList.contains("is-open"));
+
+              // Open 3-dot menu on conv-2 and check items, bounds, Pin tab, Bookmark, Archive
+              const menuBtn = rail?.querySelector('[data-menu-conv-id="conv-2"]');
+              menuBtn?.click();
+              await new Promise(r => setTimeout(r, 60));
+              const pop = rail?.querySelector('.row-menu-pop');
+              const popRect = pop ? pop.getBoundingClientRect() : null;
+              const railRect = rail ? rail.getBoundingClientRect() : null;
+              const menuInBounds = Boolean(popRect && railRect && popRect.right <= railRect.right + 1 && popRect.width > 40);
+              const menuActions = pop ? Array.from(pop.querySelectorAll('.menu-item')).map(b => (b.textContent || "").trim()) : [];
+              const hasRequiredActions =
+                Boolean(pop?.querySelector('[data-action-pin="conv-2"]')) &&
+                Boolean(pop?.querySelector('[data-action-bookmark="conv-2"]')) &&
+                Boolean(pop?.querySelector('[data-action-archive="conv-2"]'));
+
+              const bmBefore = rail?.querySelectorAll('[data-bookmark-id]').length ?? 0;
+              pop?.querySelector('[data-action-bookmark="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 80));
+              const bmAfter = rail?.querySelectorAll('[data-bookmark-id]').length ?? 0;
+              const bookmarkAdded = bmAfter === bmBefore + 1;
+
+              rail?.querySelector('[data-menu-conv-id="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 50));
+              rail?.querySelector('[data-action-pin="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 80));
+              const movedToPinned = Boolean(rail?.querySelector('[data-acc="pinned"] [data-conv-id="conv-2"]'));
+
+              rail?.querySelector('[data-menu-conv-id="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 50));
+              rail?.querySelector('[data-action-archive="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 80));
+              const movedToArchived = Boolean(rail?.querySelector('[data-acc="archived"] [data-conv-id="conv-2"]'));
+
+              // Restore conv-2 back to Conversations so subsequent layout checks stay deterministic
+              rail?.querySelector('[data-acc-toggle="archived"]')?.click();
+              await new Promise(r => setTimeout(r, 40));
+              rail?.querySelector('[data-menu-conv-id="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 40));
+              rail?.querySelector('[data-action-archive="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 60));
+              rail?.querySelector('[data-menu-conv-id="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 40));
+              rail?.querySelector('[data-action-pin="conv-2"]')?.click();
+              await new Promise(r => setTimeout(r, 60));
+              if (rail?.querySelector('[data-acc="archived"]')?.classList.contains("is-open")) {
+                rail?.querySelector('[data-acc-toggle="archived"]')?.click();
+              }
+
+              return {
+                ok: orderOk && noFilterSwitcher && pinClosedAfter && pinOpenRestored && menuInBounds && hasRequiredActions && bookmarkAdded && movedToPinned && movedToArchived,
+                accOrder,
+                orderOk,
+                noFilterSwitcher,
+                pinClosedAfter,
+                pinOpenRestored,
+                menuInBounds,
+                menuActions,
+                hasRequiredActions,
+                bookmarkAdded,
+                movedToPinned,
+                movedToArchived,
+              };
+            })()`,
+          });
+          metrics.sidebarV33Check = sidebarV33Check.result.value;
           await new Promise(r => setTimeout(r, 340));
         }
         const shotName = `${vp.name}_${theme}.png`;
@@ -1114,6 +1274,8 @@ async function run() {
               const hasDockComposer = Boolean(document.querySelector(".dock .dock-inner #chat-composer-box.composer.glass .composer-foot"));
               const tileCount = document.querySelectorAll(".artifact .grid-products .tile").length;
               const tilePrice = Boolean(document.querySelector(".tile .tile-body .price"));
+              const ytThumbCount = document.querySelectorAll(".video-grid .chat-video-thumb").length;
+              const ytEmbedIframes = document.querySelectorAll('iframe[src*="youtube-nocookie.com/embed"]').length;
 
               const vw = document.documentElement.clientWidth;
               const sw = document.documentElement.scrollWidth;
@@ -1167,7 +1329,7 @@ async function run() {
                 }
               }
               return {
-                ok: chromeRows === 2 && hasLanes && hasWebTab && hasAddrTier2 && hasRec && hasUserBubble && Boolean(asstEl) && threadMaxWidth === "780px" && hasDockComposer && tileCount >= 2 && tilePrice && !discBefore && discAfter && srcRows >= 2 && moreOpen && hasDotGrid && webToggledOk && (vw < 1000 || (chevPointsDown && mailSubrowsOk && noLegacySidebarDupes && footAlignedSingleRow)) && sw <= vw && chatOverflow.length === 0,
+                ok: chromeRows === 2 && hasLanes && hasWebTab && hasAddrTier2 && hasRec && hasUserBubble && Boolean(asstEl) && threadMaxWidth === "780px" && hasDockComposer && tileCount >= 2 && tilePrice && ytThumbCount >= 1 && ytEmbedIframes === 0 && !discBefore && discAfter && srcRows >= 2 && moreOpen && hasDotGrid && webToggledOk && (vw < 1000 || (chevPointsDown && mailSubrowsOk && noLegacySidebarDupes && footAlignedSingleRow)) && sw <= vw && chatOverflow.length === 0,
                 chromeRows,
                 hasLanes,
                 hasWebTab,
@@ -1179,6 +1341,8 @@ async function run() {
                 hasDockComposer,
                 tileCount,
                 tilePrice,
+                ytThumbCount,
+                ytEmbedIframes,
                 discToggled: !discBefore && discAfter,
                 srcRows,
                 moreOpen,
@@ -1338,6 +1502,7 @@ async function run() {
           c.undefinedInDom.length === 0 &&
           (!opts.checkV2Tokens || c.unresolved.length === 0) &&
           (!c.sidebarRowCheck || c.sidebarRowCheck.ok) &&
+          (!c.sidebarV33Check || c.sidebarV33Check.ok) &&
           (!c.chatCheck || c.chatCheck.ok) &&
           (!c.allScreens || c.allScreens.ok) &&
           (!c.reducedMotionCheck || c.reducedMotionCheck.ok)
@@ -1583,11 +1748,17 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
 
   // 08 Notes
   await clickSel('#region-rail [data-conv-id="sys-notes"]');
-  await waitForSel('[data-notes-lane-tab="list"]');
-  await clickSel('[data-notes-lane-tab="list"]');
-  await waitForSel(".notes-list-card");
-  await clickSel(".notes-list-card");
-  screens.push(await auditScreen("08_notes", "Notes", ".notes-list-card"));
+  await waitForSel(".nv2-shell");
+  await waitForSel(".nv2-row");
+  await clickSel(".nv2-row");
+  await clickSel("#nv2-insert-toggle");
+  await waitForSel(".nv2-insert-bar");
+  screens.push(await auditScreen("08_notes", "Notes v2 Editor", ".nv2-sheet"));
+  if (vp.width < 600) {
+    await clickSel('[data-nv2-phone-pane="library"]');
+    screens.push(await auditScreen("08_notes_phone_lib", "Notes v2 Phone Library", ".nv2-library"));
+    await clickSel('[data-nv2-phone-pane="editor"]');
+  }
 
   // 09 Settings sections + 16 Toasts (via #kb-pause-btn)
   await clickSel("#rail-open-knowledge-btn");
