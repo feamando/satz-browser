@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from satz_tools.registry import satz_tool
+from satz_tools.registry import REGISTRY, SETTINGS_UNIFIED_DOMAINS, satz_tool
 from satz_tools.settings_staging import get_staged_file_entry
 
 
@@ -13,9 +13,10 @@ from satz_tools.settings_staging import get_staged_file_entry
     mode="read",
     mcp_safe=True,
     description=(
-        "Read the current Satz browser Settings summary across profiles, models/API keys, "
-        "Google OAuth status, Cloud Drives (Google Drive & OneDrive), Mail accounts, Action Providers, "
-        "App Updates, Appearance, Telemetry/Feedback, Adaptive Routing, and Content Translation. "
+        "Read the current Satz Settings summary across browser settings and News settings: profiles, "
+        "models/API keys, Google OAuth status, Cloud Drives (Google Drive & OneDrive), Mail accounts, "
+        "Action Providers, App Updates, Appearance, Telemetry/Feedback, Adaptive Routing, Content Translation, "
+        "and News (tracked topics, RSS feeds, trust overrides, followed stories, sync status). "
         "Never returns raw secrets."
     ),
     parameters={
@@ -36,8 +37,9 @@ from satz_tools.settings_staging import get_staged_file_entry
                     "telemetry",
                     "routing",
                     "translation",
+                    "news",
                 ],
-                "description": "Settings section to inspect (defaults to all).",
+                "description": "Settings section to inspect (defaults to all; use 'news' for topics/feeds/trust/followed stories).",
             }
         },
         "required": [],
@@ -58,6 +60,7 @@ def settings_get_summary(runtime: Any, session: Any = None, section: str = "all"
         "telemetry",
         "routing",
         "translation",
+        "news",
     }
     if sec not in valid_sections:
         sec = "all"
@@ -209,7 +212,148 @@ def settings_get_summary(runtime: Any, session: Any = None, section: str = "all"
                 "auto_translate_news": bool(tp.get("auto_translate_news")),
             }
 
+    cards: list[dict[str, Any]] = []
+    if sec in ("all", "news"):
+        try:
+            from satz_tools.news_settings import (
+                _collect_news_settings_state,
+                _list_followed_stories_brief,
+                build_news_settings_status_card,
+            )
+
+            nsnap = _collect_news_settings_state(runtime)
+            followed = _list_followed_stories_brief(runtime, limit=12)
+            roles = (
+                (runtime.get_model_management_config() or {}).get("roles") or {}
+                if hasattr(runtime, "get_model_management_config")
+                else {}
+            )
+            tr = getattr(runtime, "translator", None)
+            tp = tr.get_preferences() if (tr is not None and hasattr(tr, "get_preferences")) else {}
+            out["news"] = {
+                "topics_count": int(nsnap.get("topics_count") or 0),
+                "active_topics_count": int(nsnap.get("active_topics_count") or 0),
+                "topics": list(nsnap.get("topics") or [])[:30],
+                "enabled_feeds_count": int(nsnap.get("enabled_feeds_count") or 0),
+                "enabled_feeds": list(nsnap.get("enabled_feeds") or [])[:25],
+                "available_starter_feeds_count": len(nsnap.get("available_starter_feeds") or []),
+                "personal_overrides_count": int(nsnap.get("personal_overrides_count") or 0),
+                "personal_overrides": list(nsnap.get("personal_overrides") or [])[:25],
+                "followed_stories_count": len(followed),
+                "followed_stories": followed,
+                "last_sync_at": float(nsnap.get("last_sync_at") or 0.0),
+                "sync_interval_seconds": float(nsnap.get("sync_interval_seconds") or 3600.0),
+                "auto_translate_news": bool(tp.get("auto_translate_news")),
+                "primary_language": tp.get("primary_language") or "en",
+                "news_models": {
+                    "news_reader": roles.get("news_reader") or roles.get("reader") or "planck (reader)",
+                    "news_analyzer": roles.get("news_analyzer") or roles.get("chat") or "planck3 (web)",
+                    "news_planner": roles.get("news_planner") or roles.get("planner") or "",
+                },
+                "trust_rule": "effective = 0.7 * system + 0.3 * personal (hard 30% personal cap; scale 0..10)",
+            }
+            if sec == "news":
+                cards.append(build_news_settings_status_card(runtime, title="News settings summary"))
+        except Exception as exc:
+            out["news"] = {"error": str(exc)}
+
+    if cards:
+        return {"model_payload": out, "ui_cards": cards}
     return {"model_payload": out}
+
+
+@satz_tool(
+    name="settings_list_capabilities",
+    domain="settings",
+    mode="read",
+    mcp_safe=True,
+    description=(
+        "List all exposed Settings and News Settings MCP/declarative tools, interactive UI card kinds, "
+        "summary sections, and manual settings tabs without exposing any raw credentials."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "domain": {
+                "type": "string",
+                "enum": ["all", "settings", "news_settings"],
+                "description": "Filter capability directory by domain (defaults to all unified Settings tools).",
+            },
+            "mcp_safe_only": {
+                "type": "boolean",
+                "description": "When true, list only read-only MCP-safe tools (defaults to false).",
+            },
+        },
+        "required": [],
+    },
+)
+def settings_list_capabilities(
+    runtime: Any,
+    session: Any = None,
+    domain: str = "all",
+    mcp_safe_only: bool = False,
+) -> dict[str, Any]:
+    dom = (domain or "all").strip().lower()
+    if dom == "settings":
+        domains: tuple[str, ...] = ("settings",)
+    elif dom == "news_settings":
+        domains = ("news_settings",)
+    else:
+        dom = "all"
+        domains = SETTINGS_UNIFIED_DOMAINS
+
+    tools = REGISTRY.describe_catalog(domains=domains, mcp_safe_only=bool(mcp_safe_only))
+    return {
+        "model_payload": {
+            "ok": True,
+            "domain_filter": dom,
+            "mcp_safe_only": bool(mcp_safe_only),
+            "unified_domains": list(SETTINGS_UNIFIED_DOMAINS),
+            "manual_tabs": [
+                {"tab_id": "chat", "label": "Chat"},
+                {"tab_id": "settings-manual", "label": "Manual Browser Settings"},
+                {"tab_id": "news-settings-manual", "label": "Manual News Settings"},
+            ],
+            "summary_sections": [
+                "all",
+                "profiles",
+                "models",
+                "oauth",
+                "drives",
+                "mail",
+                "providers",
+                "updates",
+                "appearance",
+                "telemetry",
+                "routing",
+                "translation",
+                "news",
+            ],
+            "ui_card_kinds": [
+                "settings_status_card",
+                "profile_unlock_card",
+                "profile_create_card",
+                "google_oauth_connect_card",
+                "api_key_stage_card",
+                "mail_account_card",
+                "language_translation_card",
+                "app_updates_card",
+                "appearance_card",
+                "telemetry_feedback_card",
+                "content_translation_card",
+                "news_settings_status_card",
+                "news_topic_suggestions_card",
+                "news_source_suggestions_card",
+                "news_perspectives_preview_card",
+                "news_source_trust_card",
+                "news_add_feed_card",
+                "confirm_gate_card",
+            ],
+            "tools_count": len(tools),
+            "mcp_safe_tools_count": sum(1 for t in tools if t["mcp_safe"]),
+            "tools": tools,
+        }
+    }
 
 
 @satz_tool(

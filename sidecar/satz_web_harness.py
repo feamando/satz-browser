@@ -1681,8 +1681,8 @@ def _format_staged_files_prompt_block(staged_files: list[dict[str, Any]] | None)
 
 
 def _news_state_block_for(harness: Any) -> str:
-    """Current News settings snapshot for news_settings turns only (empty for every other origin)."""
-    if getattr(harness, "conversation_origin", "chat") != "news_settings":
+    """Current News settings snapshot for Settings and legacy news_settings turns (empty for other origins)."""
+    if getattr(harness, "conversation_origin", "chat") not in ("settings", "news_settings"):
         return ""
     try:
         from satz_tools.news_settings import build_news_settings_state_block
@@ -1690,6 +1690,28 @@ def _news_state_block_for(harness: Any) -> str:
         return build_news_settings_state_block(harness.runtime)
     except Exception:
         return ""
+
+
+_NEWS_SETTINGS_LOCAL_RULES = (
+    "- TRUST RULE: Personal trust scores (0..10) blend at a strict 30% cap: effective = 0.7 * system + 0.3 * personal (system trust is never overwritten).\n"
+    "- NEWS AMBIGUITY & DISCOVERY: For broad or ambiguous source/topic requests (e.g. 'good German news', 'suggest topics', 'tech'), ALWAYS call `news_settings_suggest_sources` and/or `news_settings_suggest_topics` first so lists and interactive cards are shown.\n"
+    "- NEWS MULTI-INTENT: Handle EVERY requested News change in one turn: `news_settings_manage_topic(action='add', topics=[{name, keywords[]}])` for all beats, `news_settings_suggest_sources(topics=[...])` for matching feeds, `news_settings_capture_interest_sources` (`capture_interests`, `enable_filtered`, `pause_filtered`, or `sync_feeds` for immediate RSS refresh), `news_settings_set_source_trust` for trust, `news_settings_manage_followed_story` / `news_settings_compare_perspectives` for stories. Fix obvious typos in topic names.\n"
+    "- NEWS ONBOARDING & STATUS QUESTIONS: When asked what topics/sources/stories are tracked (or before suggesting when status is needed), call `news_settings_get_summary` or `settings_get_summary(section='news')` and answer from CURRENT NEWS SETTINGS below (ask for topics of interest if empty).\n"
+    "- NEWS DESTRUCTIVE REMOVAL: Deleting a feed or topic via `action='remove'` (or unfollowing a story via `action='unpin'`) creates a confirm_gate_card."
+)
+
+
+_NEWS_SETTINGS_CLOUD_RULES = (
+    "- NEWS SETTINGS TRUST RULE (30% CAP): Personal domain trust (0..10) blends as `effective = 0.7 * system + 0.3 * personal`; system trust scores remain intact.\n"
+    "- NEWS AMBIGUOUS SOURCE/TOPIC REQUESTS: When the user asks broadly or vaguely for sources or topics, call `news_settings_suggest_sources` and/or `news_settings_suggest_topics` to present ranked options with trust scores and interactive inline cards, then ask clarifying follow-ups.\n"
+    "- MULTI-INTENT PLANNING (v0.22): Parse EVERY requested interest or change in the user's message, even long multi-sentence prompts with typos (e.g. 'hitstory' means history), then act on ALL relevant levers in the same turn:\n"
+    "  1. Topics: one `news_settings_manage_topic(action='add', topics=[{name, keywords[]}])` call covering every requested beat, with clean names and rich per-topic keywords (examples like 'RPG games', '4x strategy games', 'funding rounds' become that topic's keywords). Never merge unrelated beats or invent topics the user did not ask for.\n"
+    "  2. Dynamic sources & sync: `news_settings_suggest_sources(topics=[...])` to discover verified beat-relevant RSS feeds for those topics, `news_settings_capture_interest_sources` to auto-capture interest feeds, batch-enable/pause filtered feeds, or run `action='sync_feeds'` to refresh RSS feeds immediately, then `news_settings_manage_source_feed(action='add', feeds=[...])` only for feeds the user explicitly asked to enable.\n"
+    "  3. Source trust: `news_settings_set_source_trust` for each requested domain (respect the 30% cap).\n"
+    "  4. Stories: `news_settings_manage_followed_story(action='follow', title=...)` to track a specific ongoing story and `news_settings_compare_perspectives(topic=...)` to compare coverage across independent source families.\n"
+    "- NEWS STATUS QUESTIONS ('what topics am I tracking', 'show my sources'): call `news_settings_get_summary` or `settings_get_summary(section='news')` and answer from CURRENT NEWS SETTINGS below; when empty, ask for topics of interest and offer initial suggestions.\n"
+    "- NEWS DESTRUCTIVE REMOVAL: Calling `action='remove'` on a feed or topic (or `action='unpin'` on a followed story) emits a `confirm_gate_card`; explain clearly what clicking Confirm will remove."
+)
 
 
 def build_local_tool_system_addendum(
@@ -1711,12 +1733,7 @@ def build_local_tool_system_addendum(
             f"Available News Settings tools:\n{sigs}\n\n"
             "How to call tools:\n"
             '- Emit <tool_call>{"name": "tool_name", "arguments": {"arg": "val"}}</tool_call>\n'
-            "- TRUST RULE: Personal trust scores (0..10) blend at a strict 30% cap: effective = 0.7 * system + 0.3 * personal (system trust is never overwritten).\n"
-            "- AMBIGUITY & DISCOVERY: For broad or ambiguous source/topic requests (e.g. 'good German news', 'suggest topics', 'tech'), ALWAYS call `news_settings_suggest_sources` and/or `news_settings_suggest_topics` first so lists and interactive cards are shown.\n"
-            "- MULTI-INTENT: Handle EVERY requested change in one turn: `news_settings_manage_topic(action='add', topics=[{name, keywords[]}])` for all beats, `news_settings_suggest_sources(topics=[...])` for matching feeds, `news_settings_capture_interest_sources` for auto-capturing interest feeds or batch-enabling/pausing filtered feeds, `news_settings_set_source_trust` for trust, `news_settings_manage_followed_story` / `news_settings_compare_perspectives` for stories. Fix obvious typos in topic names.\n"
-            "- ONBOARDING: When no topics or feeds exist, ask for topics of interest and offer suggestions.\n"
-            "- STATUS QUESTIONS ('what topics am I tracking', 'show my sources'): call `news_settings_get_summary` and answer from the state below.\n"
-            "- DESTRUCTIVE REMOVAL: Deleting a feed or topic via `action='remove'` (or unfollowing a story via `action='unpin'`) creates a confirm_gate_card."
+            f"{_NEWS_SETTINGS_LOCAL_RULES}"
             + (f"\n\n{news_state_block}" if news_state_block else "")
         )
     if conversation_origin == "settings":
@@ -1725,17 +1742,20 @@ def build_local_tool_system_addendum(
         staged_part = f"\n\n{staged_blk}\n" if staged_blk else "\n"
         return (
             f"SATZ SETTINGS ASSISTANT HARNESS (local date: {today_str}):\n"
-            "You control Satz Browser Settings through typed declarative tools and inline UI cards.\n"
+            "You control BOTH Satz Browser Settings and Satz News Settings (tabs: Chat, Manual Browser Settings, Manual News Settings) through typed declarative tools and inline UI cards.\n"
             f"{staged_part}"
-            f"Available Settings tools:\n{sigs}\n\n"
+            f"Available Settings & News Settings tools:\n{sigs}\n\n"
             "How to call tools:\n"
             '- Emit <tool_call>{"name": "tool_name", "arguments": {"arg": "val"}}</tool_call>\n'
             "- Examples:\n"
             '  * Google secret file attached: <tool_call>{"name": "settings_configure_google_oauth", "arguments": {"staging_id": "stg_a1b2c3d4"}}</tool_call>\n'
             '  * New profile request: <tool_call>{"name": "settings_prepare_create_profile", "arguments": {"profile_name": "ngorshkov"}}</tool_call>\n'
+            '  * News topic + feed sync: <tool_call>{"name": "news_settings_manage_topic", "arguments": {"action": "add", "name": "Climate Policy"}}</tool_call>\n'
             "- ZERO-SECRET BOUNDARY: Never ask the user to paste raw PINs, API keys, passwords, or OAuth client_secret text into chat! Call `settings_prepare_create_profile`, `settings_prepare_unlock_or_switch_profile`, `settings_stage_api_key_or_env`, `settings_configure_google_oauth`, or `settings_prepare_add_mail_account` so the inline UI card gathers secrets directly into encrypted vault.enc.\n"
-            "- APP-WIDE & RECENT SETTINGS: Use `settings_manage_app_updates` (auto-check, background update downloads, manual update check/install), `settings_manage_appearance` (theme/layout), `settings_manage_telemetry_and_feedback` (analytics, hosted sync, bug report/feedback modal, routing telemetry reset), and `settings_manage_content_translation` (Mail/News translation).\n"
+            "- BROWSER & APP CONTROLS: Use `settings_get_summary(section=...)`, `settings_list_capabilities`, `settings_manage_app_updates`, `settings_manage_appearance`, `settings_manage_telemetry_and_feedback`, `settings_manage_content_translation`, and `settings_set_model_roles`.\n"
+            f"{_NEWS_SETTINGS_LOCAL_RULES}\n"
             "- When a tool succeeds and emits an inline UI card, concisely tell the user what card is ready below and what button/input to use next."
+            + (f"\n\n{news_state_block}" if news_state_block else "")
         )
     sigs = "\n".join(_compact_tool_sig(t) for t in tools_spec)
     web_line = (
@@ -1787,17 +1807,8 @@ def build_cloud_web_system_addendum(
             [
                 f"SATZ NEWS SETTINGS WORKSPACE HARNESS (local date: {today_str}):\n"
                 "- You manage Satz News settings (tracked topics, RSS source feeds, and personal domain trust overrides) using the `news_settings_*` function tools.\n"
-                "- TRUST RULE (30% CAP): Personal domain trust (0..10) blends as `effective = 0.7 * system + 0.3 * personal`; system trust scores remain intact.\n"
-                "- AMBIGUOUS SOURCE/TOPIC REQUESTS: When the user asks broadly or vaguely for sources or topics, call `news_settings_suggest_sources` and/or `news_settings_suggest_topics` to present ranked options with trust scores and interactive inline cards, then ask clarifying follow-ups.\n"
-                "- MULTI-INTENT PLANNING (v0.22): Parse EVERY requested interest or change in the user's message, even long multi-sentence prompts with typos (e.g. 'hitstory' means history), then act on ALL relevant levers in the same turn:\n"
-                "  1. Topics: one `news_settings_manage_topic(action='add', topics=[{name, keywords[]}])` call covering every requested beat, with clean names and rich per-topic keywords (examples like 'RPG games', '4x strategy games', 'funding rounds' become that topic's keywords). Never merge unrelated beats or invent topics the user did not ask for.\n"
-                "  2. Dynamic sources: `news_settings_suggest_sources(topics=[...])` to discover verified beat-relevant RSS feeds for those topics, `news_settings_capture_interest_sources` to auto-capture interest feeds or batch-enable/pause filtered feeds, then `news_settings_manage_source_feed(action='add', feeds=[...])` only for feeds the user explicitly asked to enable.\n"
-                "  3. Source trust: `news_settings_set_source_trust` for each requested domain (respect the 30% cap).\n"
-                "  4. Stories: `news_settings_manage_followed_story(action='follow', title=...)` to track a specific ongoing story and `news_settings_compare_perspectives(topic=...)` to compare coverage across independent source families.\n"
-                "- Finish with one short confirmation of what changed; the status and suggestion cards show the details.\n"
-                "- ONBOARDING: When no tracked topics or enabled feeds exist, proactively ask the user for topics of interest and offer initial suggestions.\n"
-                "- STATUS QUESTIONS ('what topics am I tracking', 'show my sources'): call `news_settings_get_summary` and answer from the current state block.\n"
-                "- DESTRUCTIVE REMOVAL: Calling `action='remove'` on a feed or topic (or `action='unpin'` on a followed story) emits a `confirm_gate_card`; explain clearly what clicking Confirm will remove.",
+                f"{_NEWS_SETTINGS_CLOUD_RULES}\n"
+                "- Finish with one short confirmation of what changed; the status and suggestion cards show the details.",
                 *([news_state_block] if news_state_block else []),
             ]
         )
@@ -1805,17 +1816,20 @@ def build_cloud_web_system_addendum(
         staged_blk = _format_staged_files_prompt_block(staged_files)
         parts = [
             f"SATZ SETTINGS WORKSPACE HARNESS (local date: {today_str}):\n"
-            "- You are inside Satz Browser's encrypted Settings conversation. Use the provided `settings_*` function tools directly instead of telling the user to hunt through menus.\n"
-            "- STRICT TOOL EXECUTION RULE: Whenever the user asks to change, switch, set, enable, disable, or inspect a setting (including model roles via `settings_set_model_roles` or `settings_get_model_roles`), you MUST call the corresponding `settings_*` tool BEFORE claiming 'Done', 'updated', or 'changed'. NEVER claim a setting was changed unless a `settings_*` tool call in this turn returned `ok: true` with exact saved IDs.\n"
-            "- MODEL ROLES: When resolving friendly model names (like 'mistral 3-5', 'gemini flash', 'gemma', 'planck', 'hertz'), call `settings_get_model_roles` if unsure of the exact model ID string, then pass the exact model ID (e.g. `mistral:mistral-medium-3-5 (cloud)`) to `settings_set_model_roles`.\n"
+            "- You are inside Satz Browser's unified Settings workspace (tabs: Chat, Manual Browser Settings, Manual News Settings). Use the provided `settings_*` and `news_settings_*` function tools directly instead of telling the user to hunt through menus.\n"
+            "- STRICT TOOL EXECUTION RULE: Whenever the user asks to change, switch, set, enable, disable, or inspect a setting (including model roles via `settings_set_model_roles` or `settings_get_model_roles`, or News topics/sources/trust/feeds), you MUST call the corresponding tool BEFORE claiming 'Done', 'updated', or 'changed'. NEVER claim a setting was changed unless a tool call in this turn returned `ok: true` with exact saved IDs.\n"
+            "- MCP & CAPABILITIES DIRECTORY: Call `settings_list_capabilities` to inspect all exposed Browser Settings and News Settings tools (plus read-only `mcp_safe` status) or `settings_get_summary(section=...)` (sections include `all`, `profiles`, `models`, `oauth`, `drives`, `mail`, `providers`, `updates`, `appearance`, `telemetry`, `routing`, `translation`, and `news`).\n"
+            "- MODEL ROLES: When resolving friendly model names (like 'mistral 3-5', 'gemini flash', 'gemma', 'planck', 'hertz'), call `settings_get_model_roles` if unsure of the exact model ID string, then pass the exact model ID (e.g. `mistral:mistral-medium-3-5 (cloud)`) to `settings_set_model_roles` (set `apply_to_all=True` / `all_roles_model` when the user asks to use one model across all settings roles; Mail classifier and Brain encoder stay local).\n"
             "- ZERO-SECRET BOUNDARY: Never ask the user to type or paste raw 6-digit PINs, API keys, app passwords, or OAuth client_secret strings into chat messages. Always call `settings_prepare_*` / `settings_stage_api_key_or_env` / `settings_configure_google_oauth` / `settings_start_google_oauth` so the inline interactive UI card captures secrets out-of-band into encrypted `vault.enc`.\n"
             "- APP-WIDE & RECENT CONTROLS: Use `settings_manage_app_updates` (toggle automatic update checks / background update downloads, trigger checks), `settings_manage_appearance` (theme/layout), `settings_manage_telemetry_and_feedback` (telemetry summary, opt-in sync, bug report popup, routing reset confirmation), and `settings_manage_content_translation` (Mail/News translation).\n"
-            "- MODEL ROLES: Inspect available models with `settings_get_model_roles` and apply updates with `settings_set_model_roles` (set `apply_to_all=True` / `all_roles_model` when the user asks to use one model across all settings roles; Mail classifier and Brain encoder stay local).\n"
+            f"{_NEWS_SETTINGS_CLOUD_RULES}\n"
             "- When staged files are listed below (from dropping `.json` or `.env` files), reference their exact `staging_id` when calling `settings_inspect_staged_file`, `settings_configure_google_oauth`, or `settings_stage_api_key_or_env`.\n"
-            "- For destructive actions (disconnecting Google OAuth, deleting profiles/accounts/providers, importing staged `.env`), tools emit a single-use `confirm_gate_card`; explain clearly what will happen once they click Confirm."
+            "- For destructive actions (disconnecting Google OAuth, deleting profiles/accounts/providers, importing staged `.env`, removing news topics/feeds, or unfollowing a story), tools emit a single-use `confirm_gate_card`; explain clearly what will happen once they click Confirm."
         ]
         if staged_blk:
             parts.append(staged_blk)
+        if news_state_block:
+            parts.append(news_state_block)
         return "\n\n".join(parts)
     active_names = {str(t.get("name") or "") for t in (active_tools or [])}
     blocks: list[str] = []
@@ -2979,7 +2993,9 @@ class WebSearchSessionHarness:
         if getattr(self, "conversation_origin", "chat") == "news_settings":
             return SATZ_TOOL_REGISTRY.active_specs(domains=["news_settings"])
         if getattr(self, "conversation_origin", "chat") == "settings":
-            tools = SATZ_TOOL_REGISTRY.active_specs(domains=["settings"])
+            from satz_tools.registry import SETTINGS_UNIFIED_DOMAINS
+
+            tools = SATZ_TOOL_REGISTRY.active_specs(domains=SETTINGS_UNIFIED_DOMAINS)
             if allow_web_tools:
                 tools.extend(WEB_SEARCH_TOOLS_SPEC)
             return tools
@@ -4847,11 +4863,11 @@ class WebSearchSessionHarness:
             origin_now = getattr(self, "conversation_origin", "chat")
             tool_spec = SATZ_TOOL_REGISTRY.get(name)
             tool_domain = tool_spec.domain if tool_spec is not None else "settings"
-            if tool_domain == "news_settings" and origin_now != "news_settings":
+            if tool_domain == "news_settings" and origin_now not in ("settings", "news_settings"):
                 return {
                     "ok": False,
                     "blocked": True,
-                    "error": "News Settings tools are restricted to the News Settings workspace conversation.",
+                    "error": "News Settings tools are restricted to the Settings workspace conversation.",
                 }
             if tool_domain == "shopping" and origin_now != "shopping":
                 return {

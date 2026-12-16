@@ -614,7 +614,7 @@ function renderPerspectivesLaneHtml(): string {
         <div class="persp-chips-row">
           <span class="persp-chips-label">${escapeHtml(t("news.persp_tracked_topics"))}:</span>
           ${topicChipsHtml || `<span class="muted">${escapeHtml(t("news.no_topics_yet"))}</span>`}
-          <button type="button" class="btn btn--ghost btn--s end" data-news-open-settings="chat">${icon("settings", "ico-sm")}<span>${escapeHtml(t("news.persp_manage_topics"))}</span></button>
+          <button type="button" class="btn btn--ghost btn--s end" data-news-open-settings="news-settings-manual">${icon("settings", "ico-sm")}<span>${escapeHtml(t("news.persp_manage_topics"))}</span></button>
         </div>
         ${
           followedChipsHtml
@@ -1015,7 +1015,7 @@ export function renderNewsLaneView(
           }</p>
         </div>
         <div class="end news-head-actions">
-          <button class="btn" type="button" data-news-open-settings="chat">
+          <button class="btn" type="button" data-news-open-settings="news-settings-manual">
             ${icon("settings", "ico-sm")}
             <span>${escapeHtml(t("top.news_settings"))}</span>
           </button>

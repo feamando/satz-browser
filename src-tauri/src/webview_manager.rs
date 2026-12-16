@@ -71,54 +71,118 @@ pub fn compute_fullscreen_webview_bounds(
     (0.0, 0.0, logical_w, logical_h)
 }
 
+/// Pure helper computing the macOS titlebar inset (in logical points) between
+/// `NSWindow.contentView` top and `NSWindow.contentLayoutRect` top.
+///
+/// Under Tauri's default `TitleBarStyle::Visible` (`NSWindowStyleMaskFullSizeContentView`),
+/// `contentView` spans the full window height behind `NSTitlebarContainerView`, so `win_h - cv_h`
+/// is `0.0` while macOS WebKit shifts the root `"main"` `WKWebView` DOM viewport down by
+/// `cv_top - layout_top` (`~28–38 pt` depending on macOS version). Child `WKWebView`s anchored
+/// below the chrome bar receive `_topContentInset = 0.0`, so positioning them in `TaoView`
+/// coordinates requires adding that exact unobscured top inset back.
+pub fn compute_macos_titlebar_inset_from_rects(
+    win_h: f64,
+    cv_origin_y: f64,
+    cv_h: f64,
+    layout_origin_y: f64,
+    layout_h: f64,
+    full_size_content_view: bool,
+    is_fullscreen: bool,
+) -> Option<f64> {
+    if is_fullscreen {
+        return Some(0.0);
+    }
+    if !win_h.is_finite()
+        || !cv_origin_y.is_finite()
+        || !cv_h.is_finite()
+        || !layout_origin_y.is_finite()
+        || !layout_h.is_finite()
+    {
+        return None;
+    }
+    let cv_top = cv_origin_y + cv_h;
+    let layout_top = layout_origin_y + layout_h;
+    let layout_inset = cv_top - layout_top;
+    if (1.0..=80.0).contains(&layout_inset) {
+        return Some(layout_inset);
+    }
+    // Non-FullSizeContentView windows mount contentView below the titlebar, so both
+    // the main WebView and child WebViews share the same unobstructed top edge (0.0 inset).
+    if !full_size_content_view && (1.0..=80.0).contains(&(win_h - cv_h)) {
+        return Some(0.0);
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+static LAST_MAC_TITLEBAR_INSET_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn window_titlebar_inset(window: &tauri::Window) -> f64 {
     #[cfg(target_os = "macos")]
     {
+        use std::sync::atomic::Ordering;
+
         if window.is_fullscreen().unwrap_or(false) {
             return 0.0;
         }
-        // Read the live NSWindow vs contentView frame difference instead of `window.inner_size()`,
-        // because wry replaces `contentView` with `WryWebViewParent` while `tao::inner_size()`
-        // keeps reading its detached initial NSView and drifts after vertical resizes.
-        let read_live_nswindow_diff = |ns_win_addr: usize| -> Option<f64> {
+        // Read NSWindow's live `contentView.frame` vs `contentLayoutRect` instead of
+        // `win_frame - cv_frame` or `window.inner_size()`, because `TitleBarStyle::Visible`
+        // enables `FullSizeContentView` (`win_frame == cv_frame`) while WebKit automatically
+        // insets the root WebView by `cv_top - contentLayoutRect_top`.
+        let read_live_nswindow_inset = |ns_win_addr: usize| -> Option<f64> {
             use objc2::runtime::AnyObject;
             use objc2_foundation::NSRect;
             if ns_win_addr == 0 {
                 return None;
             }
             unsafe {
+                const NS_WINDOW_STYLE_MASK_FULL_SCREEN: u64 = 1 << 14;
+                const NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW: u64 = 1 << 15;
                 let ns_win: &AnyObject = &*(ns_win_addr as *const AnyObject);
+                let style_mask: u64 = objc2::msg_send![ns_win, styleMask];
+                let is_fullscreen = (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0;
+                let full_size = (style_mask & NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW) != 0;
                 let win_frame: NSRect = objc2::msg_send![ns_win, frame];
+                let content_layout: NSRect = objc2::msg_send![ns_win, contentLayoutRect];
                 let cv: *mut AnyObject = objc2::msg_send![ns_win, contentView];
                 if cv.is_null() {
                     return None;
                 }
                 let cv_frame: NSRect = objc2::msg_send![&*cv, frame];
-                let diff = win_frame.size.height - cv_frame.size.height;
-                if diff >= 0.0 && diff <= 80.0 {
-                    return Some(diff);
-                }
+                compute_macos_titlebar_inset_from_rects(
+                    win_frame.size.height,
+                    cv_frame.origin.y,
+                    cv_frame.size.height,
+                    content_layout.origin.y,
+                    content_layout.size.height,
+                    full_size,
+                    is_fullscreen,
+                )
             }
-            None
         };
         if let Ok(ns_win_ptr) = window.ns_window() {
             let ns_win_addr = ns_win_ptr as usize;
-            if objc2_foundation::MainThreadMarker::new().is_some() {
-                if let Some(diff) = read_live_nswindow_diff(ns_win_addr) {
-                    return diff;
-                }
+            let live = if objc2_foundation::MainThreadMarker::new().is_some() {
+                read_live_nswindow_inset(ns_win_addr)
             } else {
                 let (tx, rx) = std::sync::mpsc::channel();
                 if window
                     .run_on_main_thread(move || {
-                        let _ = tx.send(read_live_nswindow_diff(ns_win_addr));
+                        let _ = tx.send(read_live_nswindow_inset(ns_win_addr));
                     })
                     .is_ok()
                 {
-                    if let Ok(Some(diff)) = rx.recv_timeout(Duration::from_millis(40)) {
-                        return diff;
-                    }
+                    rx.recv_timeout(Duration::from_millis(120)).ok().flatten()
+                } else {
+                    None
                 }
+            };
+            if let Some(inset) = live {
+                if inset >= 1.0 {
+                    LAST_MAC_TITLEBAR_INSET_BITS.store(inset.to_bits(), Ordering::Relaxed);
+                }
+                return inset;
             }
         }
         let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
@@ -128,6 +192,13 @@ fn window_titlebar_inset(window: &tauri::Window) -> f64 {
                 if diff >= 1.0 && diff <= 80.0 {
                     return diff;
                 }
+            }
+        }
+        let cached_bits = LAST_MAC_TITLEBAR_INSET_BITS.load(Ordering::Relaxed);
+        if cached_bits != 0 {
+            let cached = f64::from_bits(cached_bits);
+            if (1.0..=80.0).contains(&cached) {
+                return cached;
             }
         }
         28.0
@@ -5122,6 +5193,64 @@ mod tests {
             let (_, y_m, _, _) = compute_child_webview_bounds(&tile_spec, 28.0);
             assert!(y_m >= tb_bottom + 28.0);
         }
+
+        // 3b. macOS FullSizeContentView titlebar inset (v0.7.1 regression guard):
+        // Under TitleBarStyle::Visible, NSWindow.frame == contentView.frame (diff == 0.0),
+        // while contentLayoutRect reflects the real obstructed titlebar height (32pt on macOS 27+,
+        // 28pt on older macOS, 38pt with larger toolbars). Must NEVER return 0.0 in windowed mode.
+        assert_eq!(
+            compute_macos_titlebar_inset_from_rects(900.0, 0.0, 900.0, 0.0, 868.0, true, false),
+            Some(32.0)
+        );
+        assert_eq!(
+            compute_macos_titlebar_inset_from_rects(900.0, 0.0, 900.0, 0.0, 872.0, true, false),
+            Some(28.0)
+        );
+        assert_eq!(
+            compute_macos_titlebar_inset_from_rects(900.0, 0.0, 900.0, 0.0, 862.0, true, false),
+            Some(38.0)
+        );
+        // Preserves exact inset across vertical resize
+        assert_eq!(
+            compute_macos_titlebar_inset_from_rects(700.0, 0.0, 700.0, 0.0, 668.0, true, false),
+            Some(32.0)
+        );
+        // Non-FullSizeContentView: contentView already sits below titlebar -> 0.0 inset
+        assert_eq!(
+            compute_macos_titlebar_inset_from_rects(900.0, 0.0, 868.0, 0.0, 868.0, false, false),
+            Some(0.0)
+        );
+        // Native fullscreen: titlebar auto-hides -> 0.0 inset
+        assert_eq!(
+            compute_macos_titlebar_inset_from_rects(900.0, 0.0, 900.0, 0.0, 868.0, true, true),
+            Some(0.0)
+        );
+        // Pre-layout FullSizeContentView with un-inset layout rect must return None (fallback), never 0.0
+        assert_eq!(
+            compute_macos_titlebar_inset_from_rects(900.0, 0.0, 900.0, 0.0, 900.0, true, false),
+            None
+        );
+        assert_eq!(
+            compute_macos_titlebar_inset_from_rects(f64::NAN, 0.0, 900.0, 0.0, 868.0, true, false),
+            None
+        );
+        // Open-URL alignment check against chrome bottom (99) + slot top (105) in 1440x900 window
+        let mac_inset = compute_macos_titlebar_inset_from_rects(900.0, 0.0, 900.0, 0.0, 868.0, true, false)
+            .expect("macOS windowed inset must resolve");
+        let open_url_spec = TabBoundsSpec {
+            tab_id: "tab-url".to_string(),
+            url: "https://example.com".to_string(),
+            x: 241.0,
+            y: 105.0,
+            w: 1182.0,
+            h: 754.0,
+            toolbar_bottom: Some(103.0),
+            viewport_h: Some(868.0),
+        };
+        let (ux, uy, uw, uh) = compute_child_webview_bounds(&open_url_spec, mac_inset);
+        assert_eq!((ux, uy, uw, uh), (241.0, 137.0, 1182.0, 754.0));
+        assert!(uy >= 99.0 + mac_inset + 6.0);
+        assert!(uy + uh <= 900.0);
 
         // 4. Default browser user agent is non-empty, realistic, and modern on macOS
         let ua = default_browser_user_agent();

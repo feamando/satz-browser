@@ -440,3 +440,18 @@
 {"ts": "2026-12-16T11:43:36.776782+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.32-notes-system/tasks.md"]}
 {"ts": "2026-12-16T11:44:11.010902+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
 {"ts": "2026-12-16T11:49:38.834086+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/analytics/build_telemetry.jsonl"]}
+{"ts": "2026-12-16T12:13:32.895983+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T12:30:56.689835+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.34-settings-news-unification/v1.md"]}
+{"ts": "2026-12-16T12:31:00.310471+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.34-settings-news-unification/tasks.md"]}
+{"ts": "2026-12-16T12:42:33.854829+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T12:43:26.552410+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/versions/NOTES_v0.34.md"]}
+{"ts": "2026-12-16T12:46:48.652457+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/plans/v0.34-settings-news-unification/tasks.md"]}
+{"ts": "2026-12-16T12:46:51.803431+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.34.md"]}
+{"ts": "2026-12-16T12:47:38.857219+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T13:03:48.816044+00:00", "event": "pre_tool_deny", "tool": "write_file", "reason": "Blocked security/privacy leak (local_user_path_leak) when writing src-tauri/examples/bounds_diag2.rs:193 (<USER_HOME>). Anonymize PII/user paths and scrub keys before writing."}
+{"ts": "2026-12-16T13:04:26.758412+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T13:37:26.428168+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T15:13:47.005817+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/agents/evals/error_log.jsonl"]}
+{"ts": "2026-12-16T15:14:24.520336+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-16T15:14:43.939733+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T15:16:45.603437+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/analytics/build_telemetry.jsonl"]}

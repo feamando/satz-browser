@@ -595,9 +595,25 @@ def build_news_settings_status_card(
     added_topics: list[dict[str, Any]] | None = None,
     note: str = "",
 ) -> dict[str, Any]:
-    """Interactive `news_settings_status_card` summarizing topics, active feeds, trust overrides, and followed stories."""
+    """Interactive `news_settings_status_card` summarizing topics, active feeds, trust overrides, sync state, and followed stories."""
     snap = _collect_news_settings_state(runtime)
     followed = _list_followed_stories_brief(runtime)
+    roles: dict[str, Any] = {}
+    auto_translate_news = False
+    primary_language = "en"
+    try:
+        if hasattr(runtime, "get_model_management_config"):
+            roles = (runtime.get_model_management_config() or {}).get("roles") or {}
+    except Exception:
+        roles = {}
+    try:
+        tr = getattr(runtime, "translator", None)
+        if tr is not None and hasattr(tr, "get_preferences"):
+            tp = tr.get_preferences() or {}
+            auto_translate_news = bool(tp.get("auto_translate_news"))
+            primary_language = str(tp.get("primary_language") or "en")
+    except Exception:
+        pass
     subtitle = (
         f"{snap['active_topics_count']} tracked topic(s) · {snap['enabled_feeds_count']} active feed(s) · "
         f"{snap['personal_overrides_count']} personal trust override(s) · {len(followed)} followed stor{'y' if len(followed) == 1 else 'ies'}"
@@ -615,6 +631,19 @@ def build_news_settings_status_card(
             "enabled_feeds": snap["enabled_feeds"][:15],
             "personal_overrides": snap["personal_overrides"][:15],
             "followed_stories": followed,
+            "last_sync_at": float(snap.get("last_sync_at") or 0.0),
+            "sync_interval_seconds": float(snap.get("sync_interval_seconds") or 3600.0),
+            "auto_translate_news": auto_translate_news,
+            "primary_language": primary_language,
+            "news_models": {
+                "news_reader": str(roles.get("news_reader") or roles.get("reader") or "planck (reader)"),
+                "news_analyzer": str(roles.get("news_analyzer") or roles.get("chat") or "planck3 (web)"),
+                "news_planner": str(roles.get("news_planner") or roles.get("planner") or ""),
+            },
+            "active_topics_count": int(snap.get("active_topics_count") or 0),
+            "enabled_feeds_count": int(snap.get("enabled_feeds_count") or 0),
+            "personal_overrides_count": int(snap.get("personal_overrides_count") or 0),
+            "followed_stories_count": len(followed),
         },
     }
 
@@ -1730,17 +1759,18 @@ def news_settings_compare_perspectives(
     mode="staged_write",
     mcp_safe=False,
     description=(
-        "Capture, enable, or pause RSS news feeds based on the user's tracked topics, browsing interests, "
-        "or a category/query filter. `capture_interests` enables curated beat feeds and probes visited/registry domains; "
-        "`enable_filtered` / `pause_filtered` batch-toggles feeds matching `query` or `category`."
+        "Capture, enable, pause, or immediately sync RSS news feeds based on the user's tracked topics, "
+        "browsing interests, or a category/query filter. `capture_interests` enables curated beat feeds and "
+        "probes visited/registry domains; `enable_filtered` / `pause_filtered` batch-toggles feeds matching "
+        "`query` or `category`; `sync_feeds` immediately refreshes enabled RSS feeds."
     ),
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["capture_interests", "enable_filtered", "pause_filtered"],
-                "description": "Batch action to run on interest-matched or filtered feeds.",
+                "enum": ["capture_interests", "enable_filtered", "pause_filtered", "sync_feeds"],
+                "description": "Batch action or immediate RSS sync to run on news feeds.",
             },
             "query": {"type": "string", "description": "Optional domain/keyword filter for batch enable or pause."},
             "category": {"type": "string", "description": "Optional Trust Registry category (e.g. science, independent)."},
@@ -1762,9 +1792,44 @@ def news_settings_capture_interest_sources(
     refresh: bool = True,
 ) -> dict[str, Any]:
     act = str(action or "capture_interests").strip().lower()
-    if act not in ("capture_interests", "enable_filtered", "pause_filtered"):
+    if act not in ("capture_interests", "enable_filtered", "pause_filtered", "sync_feeds"):
         act = "capture_interests"
-    if getattr(runtime, "news", None) is None or not hasattr(runtime.news, "bulk_manage_feeds"):
+    if getattr(runtime, "news", None) is None:
+        return {"model_payload": {"ok": False, "error": "Satz News engine unavailable."}}
+
+    if act == "sync_feeds":
+        if hasattr(runtime.news, "refresh_news_feeds"):
+            sync_res = runtime.news.refresh_news_feeds(
+                force=True,
+                include_topic_search=False,
+                process_to_brain=False,
+                translate_recent=False,
+            ) or {}
+            fetched_n = int(sync_res.get("fetched_feeds") or 0)
+            new_n = int(sync_res.get("articles_ingested") or sync_res.get("new_articles") or 0)
+            nm_n = int(sync_res.get("not_modified") or 0)
+            note = f"Synced {fetched_n} feed(s) · {new_n} new article(s) · {nm_n} unchanged"
+        else:
+            sync_res = trigger_news_refresh(runtime, recluster=True, wake=True, reason="news_settings_sync_feeds")
+            fetched_n = 0
+            new_n = 0
+            nm_n = 0
+            note = "Triggered news feed refresh"
+        card = build_news_settings_status_card(runtime, title="Synced news feeds", note=note)
+        return {
+            "model_payload": {
+                "ok": bool(sync_res.get("ok", True)),
+                "action": "sync_feeds",
+                "fetched_feeds": fetched_n,
+                "new_articles": new_n,
+                "not_modified": nm_n,
+                "errors": list(sync_res.get("errors") or [])[:10],
+                "ui_card_emitted": "news_settings_status_card",
+            },
+            "ui_cards": [card],
+        }
+
+    if not hasattr(runtime.news, "bulk_manage_feeds"):
         return {"model_payload": {"ok": False, "error": "Satz News engine unavailable."}}
 
     res = runtime.news.bulk_manage_feeds(

@@ -6895,7 +6895,7 @@ class SatzSidecarRuntime:
                     }
                     return
 
-        ns_multi_intent = bool(is_news_settings_origin and news_settings_is_multi_intent(user_msg))
+        ns_multi_intent = bool(is_any_settings_origin and news_settings_is_multi_intent(user_msg))
         if is_any_settings_origin:
             if is_settings_origin:
                 from satz_tools.settings_staging import extract_and_stage_inline_secrets
@@ -8233,7 +8233,7 @@ class SatzSidecarRuntime:
                     card0 = fb_cards[0]
                     default_sub = (
                         "Review the interactive card below to update your News Settings."
-                        if is_news_settings_origin
+                        if (is_news_settings_origin or str(card0.get("kind") or "").startswith("news_"))
                         else "Review and complete the card to apply cleanly into encrypted vault.enc."
                     )
                     note = (
@@ -10709,10 +10709,10 @@ class SatzSidecarRuntime:
             res = (ov, f"user_override:{ov}")
             return (*res, ["user_override"]) if return_details else res
 
-        if norm_origin == "news_settings" and news_settings_is_multi_intent(raw):
-            # v0.22 N3: multi-intent News Settings setup needs accurate tool-argument extraction across 5+ intents.
-            res = ("low", "origin:news_settings:multi_intent")
-            return (*res, ["origin:news_settings", "multi_intent"]) if return_details else res
+        if norm_origin in ("settings", "news_settings") and news_settings_is_multi_intent(raw):
+            # v0.22 N3 / v0.34: multi-intent News Settings setup needs accurate tool-argument extraction across 5+ intents.
+            res = ("low", f"origin:{norm_origin}:multi_intent")
+            return (*res, [f"origin:{norm_origin}", "multi_intent"]) if return_details else res
         if norm_origin in ("settings", "news_settings"):
             res = ("minimal", f"origin:{norm_origin}")
             return (*res, [f"origin:{norm_origin}"]) if return_details else res

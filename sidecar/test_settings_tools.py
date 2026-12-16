@@ -22,7 +22,7 @@ if str(SGS_ROOT) not in sys.path:
     sys.path.insert(0, str(SGS_ROOT))
 
 from satz_models import SatzSidecarRuntime, make_sidecar_server
-from satz_tools import REGISTRY as SATZ_TOOL_REGISTRY
+from satz_tools import REGISTRY as SATZ_TOOL_REGISTRY, SETTINGS_UNIFIED_DOMAINS
 from satz_tools.fallback import (
     maybe_fallback_news_settings_cards,
     maybe_fallback_settings_cards,
@@ -1251,6 +1251,115 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
             )
         done_chat = [e for e in evs_chat if e.get("done")][-1]
         self.assertIn("not** changed from this tab conversation", done_chat.get("annotated_text") or "")
+
+    def test_v034_unified_settings_and_news_mcp_capabilities(self) -> None:
+        self.rt.passwords.create_profile("v034prof", "123456")
+        self.rt._refresh_active_profile_brain()
+
+        # 1. Unified settings origin exposes both Browser Settings and News Settings domains
+        h_set = self._make_harness(origin="settings")
+        set_specs = h_set._active_tools_spec(allow_web_tools=False)
+        set_names = {s["name"] for s in set_specs}
+        for req in (
+            "settings_get_summary",
+            "settings_list_capabilities",
+            "settings_manage_app_updates",
+            "news_settings_get_summary",
+            "news_settings_manage_topic",
+            "news_settings_manage_source_feed",
+            "news_settings_set_source_trust",
+            "news_settings_capture_interest_sources",
+        ):
+            self.assertIn(req, set_names)
+        self.assertEqual(set_names, {s["name"] for s in SATZ_TOOL_REGISTRY.active_specs(domains=SETTINGS_UNIFIED_DOMAINS)})
+
+        # Non-settings chat origin remains strictly blocked from BOTH domains
+        h_chat = self._make_harness(origin="chat")
+        chat_names = {s["name"] for s in h_chat._active_tools_spec(allow_web_tools=True)}
+        self.assertFalse(any(n.startswith(("settings_", "news_settings_")) for n in chat_names))
+        self.assertTrue(h_chat._dispatch_tool_call("settings_list_capabilities", {}).get("blocked"))
+        self.assertTrue(h_chat._dispatch_tool_call("news_settings_get_summary", {}).get("blocked"))
+
+        # 2. MCP/tool capability inspection tool respects domain & mcp_safe_only without secrets
+        caps_all = h_set._dispatch_tool_call("settings_list_capabilities", {"domain": "all", "mcp_safe_only": False})
+        self.assertTrue(caps_all["ok"])
+        self.assertEqual(
+            [t["label"] for t in caps_all["manual_tabs"]],
+            ["Chat", "Manual Browser Settings", "Manual News Settings"],
+        )
+        self.assertIn("news", caps_all["summary_sections"])
+        caps_safe = h_set._dispatch_tool_call("settings_list_capabilities", {"domain": "all", "mcp_safe_only": True})
+        safe_names = {t["name"] for t in caps_safe["tools"]}
+        self.assertIn("settings_get_summary", safe_names)
+        self.assertIn("settings_list_capabilities", safe_names)
+        self.assertIn("news_settings_get_summary", safe_names)
+        self.assertIn("news_settings_list_sources", safe_names)
+        self.assertNotIn("news_settings_manage_topic", safe_names)
+        self.assertNotIn("settings_delete_resource_confirm", safe_names)
+        self.assertNotIn("settings_stage_api_key_or_env", safe_names)
+        self.assertNotIn("123456", json.dumps(caps_all))
+
+        # 3. Topic add + feed sync + settings_get_summary(section="news") inside unified origin="settings"
+        add_res = h_set._dispatch_tool_call(
+            "news_settings_manage_topic",
+            {"action": "add", "name": "Quantum Computing", "keywords": ["qubit", "photonics"]},
+        )
+        self.assertTrue(add_res["ok"], add_res)
+
+        with mock.patch.object(
+            self.rt.news,
+            "refresh_news_feeds",
+            return_value={"ok": True, "fetched_feeds": 3, "articles_ingested": 7, "not_modified": 1, "errors": []},
+        ):
+            sync_res = h_set._dispatch_tool_call("news_settings_capture_interest_sources", {"action": "sync_feeds"})
+        self.assertTrue(sync_res["ok"], sync_res)
+        self.assertEqual(sync_res["action"], "sync_feeds")
+        self.assertEqual(sync_res["fetched_feeds"], 3)
+        self.assertEqual(sync_res["new_articles"], 7)
+
+        sum_news = h_set._dispatch_tool_call("settings_get_summary", {"section": "news"})
+        self.assertTrue(sum_news["ok"])
+        self.assertIn("news", sum_news)
+        self.assertGreaterEqual(sum_news["news"]["active_topics_count"], 1)
+        self.assertEqual(h_set.ui_cards[-1]["kind"], "news_settings_status_card")
+        self.assertIn("news_models", h_set.ui_cards[-1]["data"])
+        self.assertIn("last_sync_at", h_set.ui_cards[-1]["data"])
+
+        # 4. System addendums for origin="settings" include Browser Settings, News Settings, and state block
+        cloud_add = build_cloud_web_system_addendum(
+            False,
+            active_tools=set_specs,
+            conversation_origin="settings",
+            news_state_block="CURRENT NEWS SETTINGS:\n- Tracked topics (1): Quantum Computing",
+        )
+        local_add = build_local_tool_system_addendum(
+            set_specs,
+            allow_web_tools=False,
+            conversation_origin="settings",
+            news_state_block="CURRENT NEWS SETTINGS:\n- Tracked topics (1): Quantum Computing",
+        )
+        for add_txt in (cloud_add, local_add):
+            self.assertIn("settings_configure_google_oauth", add_txt)
+            self.assertIn("news_settings_manage_topic", add_txt)
+            self.assertIn("Quantum Computing", add_txt)
+
+        # 5. Unified fallback routes News topics/sync/capabilities without hijacking model-name topics
+        sess_topic = types.SimpleNamespace(ui_cards=[], tool_trace=[], fallback_reply_text="", combined_sources=[])
+        fb_cards = maybe_fallback_settings_cards(
+            self.rt,
+            sess_topic,
+            user_msg="track OpenAI and Anthropic AI safety topics",
+        )
+        self.assertTrue(fb_cards and fb_cards[0]["kind"] == "news_settings_status_card", fb_cards)
+
+        sess_cap = types.SimpleNamespace(ui_cards=[], tool_trace=[], fallback_reply_text="", combined_sources=[])
+        maybe_fallback_settings_cards(self.rt, sess_cap, user_msg="list settings MCP tools")
+        self.assertIn("Manual News Settings", sess_cap.fallback_reply_text)
+        self.assertIn("news_settings_get_summary", sess_cap.fallback_reply_text)
+
+        sess_catch = types.SimpleNamespace(ui_cards=[], tool_trace=[], fallback_reply_text="", combined_sources=[])
+        maybe_fallback_settings_cards(self.rt, sess_catch, user_msg="hello settings")
+        self.assertIn("- News:", sess_catch.fallback_reply_text)
 
 
 if __name__ == "__main__":

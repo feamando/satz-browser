@@ -2,6 +2,13 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.4] - 2026-12-16
+### Changed
+- **Unified Settings & News Settings (`v0.34`):** Merged News Settings into the unified Settings workspace (`Chat | Manual Browser Settings | Manual News Settings` in `src/tabs.ts`, `src/main.ts`, `src/news.ts`, `src/knowledge.ts`, `src/i18n/catalog.ts`), upgraded the Settings + News model harness and fallback orchestration (`sidecar/satz_web_harness.py`, `sidecar/satz_models.py`, `sidecar/satz_tools/fallback.py`), added read-only MCP capability discovery (`settings_list_capabilities` in `sidecar/satz_tools/settings_status.py`, `ToolRegistry.describe_catalog` in `sidecar/satz_tools/registry.py`), extended `settings_get_summary(section="news")` and `news_settings_capture_interest_sources(action="sync_feeds")`, and upgraded interactive `news_settings_status_card` controls (`src/chat.ts`). See [NOTES_v0.34.md](NOTES_v0.34.md).
+
+### Fixed
+- **macOS Child WebView Titlebar Inset & Navigation Chrome Clipping (`src-tauri/src/webview_manager.rs`):** Fixed `window_titlebar_inset()` under `TitleBarStyle::Visible` (`NSWindowStyleMaskFullSizeContentView`) via `compute_macos_titlebar_inset_from_rects()` using live `NSWindow.contentView.frame` vs `NSWindow.contentLayoutRect` (`32.0 pt` on macOS 27.2.1 instead of `0.0` in `0.7.1` or stale `28.0` fallback in `0.7.0`), eliminating tab-strip/chrome clipping on open browser URL tabs and preserving exact alignment across vertical resizes and fullscreen transitions.
+
 ## [0.7.3] - 2026-12-16
 ### Added
 - **Notes System v2 (`v0.32`, merged into `0.7.3`):** Unified single-page Brain-connected capture hub (`src/notes_v2.ts`, `sidecar/satz_notes_*.py`), SSRF-hardened link parsing with per-hop zero-cookie validation and cached OG/snapshots, media asset import (25 MB/file & 500 MB profile cap, magic-byte sniffing, EXIF strip, thumbnails, cascading cleanup), explicit active-tab clipping (`clip_active_tab_article`) and chat capture with G1 challenge stop guard, unified FTS-first search across 7 entity types, 10s bulk-delete undo, local-first assistant blocks with explicit preview + hash confirmation before cloud use, `[[...]]` backlinks/`chat_pinned` Brain context, single `Record` menu (`Meeting` / `Voice`), and removal of legacy v1 notes UI/routes. See [NOTES_v0.32.md](NOTES_v0.32.md).

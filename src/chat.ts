@@ -28,6 +28,7 @@ import {
   escapeHtml,
   extractDomain,
   formatPlainErrorMessage,
+  formatRelativeTime,
   getActiveStream,
   getActiveTabSources,
   getAutoUpdateCheckPref,
@@ -1086,6 +1087,7 @@ export interface ChatActions {
     title?: string,
     domain?: string
   ) => Promise<void>;
+  onNewsSettingsSyncFeeds?: (msgId: string, cardId: string) => Promise<void>;
   onClickCitation: (citationIndex: number, sourceId: string | null) => void;
   onClickBrainCitation?: (slug: string, citeLabel: string) => void;
   onOpenUrlAsTab: (url: string, title: string, activate?: boolean) => void;
@@ -1437,11 +1439,15 @@ export function renderChatPanel(
             : isSettingsOrigin && !isStreamingHere
           ? `
         <div class="sugg">
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Suggest news topics to follow">${escapeHtml(t("chat.sugg_ns_topics"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Suggest trusted news sources and feeds">${escapeHtml(t("chat.sugg_ns_sources"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Show my current news topics and sources">${escapeHtml(t("chat.sugg_ns_status"))}</button>
           <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Connect a Google account">${escapeHtml(t("chat.sugg_settings_google"))}</button>
           <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Check Cloud Drives configuration status">${escapeHtml(t("chat.sugg_settings_drives"))}</button>
           <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Create a new profile">${escapeHtml(t("chat.sugg_settings_profile"))}</button>
           <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Add an API key for cloud models">${escapeHtml(t("chat.sugg_settings_apikey"))}</button>
           <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Configure a mail account">${escapeHtml(t("chat.sugg_settings_mail"))}</button>
+          <button class="${ctxActionBtnCls}" type="button" data-open-news-settings="news-settings-manual">${escapeHtml(t("chat.ns_open_manual"))}</button>
         </div>
       `
           : "";
@@ -2245,25 +2251,64 @@ function renderSettingsUiCardsHtml(
         ? (d.followed_stories as Array<Record<string, unknown>>)
         : [];
       const liveTopics = state.newsTopics.length > 0 ? state.newsTopics : rawTopics;
-      const liveFeedsCount =
+      const liveEnabledFeeds: Array<Record<string, unknown>> =
         state.newsSources.length > 0
-          ? state.newsSources.filter((s) => s.feeds?.some((f) => f.enabled)).length
-          : rawFeeds.length;
-      const overridesCount =
+          ? state.newsSources
+              .flatMap((s) =>
+                (s.feeds ?? [])
+                  .filter((f) => f.enabled)
+                  .map((f) => ({
+                    feed_id: f.feed_id,
+                    domain: s.domain,
+                    title: f.title || s.domain,
+                    feed_url: f.feed_url,
+                    language: f.language,
+                    effective: s.effective,
+                    band: s.band,
+                    category: s.category,
+                  }))
+              )
+          : rawFeeds;
+      const liveOverrides: Array<Record<string, unknown>> =
         state.newsSources.length > 0
-          ? state.newsSources.filter((s) => s.personal !== null && s.personal !== undefined).length
-          : rawOverrides.length;
+          ? state.newsSources
+              .filter((s) => s.personal !== null && s.personal !== undefined)
+              .map((s) => ({
+                domain: s.domain,
+                system: s.system,
+                personal: s.personal,
+                effective: s.effective,
+                band: s.band,
+                category: s.category,
+              }))
+          : rawOverrides;
+      const liveFeedsCount = liveEnabledFeeds.length;
+      const overridesCount = liveOverrides.length;
+      const lastSyncEpoch = Number(d.last_sync_at ?? state.sidecar.news?.last_sync_at ?? 0);
+      const syncAge =
+        lastSyncEpoch > 0 ? formatRelativeTime(String(Math.floor(lastSyncEpoch))) : "";
+      const autoTranslateNews = Boolean(
+        d.auto_translate_news ?? state.contentTranslationConfig?.auto_translate_news
+      );
       return `
         <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-kind="${escapeHtml(c.kind)}">
           <div class="card-h">
             <b>${escapeHtml(cardTitle)}</b>
-            <button type="button" class="btn btn--s" data-open-news-settings="news-settings-manual">${escapeHtml(t("chat.ns_open_manual"))}</button>
+            <div class="ns-row-acts">
+              <button type="button" class="btn btn--s" data-ns-sync-feeds="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${state.newsLoading ? "disabled" : ""}>${escapeHtml(
+                state.newsLoading ? t("chat.ns_syncing_feeds") : t("chat.ns_sync_feeds")
+              )}</button>
+              <button type="button" class="btn btn--s" data-open-news-settings="news-settings-manual">${escapeHtml(t("chat.ns_open_manual"))}</button>
+            </div>
           </div>
           ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
           <div class="ns-card-stats">
             <span class="badge">${escapeHtml(tCount("news.manual_topics_count", liveTopics.length))}</span>
             <span class="badge soft">${escapeHtml(tCount("chat.ns_feeds_count", liveFeedsCount))}</span>
             <span class="badge">${escapeHtml(tCount("chat.ns_trust_overrides_count", overridesCount))}</span>
+            ${followedStories.length > 0 ? `<span class="badge soft">${escapeHtml(`${followedStories.length} ${t("chat.ns_followed_stories")}`)}</span>` : ""}
+            ${syncAge ? `<span class="badge soft">${escapeHtml(t("chat.ns_synced_rel", { age: syncAge }))}</span>` : ""}
+            ${autoTranslateNews ? `<span class="badge ok">${escapeHtml(t("chat.ns_auto_translate_on"))}</span>` : ""}
           </div>
           ${
             addedTopics.length > 0
@@ -2312,13 +2357,56 @@ function renderSettingsUiCardsHtml(
               : ""
           }
           ${
-            rawFeeds.length > 0
-              ? `<div class="ns-chip-list">${rawFeeds
-                  .slice(0, 8)
-                  .map(
-                    (fd) =>
-                      `<span class="badge soft">${escapeHtml(String(fd.title || fd.domain || ""))}</span>`
-                  )
+            liveEnabledFeeds.length > 0
+              ? `<div class="ns-section-label">${escapeHtml(t("chat.ns_active_feeds_head"))}</div>
+                <div class="ns-list">${liveEnabledFeeds
+                  .slice(0, 6)
+                  .map((fd) => {
+                    const dom = String(fd.domain ?? "").trim();
+                    const domKey = dom.toLowerCase().replace(/^www\./, "");
+                    const feedTitle = String(fd.title || dom);
+                    const feedUrl = String(fd.feed_url ?? "");
+                    const lang = String(fd.language ?? "");
+                    const eff = Number(fd.effective ?? 0);
+                    const band = String(fd.band ?? "");
+                    const isPending = Boolean(state.newsPendingFeedKeys[domKey]);
+                    return `<div class="ns-row"><div class="ns-row-main"><div class="ns-row-title"><span>${escapeHtml(
+                      feedTitle
+                    )}</span>${feedTitle !== dom ? `<span class="ns-row-dom">${escapeHtml(dom)}</span>` : ""}</div><div class="ns-row-meta">${escapeHtml(
+                      [eff > 0 ? `${eff.toFixed(1)}/10 (${band})` : "", lang ? lang.toUpperCase() : ""]
+                        .filter(Boolean)
+                        .join(" · ")
+                    )}</div></div><div class="ns-row-acts">${
+                      dom
+                        ? `<button type="button" class="btn btn--s" data-ns-toggle-feed="${escapeHtml(dom)}" data-ns-feed-enable="0" data-ns-feed-url="${escapeHtml(feedUrl)}" data-ns-feed-title="${escapeHtml(feedTitle)}" data-ns-feed-lang="${escapeHtml(lang)}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(
+                            isPending ? t("chat.ns_saving") : t("chat.ns_disable_feed")
+                          )}</button>`
+                        : ""
+                    }</div></div>`;
+                  })
+                  .join("")}</div>`
+              : ""
+          }
+          ${
+            liveOverrides.length > 0
+              ? `<div class="ns-section-label">${escapeHtml(t("chat.ns_trust_overrides_head"))}</div>
+                <div class="ns-list">${liveOverrides
+                  .slice(0, 6)
+                  .map((ov) => {
+                    const dom = String(ov.domain ?? "").trim();
+                    const domKey = dom.toLowerCase().replace(/^www\./, "");
+                    const eff = Number(ov.effective ?? 0);
+                    const pers = Number(ov.personal ?? 0);
+                    const sys = Number(ov.system ?? 0);
+                    const isPending = Boolean(state.newsPendingTrustDomains[domKey]);
+                    return `<div class="ns-row"><div class="ns-row-main"><div class="ns-row-title"><span>${escapeHtml(
+                      dom
+                    )}</span></div><div class="ns-row-meta">${escapeHtml(
+                      `${t("chat.col_eff")} ${eff.toFixed(1)}/10 · ${t("chat.ns_personal_score")} ${pers.toFixed(1)} · ${t("chat.ns_system_score")} ${sys.toFixed(1)}`
+                    )}</div></div><div class="ns-row-acts"><button type="button" class="btn btn--s" data-ns-reset-trust="${escapeHtml(c.id)}" data-ns-domain="${escapeHtml(dom)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(
+                      t("chat.ns_reset_short")
+                    )}</button></div></div>`;
+                  })
                   .join("")}</div>`
               : ""
           }
@@ -2434,7 +2522,7 @@ function renderSettingsUiCardsHtml(
                     <div class="ns-row-acts">
                       ${
                         hasRss
-                          ? `<button type="button" class="btn btn--s ${isEnabled ?"" : "primary"}" data-ns-toggle-feed="${escapeHtml(dom)}" data-ns-feed-enable="${isEnabled ? "0" : "1"}" data-ns-feed-url="${escapeHtml(feedUrl)}" data-ns-feed-title="${escapeHtml(title)}" data-ns-feed-lang="${escapeHtml(lang)}" data-ns-feed-topics="${escapeHtml(matchedTopics.join("|"))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(
+                          ? `<button type="button" class="btn btn--s ${isEnabled ?"" : "btn--primary"}" data-ns-toggle-feed="${escapeHtml(dom)}" data-ns-feed-enable="${isEnabled ? "0" : "1"}" data-ns-feed-url="${escapeHtml(feedUrl)}" data-ns-feed-title="${escapeHtml(title)}" data-ns-feed-lang="${escapeHtml(lang)}" data-ns-feed-topics="${escapeHtml(matchedTopics.join("|"))}" data-ns-card="${escapeHtml(c.id)}" data-ns-msg="${escapeHtml(msgId)}" ${isPending ? "disabled" : ""}>${escapeHtml(
                               isPending ? t("chat.ns_saving") : isEnabled ? t("chat.ns_disable_feed") : t("chat.ns_add_enable_feed")
                             )}</button>`
                           : `<span class="badge soft">${escapeHtml(`${eff.toFixed(1)}/10`)}</span>`
@@ -5004,6 +5092,17 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       const mid = el.getAttribute("data-ns-msg") ?? "";
       if (dom) {
         void actions.onNewsSettingsSetTrust?.(mid, cid, dom, null);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-ns-sync-feeds]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const cid = el.getAttribute("data-ns-sync-feeds") ?? "";
+      const mid = el.getAttribute("data-ns-msg") ?? "";
+      if (cid) {
+        void actions.onNewsSettingsSyncFeeds?.(mid, cid);
       }
     });
   });

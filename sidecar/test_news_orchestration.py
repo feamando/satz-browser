@@ -424,7 +424,9 @@ class TestNewsOrchestration(unittest.TestCase):
         lvl2, _ = SatzSidecarRuntime.resolve_effort_level(query_type="news_settings", prompt="show my sources", origin="news_settings")
         self.assertEqual(lvl2, "minimal")
         lvl3, _ = SatzSidecarRuntime.resolve_effort_level(query_type="settings", prompt=SCREENSHOT_PROMPT, origin="settings")
-        self.assertEqual(lvl3, "minimal")
+        self.assertEqual(lvl3, "low")
+        lvl4, _ = SatzSidecarRuntime.resolve_effort_level(query_type="settings", prompt="turn off auto updates", origin="settings")
+        self.assertEqual(lvl4, "minimal")
 
     # ── N4 ─────────────────────────────────────────────────────────────────
     def test_n4_refresh_indexes_before_cluster_and_followed_sync(self) -> None:
@@ -1257,6 +1259,38 @@ class TestNewsOrchestration(unittest.TestCase):
             2,
             f"Single domain flood dominated briefing sources: {src_urls}",
         )
+
+    def test_v034_unified_settings_origin_runs_news_tools_and_multi_intent(self) -> None:
+        h = self._harness(origin="settings")
+        spec_names = {s["name"] for s in h._active_tools_spec(allow_web_tools=False)}
+        self.assertIn("news_settings_manage_topic", spec_names)
+        self.assertIn("settings_list_capabilities", spec_names)
+
+        # Unified origin="settings" can execute News Settings tools directly
+        r_topic = h._dispatch_tool_call("news_settings_manage_topic", {"action": "add", "name": "Spaceflight", "keywords": ["rockets", "esa"]})
+        self.assertTrue(r_topic["ok"], r_topic)
+        r_trust = h._dispatch_tool_call("news_settings_set_source_trust", {"domain": "bbc.com", "personal_score": 8.0})
+        self.assertTrue(r_trust["ok"], r_trust)
+
+        # Streaming on unified conversation_id="conv-settings", origin="settings" falls back to News card when LLM skips tools
+        def _fake_empty_cloud(sess, **kwargs):
+            yield {"__full_raw": ""}
+
+        with mock.patch("satz_web_harness.stream_cloud_chat", side_effect=_fake_empty_cloud):
+            evs = list(
+                self.rt.stream_chat(
+                    [{"role": "user", "content": "show my tracked topics and news sources"}],
+                    [],
+                    model_id="gemini:gemini-2.5-flash (cloud)",
+                    conversation_id="conv-settings",
+                    origin="settings",
+                )
+            )
+        done = [e for e in evs if e.get("done")][-1]
+        self.assertTrue(done.get("ui_cards"), done)
+        self.assertEqual(done["ui_cards"][0]["kind"], "news_settings_status_card")
+        self.assertIn("news_settings_get_summary", done.get("tools_used") or [])
+        self.assertIn("News settings", done.get("annotated_text") or "")
 
 
 if __name__ == "__main__":

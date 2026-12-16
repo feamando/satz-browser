@@ -2520,6 +2520,7 @@ function isSettingsSurfaceVisible(): boolean {
   return (
     state.showKnowledgeView ||
     state.activeTabId === "settings-manual" ||
+    state.activeTabId === "news-settings-manual" ||
     state.activeDetail?.conversation.origin === "settings"
   );
 }
@@ -5147,23 +5148,59 @@ async function loadSettingsPanelData(forceModelSync = false): Promise<void> {
   syncLocalAppPrefsToSidecar();
 }
 
-async function openSettingsConversation(targetTab = "chat"): Promise<void> {
+async function openSettingsConversation(
+  targetTab = "chat",
+  opts?: { seedNewsOnboard?: boolean }
+): Promise<void> {
   const settingsConv =
     state.conversations.find((c) => c.origin === "settings") ??
     (await apiEnsureSettingsConversation());
+  if (state.activeDetail?.conversation.id === settingsConv.id && !opts?.seedNewsOnboard) {
+    state.showKnowledgeView = false;
+    state.showBrainView = false;
+    state.compareMode = false;
+    state.activeTabId = targetTab;
+    renderAllRegions();
+    if (targetTab === "settings-manual") {
+      void loadSettingsPanelData().then(() => renderAllRegions());
+    } else if (targetTab === "news-settings-manual") {
+      void refreshNewsState("settings")
+        .catch(() => {})
+        .then(() => renderAllRegions());
+    }
+    return;
+  }
   await selectConversation(settingsConv.id);
+  try {
+    await refreshNewsState("settings");
+  } catch {
+    // Profile may be locked
+  }
   if (targetTab !== "chat") {
     state.activeTabId = targetTab;
     state.compareMode = false;
     renderAllRegions();
-    await loadSettingsPanelData();
+    if (targetTab === "settings-manual") {
+      await loadSettingsPanelData();
+    } else if (targetTab === "news-settings-manual") {
+      try {
+        await refreshNewsState("settings");
+      } catch {
+        // Profile may be locked
+      }
+    }
     if (
       state.activeDetail?.conversation.origin === "settings" &&
       state.activeTabId === targetTab
     ) {
       renderAllRegions();
     }
+    return;
   }
+  if (opts?.seedNewsOnboard) {
+    await seedNewsSettingsOnboardingIfEmpty(settingsConv.id);
+  }
+  renderAllRegions();
 }
 
 async function seedNewsSettingsOnboardingIfEmpty(convId: string): Promise<void> {
@@ -5199,24 +5236,10 @@ async function seedNewsSettingsOnboardingIfEmpty(convId: string): Promise<void> 
   renderAllRegions();
 }
 
-async function openNewsSettingsConversation(targetTab = "chat"): Promise<void> {
-  const nsConv =
-    state.conversations.find((c) => c.origin === "news_settings") ??
-    (await apiEnsureNewsSettingsConversation());
-  await selectConversation(nsConv.id);
-  try {
-    await refreshNewsState("settings");
-  } catch {
-    // Profile may be locked
-  }
-  if (targetTab !== "chat") {
-    state.activeTabId = targetTab;
-    state.compareMode = false;
-    renderAllRegions();
-    return;
-  }
-  await seedNewsSettingsOnboardingIfEmpty(nsConv.id);
-  renderAllRegions();
+async function openNewsSettingsConversation(targetTab = "news-settings-manual"): Promise<void> {
+  await openSettingsConversation(targetTab || "news-settings-manual", {
+    seedNewsOnboard: targetTab === "chat",
+  });
 }
 
 async function compareNewsUrlPairs(
@@ -5534,8 +5557,9 @@ function renderTabStripRegion(): void {
       if (tabId === "news-settings-manual") {
         renderWorkspaceRegions();
         void refreshNewsState("settings").then(() => {
+          const origNow = state.activeDetail?.conversation.origin;
           if (
-            state.activeDetail?.conversation.origin === "news_settings" &&
+            (origNow === "settings" || origNow === "news_settings") &&
             state.activeTabId === "news-settings-manual"
           ) {
             renderWorkspaceRegions();
@@ -8369,6 +8393,35 @@ function getChatActions() {
         ok ? "info" : "danger"
       );
     },
+    onNewsSettingsSyncFeeds: async () => {
+      if (state.newsLoading) return;
+      state.newsLoading = true;
+      renderViewportRegion();
+      try {
+        const syncRes = await sidecarRefreshNews(true, false, true);
+        await refreshNewsState("settings");
+        renderTabStripRegion();
+        renderRailRegion();
+        renderViewportRegion();
+        showAppToast(
+          syncRes.ok
+            ? t("news.feeds_synced_status", {
+                fetched: syncRes.fetched_feeds ?? 0,
+                unchanged: syncRes.not_modified ?? 0,
+                articles: syncRes.articles_ingested ?? 0,
+                clusters: syncRes.clusters ?? 0,
+                brain: syncRes.brain_synced ?? 0,
+              })
+            : `${t("common.error_prefix")} ${syncRes.error ?? t("news.feed_refresh_failed")}`,
+          syncRes.ok ? "info" : "danger"
+        );
+      } catch (err) {
+        showAppToast(`${t("common.error_prefix")} ${String(err)}`, "danger");
+      } finally {
+        state.newsLoading = false;
+        renderViewportRegion();
+      }
+    },
     onNewsSettingsAddFeedUrl: async (
       msgId: string,
       cardId: string,
@@ -8987,7 +9040,10 @@ async function selectConversation(
       );
     } else if (detail.conversation.origin === "settings") {
       bgTasks.push(
-        loadSettingsPanelData().then(() => true)
+        loadSettingsPanelData().then(() => true),
+        refreshNewsState("settings")
+          .then(() => true)
+          .catch(() => false)
       );
     } else if (detail.conversation.origin === "news_settings") {
       bgTasks.push(
@@ -10834,22 +10890,34 @@ async function handleSendChatMessage(
         renderTabStripRegion();
         renderRailRegion();
         renderTopBarRegion();
-        if (state.showKnowledgeView || state.activeTabId === "settings-manual") {
+        if (
+          state.showKnowledgeView ||
+          state.activeTabId === "settings-manual" ||
+          state.activeTabId === "news-settings-manual"
+        ) {
           renderViewportRegion();
         }
         renderStatusLine();
       } else {
         void loadSettingsPanelData(false).then(() => {
           renderRailRegion();
-          if (state.showKnowledgeView || state.activeTabId === "settings-manual") {
+          if (
+            state.showKnowledgeView ||
+            state.activeTabId === "settings-manual" ||
+            state.activeTabId === "news-settings-manual"
+          ) {
             renderViewportRegion();
           }
           renderStatusLine();
         });
       }
     }
+    const hasNewsCard = Boolean(
+      streamRes.ui_cards?.some((c) => String(c.kind ?? "").startsWith("news_"))
+    );
     if (
       isNewsSettingsConv ||
+      hasNewsCard ||
       streamRes.tools_used?.some((t) => t.startsWith("news_settings_"))
     ) {
       void refreshNewsState("settings").then(() => {

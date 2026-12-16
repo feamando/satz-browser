@@ -34,5 +34,11 @@
     "ts": "2026-12-08T06:02:45Z",
     "source": "user_instruction",
     "rule": "Bug: videos don't stop whe I close the tab they are playing in"
+  },
+  {
+    "sig": "c4efded9cea8",
+    "ts": "2026-12-16T13:04:26Z",
+    "source": "pre_tool_deny",
+    "rule": "Blocked security/privacy leak (local_user_path_leak) when writing src-tauri/examples/bounds_diag2.rs:193 ([LOCAL_USER_DIR] Anonymize PII/user paths and scrub keys before writing."
   }
 ]

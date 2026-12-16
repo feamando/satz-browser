@@ -8,6 +8,21 @@ from typing import Any
 from satz_tools.registry import REGISTRY
 
 
+def _fb_dispatch(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    runtime: Any,
+    session: Any,
+) -> dict[str, Any]:
+    """Dispatches a fallback registry tool and records it on `session.tool_trace` for downstream sync."""
+    res = REGISTRY.dispatch(tool_name, args, runtime=runtime, session=session)
+    trace = getattr(session, "tool_trace", None) if session is not None else None
+    if isinstance(trace, list):
+        trace.append({"name": tool_name, "ok": bool(res.get("ok", True))})
+    return res
+
+
 def maybe_fallback_settings_cards(
     runtime: Any,
     session: Any,
@@ -315,7 +330,22 @@ def maybe_fallback_settings_cards(
             session.fallback_reply_text = str(ct_res.get("error") or "Unlock your profile to manage content translation.")
         return list(getattr(session, "ui_cards", []) or [])
 
-    if re.search(r"\b(model|models|gemma|planck|hertz|llm|hugging\s*face|local\s+model|gemini|claude|openai|gpt|mistral|anthropic)\b", low):
+    is_news_topic_or_source_ask = bool(
+        re.search(
+            r"\b(topic|topics|feed|feeds|rss|source|sources|outlet|outlets|follow|following|track|tracking|subscribe|perspectives?)\b",
+            low,
+        )
+    ) and not bool(
+        re.search(
+            r"\b(news\s+reader|news\s+analyzer|news\s+planner|reader\s+model|chat\s+model|planner\s+model|web\s+model|reading\s+model)\b",
+            low,
+        )
+    )
+
+    if (
+        not is_news_topic_or_source_ask
+        and re.search(r"\b(model|models|gemma|planck|hertz|llm|hugging\s*face|local\s+model|gemini|claude|openai|gpt|mistral|anthropic)\b", low)
+    ):
         m_role_verb = re.search(
             r"\b(?:change|set|switch|use|update|make|assign)\b",
             low,
@@ -364,9 +394,7 @@ def maybe_fallback_settings_cards(
                     else:
                         role_kwargs["chat_model"] = target_spec
 
-                upd_res = REGISTRY.dispatch("settings_set_model_roles", role_kwargs, runtime=runtime, session=session)
-                if session is not None and isinstance(getattr(session, "tool_trace", None), list):
-                    session.tool_trace.append({"name": "settings_set_model_roles", "ok": bool(upd_res.get("ok"))})
+                upd_res = _fb_dispatch("settings_set_model_roles", role_kwargs, runtime=runtime, session=session)
                 if session is not None:
                     if upd_res.get("ok"):
                         roles_saved = upd_res.get("roles") or {}
@@ -447,6 +475,35 @@ def maybe_fallback_settings_cards(
             )
         return list(getattr(session, "ui_cards", []) or [])
 
+    # News Settings unified intents (topics, RSS feeds, trust overrides, followed stories, perspectives, feed sync)
+    news_handled = _dispatch_news_settings_rules(
+        runtime,
+        session,
+        q=q,
+        low=low,
+        allow_bare_url_and_onboarding=False,
+    )
+    if news_handled is not None:
+        return news_handled
+
+    if re.search(
+        r"\b(capabilit|what\s+(?:settings?\s+)?can\s+you\s+(?:do|change|configure|manage)|list\s+(?:all\s+)?(?:settings\s+)?(?:tools|mcp)|settings\s+mcp)\b",
+        low,
+    ):
+        cap_res = _fb_dispatch("settings_list_capabilities", {"domain": "all"}, runtime=runtime, session=session)
+        tools_list = cap_res.get("tools") or []
+        settings_names = [t["name"] for t in tools_list if t.get("domain") == "settings"]
+        news_names = [t["name"] for t in tools_list if t.get("domain") == "news_settings"]
+        if session is not None:
+            session.fallback_reply_text = (
+                f"Unified Settings MCP & Tool Capabilities ({len(tools_list)} total, "
+                f"{cap_res.get('mcp_safe_tools_count', 0)} read-only MCP-safe):\n"
+                f"- Manual Tabs: **Chat**, **Manual Browser Settings**, **Manual News Settings**\n"
+                f"- Browser Settings tools ({len(settings_names)}): {', '.join(f'`{n}`' for n in settings_names[:14])}\n"
+                f"- News Settings tools ({len(news_names)}): {', '.join(f'`{n}`' for n in news_names[:14])}"
+            )
+        return list(getattr(session, "ui_cards", []) or [])
+
     # Safe catch-all Settings summary + command guide so Planck-only Settings chat never returns empty output
     sum_res = REGISTRY.dispatch("settings_get_summary", {"section": "all"}, runtime=runtime, session=session)
     prof_info = sum_res.get("profiles") or {}
@@ -455,7 +512,9 @@ def maybe_fallback_settings_cards(
     oauth_info = sum_res.get("google_oauth") or {}
     upd_info = sum_res.get("updates") or {}
     app_info = sum_res.get("appearance") or {}
+    news_info = sum_res.get("news") or {}
     if session is not None:
+        stories_n = int(news_info.get("followed_stories_count") or 0)
         session.fallback_reply_text = (
             "Satz Settings (Planck local mode):\n"
             f"- Profile unlocked: {'yes' if prof_info.get('unlocked') else 'no'}"
@@ -465,12 +524,15 @@ def maybe_fallback_settings_cards(
             f"- Auto-updates: check={'on' if upd_info.get('auto_check_updates', True) else 'off'}, bg download={'on' if upd_info.get('auto_download_updates', True) else 'off'}\n"
             f"- Appearance: theme `{app_info.get('ui_theme', 'system')}`, layout `{app_info.get('ui_layout', 'floating')}`\n"
             f"- Mail accounts: {len(mail_info.get('accounts') or [])}\n"
-            f"- Google OAuth: {'signed in' if oauth_info.get('signed_in') else ('configured' if oauth_info.get('configured') else 'not configured')}\n\n"
+            f"- Google OAuth: {'signed in' if oauth_info.get('signed_in') else ('configured' if oauth_info.get('configured') else 'not configured')}\n"
+            f"- News: {news_info.get('active_topics_count', 0)} active topic(s), {news_info.get('enabled_feeds_count', 0)} enabled feed(s), "
+            f"{news_info.get('personal_overrides_count', 0)} trust override(s), {stories_n} followed stor{'y' if stories_n == 1 else 'ies'}\n\n"
             "Try commands like:\n"
             "- **turn off auto updates**, **disable background update downloads**, or **check for updates**\n"
             "- **switch to dark mode**, **open bug report**, or **telemetry status**\n"
             "- **create profile <name>**, **add gemini api key**, or **add mail account**\n"
-            "- **check models**, **check drives**, or **translate interface to German**"
+            "- **check models**, **check drives**, or **translate interface to German**\n"
+            "- **add climate policy topic**, **suggest news sources**, **trust bbc.com 8**, or **sync news feeds**"
         )
     return list(getattr(session, "ui_cards", []) or [])
 
@@ -606,7 +668,7 @@ def maybe_fallback_news_settings_multi_intent(runtime: Any, session: Any, *, use
     if m_trust:
         score_s = m_trust.group(2)
         reset_flag = bool(re.search(r"\b(reset|clear|default|remove\s+override)\b", low))
-        REGISTRY.dispatch(
+        _fb_dispatch(
             "news_settings_set_source_trust",
             {
                 "domain": m_trust.group(1),
@@ -619,13 +681,13 @@ def maybe_fallback_news_settings_multi_intent(runtime: Any, session: Any, *, use
         handled = True
 
     if topic_specs:
-        REGISTRY.dispatch(
+        _fb_dispatch(
             "news_settings_manage_topic",
             {"action": "add", "topics": topic_specs},
             runtime=runtime,
             session=session,
         )
-        REGISTRY.dispatch(
+        _fb_dispatch(
             "news_settings_suggest_sources",
             {"topics": [t["name"] for t in topic_specs], "query": q, "discover_live": True},
             runtime=runtime,
@@ -636,7 +698,7 @@ def maybe_fallback_news_settings_multi_intent(runtime: Any, session: Any, *, use
     story_title = ""
     if m_story:
         story_title = m_story.group("title").strip(" ,")
-        REGISTRY.dispatch(
+        _fb_dispatch(
             "news_settings_manage_followed_story",
             {"action": "follow", "title": story_title},
             runtime=runtime,
@@ -648,7 +710,7 @@ def maybe_fallback_news_settings_multi_intent(runtime: Any, session: Any, *, use
         cmp_topic = m_compare.group("topic").strip(" ,")
         if re.fullmatch(r"(?:it|that|this|them|that\s+story|this\s+story)", cmp_topic, re.I) and story_title:
             cmp_topic = story_title
-        REGISTRY.dispatch(
+        _fb_dispatch(
             "news_settings_compare_perspectives",
             {"topic": cmp_topic},
             runtime=runtime,
@@ -693,25 +755,15 @@ def is_news_settings_status_question(text: str) -> bool:
     return False
 
 
-def maybe_fallback_news_settings_cards(
+def _dispatch_news_settings_rules(
     runtime: Any,
     session: Any,
     *,
-    user_msg: str,
-) -> list[dict[str, Any]]:
-    """
-    Deterministic safety fallback for News Settings turns if a local/small model emits zero tool calls.
-    Handles status/list requests, ambiguous source/topic suggestion requests, trust adjustment,
-    and explicit feed or topic additions.
-    """
-    if getattr(session, "tool_trace", None) or getattr(session, "ui_cards", None):
-        return []
-
-    q = (user_msg or "").strip()
-    if not q:
-        return []
-    low = q.lower()
-
+    q: str,
+    low: str,
+    allow_bare_url_and_onboarding: bool,
+) -> list[dict[str, Any]] | None:
+    """Shared deterministic News Settings router used by both unified `settings` and legacy `news_settings`."""
     # 0. v0.22 N1: explicit multi-intent requests (multi-topic adds + dynamic sources, trust, story follow, perspectives)
     if maybe_fallback_news_settings_multi_intent(runtime, session, user_msg=q):
         return list(getattr(session, "ui_cards", []) or [])
@@ -719,7 +771,7 @@ def maybe_fallback_news_settings_cards(
     # 0b. v0.24 Bug A: status questions about the user's OWN settings ("what topics am I tracking", "show my topics",
     # "which sources do I follow") are answered from the stored state, never routed to suggestions.
     if is_news_settings_status_question(q):
-        REGISTRY.dispatch("news_settings_get_summary", {"focus": "all"}, runtime=runtime, session=session)
+        _fb_dispatch("news_settings_get_summary", {"focus": "all"}, runtime=runtime, session=session)
         return list(getattr(session, "ui_cards", []) or [])
 
     # 0c. v0.24: "add / follow the source from this page" -> source suggestions for the referenced page's domain.
@@ -732,7 +784,7 @@ def maybe_fallback_news_settings_cards(
             if page_dom:
                 break
         if page_dom:
-            REGISTRY.dispatch("news_settings_suggest_sources", {"query": page_dom}, runtime=runtime, session=session)
+            _fb_dispatch("news_settings_suggest_sources", {"query": page_dom}, runtime=runtime, session=session)
             return list(getattr(session, "ui_cards", []) or [])
 
     # 0d. v0.28: explicit interest-driven feed capture or batch enable/pause across categories/queries
@@ -740,9 +792,25 @@ def maybe_fallback_news_settings_cards(
         r"\b(?:auto[- ]?capture|capture\s+(?:matching\s+|interest[- ]?driven\s+)?(?:feeds?|sources?)|match\s+(?:my\s+)?(?:interests?|topics?)\s+(?:to\s+)?(?:feeds?|sources?)|sync\s+(?:matching|interest[- ]?driven)\s+(?:feeds?|sources?))\b",
         low,
     ):
-        REGISTRY.dispatch(
+        _fb_dispatch(
             "news_settings_capture_interest_sources",
             {"action": "capture_interests", "discover_live": True, "refresh": True},
+            runtime=runtime,
+            session=session,
+        )
+        return list(getattr(session, "ui_cards", []) or [])
+
+    # 0e. v0.34: immediate RSS feed sync ("sync news feeds", "refresh feeds", "pull rss feeds")
+    if re.search(
+        r"\b(?:sync|refresh|fetch|pull|re-?sync)\s+(?:all\s+|my\s+)?(?:news\s+)?(?:feeds?|rss)\b",
+        low,
+    ) or re.search(
+        r"\b(?:sync|refresh)\s+(?:all\s+|my\s+)?news\s+(?:sources?|outlets?)\b",
+        low,
+    ):
+        _fb_dispatch(
+            "news_settings_capture_interest_sources",
+            {"action": "sync_feeds"},
             runtime=runtime,
             session=session,
         )
@@ -769,7 +837,7 @@ def maybe_fallback_news_settings_cards(
         cat = flt if flt in known_cats else ""
         qry = "" if cat else flt
         act = "pause_filtered" if verb in ("pause", "disable", "mute") else "enable_filtered"
-        REGISTRY.dispatch(
+        _fb_dispatch(
             "news_settings_capture_interest_sources",
             {"action": act, "category": cat, "query": qry},
             runtime=runtime,
@@ -787,7 +855,7 @@ def maybe_fallback_news_settings_cards(
         dom = m_trust.group(1)
         score_s = m_trust.group(2)
         reset_flag = bool(re.search(r"\b(reset|clear|default|remove\s+override)\b", low))
-        REGISTRY.dispatch(
+        _fb_dispatch(
             "news_settings_set_source_trust",
             {
                 "domain": dom,
@@ -799,12 +867,17 @@ def maybe_fallback_news_settings_cards(
         )
         return list(getattr(session, "ui_cards", []) or [])
 
+    # 1b. Followed stories list / summary
+    if re.search(r"\b(?:followed\s+stor(?:y|ies)|stories\s+(?:i|am)\s+follow)\b", low):
+        _fb_dispatch("news_settings_manage_followed_story", {"action": "list"}, runtime=runtime, session=session)
+        return list(getattr(session, "ui_cards", []) or [])
+
     # 2. Ambiguous or explicit topic suggestions (check before generic "news" keyword so "suggest news topics" hits topics)
     if re.search(r"\b(suggest|recommend|ideas|good|interesting|what|which)\b", low) and re.search(
         r"\b(topic|topics|subject|subjects|interest|interests|follow|track|beat|beats)\b",
         low,
     ) and not re.search(r"\b(source|sources|feed|feeds|outlet|outlets|paper|papers|rss)\b", low):
-        REGISTRY.dispatch("news_settings_suggest_topics", {"interest_hint": q}, runtime=runtime, session=session)
+        _fb_dispatch("news_settings_suggest_topics", {"interest_hint": q}, runtime=runtime, session=session)
         return list(getattr(session, "ui_cards", []) or [])
 
     # 3. Ambiguous or explicit source suggestions / list (e.g. "suggest sources", "good German outlets", "show my sources")
@@ -812,13 +885,17 @@ def maybe_fallback_news_settings_cards(
         r"\b(source|sources|feed|feeds|outlet|outlets|paper|papers|rss|news)\b",
         low,
     ):
-        REGISTRY.dispatch("news_settings_suggest_sources", {"query": q}, runtime=runtime, session=session)
+        _fb_dispatch("news_settings_suggest_sources", {"query": q}, runtime=runtime, session=session)
         return list(getattr(session, "ui_cards", []) or [])
 
     # 4. Explicit feed URL addition
     m_url = re.search(r"(https?://[^\s]+)", q, re.IGNORECASE)
-    if m_url:
-        REGISTRY.dispatch(
+    if m_url and (
+        allow_bare_url_and_onboarding
+        or re.search(r"(?:rss|atom|feed|\.xml)", m_url.group(1), re.IGNORECASE)
+        or re.search(r"\b(?:feed|rss|atom|xml|news|source|outlet|subscribe|follow)\b", low)
+    ):
+        _fb_dispatch(
             "news_settings_manage_source_feed",
             {"action": "add", "feed_url": m_url.group(1)},
             runtime=runtime,
@@ -827,10 +904,45 @@ def maybe_fallback_news_settings_cards(
         return list(getattr(session, "ui_cards", []) or [])
 
     # 5. Summary / status inspection
-    if re.search(r"\b(summary|status|overview|current|show\s+settings|my\s+(?:topics|sources))\b", low):
-        REGISTRY.dispatch("news_settings_get_summary", {"focus": "all"}, runtime=runtime, session=session)
+    summary_re = (
+        r"\b(summary|status|overview|current|show\s+settings|my\s+(?:topics|sources))\b"
+        if allow_bare_url_and_onboarding
+        else r"\b(news\s+settings?|news\s+summary|news\s+status|my\s+(?:topics|sources|feeds)|followed\s+stories)\b"
+    )
+    if re.search(summary_re, low):
+        _fb_dispatch("news_settings_get_summary", {"focus": "all"}, runtime=runtime, session=session)
         return list(getattr(session, "ui_cards", []) or [])
 
-    # 6. Fallback for short general prompts when empty/onboarding: suggest both topics & sources
-    REGISTRY.dispatch("news_settings_suggest_topics", {"interest_hint": q}, runtime=runtime, session=session)
-    return list(getattr(session, "ui_cards", []) or [])
+    if allow_bare_url_and_onboarding:
+        # 6. Fallback for short general prompts when empty/onboarding: suggest both topics & sources
+        _fb_dispatch("news_settings_suggest_topics", {"interest_hint": q}, runtime=runtime, session=session)
+        return list(getattr(session, "ui_cards", []) or [])
+
+    return None
+
+
+def maybe_fallback_news_settings_cards(
+    runtime: Any,
+    session: Any,
+    *,
+    user_msg: str,
+) -> list[dict[str, Any]]:
+    """
+    Deterministic safety fallback for News Settings turns if a local/small model emits zero tool calls.
+    Handles status/list requests, ambiguous source/topic suggestion requests, trust adjustment,
+    and explicit feed or topic additions.
+    """
+    if getattr(session, "tool_trace", None) or getattr(session, "ui_cards", None):
+        return []
+
+    q = (user_msg or "").strip()
+    if not q:
+        return []
+    out = _dispatch_news_settings_rules(
+        runtime,
+        session,
+        q=q,
+        low=q.lower(),
+        allow_bare_url_and_onboarding=True,
+    )
+    return out if out is not None else []

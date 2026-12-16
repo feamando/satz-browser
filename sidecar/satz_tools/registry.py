@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+SETTINGS_UNIFIED_DOMAINS: tuple[str, ...] = ("settings", "news_settings")
+
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -78,6 +80,30 @@ class ToolRegistry:
             first_sent = str(s.description or "").split(".")[0].strip()
             lines.append(f"- {s.name}({arg_sig}): {first_sent}.")
         return "\n".join(lines)
+
+    def describe_catalog(
+        self,
+        *,
+        domains: tuple[str, ...] | list[str] | None = None,
+        mcp_safe_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Returns safe machine-readable descriptors of registered tools for Settings & MCP introspection."""
+        out: list[dict[str, Any]] = []
+        for s in self.list_tools(domains=domains, mcp_safe_only=mcp_safe_only):
+            props = s.parameters.get("properties") or {}
+            req = list(s.parameters.get("required") or [])
+            out.append(
+                {
+                    "name": s.name,
+                    "domain": s.domain,
+                    "mode": s.mode,
+                    "mcp_safe": bool(s.mcp_safe),
+                    "description": str(s.description or "").strip(),
+                    "required_args": req,
+                    "optional_args": [k for k in props.keys() if k not in req],
+                }
+            )
+        return out
 
     def dispatch(
         self,

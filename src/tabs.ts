@@ -627,7 +627,7 @@ export function renderTabStrip(actions: TabStripActions): void {
       <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="news-lane:perspectives" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "news-lane:perspectives" ? "true" : "false"}" data-news-lane-tab="perspectives" title="${escapeHtml(t("top.news_perspectives_title"))}">
         <span>${escapeHtml(t("top.news_perspectives"))}</span>
       </button>
-      <button type="button" class="tab tab-pinned" data-open-news-settings="1" title="${escapeHtml(t("top.news_settings_title"))}">
+      <button type="button" class="tab tab-pinned" data-open-news-settings="news-settings-manual" title="${escapeHtml(t("top.news_settings_title"))}">
         ${icon("settings", "ico-sm")}
         <span>${escapeHtml(t("top.news_settings"))}</span>
         ${newsTopicCount > 0 ? `<span class="count">${newsTopicCount}</span>` : ""}
@@ -658,6 +658,10 @@ export function renderTabStrip(actions: TabStripActions): void {
       <button type="button" class="tab tab-pinned ${isManualSettingsActive ?"active on" : ""}" aria-selected="${isManualSettingsActive ? "true" : "false"}" data-tab-id="settings-manual">
         ${icon("settings", "ico-sm")}
         <span>${escapeHtml(t("top.settings_manual"))}</span>
+      </button>
+      <button type="button" class="tab tab-pinned ${isManualNewsSettingsActive ?"active on" : ""}" aria-selected="${isManualNewsSettingsActive ? "true" : "false"}" data-tab-id="news-settings-manual">
+        ${icon("news", "ico-sm")}
+        <span>${escapeHtml(t("top.news_settings_manual"))}</span>
       </button>
     `
     : isNewsSettingsConv
@@ -744,8 +748,10 @@ export function renderTabStrip(actions: TabStripActions): void {
     actions.onSelectTab("news-settings-manual");
   });
 
-  container.querySelector("[data-open-news-settings]")?.addEventListener("click", () => {
-    actions.onOpenNewsSettings?.("chat");
+  container.querySelector("[data-open-news-settings]")?.addEventListener("click", (e) => {
+    const attr = (e.currentTarget as HTMLElement).getAttribute("data-open-news-settings");
+    const targetTab = attr && attr !== "1" ? attr : "news-settings-manual";
+    actions.onOpenNewsSettings?.(targetTab);
   });
 
   container.querySelector("[data-jump-back-news]")?.addEventListener("click", () => {

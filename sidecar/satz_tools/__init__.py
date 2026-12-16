@@ -1,7 +1,13 @@
 """Satz declarative tool registry & domain modules."""
 from __future__ import annotations
 
-from satz_tools.registry import REGISTRY, ToolRegistry, ToolSpec, satz_tool
+from satz_tools.registry import (
+    REGISTRY,
+    SETTINGS_UNIFIED_DOMAINS,
+    ToolRegistry,
+    ToolSpec,
+    satz_tool,
+)
 
 # Register all built-in Settings domain tools on import.
 from satz_tools import (  # noqa: F401
@@ -17,4 +23,4 @@ from satz_tools import (  # noqa: F401
     shop_locate_tools,
 )
 
-__all__ = ["REGISTRY", "ToolRegistry", "ToolSpec", "satz_tool"]
+__all__ = ["REGISTRY", "SETTINGS_UNIFIED_DOMAINS", "ToolRegistry", "ToolSpec", "satz_tool"]

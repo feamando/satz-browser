@@ -1734,8 +1734,17 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   screens.push(await auditScreen("06_news_tracked", "News: tracked", ".tracked-story-card"));
   await clickSel('[data-news-lane-tab="perspectives"]');
   screens.push(await auditScreen("06_news_perspectives", "News: perspectives", ".news-view"));
-  await clickSel('[data-open-news-settings="1"]');
+  await clickSel('[data-open-news-settings]');
+  await waitForSel('[data-tab-id="chat"]');
+  await waitForSel('[data-tab-id="settings-manual"]');
   await waitForSel('[data-tab-id="news-settings-manual"]');
+  const settingsTabLabels = await evalJs(`({
+    browser: document.querySelector('[data-tab-id="settings-manual"]')?.textContent?.trim() || '',
+    news: document.querySelector('[data-tab-id="news-settings-manual"]')?.textContent?.trim() || '',
+  })`);
+  if (!settingsTabLabels?.browser?.includes('Manual Browser Settings') || !settingsTabLabels?.news?.includes('Manual News Settings')) {
+    throw new Error(`Unexpected unified Settings tab labels: ${JSON.stringify(settingsTabLabels)}`);
+  }
   await sleep(160);
   await clickSel('[data-tab-id="news-settings-manual"]');
   screens.push(await auditScreen("06_news_settings", "News settings", ".news-view"));

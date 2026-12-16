@@ -1,0 +1,24 @@
+# v0.34 Settings & News Unification Tasks
+
+- [x] **Step 1 - Plan & spec:** Create `dev/plans/v0.34-settings-news-unification/v1.md` and `tasks.md`.
+- [x] **Step 2 - Backend tools, MCP catalog, summary & fallback (`sidecar/satz_tools/`):**
+  - [x] Export `SETTINGS_UNIFIED_DOMAINS` & unify domain listing/filtering in `registry.py` (preserving `mcp_safe_only`).
+  - [x] Add `section="news"` to `settings_get_summary` and add `settings_list_capabilities` in `settings_status.py`.
+  - [x] Add `"sync_feeds"` action to `news_settings_capture_interest_sources` and enrich `build_news_settings_status_card` in `news_settings.py`.
+  - [x] Unify `maybe_fallback_settings_cards` in `fallback.py` to route News Settings queries & emit unified Settings + News summaries.
+- [x] **Step 3 - Harness & model routing (`sidecar/satz_web_harness.py`, `sidecar/satz_models.py`):**
+  - [x] Include News state snapshot in `_news_state_block_for` for unified `origin == "settings"`.
+  - [x] Expose `SETTINGS_UNIFIED_DOMAINS` (`settings` + `news_settings`) in `_active_tools_spec` and allow dispatch in `_dispatch_tool_call_inner` on `origin == "settings"` while keeping non-settings isolation intact.
+  - [x] Upgrade `build_local_tool_system_addendum` and `build_cloud_web_system_addendum` for unified Settings + News instructions and live state.
+  - [x] Update `stream_chat` and `resolve_effort_level` in `satz_models.py` for unified `settings` News multi-intent low effort and web presearch gating.
+- [x] **Step 4 - Frontend 3-tab UI, News/Settings cards, CSS & i18n (`src/`, `docs/design/`):**
+  - [x] Update `src/i18n/catalog.ts` (`Manual Browser Settings`, `Manual News Settings`, unified placeholders/cards, zero em/en dashes).
+  - [x] Update `src/tabs.ts` to render 3 tabs (`Chat`, `Manual Browser Settings`, `Manual News Settings`) inside `origin === "settings"` and route News shortcuts there.
+  - [x] Route `openNewsSettingsConversation` & `onSelectTab` / `isSettingsSurfaceVisible` / `handleSendChatMessage` news refresh in `src/main.ts` and `src/news.ts` / `src/knowledge.ts`.
+  - [x] Upgrade `src/chat.ts` unified Settings suggestions and interactive `news_settings_status_card` actions, fix `btn--primary`, register any new CSS classes in `src/design-system/components.css` & `docs/design/COMPONENTS.yaml`.
+- [x] **Step 5 - Automated tests & design probes (`sidecar/`, `scripts/`):**
+  - [x] Update `sidecar/test_settings_tools.py`, `sidecar/test_news_orchestration.py`, and related suites for unified `origin="settings"` tools, MCP catalog, fallback, effort, and red-team isolation.
+  - [x] Update `scripts/design_probe.mjs` for 3-tab Settings navigation and Desktop/Mobile Light/Dark checks.
+- [x] **Step 6 - Verification, Dev Brain & milestone notes:**
+  - [x] Run build, i18n extract check, design lint, component registry/gallery, cargo test, Python unittests, design probe, release gate, and Dev Brain reindex/monitor/eval.
+  - [x] Author `dev/versions/NOTES_v0.34.md` and mark all tasks done.

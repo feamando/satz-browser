@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-12-16T11:49:47Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-16T15:20:02Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -124,6 +124,7 @@ dev-plans-v0-30-news-consolidation-quality-tasks|project|Tasks: `v0.30-news-cons
 dev-plans-v0-31-design-system-v2-tasks|project|Tasks: `v0.31-design-system-v2`|Complete for `v0.7.0` release (macOS Chromium CDP 23/23 screens at `1200x800` & `390x844` Light/Dark, `design_lint.py` 0 baseline/violations, `validate_components_registry.py`, and full `release_gate.py` verified; Windows `WebView2` hardware verification deferred to January while CI builds & tests Windows on `v0.7.0` tag).|../plans/v0.31-design-system-v2/tasks.md|Status:** Complete for `v0.7.0` release (macOS Chromium CDP 23/23 screens at `1200x800` & 
 dev-plans-v0-32-notes-system-tasks|project|Tasks: `v0.32-notes-system`|P0-P10 implemented, verified, and merged with `v0.33` for the `0.7.3` release. Decisions are the defaults in v1 section 9. Live desktop `WKWebView`/`WebView2` drag-and-drop, live active-tab clip click, and live mic/loopback desktop audio remain unverified outside unit/HTTP/Rust tests.|../plans/v0.32-notes-system/tasks.md|Status:** P0-P10 implemented, verified, and merged with `v0.33` for the `0.7.3` release. D
 dev-plans-v0-33-sidebar-and-tab-control-tasks|project|Tasks: v0.33 Sidebar Order, Row Menu Actions & RHS Open-Tab Control (0.7.3)|active|../plans/v0.33-sidebar-and-tab-control/tasks.md|[x] **Plan & Alignment**
+dev-plans-v0-34-settings-news-unification-tasks|project|v0.34 Settings & News Unification Tasks|active|../plans/v0.34-settings-news-unification/tasks.md|[x] **Step 1 - Plan & spec:** Create `dev/plans/v0.34-settings-news-unification/v1.md` and
 dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Historical Baseline)|../plans/v0.4-core-shell/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5p-action-providers-tasks|project|Tasks: `v0.5p-action-providers`|Complete (Historical Baseline)|../plans/v0.5p-action-providers/tasks.md|Status:** Complete (Historical Baseline)
@@ -145,4 +146,3 @@ dev-versions-snapshots-v0-5-7-88a78bc-json|decision|v0.5.7_88a78bc|active|../ver
 dev-versions-snapshots-v0-5-8-781ed98-json|decision|v0.5.8_781ed98|active|../versions/snapshots/v0.5.8_781ed98.json|"captured_at": "2026-12-01T12:24:36Z",
 dev-versions-snapshots-v0-6-0-c778b0e-json|decision|v0.6.0_c778b0e|active|../versions/snapshots/v0.6.0_c778b0e.json|"captured_at": "2026-12-07T10:45:25Z",
 dev-versions-snapshots-v0-6-1-088e3f5-json|decision|v0.6.1_088e3f5|active|../versions/snapshots/v0.6.1_088e3f5.json|"captured_at": "2026-12-08T10:00:23Z",
-dev-versions-snapshots-v0-6-1-ce31402-json|decision|v0.6.1_ce31402|active|../versions/snapshots/v0.6.1_ce31402.json|"captured_at": "2026-12-07T13:54:53Z",

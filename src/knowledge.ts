@@ -1591,7 +1591,7 @@ export function renderKnowledgeView(
             : `
         <div class="view-h">
           <div>
-            <h1>${escapeHtml(t("common.settings"))}</h1>
+            <h1>${escapeHtml(isLaneView ? t("top.settings_manual") : t("common.settings"))}</h1>
             <p>${escapeHtml(
               isUnlocked && activeProfile
                 ? t("settings.unlocked_sub", { name: activeProfile.name, entities: brainEntities.length, bookmarks: bookmarksIndexed.length, ranking: brainRankingLabel })
