@@ -408,3 +408,35 @@
 {"ts": "2026-12-15T17:09:11.655659+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
 {"ts": "2026-12-15T17:13:37.375485+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/analytics/build_telemetry.jsonl"]}
 {"ts": "2026-12-15T17:14:48.945377+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T17:21:07.540589+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T17:33:29.326852+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T17:38:52.904182+00:00", "event": "stop_gate_block", "reason": "Dev Brain detected 4 broken graph link(s) in dev/ (dev/versions/NOTES_v0.32.md -> url, dev/versions/NOTES_v0.32.md -> relative-asset-path, dev/versions/NOTES_v0.32.md -> relative-asset-path, dev/versions/NOTES_v0.32.md -> url). Fix broken references before finishing."}
+{"ts": "2026-12-15T17:39:12.619044+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T17:39:15.283007+00:00", "event": "stop_gate_block", "reason": "Dev Brain detected 4 broken graph link(s) in dev/ (dev/versions/NOTES_v0.32.md -> url, dev/versions/NOTES_v0.32.md -> relative-asset-path, dev/versions/NOTES_v0.32.md -> relative-asset-path, dev/versions/NOTES_v0.32.md -> url). Fix broken references before finishing."}
+{"ts": "2026-12-15T18:07:00.554786+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T18:07:05.605333+00:00", "event": "stop_gate_block", "reason": "Dev Brain detected 4 broken graph link(s) in dev/ (dev/versions/NOTES_v0.32.md -> url, dev/versions/NOTES_v0.32.md -> relative-asset-path, dev/versions/NOTES_v0.32.md -> relative-asset-path, dev/versions/NOTES_v0.32.md -> url). Fix broken references before finishing."}
+{"ts": "2026-12-15T18:24:12.873824+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.32.md"]}
+{"ts": "2026-12-15T18:24:29.121686+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.32.md"]}
+{"ts": "2026-12-15T18:24:47.405348+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T18:37:25.473062+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T18:47:05.082230+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T18:47:10.320165+00:00", "event": "stop_gate_block", "reason": "TypeScript check failed (`tsc --noEmit`): src/i18n/catalog.ts(2036,3): error TS1117: An object literal cannot have multiple properties with the same name."}
+{"ts": "2026-12-15T18:53:20.979025+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-15T19:04:52.329394+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T11:00:56.933873+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T11:04:09.579331+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T11:08:21.399186+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.32.md"]}
+{"ts": "2026-12-16T11:08:24.317744+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.32.md"]}
+{"ts": "2026-12-16T11:08:27.063000+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.32-notes-system/tasks.md"]}
+{"ts": "2026-12-16T11:09:16.499410+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T11:12:38.385931+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T11:17:19.753506+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T11:43:02.271766+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/hooks/release_gate.py"]}
+{"ts": "2026-12-16T11:43:05.892257+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-16T11:43:08.624105+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.32.md"]}
+{"ts": "2026-12-16T11:43:11.468904+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.33.md"]}
+{"ts": "2026-12-16T11:43:30.964871+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/NOTES_v0.32.md"]}
+{"ts": "2026-12-16T11:43:33.941699+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.32-notes-system/tasks.md"]}
+{"ts": "2026-12-16T11:43:36.776782+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/plans/v0.32-notes-system/tasks.md"]}
+{"ts": "2026-12-16T11:44:11.010902+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-web-search-be-enabled-by"]}
+{"ts": "2026-12-16T11:49:38.834086+00:00", "event": "post_edit_brain_sync", "tool": "write_file", "paths": ["dev/analytics/build_telemetry.jsonl"]}

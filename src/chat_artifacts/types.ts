@@ -192,4 +192,5 @@ export interface ChatArtifactActions {
   onClarifyChoice?: (msgId: string, cardId: string, choiceValue: string, choiceLabel?: string) => void;
   onSearchAgainShopping?: (query: string) => void;
   onDismissShopSource?: (msgId: string, artifactId: string, domain: string) => void;
+  onSaveSourceToNote?: (payload: { url: string; title: string; quote: string }) => void;
 }

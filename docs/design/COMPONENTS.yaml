@@ -806,6 +806,8 @@ components:
   - .chat-audit-row
   - .chat-section-block
   - .chat-video-card
+  - .chat-video-thumb
+  - .chat-video-play
   - .chat-inline-email
   - .msg-you-text
   - .msg-you-images
@@ -1336,3 +1338,95 @@ components:
   states:
   - name: default
     label: Structured product, compare, place & clarify artifacts
+- id: organism.notes_v2
+  layer: organism
+  classes:
+  - .nv2-shell
+  - .nv2-library
+  - .nv2-rail-head
+  - .nv2-rail-acts
+  - .nv2-rec-wrap
+  - .nv2-rec-btn
+  - .nv2-filters
+  - .nv2-tags
+  - .nv2-tag-chip
+  - .nv2-bulk-bar
+  - .nv2-list
+  - .nv2-row
+  - .nv2-row-top
+  - .nv2-row-date
+  - .nv2-row-title
+  - .nv2-row-snip
+  - .nv2-row-foot
+  - .nv2-main
+  - .nv2-cmd
+  - .nv2-cmd-row
+  - .nv2-cmd-input
+  - .nv2-cmd-scopes
+  - .nv2-cmd-results
+  - .nv2-cmd-hit
+  - .nv2-cmd-ttl
+  - .nv2-cmd-cite
+  - .nv2-ask-ans
+  - .nv2-sheet
+  - .nv2-inner
+  - .nv2-meta-bar
+  - .nv2-save-pill
+  - .nv2-save-pill.is-err
+  - .nv2-ext-banner
+  - .nv2-editor-acts
+  - .nv2-rec-strip
+  - .nv2-title-input
+  - .nv2-body-input
+  - .nv2-tags-row
+  - .nv2-tag-input
+  - .nv2-insert-wrap
+  - .nv2-insert-bar
+  - .nv2-inline-prompt
+  - .nv2-link-card
+  - .nv2-link-main
+  - .nv2-link-site
+  - .nv2-link-title
+  - .nv2-link-desc
+  - .nv2-link-acts
+  - .nv2-link-thumb
+  - .nv2-media-grid
+  - .nv2-tile
+  - .nv2-tile-thumb
+  - .nv2-tile-img
+  - .nv2-tile-meta
+  - .nv2-capture-quote
+  - .nv2-capture-src
+  - .nv2-gen-block
+  - .nv2-gen-head
+  - .nv2-gen-prov
+  - .nv2-gen-acts
+  - .nv2-gen-body
+  - .nv2-block-card
+  - .nv2-task-list
+  - .nv2-task-row
+  - .nv2-table-wrap
+  - .nv2-table
+  - .nv2-divider
+  - .nv2-seg-row
+  - .nv2-seg-ts
+  - .nv2-seg-txt
+  - .nv2-hist-row
+  - .nv2-hist-meta
+  - .nv2-conn-row
+  - .nv2-cloud-modal
+  - .nv2-cloud-pre
+  - .nv2-undo-toast
+  - .nv2-phone-toggle
+  - .is-selected
+  - .is-active
+  - .is-err
+  - .is-checked
+  - .is-phone-editor
+  - .is-phone-library
+  prototype: docs/design/v2/notes-v1.html#n-editor
+  owner: notes
+  status: v2-done
+  states:
+  - name: default
+    label: Notes v2 library, glass command/ask bar, solid single-page editor, blocks and disclosures

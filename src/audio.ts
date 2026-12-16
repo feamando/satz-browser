@@ -93,6 +93,10 @@ function ensureAudioClockRunning(): void {
       if (clockEl) {
         clockEl.textContent = formatClockSecs(rec.elapsed_secs);
       }
+      const nv2ClockEl = document.getElementById("nv2-rec-timer");
+      if (nv2ClockEl) {
+        nv2ClockEl.textContent = formatClockSecs(rec.elapsed_secs);
+      }
     }
   }, 1000);
 }

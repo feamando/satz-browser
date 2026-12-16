@@ -1947,6 +1947,7 @@ export interface ContactsCleanupReport {
 }
 
 export type NoteMode = "meeting" | "thought" | "manual";
+export type NoteKind = "note" | "meeting" | "voice" | "link" | "capture";
 export type NoteFilterMode = "all" | "meeting" | "thought" | "manual" | "pinned";
 export type AudioRecordingMode = "meeting" | "thought" | "voice_prompt" | "command_prompt";
 
@@ -1954,6 +1955,59 @@ export interface NoteActionItem {
   text: string;
   done: boolean;
   owner?: string;
+  due?: string;
+}
+
+export interface NoteLinkCard {
+  link_id: string;
+  note_id?: string;
+  url: string;
+  canonical_url: string;
+  site: string;
+  title: string;
+  description: string;
+  image_rel_path: string;
+  snapshot_text?: string;
+  status: "pending" | "ready" | "failed" | string;
+  error?: string;
+  fetched_at?: number;
+}
+
+export interface NoteAssetItem {
+  asset_id: string;
+  note_id?: string;
+  rel_path: string;
+  original_name: string;
+  mime: string;
+  bytes: number;
+  sha256: string;
+  alt: string;
+  thumb_rel_path: string;
+  created_at?: number;
+}
+
+export interface NoteCaptureItem {
+  capture_id: string;
+  note_id?: string;
+  source_url: string;
+  source_title: string;
+  quote: string;
+  captured_at: number;
+  origin: "chat" | "tab" | "selection" | string;
+}
+
+export interface NoteVersionItem {
+  version_id: string;
+  note_id: string;
+  saved_at: number;
+  saved_iso?: string;
+  markdown_rel_path: string;
+  summary: string;
+}
+
+export interface NoteBlock {
+  type: "summary" | "text" | "link" | "asset" | "capture" | "generated" | "table" | "divider" | "action_item" | "transcript" | string;
+  [key: string]: unknown;
 }
 
 export interface NoteTranscriptSegment {
@@ -1969,6 +2023,9 @@ export interface NoteSummary {
   slug: string;
   entity_type: "note" | "meeting_note" | string;
   mode: NoteMode;
+  kind?: NoteKind;
+  schema_version?: number;
+  tags?: string[];
   title: string;
   md_rel_path: string;
   summary: string;
@@ -1980,6 +2037,7 @@ export interface NoteSummary {
   duration_secs: number;
   word_count: number;
   pinned: boolean;
+  chat_pinned?: boolean;
   created_at: number;
   updated_at: number;
   created_iso: string;
@@ -1994,6 +2052,12 @@ export interface NoteDetail extends NoteSummary {
   transcript: NoteTranscriptSegment[];
   transcript_text: string;
   raw_markdown: string;
+  blocks?: NoteBlock[];
+  links?: NoteLinkCard[];
+  assets?: NoteAssetItem[];
+  captures?: NoteCaptureItem[];
+  versions?: NoteVersionItem[];
+  wiki_links?: string[];
 }
 
 export interface NotesListResponse {
@@ -2007,7 +2071,75 @@ export interface NotesListResponse {
     manual: number;
     pinned: number;
   };
+  kind_counts?: {
+    all: number;
+    note: number;
+    meeting: number;
+    voice: number;
+    capture: number;
+    pinned: number;
+  };
+  tags?: Array<{ tag: string; count: number }>;
   locked: boolean;
+}
+
+export interface NoteSearchHit {
+  hit_id: string;
+  hit_type: "note" | "transcript" | "link" | "capture" | "asset" | "tag" | "brain" | string;
+  note_id: string;
+  slug: string;
+  title: string;
+  excerpt: string;
+  badge: string;
+  url: string;
+  tags: string[];
+  kind: string;
+  pinned: boolean;
+  updated_at: number;
+  score: number;
+}
+
+export interface NoteSearchResponse extends NotesListResponse {
+  hits: NoteSearchHit[];
+  type_counts: Record<string, number>;
+  elapsed_ms?: number;
+}
+
+export interface NoteAssistCitation {
+  index: number;
+  note_id: string;
+  slug: string;
+  title: string;
+  block_type: string;
+  url?: string;
+  excerpt: string;
+}
+
+export interface NoteAssistPreview {
+  ok: boolean;
+  action: string;
+  note_id: string;
+  model: string;
+  is_cloud: boolean;
+  requires_cloud_confirm: boolean;
+  outgoing_text: string;
+  outgoing_hash: string;
+  char_count: number;
+  sources: NoteAssistCitation[];
+  error?: string;
+}
+
+export interface NoteAssistResult {
+  ok: boolean;
+  action?: string;
+  model?: string;
+  is_cloud?: boolean;
+  content?: string;
+  citations?: NoteAssistCitation[];
+  block?: NoteBlock | null;
+  note?: NoteDetail | null;
+  outgoing_hash?: string;
+  error?: string;
 }
 
 export interface AudioCapabilities {

@@ -1928,8 +1928,8 @@ const COLLECT_AFFORDANCES_BODY: &str = r##"() => {
       const wrapLbl = el.closest ? el.closest('label') : null;
       if (wrapLbl && wrapLbl.innerText) return clean(wrapLbl.innerText, 56);
       const tag = (el.tagName || '').toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-        return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || el.id || '', 56);
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable) {
+        return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || el.id || (el.isContentEditable ? el.innerText : '') || '', 56);
       }
       const txt = clean(el.innerText || el.value || el.getAttribute('title') || '', 56);
       if (txt) return txt;
@@ -1950,12 +1950,13 @@ const COLLECT_AFFORDANCES_BODY: &str = r##"() => {
         return 'input';
       }
       if (ar && ['button', 'tab', 'checkbox', 'radio', 'combobox', 'switch', 'menuitem', 'searchbox', 'option'].includes(ar)) return ar;
+      if (el.isContentEditable) return 'input';
       if (tag === 'button') return 'button';
       if (tag === 'a') return 'link';
       return ar || tag;
     };
     const raw = Array.from(document.querySelectorAll(
-      'button, input, select, textarea, [role="button"], [role="tab"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="menuitem"], a[href]'
+      'button, input, select, textarea, [contenteditable="true"], [role="button"], [role="tab"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="menuitem"], [role="searchbox"], a[href]'
     ));
     const scored = [];
     const seenKeys = new Set();
@@ -2678,6 +2679,111 @@ pub fn capture_open_tabs_for_conversation(
     Ok(count)
 }
 
+pub fn ensure_tab_is_active_for_clip(
+    wv_state: &WebviewManagerState,
+    tab_id: &str,
+    user_action: bool,
+) -> Result<(), String> {
+    if !user_action {
+        return Err("Active-tab capture requires an explicit user action".to_string());
+    }
+    let clean_id = tab_id.trim();
+    if clean_id.is_empty() {
+        return Err("Missing tab_id for active-tab capture".to_string());
+    }
+    let visible = wv_state.visible_tabs.lock().unwrap();
+    if !visible.contains(clean_id) {
+        return Err("Active tab check failed: cannot capture a background or hidden tab".to_string());
+    }
+    Ok(())
+}
+
+pub fn build_clip_active_tab_js() -> &'static str {
+    r#"(function(){
+  try {
+    const href = String(location.href || '');
+    if (!/^https?:\/\//i.test(href)) {
+      return JSON.stringify({ ok: false, blocked_reason: 'unsupported_scheme', url: href, title: String(document.title || '') });
+    }
+    const title = String(document.title || '').trim();
+    const challengeEl = document.querySelector(
+      '#cf-challenge-running, [src*="challenges.cloudflare.com"], [src*="hcaptcha.com"], [src*="recaptcha"], .g-recaptcha, [data-sitekey], [name="cf-turnstile-response"]'
+    );
+    const bodyTextRaw = String((document.body && document.body.innerText) || '').trim();
+    if (challengeEl || (/just a moment|verify you are human|checking your browser before accessing/i.test(title + '\n' + bodyTextRaw.slice(0, 1200)) && bodyTextRaw.length < 2000)) {
+      return JSON.stringify({ ok: false, blocked_reason: 'challenge_gate', url: href, title });
+    }
+    const hasPw = Boolean(document.querySelector('input[type="password"]:not([disabled])'));
+    const articleCandidate = document.querySelector('article, main, [role="main"], .article-body, .post-content');
+    if (hasPw && !articleCandidate && bodyTextRaw.length < 1200) {
+      return JSON.stringify({ ok: false, blocked_reason: 'login_wall', url: href, title });
+    }
+    const sel = window.getSelection ? String(window.getSelection() || '').trim() : '';
+    let articleText = '';
+    if (!sel) {
+      const target = articleCandidate || document.body;
+      if (target) {
+        const clone = target.cloneNode(true);
+        clone.querySelectorAll('script, style, noscript, nav, footer, aside, [aria-hidden="true"]').forEach(n => n.remove());
+        articleText = String(clone.innerText || clone.textContent || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 10000);
+      }
+    }
+    return JSON.stringify({
+      ok: true,
+      url: href,
+      title,
+      selection_text: sel.slice(0, 8000),
+      article_text: articleText,
+      blocked_reason: ''
+    });
+  } catch (e) {
+    return JSON.stringify({ ok: false, blocked_reason: '', error: String(e || 'clip failed') });
+  }
+})()"#
+}
+
+pub fn clip_active_tab_article_impl(
+    app: &AppHandle,
+    wv_state: &WebviewManagerState,
+    tab_id: &str,
+    user_action: bool,
+) -> Result<serde_json::Value, String> {
+    ensure_tab_is_active_for_clip(wv_state, tab_id, user_action)?;
+    let label = tab_webview_label(tab_id);
+    let Some(wv) = app.get_webview(&label) else {
+        return Err("Active tab webview is not available".to_string());
+    };
+    let current_url = wv
+        .url()
+        .ok()
+        .map(|u| u.to_string())
+        .or_else(|| wv_state.tab_urls.lock().unwrap().get(tab_id).cloned())
+        .unwrap_or_default();
+    if !current_url.starts_with("http://") && !current_url.starts_with("https://") {
+        return Err("Active-tab capture supports http(s) pages only".to_string());
+    }
+
+    let raw = eval_webview_script_string(&wv, build_clip_active_tab_js(), Duration::from_millis(2500))
+        .ok_or_else(|| "Timed out reading visible article content".to_string())?;
+    let parsed = decode_webview_json_value(&raw)
+        .ok_or_else(|| "Failed to decode clipped page payload".to_string())?;
+    let blocked_reason = parsed
+        .get("blocked_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok(serde_json::json!({
+        "ok": parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        "is_active_tab": true,
+        "tab_id": tab_id,
+        "url": parsed.get("url").and_then(|v| v.as_str()).unwrap_or(&current_url),
+        "title": parsed.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+        "selection_text": parsed.get("selection_text").and_then(|v| v.as_str()).unwrap_or(""),
+        "article_text": parsed.get("article_text").and_then(|v| v.as_str()).unwrap_or(""),
+        "blocked_reason": blocked_reason,
+    }))
+}
+
 fn decode_webview_json_value(raw_result: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<String>(raw_result)
         .ok()
@@ -3319,7 +3425,7 @@ pub fn build_tab_action_js(action: &TabActionPayload) -> String {
     }}
     if (!el && targetLabel) {{
       const lowTarget = targetLabel.toLowerCase();
-      const cands = Array.from(document.querySelectorAll('button, input, select, textarea, a[href], [role="button"], [role="tab"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"]'));
+      const cands = Array.from(document.querySelectorAll('button, input, select, textarea, a[href], [contenteditable="true"], [role="button"], [role="tab"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="searchbox"], [role="menuitem"]'));
       for (const c of cands) {{
         const cTxt = String(c.innerText || c.value || c.getAttribute('aria-label') || c.getAttribute('placeholder') || c.getAttribute('title') || '').replace(/\s+/g, ' ').trim().toLowerCase();
         if (cTxt && (cTxt === lowTarget || cTxt.includes(lowTarget))) {{
@@ -3361,21 +3467,60 @@ pub fn build_tab_action_js(action: &TabActionPayload) -> String {
       return clsList.length ? t + '.' + clsList.map(c => CSS.escape(c)).join('.') : t;
     }};
     const matchedSelector = _computeSelector(el);
+    const _triggerSubmit = (targetEl) => {{
+      const evInit = {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }};
+      targetEl.dispatchEvent(new KeyboardEvent('keydown', evInit));
+      targetEl.dispatchEvent(new KeyboardEvent('keypress', evInit));
+      targetEl.dispatchEvent(new KeyboardEvent('keyup', evInit));
+      const form = targetEl.form || (targetEl.closest ? targetEl.closest('form') : null);
+      if (form) {{
+        if (typeof form.requestSubmit === 'function') {{
+          form.requestSubmit();
+        }} else {{
+          const subBtn = form.querySelector('button[type="submit"], input[type="submit"]');
+          if (subBtn) subBtn.click();
+          else if (typeof form.submit === 'function') form.submit();
+        }}
+      }}
+    }};
 
-    if (actionKind === 'fill' || actionKind === 'type' || actionKind === 'input') {{
+    if (actionKind === 'submit' || actionKind === 'press_enter') {{
       try {{ el.focus(); }} catch (_) {{}}
-      const proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-      if (desc && desc.set) {{ desc.set.call(el, targetValue); }} else {{ el.value = targetValue; }}
-      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      _triggerSubmit(el);
       return JSON.stringify({{
         ok: true,
-        status: 'filled',
+        status: 'submitted',
         action_kind: actionKind,
         clicked_label: usedLabel,
         matched_selector: matchedSelector,
-        value_after: String(el.value || '').slice(0, 80),
+        value_after: String(el.value || el.innerText || '').slice(0, 80),
+        url: String(location.href || ''),
+        title: String(document.title || '')
+      }});
+    }}
+
+    if (actionKind === 'fill' || actionKind === 'fill_submit' || actionKind === 'type' || actionKind === 'input') {{
+      try {{ el.focus(); }} catch (_) {{}}
+      if (el.isContentEditable || (tag !== 'input' && tag !== 'textarea')) {{
+        el.textContent = targetValue;
+      }} else {{
+        const proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (desc && desc.set) {{ desc.set.call(el, targetValue); }} else {{ el.value = targetValue; }}
+      }}
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      const submitAfter = actionKind === 'fill_submit' || Boolean(hint && typeof hint === 'object' && hint.submit);
+      if (submitAfter) {{
+        _triggerSubmit(el);
+      }}
+      return JSON.stringify({{
+        ok: true,
+        status: submitAfter ? 'submitted' : 'filled',
+        action_kind: actionKind,
+        clicked_label: usedLabel,
+        matched_selector: matchedSelector,
+        value_after: String(el.value || el.innerText || '').slice(0, 80),
         url: String(location.href || ''),
         title: String(document.title || '')
       }});
@@ -4026,6 +4171,75 @@ fn parse_query_param(query: &str, key: &str) -> String {
     String::new()
 }
 
+fn is_valid_tab_control_action(action: &str) -> bool {
+    matches!(action, "back" | "forward" | "reload")
+}
+
+fn validate_bridge_tab_access(
+    db: &DbState,
+    tab_id: &str,
+    expected_cid: &str,
+) -> Result<(String, String), (u16, &'static str, String)> {
+    let tid = tab_id.trim();
+    if tid.is_empty() {
+        return Err((400, "Bad Request", "tab_id required".to_string()));
+    }
+    let tab = db
+        .get_tab(tid)
+        .map_err(|e| (500, "Internal Error", e.to_string()))?
+        .ok_or_else(|| (404, "Not Found", "tab not found".to_string()))?;
+    if !tab.is_open {
+        return Err((409, "Conflict", "tab is closed".to_string()));
+    }
+    if !expected_cid.is_empty() && tab.conversation_id != expected_cid {
+        return Err((403, "Forbidden", "tab does not belong to conversation".to_string()));
+    }
+    if !tab.url.starts_with("http://") && !tab.url.starts_with("https://") {
+        return Err((400, "Bad Request", "tab must be an http(s) page".to_string()));
+    }
+    Ok((tab.conversation_id, tab.url))
+}
+
+fn refresh_tab_affordances_snapshot<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    wv_state: &WebviewManagerState,
+    tab_id: &str,
+) -> (String, String, serde_json::Value) {
+    let label = tab_webview_label(tab_id);
+    if let Some(wv) = app.get_webview(&label) {
+        if let Some(raw_res) =
+            eval_webview_script_string(&wv, dom_affordance_js(), Duration::from_millis(3000))
+        {
+            if let Some(parsed) = decode_webview_json_value(&raw_res) {
+                let url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let elements = parsed.get("elements").cloned().unwrap_or_else(|| serde_json::json!([]));
+                {
+                    let mut caps = wv_state.last_captures.lock().unwrap();
+                    if let Some(entry) = caps.get_mut(tab_id).and_then(|v| v.as_object_mut()) {
+                        if !url.is_empty() {
+                            entry.insert("url".to_string(), serde_json::json!(url));
+                        }
+                        if !title.is_empty() {
+                            entry.insert("title".to_string(), serde_json::json!(title));
+                        }
+                        entry.insert("elements".to_string(), elements.clone());
+                    }
+                }
+                return (url, title, elements);
+            }
+        }
+    }
+    if let Some(snap) = wv_state.last_captures.lock().unwrap().get(tab_id).cloned() {
+        return (
+            snap.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            snap.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            snap.get("elements").cloned().unwrap_or_else(|| serde_json::json!([])),
+        );
+    }
+    (String::new(), String::new(), serde_json::json!([]))
+}
+
 fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, expected_token: String) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
@@ -4199,6 +4413,16 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
 
         match navigate_and_capture_tab_impl(&app, &db, &wv_state, &target_tab_id, &raw_url, wait_ms) {
             Ok(final_url) => {
+                let (aff_url, aff_title, aff_elements) =
+                    refresh_tab_affordances_snapshot(&app, &wv_state, &target_tab_id);
+                let resolved_url = if !aff_url.is_empty() { aff_url } else { final_url };
+                if !aff_title.is_empty() || !resolved_url.is_empty() {
+                    let _ = db.record_tab_navigation_or_title(
+                        &target_tab_id,
+                        if resolved_url.is_empty() { None } else { Some(resolved_url.as_str()) },
+                        if aff_title.is_empty() { None } else { Some(aff_title.as_str()) },
+                    );
+                }
                 let _ = app.emit("tab-list-updated", &cid);
                 let src_id = db
                     .get_latest_source_for_tab(&target_tab_id)
@@ -4207,7 +4431,7 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
                     .map(|s| s.id)
                     .unwrap_or_else(|| target_tab_id.clone());
                 let snap = wv_state.last_captures.lock().unwrap().get(&target_tab_id).cloned();
-                let (title, visible_text, findings, elements) = match snap {
+                let (snap_title, visible_text, findings, snap_elements) = match snap {
                     Some(s) => (
                         s.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         s.get("visible_text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -4215,6 +4439,12 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
                         s.get("elements").cloned().unwrap_or_else(|| serde_json::json!([])),
                     ),
                     None => (String::new(), String::new(), serde_json::json!([]), serde_json::json!([])),
+                };
+                let title = if !snap_title.is_empty() { snap_title } else { aff_title };
+                let elements = if snap_elements.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    snap_elements
+                } else {
+                    aff_elements
                 };
                 write_bridge_json_response(
                     &mut stream,
@@ -4224,7 +4454,7 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
                         "ok": true,
                         "tab_id": target_tab_id,
                         "source_id": src_id,
-                        "url": final_url,
+                        "url": resolved_url,
                         "title": title,
                         "visible_text": visible_text,
                         "findings": findings,
@@ -4305,6 +4535,134 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
             return;
         }
         write_bridge_json_response(&mut stream, 404, "Not Found", &serde_json::json!({"ok": false, "error": "tab webview unavailable"}));
+        return;
+    }
+
+    if method == "POST" && route_path == "/tab/action" {
+        let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(body_slice) else {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "invalid json"}));
+            return;
+        };
+        let cid = req_json.get("conversation_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let tab_id = req_json.get("tab_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let db = app.state::<DbState>();
+        let wv_state = app.state::<WebviewManagerState>();
+        let resolved_cid = match validate_bridge_tab_access(&db, &tab_id, &cid) {
+            Ok((tab_cid, _)) => tab_cid,
+            Err((code, status_txt, msg)) => {
+                write_bridge_json_response(&mut stream, code, status_txt, &serde_json::json!({"ok": false, "error": msg}));
+                return;
+            }
+        };
+        let payload = TabActionPayload {
+            expected_origin: req_json.get("expected_origin").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            eid: req_json.get("eid").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            action_kind: req_json.get("action_kind").and_then(|v| v.as_str()).unwrap_or("click").to_string(),
+            value: req_json.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            element_label: req_json.get("element_label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            selector_hint: req_json.get("selector_hint").cloned(),
+        };
+        match run_tab_action_impl(&app, &db, &wv_state, &tab_id, &payload) {
+            Ok(mut res) => {
+                let (aff_url, aff_title, elements) =
+                    refresh_tab_affordances_snapshot(&app, &wv_state, &tab_id);
+                if let Some(obj) = res.as_object_mut() {
+                    if obj.get("url").and_then(|v| v.as_str()).unwrap_or("").is_empty() && !aff_url.is_empty() {
+                        obj.insert("url".to_string(), serde_json::json!(aff_url));
+                    }
+                    if obj.get("title").and_then(|v| v.as_str()).unwrap_or("").is_empty() && !aff_title.is_empty() {
+                        obj.insert("title".to_string(), serde_json::json!(aff_title));
+                    }
+                    obj.insert("elements".to_string(), elements);
+                    obj.insert("tab_id".to_string(), serde_json::json!(tab_id));
+                }
+                let final_url = res.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let final_title = res.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                if !final_url.is_empty() || !final_title.is_empty() {
+                    let _ = db.record_tab_navigation_or_title(
+                        &tab_id,
+                        if final_url.is_empty() { None } else { Some(final_url) },
+                        if final_title.is_empty() { None } else { Some(final_title) },
+                    );
+                }
+                let _ = app.emit("tab-list-updated", &resolved_cid);
+                write_bridge_json_response(&mut stream, 200, "OK", &res);
+            }
+            Err(err) => {
+                write_bridge_json_response(&mut stream, 500, "Action Failed", &serde_json::json!({"ok": false, "status": "error", "error": err}));
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && route_path == "/tab/control" {
+        let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(body_slice) else {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "invalid json"}));
+            return;
+        };
+        let cid = req_json.get("conversation_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let tab_id = req_json.get("tab_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let action = req_json.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        if !is_valid_tab_control_action(&action) {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "action must be back, forward, or reload"}));
+            return;
+        }
+        let db = app.state::<DbState>();
+        let wv_state = app.state::<WebviewManagerState>();
+        let resolved_cid = match validate_bridge_tab_access(&db, &tab_id, &cid) {
+            Ok((tab_cid, _)) => tab_cid,
+            Err((code, status_txt, msg)) => {
+                write_bridge_json_response(&mut stream, code, status_txt, &serde_json::json!({"ok": false, "error": msg}));
+                return;
+            }
+        };
+        if let Err(err) = control_tab_webview_impl(&app, &tab_id, &action) {
+            write_bridge_json_response(&mut stream, 500, "Control Failed", &serde_json::json!({"ok": false, "error": err}));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(900));
+        let label = tab_webview_label(&tab_id);
+        if let Some(wv) = app.get_webview(&label) {
+            let cur_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            trigger_dom_capture_with_completion(app.clone(), wv, tab_id.clone(), cur_url, Some(tx));
+            let _ = rx.recv_timeout(Duration::from_millis(1200));
+        }
+        let (aff_url, aff_title, elements) =
+            refresh_tab_affordances_snapshot(&app, &wv_state, &tab_id);
+        if !aff_url.is_empty() || !aff_title.is_empty() {
+            let _ = db.record_tab_navigation_or_title(
+                &tab_id,
+                if aff_url.is_empty() { None } else { Some(aff_url.as_str()) },
+                if aff_title.is_empty() { None } else { Some(aff_title.as_str()) },
+            );
+        }
+        let excerpt = wv_state
+            .last_captures
+            .lock()
+            .unwrap()
+            .get(&tab_id)
+            .and_then(|snap| snap.get("visible_text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(500)
+            .collect::<String>();
+        let _ = app.emit("tab-list-updated", &resolved_cid);
+        write_bridge_json_response(
+            &mut stream,
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "action": action,
+                "tab_id": tab_id,
+                "url": aff_url,
+                "title": aff_title,
+                "excerpt": excerpt,
+                "elements": elements
+            }),
+        );
         return;
     }
 
@@ -5096,5 +5454,55 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(bg.contains("__satzStopMedia"));
         let _ = bg;
+    }
+
+    #[test]
+    fn test_clip_active_tab_guards_and_read_only_script() {
+        let st = WebviewManagerState::default();
+        assert!(ensure_tab_is_active_for_clip(&st, "tab-1", false).is_err());
+        assert!(ensure_tab_is_active_for_clip(&st, "tab-1", true).is_err());
+        st.visible_tabs.lock().unwrap().insert("tab-1".to_string());
+        assert!(ensure_tab_is_active_for_clip(&st, "tab-1", true).is_ok());
+        assert!(ensure_tab_is_active_for_clip(&st, "tab-bg", true).is_err());
+
+        let js = build_clip_active_tab_js();
+        assert!(js.contains("challenges.cloudflare.com"));
+        assert!(js.contains("verify you are human"));
+        assert!(js.contains("getSelection"));
+        assert!(js.contains("article, main"));
+        assert!(!js.contains(".click("), "active tab clip script must stay strictly read-only");
+        assert!(!js.contains(".submit("), "active tab clip script must never submit forms");
+    }
+
+    #[test]
+    fn test_tab_action_js_supports_submit_and_contenteditable_and_control_validation() {
+        let js_fill_submit = build_tab_action_js(&TabActionPayload {
+            expected_origin: "https://www.youtube.com".to_string(),
+            eid: "e2".to_string(),
+            action_kind: "fill_submit".to_string(),
+            value: "SKAI".to_string(),
+            element_label: "Search".to_string(),
+            selector_hint: Some(serde_json::json!({"submit": true})),
+        });
+        assert!(js_fill_submit.contains("fill_submit"));
+        assert!(js_fill_submit.contains("isContentEditable"));
+        assert!(js_fill_submit.contains("_triggerSubmit"));
+        assert!(js_fill_submit.contains("blocked_sensitive"));
+
+        let js_enter = build_tab_action_js(&TabActionPayload {
+            expected_origin: "".to_string(),
+            eid: "e2".to_string(),
+            action_kind: "press_enter".to_string(),
+            value: "".to_string(),
+            element_label: "Search".to_string(),
+            selector_hint: None,
+        });
+        assert!(js_enter.contains("press_enter"));
+
+        assert!(is_valid_tab_control_action("back"));
+        assert!(is_valid_tab_control_action("forward"));
+        assert!(is_valid_tab_control_action("reload"));
+        assert!(!is_valid_tab_control_action("navigate"));
+        assert!(!is_valid_tab_control_action("eval"));
     }
 }

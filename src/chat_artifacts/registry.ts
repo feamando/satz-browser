@@ -144,6 +144,19 @@ export function bindChatArtifactsEvents(
     });
   });
 
+  container.querySelectorAll("[data-ca-save-note]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const el = btn as HTMLElement;
+      const url = el.getAttribute("data-ca-open-url") ?? "";
+      const title = el.getAttribute("data-ca-open-title") ?? "";
+      const quote = el.getAttribute("data-ca-note-quote") ?? title;
+      if (actions.onSaveSourceToNote) {
+        actions.onSaveSourceToNote({ url, title, quote });
+      }
+    });
+  });
+
   container.querySelectorAll("[data-ca-dismiss-domain]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();

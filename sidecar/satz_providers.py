@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import time
 import urllib.parse
@@ -524,17 +525,82 @@ def _clean_host(raw: str) -> str:
     return val.removeprefix("www.").strip(".")
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        if _is_blocked_ip(ip.ipv4_mapped):
+            return True
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
+    return False
+
+
 def _is_blocked_host(host: str) -> bool:
     h = (host or "").strip().lower().rstrip(".").strip("[]")
     if not h or h in _BLOCKED_HOSTS:
         return True
-    if h.endswith((".localhost", ".local", ".internal")):
+    if h.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa")):
         return True
     try:
         ip = ipaddress.ip_address(h)
+        return _is_blocked_ip(ip)
     except ValueError:
-        return "." not in h
-    return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+        pass
+    # Catch alternate numeric/hex/octal IPv4 encodings (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+    try:
+        packed = socket.inet_aton(h)
+        ip4 = ipaddress.IPv4Address(packed)
+        return _is_blocked_ip(ip4)
+    except OSError:
+        pass
+    return "." not in h
+
+
+def validate_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
+    """Validates public `http(s)` URL and (when `resolve_dns=True`) checks every resolved IP."""
+    u = str(raw_url or "").strip()
+    if not u:
+        raise ValueError("URL is empty")
+    parsed = urllib.parse.urlsplit(u)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("URL must start with http:// or https://")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials in URL are not allowed")
+    host = (parsed.hostname or "").strip().lower().rstrip(".").strip("[]")
+    if _is_blocked_host(host):
+        raise ValueError(f"Blocked host: {host or u}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid URL port") from exc
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, port or None, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"Could not resolve host {host}: {exc}") from exc
+        addrs = [str(info[4][0]).split("%", 1)[0] for info in infos if info and info[4]]
+        if not addrs:
+            raise ValueError(f"Host {host} resolved to no addresses")
+        for addr in addrs:
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError as exc:
+                raise ValueError(f"Invalid resolved IP for {host}: {addr}") from exc
+            if _is_blocked_ip(ip):
+                raise ValueError(f"Host {host} resolves to blocked IP {addr}")
+    return u
 
 
 def validate_url_template(raw_url: str) -> str:

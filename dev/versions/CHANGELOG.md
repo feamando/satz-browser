@@ -2,6 +2,17 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.3] - 2026-12-16
+### Added
+- **Notes System v2 (`v0.32`, merged into `0.7.3`):** Unified single-page Brain-connected capture hub (`src/notes_v2.ts`, `sidecar/satz_notes_*.py`), SSRF-hardened link parsing with per-hop zero-cookie validation and cached OG/snapshots, media asset import (25 MB/file & 500 MB profile cap, magic-byte sniffing, EXIF strip, thumbnails, cascading cleanup), explicit active-tab clipping (`clip_active_tab_article`) and chat capture with G1 challenge stop guard, unified FTS-first search across 7 entity types, 10s bulk-delete undo, local-first assistant blocks with explicit preview + hash confirmation before cloud use, `[[...]]` backlinks/`chat_pinned` Brain context, single `Record` menu (`Meeting` / `Voice`), and removal of legacy v1 notes UI/routes. See [NOTES_v0.32.md](NOTES_v0.32.md).
+
+### Changed
+- **Sidebar Ordering, Row Menu Actions & RHS Open-Tab Control (`v0.33`):** Restored sidebar section order beneath `WORK` (`Pinned`, `Saved`, `Conversations`, `Archived`) with token-styled scrollbars, fixed three-dot row menu (`Pin tab`, `Bookmark`, `Archive`, `Rename`, `Delete`), enabled RHS assistant active-tab actions/navigation (`POST /tab/action`, `POST /tab/control`), and replaced YouTube embed iframes with `.chat-video-thumb` preview cards. See [NOTES_v0.33.md](NOTES_v0.33.md).
+
+## [0.7.2] - 2026-12-15 (Merged into 0.7.3)
+### Changed
+- Internal prep version for Notes System v2 (`v0.32`); folded directly into the `0.7.3` release without a standalone tag. See [NOTES_v0.32.md](NOTES_v0.32.md).
+
 ## [0.7.1] - 2026-12-15
 ### Fixed
 - **Unified Content Width & Dot-Grid Canvas (`src/design-system/tokens.css`, `src/design-system/components.css`, `scripts/design_lint.py`):** Expanded `--measure` from `620px` to `780px` and aligned Home (`.home > .home-hello`, `.home > .cmd`, `.home > .home-cols`, `.home > .card.start-unlock-card`), Command Bar (`.cmd-backdrop > .cmd`, `.cmd.cmd-bigbar`), and Chat/Settings threads (`.thread`, `.thread.settings-thread`) on the same measure. Restored the `16px` `--dot` radial-gradient grid across `.stage` while setting `.shell > .main` to `var(--ground)`, permitting semantic `var(--dot)` radial-gradients in `scripts/design_lint.py`.

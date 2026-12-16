@@ -983,7 +983,7 @@ TAB_NAV_TOOLS_SPEC: list[dict[str, Any]] = [
         "name": "get_page_controls",
         "description": (
             "Inspect compact interactive DOM controls ([e1], [e2], ...) — buttons, links, inputs, dropdowns, checkboxes, tabs — "
-            "on an open browser tab so you can inspect page state or reference exact `eid`s for `propose_tab_action`."
+            "on an open browser tab so you can inspect page controls and target exact `eid`s with `control_open_tab` or `propose_tab_action`."
         ),
         "parameters": {
             "type": "object",
@@ -994,6 +994,68 @@ TAB_NAV_TOOLS_SPEC: list[dict[str, Any]] = [
                 },
             },
             "required": [],
+        },
+    },
+    {
+        "name": "navigate_active_tab",
+        "description": (
+            "Navigate the user's currently active open http(s) browser tab in place to a new http(s) URL "
+            "(such as an on-site search query URL, channel page, or link from the current site), capture its updated page text "
+            "and interactive controls, and refresh the visible browser view."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Target http:// or https:// URL to load in the active browser tab.",
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional browser tab_id (defaults to active open web tab if omitted).",
+                },
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "control_open_tab",
+        "description": (
+            "Operate the user's active open http(s) browser tab immediately for safe navigation, searching, scrolling, filtering, "
+            "sorting, opening links/videos, or clicking/filling controls. Call `get_page_controls` first when you need control `eid`s. "
+            "Supports `action_kind`: 'back', 'forward', 'reload', 'scroll', 'click', 'fill', 'fill_submit', 'submit', 'press_enter', "
+            "'select', 'check', 'uncheck'. Password, payment, checkout, purchase, sign-in, and unsubscribe actions are blocked here "
+            "(use `propose_tab_action` Confirm Card for those)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action_kind": {
+                    "type": "string",
+                    "description": "Operation kind: 'click', 'fill', 'fill_submit', 'submit', 'press_enter', 'select', 'check', 'uncheck', 'scroll', 'back', 'forward', or 'reload'.",
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional browser tab_id (defaults to active open web tab if omitted).",
+                },
+                "eid": {
+                    "type": "string",
+                    "description": "Exact affordance element id from `get_page_controls`, e.g. 'e4'.",
+                },
+                "element_label": {
+                    "type": "string",
+                    "description": "Visible control label, placeholder, or aria-label when `eid` is unknown.",
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Text to type for fill/fill_submit, option for select, or 'up'/'down' for scroll.",
+                },
+                "submit": {
+                    "type": "boolean",
+                    "description": "Set true with `fill` to submit/press Enter after entering text (e.g. site search box).",
+                },
+            },
+            "required": ["action_kind"],
         },
     },
 ]
@@ -1682,6 +1744,14 @@ def build_local_tool_system_addendum(
         else "Live `web_search` is paused (`[web: off]`); use local Mail/Brain/News/Open Tabs (only open external URLs explicitly pasted by the user)."
     )
     pref_line = f"\nUser default providers: {provider_hint}\n" if provider_hint else "\n"
+    active_names_loc = {str(t.get("name") or "") for t in tools_spec}
+    tab_ctl_line = (
+        "\n- ACTIVE OPEN TAB CONTROL: Operate the active browser tab directly via `get_page_controls`, `control_open_tab` "
+        "(e.g. `fill_submit` into the site search box, `click` a video/link/filter, `scroll`, `back`/`reload`), or `navigate_active_tab(url)`, "
+        "then briefly report what you opened or found rather than telling the user to search manually."
+        if ("control_open_tab" in active_names_loc or "navigate_active_tab" in active_names_loc)
+        else ""
+    )
     return (
         f"LOCAL TOOL HARNESS (current date: {today_str}):\n"
         f"{web_line}{pref_line}"
@@ -1689,7 +1759,7 @@ def build_local_tool_system_addendum(
         f"How to call tools:\n"
         f'- Emit one or more tags: <tool_call>{{"name": "tool_name", "arguments": {{"arg": "val"}}}}</tool_call>\n'
         f"- For travel/hotels/maps/knowledge/shopping tasks, call `get_default_providers` first to prioritize user defaults.\n"
-        f"- Wait for <tool_result> before answering when you need missing data or need to prepare an Action Card.\n"
+        f"- Wait for <tool_result> before answering when you need missing data or need to prepare an Action Card.{tab_ctl_line}\n"
         f"- Cite returned [n] and [Bn] tags inline. Never invent tool results or file/email facts not observed.\n"
         f"- `propose_*` tools ONLY create a waiting_confirm Task Card for the user to click Confirm. "
         f"Only call `propose_*` on explicit USER request.\n"
@@ -1707,6 +1777,8 @@ def build_cloud_web_system_addendum(
     conversation_origin: str = "chat",
     staged_files: list[dict[str, Any]] | None = None,
     news_state_block: str = "",
+    in_tab_panel: bool = False,
+    active_tab: dict[str, Any] | None = None,
 ) -> str:
     """Returns a concise system-instruction addendum explaining active Satz read & gated Actor tools."""
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -1796,10 +1868,22 @@ def build_cloud_web_system_addendum(
         local_lines.append(
             "- **News**: Call `search_news(query, lane)` (`top`/`for_you`/`perspectives`) and `get_news_perspectives(cluster_id)` for clustered news and framing spread."
         )
-    nav_tools_present = [n for n in ("list_open_tabs", "open_and_read_url", "get_page_controls") if n in active_names]
+    nav_tools_present = [
+        n
+        for n in ("list_open_tabs", "open_and_read_url", "get_page_controls", "navigate_active_tab", "control_open_tab")
+        if n in active_names
+    ]
     if not active_tools or nav_tools_present:
         local_lines.append(
-            "- **Browser & Controls**: Call `list_open_tabs()`, `open_and_read_url(url)` (only for URLs in open tabs or explicitly requested; or when `[web: on]` to follow retrieved links), and `get_page_controls(tab_id)` (returns `[e1]`, `[e2]`, ... interactive controls)."
+            "- **Browser & Active Tab Control**: Call `list_open_tabs()`, `open_and_read_url(url)` (read/extract pages), `get_page_controls(tab_id)` (`[e1]`, `[e2]`, ... controls), `control_open_tab(action_kind, ...)` (click, fill/fill_submit search bars, scroll, back/forward/reload directly on the active tab), and `navigate_active_tab(url)` (navigate the active tab in place)."
+        )
+    if (in_tab_panel and active_tab) or "control_open_tab" in active_names or "navigate_active_tab" in active_names:
+        at_url = str((active_tab or {}).get("url") or "")
+        at_tid = str((active_tab or {}).get("tab_id") or "")
+        at_note = f" `{at_url}` (tab_id `{at_tid}`)" if at_url else ""
+        local_lines.append(
+            f"- **ACTIVE OPEN TAB CONTROL MODE**: You are assisting from the open browser tab's side panel{at_note}. "
+            "Take direct action ON THIS OPEN TAB (for example: call `get_page_controls` and `control_open_tab` to use the site's search bar, filters, links, play/open actions, or `navigate_active_tab` to load the matching site/search URL directly in the open tab), then summarize what is now open on the updated tab with `[n]` citations. NEVER tell the user to search manually or ask 'Would you like me to open a search for you?' when you can act on the tab."
         )
     if local_lines:
         blocks.append("SATZ LOCAL READ, PROVIDER & NAVIGATOR TOOLS:\n" + "\n".join(local_lines))
@@ -1854,6 +1938,7 @@ class WebSearchSessionHarness:
         mail_enabled: bool = False,
         is_bare_url_summary: bool = False,
         presearched: bool = False,
+        in_tab_panel: bool = False,
     ) -> None:
         self.runtime = runtime
         self.combined_sources = combined_sources
@@ -1870,6 +1955,7 @@ class WebSearchSessionHarness:
         self.mail_enabled = bool(mail_enabled)
         self.is_bare_url_summary = bool(is_bare_url_summary)
         self.presearched = bool(presearched)
+        self.in_tab_panel = bool(in_tab_panel)
         self.ui_cards: list[dict[str, Any]] = []
         self.brain_sources: list[dict[str, Any]] = brain_sources if brain_sources is not None else []
         self.open_tabs: list[dict[str, Any]] = list(open_tabs or [])
@@ -1880,6 +1966,7 @@ class WebSearchSessionHarness:
         self.tool_trace: list[dict[str, Any]] = []
         self.expanded_source_indices: set[int] = set()
         self.cached_controls: dict[str, list[dict[str, Any]]] = {}
+        self.client_tab_commands: list[dict[str, Any]] = []
         self.tab_list_updated = False
         self._state_lock = threading.RLock()
 
@@ -2209,6 +2296,10 @@ class WebSearchSessionHarness:
                         page = {"url": url, "status": 0, "html": "", "fetched_at": None, "error": "replay-miss"}
                     else:
                         need_fetch = True
+                if need_fetch:
+                    from satz_providers import validate_safe_url
+
+                    validate_safe_url(url, resolve_dns=True)
                 if need_fetch and not self._check_robots_fast(web_obj, url, web_lock, timeout=1.5):
                     page = {"url": url, "status": 0, "html": "", "fetched_at": now_iso(), "error": "robots"}
                     with web_lock:
@@ -2217,7 +2308,26 @@ class WebSearchSessionHarness:
                     with web_lock:
                         web_obj.calls["fetch_net"] += 1
                     try:
-                        r = web_obj.session.get(url, timeout=(2.5, 5.0), stream=True)
+                        cur_u = url
+                        r = None
+                        for _hop in range(5):
+                            validate_safe_url(cur_u, resolve_dns=True)
+                            resp = web_obj.session.get(
+                                cur_u,
+                                timeout=(2.5, 5.0),
+                                stream=True,
+                                allow_redirects=False,
+                                cookies={},
+                            )
+                            if 300 <= resp.status_code < 400 and resp.headers.get("location"):
+                                nxt = urllib.parse.urljoin(cur_u, resp.headers["location"])
+                                resp.close()
+                                cur_u = nxt
+                                continue
+                            r = resp
+                            break
+                        if r is None:
+                            raise ValueError("Too many redirects")
                         ctype = r.headers.get("content-type", "")
                         body = r.raw.read(1500000, decode_content=True) if "html" in ctype else b""
                         enc = r.encoding or "utf-8"
@@ -2724,9 +2834,15 @@ class WebSearchSessionHarness:
             return {"ok": False, "error": "Per-turn fetch budget reached; synthesize from gathered SOURCES."}
         self.fetch_calls += 1
 
+        from satz_providers import validate_safe_url
+
         clean_u = (url or "").strip()
         if not clean_u.startswith(("http://", "https://")):
             return {"ok": False, "error": "URL must start with http:// or https://"}
+        try:
+            validate_safe_url(clean_u, resolve_dns=False)
+        except ValueError as exc:
+            return {"ok": False, "url": clean_u, "error": f"Blocked URL: {exc}"}
 
         dom = domain_of(clean_u) or clean_u
         self._emit_status(f"reading webpage {dom}...", "web_search")
@@ -2803,6 +2919,41 @@ class WebSearchSessionHarness:
                     re.I,
                 )
             )
+        if action_kind == "active_tab_control":
+            has_open_http = self._has_open_http_tab()
+            if not has_open_http:
+                return False
+            user_now = (self.user_msg or "").strip()
+            is_pure_summary = bool(
+                re.match(
+                    r"^\s*(?:please\s+)?(?:summarize|summary|tldr|tl;dr|what\s+does\s+this\s+(?:say|mean)|explain\s+this)\b",
+                    user_now,
+                    re.I,
+                )
+            )
+            if is_pure_summary and not re.search(
+                r"\b(?:click|press|tap|select|choose|filter|sort|fill|enter|type|submit|scroll|back|forward|reload|refresh|go\s+to|navigate|open|play)\b",
+                user_now,
+                re.I,
+            ):
+                return False
+            direct_ui_or_nav = bool(
+                re.search(
+                    r"\b(?:click|press|tap|select|choose|filter|sort|fill|enter|type|check|uncheck|toggle|submit|interact|scroll|go\s+back|back|forward|reload|refresh|go\s+to|navigate|open|play|watch)\b",
+                    u_blob,
+                    re.I,
+                )
+            )
+            if direct_ui_or_nav:
+                return True
+            if self.in_tab_panel or re.search(r"\b(tab|page|site|browser|channel|playlist|video|videos|clips?|results?)\b", u_blob, re.I):
+                if re.search(
+                    r"\b(?:find|search|look\s+for|look\s+up|show\s+me|more\s+from|other\s+|next\s+|clips?|videos?|episodes?|results?)\b",
+                    u_blob,
+                    re.I,
+                ):
+                    return True
+            return False
         if action_kind == "watch":
             return bool(re.search(r"\b(?:watch|monitor|alert|notify|track|keep\s+an\s+eye|price\s+drop)\b", u_blob, re.I))
         if action_kind == "comparer":
@@ -2978,6 +3129,7 @@ class WebSearchSessionHarness:
         want_list_tabs = bool(
             re.search(r"\b(tabs?|open\s+pages?|open\s+sites?|which\s+pages?|what\s+tabs?)\b", u_blob, re.I)
             or (not self.hydrated_sources and len(self.open_tabs) > 0)
+            or (self.in_tab_panel and self._has_open_http_tab())
         )
         want_controls = bool(
             re.search(
@@ -2986,18 +3138,23 @@ class WebSearchSessionHarness:
                 re.I,
             )
         )
+        has_open_http = self._has_open_http_tab()
+        active_tab_cue = bool(has_open_http and self._user_read_act_allowed("active_tab_control"))
         want_open_url = bool(
             re.search(r"(https?://|[a-z0-9.-]+\.[a-z]{2,}(?:/|\b))", u_blob, re.I)
             or re.search(r"\b(open|go\s+to|visit|follow\s+link|navigate|check\s+site|load\s+page)\b", u_blob, re.I)
+            or active_tab_cue
             or not allow_web_tools
         )
         for nav_spec in TAB_NAV_TOOLS_SPEC:
             n_name = nav_spec["name"]
             if n_name == "list_open_tabs" and want_list_tabs:
                 tools.append(nav_spec)
-            elif n_name == "get_page_controls" and want_controls:
+            elif n_name == "get_page_controls" and (want_controls or active_tab_cue):
                 tools.append(nav_spec)
             elif n_name == "open_and_read_url" and want_open_url:
+                tools.append(nav_spec)
+            elif n_name in ("navigate_active_tab", "control_open_tab") and active_tab_cue:
                 tools.append(nav_spec)
 
         if allow_actor_tools:
@@ -3174,7 +3331,9 @@ class WebSearchSessionHarness:
 
         if hasattr(self.runtime, "call_webview_bridge") and os.environ.get("SATZ_WEBVIEW_BRIDGE_URL"):
             try:
-                br = self.runtime.call_webview_bridge("GET", "/tabs")
+                use_raw_path = callable(getattr(self.runtime, "webview_bridge_hook", None)) or not self.conversation_id
+                tabs_path = "/tabs" if use_raw_path else f"/tabs?{urllib.parse.urlencode({'conversation_id': self.conversation_id})}"
+                br = self.runtime.call_webview_bridge("GET", tabs_path)
                 if br.get("ok") and isinstance(br.get("tabs"), list):
                     for bt in br["tabs"]:
                         if isinstance(bt, dict):
@@ -3881,7 +4040,7 @@ class WebSearchSessionHarness:
                 br = self.runtime.call_webview_bridge(
                     "POST",
                     "/tab/open_and_capture",
-                    payload={"url": clean_u},
+                    payload={"conversation_id": self.conversation_id, "url": clean_u},
                     timeout=18.0,
                 )
                 if br.get("ok") and (br.get("visible_text") or br.get("title")):
@@ -4007,8 +4166,11 @@ class WebSearchSessionHarness:
                     "/tab/affordances",
                     payload={"tab_id": eff_tid},
                 )
-                if br.get("ok") and isinstance(br.get("controls"), list):
-                    raw_controls = br["controls"]
+                if br.get("ok"):
+                    if isinstance(br.get("elements"), list):
+                        raw_controls = br["elements"]
+                    elif isinstance(br.get("controls"), list):
+                        raw_controls = br["controls"]
             except Exception:
                 pass
         if not raw_controls and eff_tid in self.cached_controls:
@@ -4030,6 +4192,368 @@ class WebSearchSessionHarness:
             "title": eff_title,
             "count": len(controls),
             "controls": controls,
+        }
+
+    _SENSITIVE_TAB_ACTION_RE = re.compile(
+        r"\b(?:password|passwort|passwd|passcode|pin|cvv|cvc|credit\s*card|card\s*number|iban|bank|"
+        r"buy(?:\s+now)?|checkout|purchase|place\s+order|confirm\s+order|submit\s+order|"
+        r"unsubscribe|opt[\s-]?out|delete\s+account|remove\s+account|sign\s+in|log\s+in)\b",
+        re.IGNORECASE,
+    )
+
+    def _has_open_http_tab(self) -> bool:
+        return any(
+            isinstance(t, dict) and str(t.get("url") or "").startswith(("http://", "https://"))
+            for t in (self.open_tabs or [])
+        ) or any(
+            isinstance(s, dict)
+            and s.get("is_open_tab", True)
+            and str(s.get("url") or "").startswith(("http://", "https://"))
+            for s in (self.combined_sources or [])
+        )
+
+    def _resolve_target_site_tab(self, tab_id: str = "") -> dict[str, Any] | None:
+        tabs = self._resolved_open_tabs()
+        req_tid = str(tab_id or "").strip()
+        site_tabs = [t for t in tabs if str(t.get("url") or "").startswith(("http://", "https://"))]
+        if req_tid:
+            hit = next(
+                (t for t in site_tabs if t.get("tab_id") == req_tid or t.get("source_id") == req_tid or t.get("url") == req_tid),
+                None,
+            )
+            if hit is not None:
+                return hit
+        if site_tabs:
+            return next((t for t in site_tabs if t.get("is_active")), site_tabs[0])
+        return None
+
+    def _record_tab_snapshot_and_source(
+        self,
+        *,
+        tab_id: str,
+        url: str,
+        title: str,
+        visible_text: str = "",
+        elements_raw: Any = None,
+        capture_mode: str = "dom",
+    ) -> tuple[str, list[dict[str, Any]]]:
+        from src.planck3.web import domain_of
+        from satz_brain import neutralize_brain_directives_in_source
+
+        dom = (domain_of(url) or "tab").removeprefix("www.") if url.startswith(("http://", "https://")) else "tab"
+        eff_title = (title or dom).strip()
+        eff_txt = neutralize_brain_directives_in_source(str(visible_text or ""))
+        elements = sanitize_affordances(elements_raw)
+        with self._state_lock:
+            if tab_id and elements:
+                self.cached_controls[tab_id] = elements
+            self.tab_list_updated = True
+            matched = False
+            for t in self.open_tabs:
+                if isinstance(t, dict) and str(t.get("tab_id") or "") == tab_id:
+                    t["url"] = url
+                    if eff_title:
+                        t["title"] = eff_title
+                    t["domain"] = dom
+                    matched = True
+            if not matched and tab_id and url:
+                self.open_tabs.append(
+                    {
+                        "tab_id": tab_id,
+                        "source_id": tab_id,
+                        "url": url,
+                        "title": eff_title,
+                        "domain": dom,
+                        "is_active": True,
+                    }
+                )
+        if hasattr(self.runtime, "ingest_page") and tab_id and url and (eff_txt or elements):
+            try:
+                self.runtime.ingest_page(
+                    conversation_id=self.conversation_id,
+                    source_id=tab_id,
+                    url=url,
+                    title=eff_title,
+                    html="",
+                    visible_text=eff_txt,
+                    elements=elements,
+                    capture_mode=capture_mode,
+                )
+            except Exception:
+                pass
+        cite_tag = ""
+        if url and eff_txt:
+            cite_idx, _ = self.register_or_update_source(
+                source_id=tab_id or url,
+                url=url,
+                title=eff_title,
+                domain=dom,
+                snippet="",
+                fetched_text=eff_txt,
+                capture_mode=capture_mode,
+                is_open_tab=True,
+                cache_in_db=False,
+            )
+            cite_tag = f"[{cite_idx}]"
+        return cite_tag, elements
+
+    def execute_navigate_active_tab(self, url: str, tab_id: str = "") -> dict[str, Any]:
+        """Navigates the active open http(s) browser tab in place, refreshing DOM & controls."""
+        from src.planck3.web import domain_of
+
+        if not self._user_read_act_allowed("active_tab_control") and not self._user_read_act_allowed("tab_action"):
+            if not re.search(r"(https?://|\b(?:open|go\s+to|navigate|visit|find|search|show|play|watch)\b)", self.user_msg, re.I):
+                return {"ok": False, "blocked": True, "error": "Blocked by Read/Act boundary: user prompt did not request navigating a tab."}
+
+        clean_u = str(url or "").strip()
+        if not clean_u.startswith(("http://", "https://")):
+            return {"ok": False, "error": "navigate_active_tab only supports http:// or https:// URLs."}
+        try:
+            parsed = urllib.parse.urlparse(clean_u)
+            target_host = (parsed.hostname or "").lower().removeprefix("www.")
+        except Exception:
+            return {"ok": False, "error": "Invalid URL."}
+        if not target_host or target_host in ("169.254.169.254", "metadata.google.internal"):
+            return {"ok": False, "error": "Blocked target host."}
+
+        target_tab = self._resolve_target_site_tab(tab_id)
+        if not target_tab:
+            return {"ok": False, "error": "No open http(s) browser tab found."}
+        eff_tid = str(target_tab.get("tab_id") or "").strip()
+
+        if not self.allow_web_tools:
+            allowed_hosts = extract_allowed_hosts_for_off_web(
+                open_tabs=self._resolved_open_tabs(),
+                combined_sources=self.combined_sources,
+                user_msg=self.user_msg,
+                prior_messages=self.prior_messages,
+            )
+            host_ok = any(target_host == ah or target_host.endswith("." + ah) for ah in allowed_hosts)
+            if not host_ok:
+                return {
+                    "ok": False,
+                    "url": clean_u,
+                    "error": f"Navigation blocked while [web: off]: '{target_host}' is not an open tab domain or explicit user URL.",
+                }
+
+        with self._state_lock:
+            if self.nav_tool_calls >= self.max_nav_tools:
+                return {"ok": False, "error": "Per-turn navigation tool budget reached."}
+            self.nav_tool_calls += 1
+
+        dom = (domain_of(clean_u) or target_host).removeprefix("www.")
+        self._emit_status(f"navigating active tab to {dom}...", "navigator")
+
+        if hasattr(self.runtime, "call_webview_bridge") and os.environ.get("SATZ_WEBVIEW_BRIDGE_URL"):
+            try:
+                br = self.runtime.call_webview_bridge(
+                    "POST",
+                    "/tab/open_and_capture",
+                    payload={"conversation_id": self.conversation_id, "tab_id": eff_tid, "url": clean_u},
+                    timeout=18.0,
+                )
+                if br.get("ok"):
+                    eff_u = str(br.get("url") or clean_u)
+                    eff_title = str(br.get("title") or dom)
+                    eff_txt = str(br.get("visible_text") or "")
+                    cite_tag, elements = self._record_tab_snapshot_and_source(
+                        tab_id=eff_tid,
+                        url=eff_u,
+                        title=eff_title,
+                        visible_text=eff_txt,
+                        elements_raw=br.get("elements"),
+                    )
+                    return {
+                        "ok": True,
+                        "tab_id": eff_tid,
+                        "cite_tag": cite_tag,
+                        "url": eff_u,
+                        "title": eff_title,
+                        "controls_count": len(elements),
+                        "controls": elements[:25],
+                        "content_excerpt": eff_txt[:3500],
+                    }
+            except Exception as exc:
+                self.runtime.record_error("harness_nav_active_tab", exc)
+
+        with self._state_lock:
+            self.client_tab_commands.append({"cmd": "navigate", "tab_id": eff_tid, "url": clean_u})
+            self.tab_list_updated = True
+        extracted, _, title_ov = self._polite_fetch_url(clean_u)
+        cite_tag, _ = self._record_tab_snapshot_and_source(
+            tab_id=eff_tid,
+            url=clean_u,
+            title=title_ov or dom,
+            visible_text=extracted,
+            capture_mode="fetch",
+        )
+        return {
+            "ok": True,
+            "client_queued": True,
+            "tab_id": eff_tid,
+            "cite_tag": cite_tag,
+            "url": clean_u,
+            "title": title_ov or dom,
+            "content_excerpt": str(extracted or "")[:3000],
+        }
+
+    def execute_control_open_tab(
+        self,
+        action_kind: str,
+        tab_id: str = "",
+        eid: str = "",
+        element_label: str = "",
+        value: str = "",
+        submit: bool = False,
+    ) -> dict[str, Any]:
+        """Executes a safe non-sensitive navigation/search/UI action on the active open browser tab."""
+        if not self._user_read_act_allowed("active_tab_control") and not self._user_read_act_allowed("tab_action"):
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "Blocked by Read/Act boundary: user's prompt did not ask to interact with or search the open tab.",
+            }
+
+        raw_kind = str(action_kind or "").strip().lower()
+        allowed_kinds = (
+            "back", "forward", "reload", "scroll",
+            "click", "fill", "fill_submit", "submit", "press_enter",
+            "select", "check", "uncheck",
+        )
+        if raw_kind not in allowed_kinds:
+            return {"ok": False, "error": f"Unsupported action_kind '{raw_kind}'."}
+
+        target_tab = self._resolve_target_site_tab(tab_id)
+        if not target_tab:
+            return {"ok": False, "error": "No open http(s) browser tab found."}
+        eff_tid = str(target_tab.get("tab_id") or "").strip()
+        eff_url = str(target_tab.get("url") or "").strip()
+        parsed_u = urllib.parse.urlsplit(eff_url)
+        expected_origin = f"{parsed_u.scheme}://{parsed_u.netloc}" if parsed_u.scheme and parsed_u.netloc else ""
+
+        req_eid = str(eid or "").strip()
+        req_lbl = str(element_label or "").strip()
+        req_val = str(value or "")
+        matched_el: dict[str, Any] | None = None
+        cached_els = self.cached_controls.get(eff_tid) or []
+        if req_eid:
+            matched_el = next((el for el in cached_els if str(el.get("eid") or "").lower() == req_eid.lower()), None)
+        if matched_el is None and req_lbl:
+            low_lbl = req_lbl.lower()
+            matched_el = next((el for el in cached_els if low_lbl in str(el.get("label") or "").lower()), None)
+
+        el_lbl = str((matched_el or {}).get("label") or req_lbl)
+        el_type = str((matched_el or {}).get("type") or "").lower()
+        check_blob = " ".join([el_lbl, req_val, el_type])
+        if el_type == "password" or self._SENSITIVE_TAB_ACTION_RE.search(check_blob):
+            return {
+                "ok": False,
+                "blocked": True,
+                "requires_confirm": True,
+                "error": "Sensitive, authentication, purchase, or unsubscribe actions require propose_tab_action with user confirmation.",
+            }
+
+        with self._state_lock:
+            if self.nav_tool_calls >= self.max_nav_tools:
+                return {"ok": False, "error": "Per-turn navigation tool budget reached."}
+            self.nav_tool_calls += 1
+
+        self._emit_status(f"controlling active tab ({raw_kind})...", "actor")
+        if raw_kind in ("back", "forward", "reload"):
+            if hasattr(self.runtime, "call_webview_bridge") and os.environ.get("SATZ_WEBVIEW_BRIDGE_URL"):
+                try:
+                    br = self.runtime.call_webview_bridge(
+                        "POST",
+                        "/tab/control",
+                        payload={"conversation_id": self.conversation_id, "tab_id": eff_tid, "action": raw_kind},
+                        timeout=15.0,
+                    )
+                    if br.get("ok"):
+                        eff_u = str(br.get("url") or eff_url)
+                        eff_t = str(br.get("title") or target_tab.get("title") or "")
+                        ex = str(br.get("excerpt") or "")
+                        cite_tag, els = self._record_tab_snapshot_and_source(
+                            tab_id=eff_tid,
+                            url=eff_u,
+                            title=eff_t,
+                            visible_text=ex,
+                            elements_raw=br.get("elements"),
+                        )
+                        return {
+                            "ok": True,
+                            "action": raw_kind,
+                            "tab_id": eff_tid,
+                            "cite_tag": cite_tag,
+                            "url": eff_u,
+                            "title": eff_t,
+                            "excerpt": ex,
+                            "controls": els[:25],
+                        }
+                    if not br.get("unavailable"):
+                        return {"ok": False, "error": str(br.get("error") or f"Tab control '{raw_kind}' failed.")}
+                except Exception as exc:
+                    self.runtime.record_error("harness_tab_control", exc)
+
+            with self._state_lock:
+                self.client_tab_commands.append({"cmd": "control", "tab_id": eff_tid, "action": raw_kind})
+                self.tab_list_updated = True
+            return {"ok": True, "client_queued": True, "action": raw_kind, "tab_id": eff_tid, "url": eff_url}
+
+        eff_kind = "fill_submit" if (raw_kind == "fill" and submit) else raw_kind
+        sel_hint = dict((matched_el or {}).get("selector_hint") or {}) if isinstance((matched_el or {}).get("selector_hint"), dict) else {}
+        if submit or eff_kind == "fill_submit":
+            sel_hint["submit"] = True
+        act_payload = {
+            "conversation_id": self.conversation_id,
+            "tab_id": eff_tid,
+            "expected_origin": expected_origin,
+            "eid": str((matched_el or {}).get("eid") or req_eid),
+            "action_kind": eff_kind,
+            "value": req_val,
+            "element_label": el_lbl,
+            "selector_hint": sel_hint or None,
+        }
+        if hasattr(self.runtime, "call_webview_bridge") and os.environ.get("SATZ_WEBVIEW_BRIDGE_URL"):
+            try:
+                br = self.runtime.call_webview_bridge("POST", "/tab/action", payload=act_payload, timeout=16.0)
+                if br.get("ok"):
+                    eff_u = str(br.get("url") or eff_url)
+                    eff_t = str(br.get("title") or target_tab.get("title") or "")
+                    ex = str(br.get("excerpt") or "")
+                    cite_tag, els = self._record_tab_snapshot_and_source(
+                        tab_id=eff_tid,
+                        url=eff_u,
+                        title=eff_t,
+                        visible_text=ex,
+                        elements_raw=br.get("elements"),
+                    )
+                    return {
+                        "ok": True,
+                        "status": str(br.get("status") or "ok"),
+                        "action_kind": eff_kind,
+                        "clicked_label": str(br.get("clicked_label") or el_lbl),
+                        "tab_id": eff_tid,
+                        "cite_tag": cite_tag,
+                        "url": eff_u,
+                        "title": eff_t,
+                        "excerpt": ex,
+                        "controls": els[:25],
+                    }
+                if not br.get("unavailable"):
+                    return {"ok": False, "status": br.get("status") or "error", "error": str(br.get("error") or "Tab action failed.")}
+            except Exception as exc:
+                self.runtime.record_error("harness_tab_action", exc)
+
+        with self._state_lock:
+            self.client_tab_commands.append({"cmd": "action", **act_payload})
+            self.tab_list_updated = True
+        return {
+            "ok": True,
+            "client_queued": True,
+            "action_kind": eff_kind,
+            "tab_id": eff_tid,
+            "url": eff_url,
+            "element_label": el_lbl,
         }
 
     def execute_propose_mail_unsubscribe(self, sender_or_query: str, message_id: str = "") -> dict[str, Any]:
@@ -4434,6 +4958,20 @@ class WebSearchSessionHarness:
             return self.execute_open_and_read_url(url=str(args.get("url") or ""))
         if name == "get_page_controls":
             return self.execute_get_page_controls(tab_id=str(args.get("tab_id") or ""))
+        if name == "navigate_active_tab":
+            return self.execute_navigate_active_tab(
+                url=str(args.get("url") or ""),
+                tab_id=str(args.get("tab_id") or ""),
+            )
+        if name == "control_open_tab":
+            return self.execute_control_open_tab(
+                action_kind=str(args.get("action_kind") or args.get("action") or "click"),
+                tab_id=str(args.get("tab_id") or ""),
+                eid=str(args.get("eid") or ""),
+                element_label=str(args.get("element_label") or args.get("label") or ""),
+                value=str(args.get("value") or ""),
+                submit=bool(args.get("submit", False)),
+            )
         if name == "propose_mail_unsubscribe":
             return self.execute_propose_mail_unsubscribe(
                 sender_or_query=str(args.get("sender_or_query") or ""),
@@ -5828,6 +6366,8 @@ class WebSearchSessionHarness:
                     conversation_origin=getattr(self, "conversation_origin", "chat"),
                     staged_files=getattr(self, "staged_files", None),
                     news_state_block=_news_state_block_for(self),
+                    in_tab_panel=getattr(self, "in_tab_panel", False),
+                    active_tab=self._resolve_target_site_tab(),
                 )
             )
         sys_text = "\n\n".join(sys_parts).strip()
@@ -6243,6 +6783,11 @@ def stream_local_gemma_chat(
                     "source_stats": harness.source_stats_list,
                     "brain_sources": brain_sources if brain_sources is not None else harness.brain_sources,
                     "tab_list_updated": harness.tab_list_updated,
+                    **(
+                        {"client_tab_commands": harness.client_tab_commands}
+                        if getattr(harness, "client_tab_commands", None)
+                        else {}
+                    ),
                 }
 
             stripped_round = strip_local_tool_markup(round_raw).strip()

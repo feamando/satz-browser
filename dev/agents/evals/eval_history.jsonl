@@ -62,3 +62,6 @@
 {"ts": "2026-12-07T14:06:09Z", "checks_run": 3, "auto_cases_total": 14, "new_auto_cases": 1, "passed": true, "failed_ids": []}
 {"ts": "2026-12-14T12:05:41Z", "checks_run": 3, "auto_cases_total": 14, "new_auto_cases": 0, "passed": false, "failed_ids": ["dev-brain-broken-links"]}
 {"ts": "2026-12-14T15:06:46Z", "checks_run": 3, "auto_cases_total": 15, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-15T17:39:12Z", "checks_run": 3, "auto_cases_total": 15, "new_auto_cases": 0, "passed": false, "failed_ids": ["dev-brain-broken-links"]}
+{"ts": "2026-12-15T18:07:00Z", "checks_run": 3, "auto_cases_total": 16, "new_auto_cases": 1, "passed": false, "failed_ids": ["dev-brain-broken-links"]}
+{"ts": "2026-12-15T18:24:47Z", "checks_run": 3, "auto_cases_total": 17, "new_auto_cases": 1, "passed": true, "failed_ids": []}
