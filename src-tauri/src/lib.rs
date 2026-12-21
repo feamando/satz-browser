@@ -600,6 +600,16 @@ fn set_bookmark_favicon(
 }
 
 #[tauri::command]
+fn rename_bookmark(
+    db: State<'_, DbState>,
+    bookmark_id: String,
+    title: String,
+) -> Result<BookmarkItem, String> {
+    db.rename_bookmark(&bookmark_id, &title)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn remove_bookmark(db: State<'_, DbState>, bookmark_id: String) -> Result<(), String> {
     db.remove_bookmark(&bookmark_id).map_err(|e| e.to_string())
 }
@@ -2150,6 +2160,7 @@ pub fn run() {
             list_bookmarks,
             add_bookmark,
             set_bookmark_favicon,
+            rename_bookmark,
             remove_bookmark,
             reorder_bookmarks,
             get_db_path,

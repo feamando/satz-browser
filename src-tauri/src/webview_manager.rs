@@ -1370,6 +1370,14 @@ impl SatzAudioScriptHandler {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub fn macos_safari_ua_application_name_from(ua: &str) -> &str {
+    ua.rsplit(") ")
+        .next()
+        .filter(|s| s.contains("Safari/"))
+        .unwrap_or("Version/27.2 Safari/605.1.15")
+}
+
 #[cfg(target_os = "macos")]
 fn build_macos_tab_wk_config(
     app: AppHandle,
@@ -1383,6 +1391,11 @@ fn build_macos_tab_wk_config(
     // Allow incoming WebRTC call streams to play audio/video immediately and let pages open auth/call popups.
     unsafe {
         config.setMediaTypesRequiringUserActionForPlayback(WKAudiovisualMediaTypes::None);
+        // Set applicationNameForUserAgent on configuration so native OAuth/media popups keep Safari UA tokens.
+        if config.respondsToSelector(objc2::sel!(setApplicationNameForUserAgent:)) {
+            let app_ua = macos_safari_ua_application_name_from(default_browser_user_agent());
+            config.setApplicationNameForUserAgent(Some(&NSString::from_str(app_ua)));
+        }
     }
     let prefs = unsafe { config.preferences() };
     unsafe {
@@ -1458,6 +1471,8 @@ fn build_child_tab_webview_builder(
 
     builder
         .focused(false)
+        // Throttle rather than suspend hidden tabs on macOS 14+ so FairPlay/HLS and audio tabs survive tab switches.
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Throttle)
         .initialization_script_for_all_frames(child_tab_bg_open_script())
         .on_new_window(move |url, features| {
             let has_window_features =
@@ -5257,7 +5272,23 @@ mod tests {
         assert!(ua.starts_with("Mozilla/5.0 ("));
         assert!(ua.contains("AppleWebKit/"));
         #[cfg(target_os = "macos")]
-        assert!(ua.contains("Version/27.2 Safari/605.1.15"));
+        {
+            assert!(ua.contains("Version/27.2 Safari/605.1.15"));
+            assert_eq!(
+                macos_safari_ua_application_name_from(ua),
+                "Version/27.2 Safari/605.1.15"
+            );
+        }
+        assert_eq!(
+            macos_safari_ua_application_name_from(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
+            ),
+            "Version/27.2 Safari/605.1.15"
+        );
+        assert_eq!(
+            macos_safari_ua_application_name_from("Mozilla/5.0 (Windows NT 10.0)"),
+            "Version/27.2 Safari/605.1.15"
+        );
 
         // 5. WebView JSON decoder & unsubscribe actor JS builder
         let decoded = decode_webview_json_value("\"{\\\"status\\\":\\\"clicked\\\",\\\"clicked_label\\\":\\\"Abmelden\\\"}\"").unwrap();

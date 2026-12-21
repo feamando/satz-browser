@@ -175,6 +175,7 @@ function mapConversationRow(raw: Record<string, unknown>): Conversation {
     source_count:
       typeof raw.source_count === "number" ? raw.source_count : undefined,
     summary: raw.summary ? String(raw.summary) : null,
+    primary_url: raw.primary_url ? String(raw.primary_url) : null,
   };
 }
 
@@ -778,6 +779,13 @@ export async function apiSetBookmarkFavicon(
   } catch {
     // Non-fatal in browser-only Vite preview
   }
+}
+
+export async function apiRenameBookmark(
+  bookmarkId: string,
+  title: string
+): Promise<BookmarkItem> {
+  return await invoke<BookmarkItem>("rename_bookmark", { bookmarkId, title });
 }
 
 export async function apiRemoveBookmark(bookmarkId: string): Promise<void> {

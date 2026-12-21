@@ -25,7 +25,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -453,9 +453,12 @@ class TestSpeedupsAndSkills(unittest.TestCase):
         self.rt.passwords.create_profile("Habit User", "987654")
         self.rt._refresh_active_profile_brain()
 
-        # Two different Monday mornings (weekday() == 0)
-        mon1 = datetime(2026, 11, 2, 9, 0, tzinfo=timezone.utc).timestamp()
-        mon2 = datetime(2026, 11, 9, 9, 10, tzinfo=timezone.utc).timestamp()
+        # Two recent Monday mornings within the 45-day miner window (local weekday() == 0)
+        now_local = datetime.now().replace(hour=9, minute=0, second=0, microsecond=0)
+        mon2_dt = now_local - timedelta(days=now_local.weekday() or 7)
+        mon1_dt = mon2_dt - timedelta(days=7)
+        mon1 = mon1_dt.timestamp()
+        mon2 = (mon2_dt + timedelta(minutes=10)).timestamp()
 
         # Pattern 1: Recurring Monday triage (unpaid invoices + German energy news + package deliveries)
         self.rt.behavior.log_event("chat_prompt", query="unpaid invoices due this week", ts=mon1)

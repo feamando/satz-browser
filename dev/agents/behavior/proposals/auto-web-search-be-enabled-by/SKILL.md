@@ -6,7 +6,7 @@ description: >-
 
 # Synthesized Workflow: `auto-web-search-be-enabled-by`
 
-- **Captured:** 2026-12-16T15:14:43Z
+- **Captured:** 2026-12-21T05:03:55Z
 - **Evidence Count:** 3 prompt(s) across 1 session(s)
 - **Status:** Proposal (Pending Review)
 
@@ -19,11 +19,11 @@ description: >-
 - `../../../../../private/tmp/gdocs_probe.swift`
 - `../../../../../private/tmp/gdocs_ua_sweep.swift`
 - `../../../.gemini/antigravity/brain/c8608d8e-333c-4563-a513-cb2f59cdbeb5/scratch/eval_after.py`
+- `../../../.gemini/antigravity/brain/c8608d8e-333c-4563-a513-cb2f59cdbeb5/scratch/probe_corridor.swift`
 - `dev/agents/evals/error_log.jsonl`
 - `dev/analytics/build_telemetry.jsonl`
 - `dev/plans/v0.28-interest-driven-source-capture/tasks.md`
 - `dev/plans/v0.28-interest-driven-source-capture/v1.md`
-- `dev/plans/v0.30-news-consolidation-quality/tasks.md`
 
 ## Typical Tool Chain
 - Tools observed: `edit_file, run_command, write_file`

@@ -1,0 +1,291 @@
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Satz Sidebar Motion Options</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Besley:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Three sidebar background options. No gradients (v0.31 rule): motion comes from
+   the brand dither, flat tone changes, or sparse palette motes.
+   Fonts unchanged: Inter, Besley, JetBrains Mono. */
+:root {
+  --ink: #ececf1;
+  --muted: #a3a2ad;
+  --faint: #6e6d78;
+  --line: rgba(255, 255, 255, .08);
+  --canvas: #08080a;
+  --field: rgba(255, 255, 255, .06);
+  --accent: #5a4a8a;
+  --accent-ink: #f6f4fb;
+  --accent-soft: rgba(157, 144, 196, .14);
+  --hover: rgba(122, 104, 170, .24);
+  --good: #5fc28d;
+  --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Besley", "Clarendon", Georgia, serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  --glass-fill: rgba(255, 255, 255, .05);
+  --glass-edge: rgba(255, 255, 255, .08);
+  --glass-shadow: rgba(0, 0, 0, .55);
+  /* Brand ramp for motion only (the dither stops from brand.ts) */
+  --ramp-0: #3f2775;
+  --ramp-1: #5b3f99;
+  --ramp-2: #8466c2;
+  --ramp-3: #ad95de;
+  --ramp-4: #cdbdec;
+  --dur-slow: 48s;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --ink: #1a1a20; --muted: #5a5a66; --faint: #8c8c98; --line: rgba(20, 20, 30, .09);
+    --canvas: #e6e6ea; --field: rgba(20, 20, 30, .05);
+    --accent: #4d4173; --accent-ink: #fffefe; --accent-soft: rgba(77, 65, 115, .1);
+    --hover: #e9e4f4; --glass-fill: rgba(255, 255, 255, .42); --glass-edge: rgba(255, 255, 255, .7);
+    --glass-shadow: rgba(20, 20, 30, .16);
+  }
+}
+:root[data-theme="light"] {
+  --ink: #1a1a20; --muted: #5a5a66; --faint: #8c8c98; --line: rgba(20, 20, 30, .09);
+  --canvas: #e6e6ea; --field: rgba(20, 20, 30, .05);
+  --accent: #4d4173; --accent-ink: #fffefe; --accent-soft: rgba(77, 65, 115, .1);
+  --hover: #e9e4f4; --glass-fill: rgba(255, 255, 255, .42); --glass-edge: rgba(255, 255, 255, .7);
+  --glass-shadow: rgba(20, 20, 30, .16);
+}
+:root[data-motion="reduce"] { --dur-slow: 0s; }
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--canvas); color: var(--ink); font: 400 14px/1.55 var(--font-ui); }
+.page { max-width: 1160px; margin: 0 auto; padding-block: 24px 56px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: flex; flex-direction: column; gap: 26px; }
+h1, h2, h3 { margin: 0; text-wrap: balance; }
+p { margin: 0; }
+.eyebrow { font: 500 11px/1 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
+.lede { color: var(--muted); max-width: 72ch; }
+.opinion { border-radius: 16px; padding: 16px 18px; box-shadow: inset 0 0 0 1px var(--line); background: var(--field); max-width: 80ch; }
+.opinion b { font-weight: 600; }
+
+.options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.opt { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.opt-h { display: flex; flex-direction: column; gap: 4px; }
+.opt-h h2 { font: 700 19px/1.2 var(--font-display); }
+.opt-h span { font: 500 10.5px/1.3 var(--font-mono); color: var(--faint); }
+.opt-h p { font-size: 13px; color: var(--muted); }
+.opt-h .pick { color: var(--accent-ink); background: var(--accent); font: 600 10px/1 var(--font-mono); padding: 4px 7px; border-radius: 6px; align-self: flex-start; letter-spacing: .04em; }
+
+/* Stage: animated layer sits under the glass sidebar, so the glass blurs it */
+.stage { position: relative; height: 680px; border-radius: 18px; overflow: hidden; box-shadow: inset 0 0 0 1px var(--line); background: var(--canvas); }
+
+.anim { position: absolute; inset: 0; }
+.anim canvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+.side {
+  position: absolute; inset: 10px; display: flex; flex-direction: column; gap: 2px; padding: 12px 10px; overflow: hidden; border-radius: 16px;
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
+  box-shadow: inset 0 0 0 1px var(--glass-edge), 0 14px 30px -18px var(--glass-shadow);
+}
+.brand { font: 700 20px/1 var(--font-display); padding: 4px 8px 12px; }
+.new-btn { height: 28px; border: 0; border-radius: 10px; background: var(--field); color: var(--ink); font: 500 12px/1 var(--font-ui); padding: 0 10px; margin: 0 2px 10px; text-align: left; }
+.grp { font: 500 10px/1 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--faint); padding: 12px 8px 5px; display: flex; justify-content: space-between; }
+.row { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border-radius: 8px; font: 500 12.5px/1 var(--font-ui); color: var(--muted); white-space: nowrap; }
+.row .n { margin-left: auto; font: 500 10.5px/1 var(--font-mono); color: var(--faint); }
+.row .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row.on { background: var(--hover); color: var(--ink); }
+.row:hover { background: var(--hover); color: var(--ink); }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); flex: none; }
+.row.on .dot { background: var(--accent); }
+.foot { margin-top: auto; display: flex; gap: 6px; align-items: center; padding-top: 8px; border-top: 1px solid var(--line); }
+.foot .ic { width: 26px; height: 26px; border-radius: 8px; background: var(--field); display: grid; place-items: center; font: 500 11px/1 var(--font-mono); color: var(--muted); }
+.foot .avatar { margin-left: auto; width: 24px; height: 24px; border-radius: 8px; background: var(--field); display: grid; place-items: center; font: 600 11px/1 var(--font-ui); color: var(--ink); }
+
+/* Option B: the tone itself is animated through @property, so only one colour value changes */
+@property --tone { syntax: "<color>"; inherits: false; initial-value: #17151d; }
+.tone-anim { background: var(--tone); animation: tone var(--dur-slow) ease-in-out infinite alternate; }
+@keyframes tone { from { --tone: #17151d; } to { --tone: #2a2140; } }
+:root[data-theme="light"] .tone-anim, :root:not([data-theme="dark"]) .tone-anim { }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .tone-anim { animation-name: tone-light; }
+}
+@keyframes tone-light { from { --tone: #e6e6ea; } to { --tone: #ddd6ec; } }
+:root[data-theme="light"] .tone-anim { animation-name: tone-light; }
+:root[data-motion="reduce"] .tone-anim { animation: none; }
+@media (prefers-reduced-motion: reduce) { .tone-anim { animation: none; } }
+
+.stage[data-mode="dither"] .side, .stage[data-mode="motes"] .side {
+  -webkit-backdrop-filter: blur(2px) saturate(1.1);
+  backdrop-filter: blur(2px) saturate(1.1);
+  background: rgba(255, 255, 255, .03);
+}
+.note { font: 400 11.5px/1.45 var(--font-mono); color: var(--faint); }
+.spec { display: flex; flex-direction: column; gap: 4px; font: 500 11px/1.4 var(--font-mono); color: var(--faint); }
+.motion-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 10px 12px; border-radius: 12px; background: var(--field); box-shadow: inset 0 0 0 1px var(--line); }
+.motion-bar span { margin-right: auto; font: 500 12px/1.3 var(--font-mono); color: var(--muted); }
+.toggle { display: inline-flex; align-items: center; gap: 8px; font: 500 12.5px/1 var(--font-ui); cursor: pointer; }
+.toggle input { width: 34px; height: 19px; cursor: pointer; }
+
+@media (max-width: 900px) {
+  .options { grid-template-columns: 1fr; }
+  .stage { height: 600px; }
+}
+</style>
+
+<main class="page">
+  <header style="display:flex;flex-direction:column;gap:10px;">
+    <span class="eyebrow">Sidebar · background options · v2.2 exploration</span>
+    <h1 style="font:700 clamp(28px,4.6vw,40px)/1.08 var(--font-display);max-width:22ch;">A sidebar that moves, without the gradient</h1>
+    <p class="lede">Three options, each running live under the glass sidebar. All three keep motion inside our palette and drop the wash that looked cheap.</p>
+  </header>
+
+  <section class="opinion" aria-label="Recommendation">
+    <p><b>What I think.</b> The wash looked cheap because it was a large, bright, moving gradient behind text. The sidebar works better when the motion is small, slow and made of our own marks. My pick is <b>A, Dither Drift</b>, because it ties the sidebar to the wordmark instead of to a generic glow. Keep <b>B</b> as the fallback for battery saving, reduced motion and any machine where A costs too much. <b>C</b> is the most functional, a status field rather than decoration.</p>
+  </section>
+
+  <div class="motion-bar">
+    <span>Reduced motion (freezes every option)</span>
+    <label class="toggle"><input id="rm" type="checkbox" aria-label="Reduced motion"> <span id="rm-l">Off</span></label>
+  </div>
+
+  <section class="options" aria-label="Options">
+
+    <article class="opt">
+      <div class="opt-h"><span class="pick">PICK</span><h2>A · Dither Drift</h2><span>canvas · 14 fps · brand dither</span>
+        <p>The wordmark's Bayer dither field, slowly re-registering across the sidebar. Dots take the brand ramp from deep violet to mist and sit at about 20 percent, so text stays dominant.</p></div>
+      <div class="stage" data-mode="dither"><div class="anim"><canvas></canvas></div></div>
+      <div class="spec"><span>cost: moderate (canvas plus blur). pauses when hidden or collapsed</span></div>
+    </article>
+
+    <article class="opt">
+      <div class="opt-h"><h2>B · Tonal Breath</h2><span>CSS @property · 48 s · one colour</span>
+        <p>No pattern. The sidebar's base tone breathes between two palette tones. Only one colour value is animated, so there is no per-frame work.</p></div>
+      <div class="stage" data-mode="tone"><div class="anim tone-anim"></div></div>
+      <div class="spec"><span>cost: negligible. least expressive. the safe default</span></div>
+    </article>
+
+    <article class="opt">
+      <div class="opt-h"><h2>C · Drifting Motes</h2><span>canvas · 24 fps cap · three-pixel marks</span>
+        <p>About 40 small palette squares drift slowly and breathe in opacity. It reads as a live status field, which fits a tool rather than a toy.</p></div>
+      <div class="stage" data-mode="motes"><div class="anim"><canvas></canvas></div></div>
+      <div class="spec"><span>cost: low. drawn as rectangles, no shadows</span></div>
+    </article>
+
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:8px;">
+    <h3 style="font:600 16px/1.3 var(--font-ui);">What all three share</h3>
+    <p class="note">No gradients, so the v0.31 rule holds · the animated layer sits under the glass, so the blur softens it · reduced motion freezes the frame · pauses when the window is hidden · sidebar content and contrast are unchanged · tokens for every colour, with the brand ramp used for motion only.</p>
+    <p class="note">Not measured yet: real frame cost of blur over an animated layer on WebView2 and WKWebView. That measurement is the gate before any of these ships.</p>
+  </section>
+</main>
+
+<script>
+(function () {
+  var root = document.documentElement;
+  var mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var rm = document.getElementById("rm");
+  var rmL = document.getElementById("rm-l");
+  function setMotion(on) {
+    root.setAttribute("data-motion", on ? "reduce" : "full");
+    rm.checked = on; rmL.textContent = on ? "On" : "Off";
+  }
+  setMotion(mq.matches);
+  rm.addEventListener("change", function () { setMotion(rm.checked); });
+
+  var SIDE_HTML = [
+    '<div class="brand">Satz</div>',
+    '<button class="new-btn" type="button">+ New</button>',
+    '<div class="grp"><span>Work</span></div>',
+    '<div class="row on"><i class="dot"></i><span class="lbl">All mail</span><span class="n">1544</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">Mailbox A</span><span class="n">714</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">Mailbox B</span><span class="n">830</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">News</span><span class="n">30</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">Drives</span><span class="n">16232</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">Notes</span></div>',
+    '<div class="grp"><span>Saved</span><span>3</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">Calendar index</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">Video site, synced</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">Feed, index</span></div>',
+    '<div class="grp"><span>Conversations</span><span>6</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">youtube.com</span><span class="n">1 src</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">linkedin.com</span><span class="n">1 src</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">Topic thread</span><span class="n">yesterday</span></div>',
+    '<div class="row"><i class="dot"></i><span class="lbl">zalando.de</span><span class="n">2 src</span></div>',
+    '<div class="foot"><span class="ic">S</span><span class="ic">G</span><span class="ic">A</span><span class="avatar">P</span></div>'
+  ].join("");
+
+  document.querySelectorAll(".stage").forEach(function (st) {
+    var side = document.createElement("div");
+    side.className = "side";
+    side.innerHTML = SIDE_HTML;
+    st.appendChild(side);
+  });
+
+  /* Shared canvas helpers: pause when hidden, freeze under reduced motion */
+  var BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  var RAMP = [[63, 39, 117], [91, 63, 153], [132, 102, 194], [173, 149, 222], [205, 189, 236]];
+  function ramp(t) {
+    var x = Math.max(0, Math.min(1, t)) * (RAMP.length - 1);
+    var i = Math.floor(x), f = x - i;
+    if (i >= RAMP.length - 1) return RAMP[RAMP.length - 1];
+    var a = RAMP[i], b = RAMP[i + 1];
+    return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+  }
+  function fit(cv) {
+    var box = cv.parentElement.getBoundingClientRect();
+    var k = 1 / 2; // half resolution, pixelated up
+    cv.width = Math.max(1, Math.round(box.width * k));
+    cv.height = Math.max(1, Math.round(box.height * k));
+    return { w: cv.width, h: cv.height, k: k };
+  }
+
+  /* A: Dither Drift */
+  document.querySelectorAll('.stage[data-mode="dither"] canvas').forEach(function (cv) {
+    var g = cv.getContext("2d");
+    var t0 = performance.now(), last = 0, size = 5;
+    function draw(now) {
+      if (root.getAttribute("data-motion") === "reduce" && now - t0 > 50) { return; }
+      if (now - last < 1000 / 14) { requestAnimationFrame(draw); return; }
+      last = now;
+      var t = (now - t0) / 1000;
+      var s = fit(cv);
+      g.clearRect(0, 0, s.w, s.h);
+      for (var y = 0; y < s.h; y += size) {
+        for (var x = 0; x < s.w; x += size) {
+          var v = 0.5 + 0.5 * Math.sin(x * 0.045 + t * 0.22) * Math.cos(y * 0.05 - t * 0.16);
+          var th = (BAYER[((y / size) % 4) * 4 + ((x / size) % 4)] + 0.5) / 16;
+          if (v < th) continue;
+          var c = ramp(v);
+          g.fillStyle = "rgba(" + c[0] + "," + c[1] + "," + c[2] + ",0.2)";
+          g.fillRect(x, y, size - 1, size - 1);
+        }
+      }
+      requestAnimationFrame(draw);
+    }
+    requestAnimationFrame(draw);
+  });
+
+  /* C: Drifting Motes */
+  document.querySelectorAll('.stage[data-mode="motes"] canvas').forEach(function (cv, idx) {
+    var g = cv.getContext("2d");
+    var motes = [];
+    var seed = 7 + idx;
+    function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
+    var s0 = fit(cv);
+    for (var i = 0; i < 40; i++) {
+      motes.push({ x: rnd() * s0.w, y: rnd() * s0.h, vx: (rnd() - 0.5) * 0.12, vy: (rnd() - 0.5) * 0.12, p: rnd() * 6.28, c: ramp(rnd()) });
+    }
+    var last = 0;
+    function draw(now) {
+      if (root.getAttribute("data-motion") === "reduce" && now > 50) { return; }
+      if (now - last < 1000 / 24) { requestAnimationFrame(draw); return; }
+      last = now;
+      var s = fit(cv);
+      g.clearRect(0, 0, s.w, s.h);
+      motes.forEach(function (m) {
+        m.x = (m.x + m.vx + s.w) % s.w;
+        m.y = (m.y + m.vy + s.h) % s.h;
+        m.p += 0.02;
+        var a = 0.28 + 0.3 * (0.5 + 0.5 * Math.sin(m.p));
+        g.fillStyle = "rgba(" + Math.round(m.c[0]) + "," + Math.round(m.c[1]) + "," + Math.round(m.c[2]) + "," + a.toFixed(3) + ")";
+        g.fillRect(Math.floor(m.x), Math.floor(m.y), 3, 3);
+      });
+      requestAnimationFrame(draw);
+    }
+    requestAnimationFrame(draw);
+  });
+})();
+</script>

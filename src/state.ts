@@ -515,7 +515,9 @@ export interface AppState {
   railFilter: string;
   railConvFilter: "all" | "alerts" | "pinned";
   openMenuConvId: string | null;
+  openMenuBookmarkId: string | null;
   renamingConvId: string | null;
+  renamingBookmarkId: string | null;
   selectedModel: LocalModelId;
   userOverrodeModelInSession: boolean;
   webSearchEnabled: boolean;
@@ -899,7 +901,9 @@ export const state: AppState = {
   railFilter: "",
   railConvFilter: "all",
   openMenuConvId: null,
+  openMenuBookmarkId: null,
   renamingConvId: null,
+  renamingBookmarkId: null,
   selectedModel: "planck3 (web)",
   userOverrodeModelInSession: false,
   webSearchEnabled: true,

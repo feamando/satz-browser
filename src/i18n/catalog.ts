@@ -116,6 +116,7 @@ export const EN_CATALOG = {
   "rail.synced": { text: "Synced", hint: "short status <= 10 chars" },
   "rail.index": { text: "Index", hint: "short status <= 10 chars" },
   "rail.remove_bookmark": { text: "Remove bookmark" },
+  "rail.open_in_new_tab": { text: "Open in new tab", hint: "bookmark row menu item" },
   "rail.bookmark_current": { text: "Bookmark current", hint: "sidebar button" },
   "rail.bookmark_current_title": { text: "Index the active tab continuously in your local Brain ({mod}+D)" },
   "rail.conversations": { text: "Conversations", hint: "accordion section" },

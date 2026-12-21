@@ -9,13 +9,14 @@ import {
   getResolvedTheme,
   isConvStreaming,
   MOD_LABEL,
+  normalizePreviewUrlKey,
   setRailAccordionPref,
   state,
   type RailAccordionKey,
 } from "./state";
 import { renderStatusLine } from "./status";
 import { scheduleWebviewLayoutSync } from "./tabs";
-import type { Conversation } from "./types";
+import type { BookmarkItem, Conversation } from "./types";
 
 export interface RailActions {
   onOpenHome?: () => void;
@@ -23,8 +24,10 @@ export interface RailActions {
   onSelectMailAccount?: (convId: string, accountId: string | null) => void;
   onNewConversation: () => void;
   onTogglePin: (id: string) => void;
+  onPinBookmark?: (bookmark: BookmarkItem) => void;
   onBookmarkConversation?: (id: string) => void;
   onRenameConversation: (id: string, newTitle: string) => void;
+  onRenameBookmark?: (id: string, newTitle: string) => void;
   onToggleArchive: (id: string, archived: boolean) => void;
   onDeleteConversation: (id: string) => void;
   onOpenBookmark: (url: string) => void;
@@ -41,6 +44,61 @@ export interface RailActions {
   onOpenFeedbackModal?: () => void;
   onInstallAppUpdate?: () => void;
   onChangeAppearance?: () => void;
+}
+
+const SYSTEM_ORIGIN_SET = new Set([
+  "mail",
+  "news",
+  "drives",
+  "notes",
+  "settings",
+  "news_settings",
+  "news_perspectives",
+]);
+
+function normalizeRailUrlKey(raw: string | null | undefined): string {
+  const clean = (raw || "").trim();
+  if (!/^https?:\/\//i.test(clean)) return "";
+  return normalizePreviewUrlKey(clean).replace(/\/+$/, "").toLowerCase();
+}
+
+function getConversationPrimaryUrl(c: Conversation): string | null {
+  if (state.activeDetail?.conversation.id === c.id) {
+    const activeTab = state.activeDetail.tabs.find(
+      (tb) => tb.id === state.activeTabId && tb.is_open && /^https?:\/\//i.test(tb.url)
+    );
+    const openSite = state.activeDetail.tabs.find(
+      (tb) => tb.is_open && tb.kind === "site" && /^https?:\/\//i.test(tb.url)
+    );
+    const anySite = state.activeDetail.tabs.find(
+      (tb) => tb.kind === "site" && /^https?:\/\//i.test(tb.url)
+    );
+    const firstSrc = state.activeDetail.sources.find((s) => /^https?:\/\//i.test(s.url));
+    const live = activeTab?.url ?? openSite?.url ?? anySite?.url ?? firstSrc?.url;
+    if (live) return live;
+  }
+  return c.primary_url ?? null;
+}
+
+function findBookmarkForUrl(rawUrl: string | null | undefined): BookmarkItem | undefined {
+  const key = normalizeRailUrlKey(rawUrl);
+  if (!key) return undefined;
+  return state.bookmarks.find((b) => normalizeRailUrlKey(b.url) === key);
+}
+
+/** Find a user conversation whose active/primary URL matches a saved bookmark URL. */
+export function findConversationForBookmarkUrl(rawUrl: string): Conversation | undefined {
+  const key = normalizeRailUrlKey(rawUrl);
+  if (!key) return undefined;
+  const matches = state.conversations.filter(
+    (c) => !SYSTEM_ORIGIN_SET.has(c.origin) && normalizeRailUrlKey(getConversationPrimaryUrl(c)) === key
+  );
+  if (matches.length === 0) return undefined;
+  return (
+    matches.find((c) => c.status === "active" && c.pinned) ??
+    matches.find((c) => c.status === "active") ??
+    matches[0]
+  );
 }
 
 function paintWordmark(): void {
@@ -243,26 +301,71 @@ export function renderRail(actions: RailActions): void {
               (bi) => bi.id === b.id || bi.url === b.url
             );
             const synced = idxEntry && idxEntry.status === "indexed";
-            const bmLabel = escapeHtml(b.title || extractDomain(b.url));
+            const rawLabel = b.title || extractDomain(b.url);
+            const bmLabel = escapeHtml(rawLabel);
             const bmMeta = escapeHtml(synced ? t("rail.synced") : t("rail.index"));
+            const linkedConv = findConversationForBookmarkUrl(b.url);
+            const isEffectivelyPinned = Boolean(
+              linkedConv && linkedConv.pinned && linkedConv.status === "active"
+            );
+            const pinLabel = isEffectivelyPinned
+              ? t("common.unpin_tab")
+              : t("common.pin_tab");
+            const menuOpen = state.openMenuBookmarkId === b.id;
+            const isRenaming = state.renamingBookmarkId === b.id;
+            const bIdEsc = escapeHtml(b.id);
+            const rowCls = `conv-row ${menuOpen ? "is-hover" : ""}`.trim();
+            const titleHtml = isRenaming
+              ? `<input id="rail-rename-bm-input-${bIdEsc}" class="input row-rename-input" type="text" value="${bmLabel}" />`
+              : `<span class="lbl row-title">${bmLabel}</span>`;
+            const archiveBtnHtml = linkedConv
+              ? `
+                <button
+                  class="menu-item"
+                  type="button"
+                  role="menuitem"
+                  data-bookmark-action-archive="${bIdEsc}"
+                  data-conv-id="${escapeHtml(linkedConv.id)}"
+                  data-archived="${linkedConv.status === "archived" ? "1" : "0"}"
+                  title="${escapeHtml(linkedConv.status === "archived" ? t("rail.restore_title") : t("rail.archive_title", { mod: MOD_LABEL.toUpperCase() }))}"
+                >
+                  ${icon(linkedConv.status === "archived" ? "reload" : "archive", "ico-sm")}
+                  <span>${escapeHtml(linkedConv.status === "archived" ? t("common.restore") : t("common.archive"))}</span>
+                </button>
+              `
+              : "";
             return `
-              <div
-                class="conv-row"
-                tabindex="0"
-                data-bookmark-id="${escapeHtml(b.id)}"
-                data-bookmark-url="${escapeHtml(b.url)}"
-                title="${escapeHtml(t("rail.bookmark_url_title", { url: b.url }))}"
-              >
-                ${renderSiteFaviconHtml(b.url, b.favicon_url, "globe")}
-                <span class="lbl row-title">${bmLabel}</span>
-                <span class="row-slot">
-                  <span class="row-meta">${bmMeta}</span>
-                  <span class="row-acts">
-                    <button class="ibtn ibtn--s" type="button" data-remove-bookmark="${escapeHtml(b.id)}" aria-label="${escapeHtml(t("rail.remove_bookmark"))}" title="${escapeHtml(t("rail.remove_bookmark"))}">
-                      ${icon("x", "ico-sm")}
-                    </button>
+              <div class="row-wrap">
+                <div
+                  class="${rowCls}"
+                  ${!isRenaming ? 'tabindex="0"' : ""}
+                  data-bookmark-id="${bIdEsc}"
+                  data-bookmark-url="${escapeHtml(b.url)}"
+                  title="${escapeHtml(t("rail.bookmark_url_title", { url: b.url }))}"
+                >
+                  ${renderSiteFaviconHtml(b.url, b.favicon_url, "globe")}
+                  ${titleHtml}
+                  <span class="row-slot">
+                    <span class="row-meta">${bmMeta}</span>
+                    <span class="row-acts">
+                      <button class="ibtn ibtn--s" type="button" data-action-pin-bookmark="${bIdEsc}" aria-label="${escapeHtml(pinLabel)}" title="${escapeHtml(pinLabel)}">${icon("pin", "ico-sm")}</button>
+                      <button class="ibtn ibtn--s" type="button" data-menu-bookmark-id="${bIdEsc}" aria-label="${escapeHtml(t("rail.actions"))}" aria-expanded="${menuOpen ? "true" : "false"}" title="${escapeHtml(t("rail.actions"))}">${icon("more", "ico-sm")}</button>
+                    </span>
                   </span>
-                </span>
+                </div>
+                ${
+                  menuOpen
+                    ? `
+                      <div class="menu row-menu-pop" role="menu">
+                        <button class="menu-item" type="button" role="menuitem" data-action-pin-bookmark="${bIdEsc}">${icon("pin", "ico-sm")}<span>${escapeHtml(pinLabel)}</span></button>
+                        <button class="menu-item" type="button" role="menuitem" data-bookmark-action-open="${bIdEsc}">${icon("globe", "ico-sm")}<span>${escapeHtml(t("rail.open_in_new_tab"))}</span></button>
+                        ${archiveBtnHtml}
+                        <button class="menu-item" type="button" role="menuitem" data-bookmark-action-rename="${bIdEsc}">${icon("compose", "ico-sm")}<span>${escapeHtml(t("common.rename"))}</span></button>
+                        <button class="menu-item danger" type="button" role="menuitem" data-remove-bookmark="${bIdEsc}">${icon("trash", "ico-sm")}<span>${escapeHtml(t("rail.remove_bookmark"))}</span></button>
+                      </div>
+                    `
+                    : ""
+                }
               </div>
             `;
           })
@@ -621,7 +724,14 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
 
   const isRowSelected = isCommonMailActive || isNormalConvActive;
   const rowCls = `conv-row ${isRowSelected ? "on" : ""} ${menuOpen ? "is-hover" : ""}`.trim();
-  const pinLabel = c.pinned ? t("common.unpin_tab") : t("common.pin_tab");
+  const isEffectivelyPinned = c.pinned && c.status === "active";
+  const pinLabel = isEffectivelyPinned ? t("common.unpin_tab") : t("common.pin_tab");
+  const matchedBookmark = !isPinnedSystem
+    ? findBookmarkForUrl(getConversationPrimaryUrl(c))
+    : undefined;
+  const bookmarkMenuLabel = matchedBookmark
+    ? t("rail.remove_bookmark")
+    : t("common.bookmark");
   const titleHtml = isRenaming
     ? `<input id="rail-rename-input-${escapeHtml(c.id)}" class="input row-rename-input" type="text" value="${escapeHtml(c.title)}" />`
     : `<span class="lbl row-title">${escapeHtml(displayTitle)}</span>`;
@@ -660,7 +770,7 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
           ? `
             <div class="menu row-menu-pop" role="menu">
               <button class="menu-item" type="button" role="menuitem" data-action-pin="${escapeHtml(c.id)}">${icon("pin", "ico-sm")}<span>${escapeHtml(pinLabel)}</span></button>
-              <button class="menu-item" type="button" role="menuitem" data-action-bookmark="${escapeHtml(c.id)}">${icon("star", "ico-sm")}<span>${escapeHtml(t("common.bookmark"))}</span></button>
+              <button class="menu-item" type="button" role="menuitem" data-action-bookmark="${escapeHtml(c.id)}"${matchedBookmark ? ` data-bookmark-remove-id="${escapeHtml(matchedBookmark.id)}"` : ""}>${icon("star", "ico-sm")}<span>${escapeHtml(bookmarkMenuLabel)}</span></button>
               <button class="menu-item" type="button" role="menuitem" data-action-archive="${escapeHtml(c.id)}" data-archived="${c.status === "archived" ? "1" : "0"}" title="${escapeHtml(c.status === "archived" ? t("rail.restore_title") : t("rail.archive_title", { mod: MOD_LABEL.toUpperCase() }))}">${icon(c.status === "archived" ? "reload" : "archive", "ico-sm")}<span>${escapeHtml(c.status === "archived" ? t("common.restore") : t("common.archive"))}</span>${c.status === "archived" ? "" : `<span class="end">${escapeHtml(MOD_LABEL.toUpperCase())}+W</span>`}</button>
               <button class="menu-item" type="button" role="menuitem" data-action-rename="${escapeHtml(c.id)}">${icon("compose", "ico-sm")}<span>${escapeHtml(t("common.rename"))}</span></button>
               <button class="menu-item danger" type="button" role="menuitem" data-action-delete="${escapeHtml(c.id)}">${icon("trash", "ico-sm")}<span>${escapeHtml(t("common.delete"))}</span></button>
@@ -834,8 +944,14 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       e.preventDefault();
       const id = (row as HTMLElement).getAttribute("data-conv-id");
       if (id) {
+        state.openMenuBookmarkId = null;
+        state.renamingBookmarkId = null;
         state.openMenuConvId = state.openMenuConvId === id ? null : id;
         renderRail(actions);
+        if (state.openMenuConvId) {
+          const pop = document.querySelector("#region-rail .row-menu-pop") as HTMLElement | null;
+          pop?.scrollIntoView?.({ block: "nearest" });
+        }
       }
     });
   });
@@ -847,6 +963,7 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       const acctId = el.getAttribute("data-mail-rail-acct") ?? "";
       if (convId && acctId) {
         state.openMenuConvId = null;
+        state.openMenuBookmarkId = null;
         if (actions.onSelectMailAccount) {
           actions.onSelectMailAccount(convId, acctId);
         } else {
@@ -871,18 +988,70 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     });
   });
 
+  const scrollOpenMenuIntoView = () => {
+    const pop = document.querySelector("#region-rail .row-menu-pop") as HTMLElement | null;
+    if (pop && typeof pop.scrollIntoView === "function") {
+      pop.scrollIntoView({ block: "nearest" });
+    }
+  };
+
+  const bindInlineRenameInput = (
+    inputId: string,
+    clearFn: () => void,
+    onCommit: (val: string) => void
+  ) => {
+    const renameInput = document.getElementById(inputId) as HTMLInputElement | null;
+    if (!renameInput) return;
+    let settled = false;
+    const commit = () => {
+      if (settled) return;
+      settled = true;
+      const val = renameInput.value.trim();
+      clearFn();
+      if (val) {
+        onCommit(val);
+      } else {
+        renderRail(actions);
+      }
+    };
+    renameInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") commit();
+      if (e.key === "Escape") {
+        settled = true;
+        clearFn();
+        renderRail(actions);
+      }
+    });
+    renameInput.addEventListener("blur", commit);
+  };
+
   container.querySelectorAll("[data-menu-conv-id]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = (btn as HTMLElement).getAttribute("data-menu-conv-id");
       if (!id) return;
+      state.openMenuBookmarkId = null;
+      state.renamingBookmarkId = null;
       state.openMenuConvId = state.openMenuConvId === id ? null : id;
       renderRail(actions);
       if (state.openMenuConvId) {
-        const pop = document.querySelector("#region-rail .row-menu-pop") as HTMLElement | null;
-        if (pop && typeof pop.scrollIntoView === "function") {
-          pop.scrollIntoView({ block: "nearest" });
-        }
+        scrollOpenMenuIntoView();
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-menu-bookmark-id]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const bid = (btn as HTMLElement).getAttribute("data-menu-bookmark-id");
+      if (!bid) return;
+      state.openMenuConvId = null;
+      state.renamingConvId = null;
+      state.renamingBookmarkId = null;
+      state.openMenuBookmarkId = state.openMenuBookmarkId === bid ? null : bid;
+      renderRail(actions);
+      if (state.openMenuBookmarkId) {
+        scrollOpenMenuIntoView();
       }
     });
   });
@@ -892,17 +1061,74 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       e.stopPropagation();
       const id = (btn as HTMLElement).getAttribute("data-action-pin");
       state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
       if (id) actions.onTogglePin(id);
+    });
+  });
+
+  container.querySelectorAll("[data-action-pin-bookmark]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const bid = (btn as HTMLElement).getAttribute("data-action-pin-bookmark");
+      state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
+      const bm = bid ? state.bookmarks.find((x) => x.id === bid) : undefined;
+      if (bm && actions.onPinBookmark) {
+        actions.onPinBookmark(bm);
+      } else {
+        renderRail(actions);
+      }
     });
   });
 
   container.querySelectorAll("[data-action-bookmark]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const id = (btn as HTMLElement).getAttribute("data-action-bookmark");
+      const el = btn as HTMLElement;
+      const id = el.getAttribute("data-action-bookmark");
+      const removeId = el.getAttribute("data-bookmark-remove-id");
       state.openMenuConvId = null;
-      if (id && actions.onBookmarkConversation) {
+      state.openMenuBookmarkId = null;
+      if (removeId) {
+        actions.onRemoveBookmark(removeId);
+      } else if (id && actions.onBookmarkConversation) {
         actions.onBookmarkConversation(id);
+      } else {
+        renderRail(actions);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-bookmark-action-open]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const bid = (btn as HTMLElement).getAttribute("data-bookmark-action-open");
+      state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
+      const bm = bid ? state.bookmarks.find((x) => x.id === bid) : undefined;
+      if (bm) {
+        const title = bm.title || extractDomain(bm.url);
+        if (actions.onOpenBookmarkInNewTab) {
+          actions.onOpenBookmarkInNewTab(bm.url, title);
+        } else {
+          actions.onOpenBookmark(bm.url);
+        }
+      } else {
+        renderRail(actions);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-bookmark-action-archive]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = btn as HTMLElement;
+      const convId = el.getAttribute("data-conv-id");
+      const isArchived = el.getAttribute("data-archived") === "1";
+      state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
+      if (convId) {
+        actions.onToggleArchive(convId, !isArchived);
       } else {
         renderRail(actions);
       }
@@ -914,6 +1140,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       e.stopPropagation();
       const id = (btn as HTMLElement).getAttribute("data-action-rename");
       state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
+      state.renamingBookmarkId = null;
       state.renamingConvId = id;
       renderRail(actions);
       if (id) {
@@ -926,30 +1154,51 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     });
   });
 
+  container.querySelectorAll("[data-bookmark-action-rename]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const bid = (btn as HTMLElement).getAttribute("data-bookmark-action-rename");
+      state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
+      state.renamingConvId = null;
+      state.renamingBookmarkId = bid;
+      renderRail(actions);
+      if (bid) {
+        const input = document.getElementById(
+          `rail-rename-bm-input-${bid}`
+        ) as HTMLInputElement | null;
+        input?.focus();
+        input?.select();
+      }
+    });
+  });
+
   if (state.renamingConvId) {
     const rid = state.renamingConvId;
-    const renameInput = document.getElementById(
-      `rail-rename-input-${rid}`
-    ) as HTMLInputElement | null;
-    if (renameInput) {
-      const commitRename = () => {
-        const val = renameInput.value.trim();
+    bindInlineRenameInput(
+      `rail-rename-input-${rid}`,
+      () => {
         state.renamingConvId = null;
-        if (val) {
-          actions.onRenameConversation(rid, val);
+      },
+      (val) => actions.onRenameConversation(rid, val)
+    );
+  }
+
+  if (state.renamingBookmarkId) {
+    const rbid = state.renamingBookmarkId;
+    bindInlineRenameInput(
+      `rail-rename-bm-input-${rbid}`,
+      () => {
+        state.renamingBookmarkId = null;
+      },
+      (val) => {
+        if (actions.onRenameBookmark) {
+          actions.onRenameBookmark(rbid, val);
         } else {
           renderRail(actions);
         }
-      };
-      renameInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") commitRename();
-        if (e.key === "Escape") {
-          state.renamingConvId = null;
-          renderRail(actions);
-        }
-      });
-      renameInput.addEventListener("blur", commitRename);
-    }
+      }
+    );
   }
 
   container.querySelectorAll("[data-action-archive]").forEach((btn) => {
@@ -959,6 +1208,7 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       const id = el.getAttribute("data-action-archive");
       const isArchived = el.getAttribute("data-archived") === "1";
       state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
       if (id) actions.onToggleArchive(id, !isArchived);
     });
   });
@@ -968,6 +1218,7 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       e.stopPropagation();
       const id = (btn as HTMLElement).getAttribute("data-action-delete");
       state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
       if (id) actions.onDeleteConversation(id);
     });
   });
@@ -983,9 +1234,43 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
         return;
       }
       const target = e.target as HTMLElement;
-      if (target.closest("[data-remove-bookmark]")) return;
+      if (
+        target.closest(".row-acts") ||
+        target.closest(".row-menu-pop") ||
+        target.closest("[data-menu-bookmark-id]") ||
+        target.closest("[data-action-pin-bookmark]") ||
+        target.closest("[data-remove-bookmark]") ||
+        target.tagName.toLowerCase() === "input"
+      ) {
+        return;
+      }
       const url = el.getAttribute("data-bookmark-url");
-      if (url) actions.onOpenBookmark(url);
+      if (url) {
+        state.openMenuConvId = null;
+        state.openMenuBookmarkId = null;
+        actions.onOpenBookmark(url);
+      }
+    });
+    el.addEventListener("keydown", (e) => {
+      const ke = e as KeyboardEvent;
+      if ((ke.key === "Enter" || ke.key === " ") && ke.target === el) {
+        ke.preventDefault();
+        el.click();
+      }
+    });
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const bid = el.getAttribute("data-bookmark-id");
+      if (bid) {
+        state.openMenuConvId = null;
+        state.renamingConvId = null;
+        state.renamingBookmarkId = null;
+        state.openMenuBookmarkId = state.openMenuBookmarkId === bid ? null : bid;
+        renderRail(actions);
+        if (state.openMenuBookmarkId) {
+          scrollOpenMenuIntoView();
+        }
+      }
     });
     el.addEventListener("mousedown", (e) => {
       if ((e as MouseEvent).button === 1) e.preventDefault();
@@ -994,13 +1279,21 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       const me = e as MouseEvent;
       if (me.button !== 1) return;
       const target = e.target as HTMLElement;
-      if (target.closest("[data-remove-bookmark]")) return;
+      if (
+        target.closest(".row-acts") ||
+        target.closest(".row-menu-pop") ||
+        target.closest("[data-remove-bookmark]")
+      ) {
+        return;
+      }
       me.preventDefault();
       me.stopPropagation();
       const url = el.getAttribute("data-bookmark-url");
       const title =
         el.querySelector(".row-title")?.textContent?.trim() ?? "";
       if (url) {
+        state.openMenuConvId = null;
+        state.openMenuBookmarkId = null;
         if (actions.onOpenBookmarkInNewTab) {
           actions.onOpenBookmarkInNewTab(url, title);
         } else {
@@ -1012,9 +1305,15 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     el.addEventListener("pointerdown", (e) => {
       const pe = e as PointerEvent;
       if (pe.button !== 0 || !pe.isPrimary) return;
-      if ((pe.target as HTMLElement)?.closest("[data-remove-bookmark]")) return;
+      if (
+        (pe.target as HTMLElement)?.closest(
+          ".row-acts, .row-menu-pop, [data-remove-bookmark], input"
+        )
+      ) {
+        return;
+      }
       const dragId = el.getAttribute("data-bookmark-id");
-      if (!dragId || state.bookmarks.length < 2) return;
+      if (!dragId || state.bookmarks.length < 2 || state.renamingBookmarkId === dragId) return;
 
       const startX = pe.clientX;
       const startY = pe.clientY;
@@ -1110,6 +1409,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = (btn as HTMLElement).getAttribute("data-remove-bookmark");
+      state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
       if (id) actions.onRemoveBookmark(id);
     });
   });

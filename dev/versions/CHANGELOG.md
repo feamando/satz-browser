@@ -2,6 +2,14 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.5] - 2026-12-21
+### Changed
+- **Sidebar Bookmark & Conversation Row Menu Enhancements (`src/rail.ts`, `src/main.ts`, `src/api.ts`, `src/state.ts`, `src/types.ts`, `src/i18n/catalog.ts`, `src-tauri/src/db.rs`, `src-tauri/src/lib.rs`):** Added `primary_url` conversation matching across Saved and Conversations rows, `rename_bookmark` command and inline rename workflow, URL deduplication in `add_bookmark`, and unarchiving when pinning archived conversations (`scripts/design_probe.mjs` + `docs/design/v2/sidebar-motion-options.html`).
+
+### Fixed
+- **Sidebar Row 3-Dot Action Menu Clickability (`src/design-system/components.css`, `scripts/design_probe.mjs`):** Added `position: relative; z-index: 1;` on `#region-rail .row-slot .row-acts` and `pointer-events: none;` on hovered/focused `#region-rail .row-slot .row-meta` so invisible `.row-meta` overlays no longer intercept real mouse clicks on row `⋯` buttons, with real-mouse CDP hit-testing and archive regression checks in `design_probe.mjs --check-sidebar-row`.
+- **macOS WKWebView Popup UA & Background Tab Throttling (`src-tauri/src/webview_manager.rs`):** Added `macos_safari_ua_application_name_from()` and set `WKWebViewConfiguration.setApplicationNameForUserAgent` in `build_macos_tab_wk_config` so native `window.open` auth popups retain `Version/27.2 Safari/605.1.15`, and configured `BackgroundThrottlingPolicy::Throttle` on child tabs in `build_child_tab_webview_builder` so hidden or switched FairPlay/HLS media tabs are not hard-suspended.
+
 ## [0.7.4] - 2026-12-16
 ### Changed
 - **Unified Settings & News Settings (`v0.34`):** Merged News Settings into the unified Settings workspace (`Chat | Manual Browser Settings | Manual News Settings` in `src/tabs.ts`, `src/main.ts`, `src/news.ts`, `src/knowledge.ts`, `src/i18n/catalog.ts`), upgraded the Settings + News model harness and fallback orchestration (`sidecar/satz_web_harness.py`, `sidecar/satz_models.py`, `sidecar/satz_tools/fallback.py`), added read-only MCP capability discovery (`settings_list_capabilities` in `sidecar/satz_tools/settings_status.py`, `ToolRegistry.describe_catalog` in `sidecar/satz_tools/registry.py`), extended `settings_get_summary(section="news")` and `news_settings_capture_interest_sources(action="sync_feeds")`, and upgraded interactive `news_settings_status_card` controls (`src/chat.ts`). See [NOTES_v0.34.md](NOTES_v0.34.md).

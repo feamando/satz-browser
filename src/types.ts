@@ -29,6 +29,7 @@ export interface Conversation {
   last_active_at: string;
   source_count?: number;
   summary?: string | null;
+  primary_url?: string | null;
 }
 
 export interface BrowserTab {

@@ -41,6 +41,7 @@ import {
   apiOpenTab,
   apiPinConversation,
   apiRemoveBookmark,
+  apiRenameBookmark,
   apiRenameConversation,
   apiReorderBookmarks,
   apiSetBookmarkFavicon,
@@ -270,7 +271,7 @@ import {
   openFeedbackModal,
   renderFeedbackModalOverlay,
 } from "./feedback";
-import { renderRail } from "./rail";
+import { findConversationForBookmarkUrl, renderRail } from "./rail";
 import { renderSourcesPanel } from "./sources";
 import {
   renderCommandBarOverlay,
@@ -3011,12 +3012,16 @@ async function initApp(): Promise<void> {
       }
       if (
         state.openMenuConvId !== null ||
+        state.openMenuBookmarkId !== null ||
         state.openCodesPopoverTabId !== null ||
-        state.renamingConvId !== null
+        state.renamingConvId !== null ||
+        state.renamingBookmarkId !== null
       ) {
         state.openMenuConvId = null;
+        state.openMenuBookmarkId = null;
         state.openCodesPopoverTabId = null;
         state.renamingConvId = null;
+        state.renamingBookmarkId = null;
         renderAllRegions();
         return;
       }
@@ -3083,11 +3088,13 @@ async function initApp(): Promise<void> {
     let changed = false;
     let railChanged = false;
     if (
-      state.openMenuConvId !== null &&
+      (state.openMenuConvId !== null || state.openMenuBookmarkId !== null) &&
       !target.closest(".row-menu-pop") &&
-      !target.closest("[data-menu-conv-id]")
+      !target.closest("[data-menu-conv-id]") &&
+      !target.closest("[data-menu-bookmark-id]")
     ) {
       state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
       railChanged = true;
     }
     if (
@@ -4518,6 +4525,25 @@ function renderRailRegion(): void {
       }
       renderRailRegion();
     },
+    onPinBookmark: async (bookmark) => {
+      const existingConv = findConversationForBookmarkUrl(bookmark.url);
+      if (existingConv) {
+        await apiPinConversation(existingConv.id);
+        await refreshLists();
+        if (state.activeDetail?.conversation.id === existingConv.id) {
+          state.activeDetail = await apiGetConversation(existingConv.id);
+        }
+        renderRailRegion();
+        return;
+      }
+      const url = normalizeUrl(bookmark.url);
+      const title = (bookmark.title || "").trim() || extractDomain(url);
+      const conv = await apiCreateConversation(title, "direct");
+      await apiOpenTab(conv.id, url, title);
+      await apiPinConversation(conv.id);
+      await refreshLists();
+      renderRailRegion();
+    },
     onBookmarkConversation: (id) => {
       void handleBookmarkConversation(id);
     },
@@ -4527,6 +4553,11 @@ function renderRailRegion(): void {
       if (state.activeDetail?.conversation.id === id) {
         state.activeDetail = await apiGetConversation(id);
       }
+      renderRailRegion();
+    },
+    onRenameBookmark: async (id, newTitle) => {
+      await apiRenameBookmark(id, newTitle);
+      await refreshLists();
       renderRailRegion();
     },
     onToggleArchive: async (id, archived) => {
@@ -5536,6 +5567,7 @@ function renderTabStripRegion(): void {
   renderTabStrip({
     onSelectTab: (tabId) => {
       state.openMenuConvId = null;
+      state.openMenuBookmarkId = null;
       state.compareMode = false;
       state.activeTabId = tabId;
       syncDefaultAgentRailForActiveView();

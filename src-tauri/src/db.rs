@@ -17,6 +17,8 @@ pub struct Conversation {
     pub source_count: i64,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub primary_url: Option<String>,
 }
 
 fn default_tab_kind() -> String {
@@ -568,7 +570,11 @@ impl DbState {
         let mut stmt = conn.prepare(
             "SELECT c.id, c.title, c.status, c.pinned, c.origin, c.created_at, c.last_active_at,
                     (SELECT COUNT(*) FROM tabs t WHERE t.conversation_id = c.id AND t.is_open = 1) AS src_cnt,
-                    c.summary
+                    c.summary,
+                    COALESCE(
+                        (SELECT t.url FROM tabs t WHERE t.conversation_id = c.id AND t.kind = 'site' AND t.url LIKE 'http%' ORDER BY t.is_open DESC, t.position ASC, t.created_at DESC LIMIT 1),
+                        (SELECT s.url FROM sources s WHERE s.conversation_id = c.id AND s.url LIKE 'http%' ORDER BY s.added_at DESC, s.id DESC LIMIT 1)
+                    ) AS primary_url
              FROM conversations c
              ORDER BY CASE c.origin
                         WHEN 'mail' THEN 7
@@ -596,6 +602,7 @@ impl DbState {
                 last_active_at: row.get(6)?,
                 source_count: row.get(7)?,
                 summary: row.get(8)?,
+                primary_url: row.get(9)?,
             })
         })?;
         rows.collect()
@@ -676,7 +683,11 @@ impl DbState {
         let conversation = conn.query_row(
             "SELECT c.id, c.title, c.status, c.pinned, c.origin, c.created_at, c.last_active_at,
                     (SELECT COUNT(*) FROM tabs t WHERE t.conversation_id = c.id AND t.is_open = 1) AS src_cnt,
-                    c.summary
+                    c.summary,
+                    COALESCE(
+                        (SELECT t.url FROM tabs t WHERE t.conversation_id = c.id AND t.kind = 'site' AND t.url LIKE 'http%' ORDER BY t.is_open DESC, t.position ASC, t.created_at DESC LIMIT 1),
+                        (SELECT s.url FROM sources s WHERE s.conversation_id = c.id AND s.url LIKE 'http%' ORDER BY s.added_at DESC, s.id DESC LIMIT 1)
+                    ) AS primary_url
              FROM conversations c
              WHERE c.id = ?1",
             params![conversation_id],
@@ -692,6 +703,7 @@ impl DbState {
                     last_active_at: row.get(6)?,
                     source_count: row.get(7)?,
                     summary: row.get(8)?,
+                    primary_url: row.get(9)?,
                 })
             },
         )?;
@@ -816,6 +828,7 @@ impl DbState {
             last_active_at: ts,
             source_count: 0,
             summary: None,
+            primary_url: None,
         })
     }
 
@@ -853,7 +866,19 @@ impl DbState {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "UPDATE conversations SET pinned = CASE WHEN origin IN ('mail', 'news', 'drives', 'notes', 'settings', 'news_settings', 'news_perspectives') THEN 1 WHEN pinned = 1 THEN 0 ELSE 1 END WHERE id = ?1",
+                "UPDATE conversations
+                 SET pinned = CASE
+                         WHEN origin IN ('mail', 'news', 'drives', 'notes', 'settings', 'news_settings', 'news_perspectives') THEN 1
+                         WHEN status = 'archived' THEN 1
+                         WHEN pinned = 1 THEN 0
+                         ELSE 1
+                     END,
+                     status = CASE
+                         WHEN origin IN ('mail', 'news', 'drives', 'notes', 'settings', 'news_settings', 'news_perspectives') THEN 'active'
+                         WHEN status = 'archived' THEN 'active'
+                         ELSE status
+                     END
+                 WHERE id = ?1",
                 params![conversation_id],
             )?;
         }
@@ -1523,12 +1548,55 @@ impl DbState {
         favicon_url: Option<&str>,
     ) -> SqlResult<BookmarkItem> {
         let conn = self.conn.lock().unwrap();
-        let id = gen_id("bm");
-        let ts = now_epoch_secs_str();
+        let clean_url = url.trim();
+        let norm_target = clean_url.trim_end_matches('/').to_lowercase();
+        let clean_title = title.trim();
         let clean_favicon = favicon_url
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+
+        let mut existing_stmt = conn.prepare(
+            "SELECT id, title, url, position, created_at, favicon_url
+             FROM bookmarks
+             ORDER BY position ASC, created_at ASC",
+        )?;
+        let existing_rows = existing_stmt.query_map([], |row| {
+            Ok(BookmarkItem {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                position: row.get(3)?,
+                created_at: row.get(4)?,
+                favicon_url: row.get(5)?,
+            })
+        })?;
+        for item in existing_rows.flatten() {
+            if item.url.trim().trim_end_matches('/').to_lowercase() == norm_target {
+                let next_title = if !clean_title.is_empty() {
+                    clean_title.to_string()
+                } else {
+                    item.title.clone()
+                };
+                let next_favicon = clean_favicon.clone().or_else(|| item.favicon_url.clone());
+                conn.execute(
+                    "UPDATE bookmarks SET title = ?2, favicon_url = ?3 WHERE id = ?1",
+                    params![item.id, next_title, next_favicon],
+                )?;
+                return Ok(BookmarkItem {
+                    id: item.id,
+                    title: next_title,
+                    url: item.url,
+                    position: item.position,
+                    created_at: item.created_at,
+                    favicon_url: next_favicon,
+                });
+            }
+        }
+        drop(existing_stmt);
+
+        let id = gen_id("bm");
+        let ts = now_epoch_secs_str();
         let next_pos: i32 = conn
             .query_row(
                 "SELECT COALESCE(MAX(position) + 1, 0) FROM bookmarks",
@@ -1539,16 +1607,43 @@ impl DbState {
         conn.execute(
             "INSERT INTO bookmarks (id, title, url, position, created_at, favicon_url)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, title, url, next_pos, ts, clean_favicon],
+            params![id, clean_title, clean_url, next_pos, ts, clean_favicon],
         )?;
         Ok(BookmarkItem {
             id,
-            title: title.to_string(),
-            url: url.to_string(),
+            title: clean_title.to_string(),
+            url: clean_url.to_string(),
             position: next_pos,
             created_at: ts,
             favicon_url: clean_favicon,
         })
+    }
+
+    pub fn rename_bookmark(&self, bookmark_id: &str, title: &str) -> SqlResult<BookmarkItem> {
+        let conn = self.conn.lock().unwrap();
+        let clean = title.trim();
+        if !clean.is_empty() {
+            conn.execute(
+                "UPDATE bookmarks SET title = ?2 WHERE id = ?1",
+                params![bookmark_id, clean],
+            )?;
+        }
+        conn.query_row(
+            "SELECT id, title, url, position, created_at, favicon_url
+             FROM bookmarks
+             WHERE id = ?1",
+            params![bookmark_id],
+            |row| {
+                Ok(BookmarkItem {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    url: row.get(2)?,
+                    position: row.get(3)?,
+                    created_at: row.get(4)?,
+                    favicon_url: row.get(5)?,
+                })
+            },
+        )
     }
 
     pub fn set_bookmark_favicon(&self, bookmark_id: &str, favicon_url: &str) -> SqlResult<()> {
@@ -1746,6 +1841,18 @@ mod tests {
         let added = state.add_bookmark("Rust Docs", "https://doc.rust-lang.org").unwrap();
         assert_eq!(state.list_bookmarks().unwrap().len(), 1);
         assert_eq!(added.favicon_url, None);
+        // Normalized URL dedupe updates existing bookmark instead of creating duplicates
+        let deduped = state
+            .add_bookmark("Rust Book", "https://doc.rust-lang.org/")
+            .unwrap();
+        assert_eq!(deduped.id, added.id);
+        assert_eq!(state.list_bookmarks().unwrap().len(), 1);
+        assert_eq!(deduped.title, "Rust Book");
+        // rename_bookmark updates title cleanly and ignores blank input
+        let renamed = state.rename_bookmark(&added.id, "  Rust Reference  ").unwrap();
+        assert_eq!(renamed.title, "Rust Reference");
+        let unchanged = state.rename_bookmark(&added.id, "   ").unwrap();
+        assert_eq!(unchanged.title, "Rust Reference");
         state
             .set_bookmark_favicon(&added.id, "data:image/png;base64,AAAA")
             .unwrap();
@@ -1790,6 +1897,19 @@ mod tests {
         state.auto_archive_stale_direct_conversations().unwrap();
         let stale_conv = state.get_conversation("conv-direct-stale").unwrap();
         assert_eq!(stale_conv.conversation.status, "archived");
+
+        // Pinning an archived conversation promotes it back to active + pinned
+        let pinned_from_arch = state.pin_conversation("conv-direct-stale").unwrap();
+        assert!(pinned_from_arch.pinned);
+        assert_eq!(pinned_from_arch.status, "active");
+
+        // list_conversations includes primary_url from site tabs for sidebar matching
+        let _ = state
+            .open_tab("conv-direct-stale", "https://www.dw.com/en", Some("DW"))
+            .unwrap();
+        let listed = state.list_conversations().unwrap();
+        let dw_conv = listed.iter().find(|c| c.id == "conv-direct-stale").unwrap();
+        assert_eq!(dw_conv.primary_url.as_deref(), Some("https://www.dw.com/en"));
     }
 
     #[test]

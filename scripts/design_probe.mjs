@@ -683,15 +683,15 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
         { id: "sys-drives", title: "Drives", origin: "drives", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
         { id: "sys-notes", title: "Notes", origin: "notes", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
         { id: "sys-settings", title: "Settings", origin: "settings", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 0, source_count: 0 },
-        { id: "conv-1", title: "Compare hiking boots across EU outdoor stores with wide toe boxes", origin: "chat", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 2, source_count: 4 },
-        { id: "conv-2", title: "youtube.com", origin: "chat", pinned: false, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 1 },
+        { id: "conv-1", title: "Compare hiking boots across EU outdoor stores with wide toe boxes", origin: "chat", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 2, source_count: 4, primary_url: "https://trail.example/boots" },
+        { id: "conv-2", title: "youtube.com", origin: "chat", pinned: false, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 1, primary_url: "https://www.youtube.com/" },
         { id: "conv-arch", title: "Winter layering research", origin: "chat", pinned: false, status: "archived", created_at: now, updated_at: now, tab_count: 0, source_count: 1 },
       ]
     : [
         { id: "sys-mail", title: "Mail", origin: "mail", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 0 },
         { id: "sys-news", title: "News", origin: "news", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 0 },
-        { id: "conv-1", title: "Compare hiking boots across EU outdoor stores with wide toe boxes", origin: "chat", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 2, source_count: 4 },
-        { id: "conv-2", title: "youtube.com", origin: "chat", pinned: false, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 1 },
+        { id: "conv-1", title: "Compare hiking boots across EU outdoor stores with wide toe boxes", origin: "chat", pinned: true, status: "active", created_at: now, updated_at: now, tab_count: 2, source_count: 4, primary_url: "https://trail.example/boots" },
+        { id: "conv-2", title: "youtube.com", origin: "chat", pinned: false, status: "active", created_at: now, updated_at: now, tab_count: 1, source_count: 1, primary_url: "https://www.youtube.com/" },
       ];
   const sampleBookmarks = allScreens
     ? [
@@ -756,21 +756,27 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
             }
           ];
           const isChatLike = convMeta.origin === "chat";
+          const tabUrl = convMeta.id === "conv-2"
+            ? "https://www.youtube.com/"
+            : "https://trail.example/boots";
+          const tabTitle = convMeta.id === "conv-2"
+            ? "YouTube"
+            : "trail.example - Wide Toe Box Boots";
           const tabs = isChatLike
-            ? (${allScreens ? "true" : "false"}
+            ? (${allScreens ? "true" : "false"} && convMeta.id !== "conv-2"
                 ? [
-                    { id: "tab-1", conversation_id: convMeta.id, position: 0, url: "https://trail.example/boots", title: "trail.example - Wide Toe Box Boots", is_open: true, created_at: ${JSON.stringify(now)}, kind: "site" },
+                    { id: "tab-1", conversation_id: convMeta.id, position: 0, url: tabUrl, title: tabTitle, is_open: true, created_at: ${JSON.stringify(now)}, kind: "site" },
                     { id: "tab-2", conversation_id: convMeta.id, position: 1, url: "https://topo.example/tv2", title: "topo.example - Trailventure 2", is_open: true, created_at: ${JSON.stringify(now)}, kind: "site" }
                   ]
                 : [
-                    { id: "tab-1", conversation_id: convMeta.id, position: 0, url: "https://trail.example/boots", title: "trail.example - Wide Toe Box Boots", is_open: true, created_at: ${JSON.stringify(now)}, kind: "site" }
+                    { id: "tab-1", conversation_id: convMeta.id, position: 0, url: tabUrl, title: tabTitle, is_open: true, created_at: ${JSON.stringify(now)}, kind: "site" }
                   ])
             : [];
           return {
             conversation: convMeta,
             tabs,
             sources: isChatLike ? [
-              { id: "src-1", conversation_id: convMeta.id, tab_id: "tab-1", url: "https://trail.example/boots", title: "Wide Toe Box Boot Guide", domain: "trail.example", in_context: true, added_at: ${JSON.stringify(now)}, captured_at: ${JSON.stringify(now)}, text_chars: 4200 },
+              { id: "src-1", conversation_id: convMeta.id, tab_id: "tab-1", url: tabUrl, title: tabTitle, domain: convMeta.id === "conv-2" ? "youtube.com" : "trail.example", in_context: true, added_at: ${JSON.stringify(now)}, captured_at: ${JSON.stringify(now)}, text_chars: 4200 },
               { id: "src-2", conversation_id: convMeta.id, tab_id: ${allScreens ? '"tab-2"' : "null"}, url: "https://topo.example/fit", title: "Topo Fit Review", domain: "topo.example", in_context: true, added_at: ${JSON.stringify(now)}, captured_at: ${JSON.stringify(now)}, text_chars: 3100 }
             ] : [],
             messages: isChatLike ? [
@@ -792,10 +798,17 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
         }
         if (cmd === "list_conversations") return convs;
         if (cmd === "list_bookmarks") return bookmarks;
-        if (cmd === "pin_conversation") {
+        if (cmd === "toggle_pin_conversation" || cmd === "pin_conversation") {
           const cid = (args && (args.conversationId || args.conversation_id)) || "";
           const c = convs.find(x => x.id === cid);
-          if (c) c.pinned = !c.pinned;
+          if (c) {
+            if (c.status === "archived") {
+              c.pinned = true;
+              c.status = "active";
+            } else {
+              c.pinned = !c.pinned;
+            }
+          }
           return c || null;
         }
         if (cmd === "archive_conversation") {
@@ -805,11 +818,63 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
           if (c) c.status = archived ? "archived" : "active";
           return c || null;
         }
+        if (cmd === "create_conversation") {
+          const c = {
+            id: "conv-new-" + (convs.length + 1),
+            title: (args && args.title) || "New session",
+            origin: (args && args.origin) || "direct",
+            pinned: false,
+            status: "active",
+            created_at: ${JSON.stringify(now)},
+            updated_at: ${JSON.stringify(now)},
+            tab_count: 0,
+            source_count: 0,
+            primary_url: null,
+          };
+          convs.push(c);
+          return c;
+        }
+        if (cmd === "open_tab") {
+          const cid = (args && (args.conversationId || args.conversation_id)) || "";
+          const url = (args && args.url) || "about:blank";
+          const c = convs.find(x => x.id === cid);
+          if (c && !c.primary_url) c.primary_url = url;
+          return {
+            id: "tab-new-" + Date.now(),
+            conversation_id: cid,
+            position: 0,
+            url,
+            title: (args && args.title) || url,
+            is_open: true,
+            created_at: ${JSON.stringify(now)},
+            kind: "site",
+          };
+        }
+        if (cmd === "rename_bookmark") {
+          const bid = (args && (args.bookmarkId || args.bookmark_id)) || "";
+          const title = String((args && args.title) || "").trim();
+          const b = bookmarks.find(x => x.id === bid);
+          if (b && title) b.title = title;
+          return b || null;
+        }
+        if (cmd === "remove_bookmark") {
+          const bid = (args && (args.bookmarkId || args.bookmark_id)) || "";
+          const idx = bookmarks.findIndex(x => x.id === bid);
+          if (idx >= 0) bookmarks.splice(idx, 1);
+          return null;
+        }
         if (cmd === "add_bookmark") {
+          const cleanUrl = String((args && args.url) || "https://trail.example").trim();
+          const norm = cleanUrl.replace(/[/]+$/, "").toLowerCase();
+          const existing = bookmarks.find(b => String(b.url || "").trim().replace(/[/]+$/, "").toLowerCase() === norm);
+          if (existing) {
+            if (args && args.title) existing.title = String(args.title);
+            return existing;
+          }
           const bm = {
             id: "bm-" + (bookmarks.length + 1),
             title: (args && args.title) || "Saved Tab",
-            url: (args && args.url) || "https://trail.example",
+            url: cleanUrl,
             favicon_url: (args && args.faviconUrl) || null,
             position: bookmarks.length,
             created_at: ${JSON.stringify(now)},
@@ -1213,8 +1278,75 @@ async function run() {
                 rail?.querySelector('[data-acc-toggle="archived"]')?.click();
               }
 
+              // Also test general 3-dot menu on Saved (bookmarked) tabs (if present)
+              const bmRow = rail?.querySelector('[data-bookmark-id]');
+              let savedMenuOk = true;
+              let savedMenuDebug = null;
+              if (bmRow) {
+                const bid = bmRow.getAttribute('data-bookmark-id') || '';
+                rail?.querySelector('[data-menu-bookmark-id="' + bid + '"]')?.click();
+                await new Promise(r => setTimeout(r, 60));
+                const bmPop = rail?.querySelector('.row-menu-pop');
+                const bmPopRect = bmPop ? bmPop.getBoundingClientRect() : null;
+                const bmInBounds = Boolean(bmPopRect && railRect && bmPopRect.right <= railRect.right + 1 && bmPopRect.width > 40);
+                const bmHasActions =
+                  Boolean(bmPop?.querySelector('[data-action-pin-bookmark="' + bid + '"]')) &&
+                  Boolean(bmPop?.querySelector('[data-bookmark-action-open="' + bid + '"]')) &&
+                  Boolean(bmPop?.querySelector('[data-bookmark-action-rename="' + bid + '"]')) &&
+                  Boolean(bmPop?.querySelector('[data-remove-bookmark="' + bid + '"]'));
+                rail?.querySelector('[data-bookmark-action-rename="' + bid + '"]')?.click();
+                await new Promise(r => setTimeout(r, 40));
+                const bmInput = document.getElementById('rail-rename-bm-input-' + bid);
+                const prevTitle = bmInput ? bmInput.value : '';
+                if (bmInput) {
+                  bmInput.value = 'Renamed Saved Tab';
+                  bmInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+                  await new Promise(r => setTimeout(r, 80));
+                }
+                const renamedTitle = (rail?.querySelector('[data-bookmark-id="' + bid + '"] .row-title')?.textContent || '').trim();
+                const renamedSavedOk = renamedTitle === 'Renamed Saved Tab';
+                // Restore original bookmark title & verify Remove bookmark toggle from menu works cleanly
+                rail?.querySelector('[data-menu-bookmark-id="' + bid + '"]')?.click();
+                await new Promise(r => setTimeout(r, 40));
+                rail?.querySelector('[data-bookmark-action-rename="' + bid + '"]')?.click();
+                await new Promise(r => setTimeout(r, 40));
+                const bmInput2 = document.getElementById('rail-rename-bm-input-' + bid);
+                if (bmInput2 && prevTitle) {
+                  bmInput2.value = prevTitle;
+                  bmInput2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+                  await new Promise(r => setTimeout(r, 60));
+                }
+                // Verify Archive/Pin + Remove bookmark toggle on conv-2's added bookmark when present
+                const conv2Bm = Array.from(rail?.querySelectorAll('[data-bookmark-id]') || []).find(n => (n.getAttribute('data-bookmark-url') || '').includes('youtube.com'));
+                let toggleArchivePinOk = true;
+                let toggleDebug = null;
+                if (conv2Bm) {
+                  const c2Bid = conv2Bm.getAttribute('data-bookmark-id') || '';
+                  rail?.querySelector('[data-menu-bookmark-id="' + c2Bid + '"]')?.click();
+                  await new Promise(r => setTimeout(r, 80));
+                  const hasArch = Boolean(rail?.querySelector('.row-menu-pop [data-bookmark-action-archive="' + c2Bid + '"]'));
+                  rail?.querySelector('.row-menu-pop [data-action-pin-bookmark="' + c2Bid + '"]')?.click();
+                  await new Promise(r => setTimeout(r, 80));
+                  const pinnedViaSaved = Boolean(rail?.querySelector('[data-acc="pinned"] [data-conv-id="conv-2"]'));
+                  // Unpin back to Conversations & remove temp bookmark via 3-dot menu
+                  rail?.querySelector('[data-menu-bookmark-id="' + c2Bid + '"]')?.click();
+                  await new Promise(r => setTimeout(r, 50));
+                  rail?.querySelector('.row-menu-pop [data-action-pin-bookmark="' + c2Bid + '"]')?.click();
+                  await new Promise(r => setTimeout(r, 80));
+                  rail?.querySelector('[data-menu-bookmark-id="' + c2Bid + '"]')?.click();
+                  await new Promise(r => setTimeout(r, 50));
+                  rail?.querySelector('.row-menu-pop [data-remove-bookmark="' + c2Bid + '"]')?.click();
+                  await new Promise(r => setTimeout(r, 80));
+                  const removedViaMenu = !rail?.querySelector('[data-bookmark-id="' + c2Bid + '"]');
+                  toggleArchivePinOk = hasArch && pinnedViaSaved && removedViaMenu;
+                  toggleDebug = { hasArch, pinnedViaSaved, removedViaMenu };
+                }
+                savedMenuOk = bmInBounds && bmHasActions && renamedSavedOk && toggleArchivePinOk;
+                savedMenuDebug = { bmInBounds, bmHasActions, renamedSavedOk, renamedTitle, toggleArchivePinOk, toggleDebug };
+              }
+
               return {
-                ok: orderOk && noFilterSwitcher && pinClosedAfter && pinOpenRestored && menuInBounds && hasRequiredActions && bookmarkAdded && movedToPinned && movedToArchived,
+                ok: orderOk && noFilterSwitcher && pinClosedAfter && pinOpenRestored && menuInBounds && hasRequiredActions && bookmarkAdded && movedToPinned && movedToArchived && savedMenuOk,
                 accOrder,
                 orderOk,
                 noFilterSwitcher,
@@ -1226,10 +1358,97 @@ async function run() {
                 bookmarkAdded,
                 movedToPinned,
                 movedToArchived,
+                savedMenuOk,
+                savedMenuDebug,
               };
             })()`,
           });
           metrics.sidebarV33Check = sidebarV33Check.result.value;
+          // Verify real mouse hit-testing on sidebar 3-dot action menu (catches invisible .row-meta stacking bugs)
+          const realMouseClick = async (x, y) => {
+            await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+            await client.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+            await client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+          };
+          const conv2PointRes = await client.send("Runtime.evaluate", {
+            returnByValue: true,
+            expression: `(() => {
+              const r = document.querySelector('#region-rail .conv-row[data-conv-id="conv-2"]')?.getBoundingClientRect();
+              return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+            })()`,
+          });
+          const conv2Pt = conv2PointRes.result.value;
+          let realMenuOk = false;
+          let realMenuDebug = null;
+          if (conv2Pt) {
+            await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: conv2Pt.x, y: conv2Pt.y });
+            await new Promise(r => setTimeout(r, 340));
+            const menuBtnHitRes = await client.send("Runtime.evaluate", {
+              returnByValue: true,
+              expression: `(() => {
+                const btn = document.querySelector('#region-rail [data-menu-conv-id="conv-2"]');
+                if (!btn) return null;
+                const r = btn.getBoundingClientRect();
+                const cx = r.left + r.width / 2;
+                const cy = r.top + r.height / 2;
+                const topEl = document.elementFromPoint(cx, cy);
+                return {
+                  cx,
+                  cy,
+                  topTag: topEl ? topEl.tagName + "." + (topEl.className || "") : null,
+                  hitBtn: Boolean(topEl?.closest('[data-menu-conv-id="conv-2"]')),
+                };
+              })()`,
+            });
+            const hitInfo = menuBtnHitRes.result.value;
+            if (hitInfo) {
+              await realMouseClick(hitInfo.cx, hitInfo.cy);
+              await new Promise(r => setTimeout(r, 80));
+              const archiveBtnRes = await client.send("Runtime.evaluate", {
+                returnByValue: true,
+                expression: `(() => {
+                  const pop = document.querySelector('#region-rail .row-menu-pop');
+                  const arch = pop?.querySelector('[data-action-archive="conv-2"]');
+                  if (!arch) return { opened: Boolean(pop), archPt: null };
+                  const r = arch.getBoundingClientRect();
+                  return { opened: true, archPt: { x: r.left + r.width / 2, y: r.top + r.height / 2 } };
+                })()`,
+              });
+              const popInfo = archiveBtnRes.result.value;
+              let realArchived = false;
+              if (popInfo?.archPt) {
+                await realMouseClick(popInfo.archPt.x, popInfo.archPt.y);
+                await new Promise(r => setTimeout(r, 80));
+                const checkRes = await client.send("Runtime.evaluate", {
+                  awaitPromise: true,
+                  returnByValue: true,
+                  expression: `(async () => {
+                    const rail = document.getElementById("region-rail");
+                    const inArchived = Boolean(rail?.querySelector('[data-acc="archived"] [data-conv-id="conv-2"]'));
+                    rail?.querySelector('[data-acc-toggle="archived"]')?.click();
+                    await new Promise(r => setTimeout(r, 40));
+                    rail?.querySelector('[data-menu-conv-id="conv-2"]')?.click();
+                    await new Promise(r => setTimeout(r, 40));
+                    rail?.querySelector('[data-action-archive="conv-2"]')?.click();
+                    await new Promise(r => setTimeout(r, 60));
+                    if (rail?.querySelector('[data-acc="archived"]')?.classList.contains("is-open")) {
+                      rail?.querySelector('[data-acc-toggle="archived"]')?.click();
+                    }
+                    return inArchived;
+                  })()`,
+                });
+                realArchived = Boolean(checkRes.result.value);
+              }
+              realMenuOk = Boolean(hitInfo.hitBtn && popInfo?.opened && realArchived);
+              realMenuDebug = { ...hitInfo, opened: Boolean(popInfo?.opened), realArchived };
+            }
+          }
+          await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+          if (metrics.sidebarV33Check) {
+            metrics.sidebarV33Check.realMouseMenuOk = realMenuOk;
+            metrics.sidebarV33Check.realMouseMenuDebug = realMenuDebug;
+            metrics.sidebarV33Check.ok = Boolean(metrics.sidebarV33Check.ok && realMenuOk);
+          }
           await new Promise(r => setTimeout(r, 340));
         }
         const shotName = `${vp.name}_${theme}.png`;
