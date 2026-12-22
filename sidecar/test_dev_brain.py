@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -643,16 +644,48 @@ class TestDevPipelineAndBrain(unittest.TestCase):
             "TAURI_SIGNING_PRIVATE_KEY_PASSWORD": "",
         }
         test_env.pop("SATZ_ALLOW_UNPROTECTED_KEY", None)
-        proc_fail = subprocess.run(
-            ["bash", str(sh_script)],
-            cwd=str(REPO_ROOT),
-            env=test_env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertNotEqual(proc_fail.returncode, 0)
-        self.assertIn("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", proc_fail.stderr)
+        if os.name == "nt":
+            bash_bin = next(
+                (
+                    cand
+                    for cand in (
+                        r"C:\Program Files\Git\bin\bash.exe",
+                        r"C:\Program Files\Git\usr\bin\bash.exe",
+                    )
+                    if Path(cand).is_file()
+                ),
+                None,
+            )
+            sh_target = "scripts/build_preview.sh"
+        else:
+            bash_bin = shutil.which("bash") or "bash"
+            sh_target = str(sh_script)
+
+        if bash_bin:
+            proc_fail = subprocess.run(
+                [bash_bin, sh_target],
+                cwd=str(REPO_ROOT),
+                env=test_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(proc_fail.returncode, 0)
+            self.assertIn("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", proc_fail.stderr)
+
+        if os.name == "nt":
+            ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+            self.assertIsNotNone(ps_bin, "Expected pwsh or powershell on Windows CI")
+            proc_ps = subprocess.run(
+                [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_script)],
+                cwd=str(REPO_ROOT),
+                env=test_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(proc_ps.returncode, 0)
+            self.assertIn("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", proc_ps.stdout + proc_ps.stderr)
         on_cfg = rel_wf.get("on") or rel_wf.get(True)
         dispatch_pre = on_cfg["workflow_dispatch"]["inputs"]["prerelease"]["default"]
         self.assertFalse(dispatch_pre)
