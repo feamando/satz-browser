@@ -441,7 +441,8 @@ def stage_python_runtime(
         str(lock_file),
     ]
     if sys.platform == "win32" and not cuda:
-        cmd_install.extend(["--extra-index-url", "https://download.pytorch.org/whl/cpu"])
+        # PyTorch CPU index hosts stale mirrors of PyPI packages (e.g. certifi); require-hashes still enforces exact SHA-256 verification.
+        cmd_install.extend(["--index-strategy", "unsafe-best-match", "--extra-index-url", "https://download.pytorch.org/whl/cpu"])
     print(f"[stage] installing hashed runtime packages from {lock_file.name}...", flush=True)
     subprocess.run(cmd_install, check=True)
 
