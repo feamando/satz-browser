@@ -9,6 +9,7 @@ P1 unit & migration tests for Notes System v2 data model & Markdown round-trip:
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 import sys
@@ -28,6 +29,8 @@ if str(SGS_ROOT) not in sys.path:
 from satz_models import SatzSidecarRuntime
 from satz_notes import (
     MAX_NOTE_VERSIONS,
+    extract_inline_tags,
+    extract_wiki_links,
     init_notes_tables,
     parse_note_markdown,
     render_note_markdown,
@@ -327,6 +330,52 @@ class TestNotesV2Model(unittest.TestCase):
         oldest_ver = versions[-1]
         restored = self.rt.notes.restore_version(src["note_id"], oldest_ver["version_id"])
         self.assertIn("Snapshot body", restored["notes_body"])
+
+    def test_v038_shared_tag_and_wikilink_parity(self) -> None:
+        parity_path = REPO_ROOT / "scripts" / "fixtures" / "notes_editor" / "parity_tags_wikilinks.json"
+        shapes_path = REPO_ROOT / "scripts" / "fixtures" / "notes_editor" / "satz_shapes.json"
+        parity_cases = json.loads(parity_path.read_text(encoding="utf-8"))
+        shape_cases = json.loads(shapes_path.read_text(encoding="utf-8"))
+
+        for pc in parity_cases:
+            self.assertEqual(extract_inline_tags(pc["text"]), pc["tags"], msg=pc["id"])
+            self.assertEqual(extract_wiki_links(pc["text"]), pc["wiki_links"], msg=pc["id"])
+
+        for sc in shape_cases:
+            self.assertEqual(extract_inline_tags(sc["notes_body"]), sc["body_inline_tags"], msg=sc["id"])
+            self.assertEqual(extract_wiki_links(sc["notes_body"]), sc["body_wiki_links"], msg=sc["id"])
+
+    def test_v038_editor_shaped_markdown_save_reload_roundtrip(self) -> None:
+        editor_bodies = [
+            "## Approach Plan\n\nFocus on **wet granite** and _light packs_ with [[Gear Checklist]] #alpine #gear.",
+            "Intro section.\n\n| Item | Grams |\n| :--- | ---: |\n| Poles | 310 |\n| Stove | 85 |\n\n---\n\nCheck [[Stove Specs]] #packing.",
+            "```markdown\n# Fake Heading\n## Notes\n---\n- [ ] Not a section break\n```\n\nActual prose after fence #code-fence [[Code Ref]].",
+            "- [ ] Confirm hut [[Hut Portal]]\n- [x] Buy tickets #rail\n\n> Weather alert remains active.",
+        ]
+        for idx, body in enumerate(editor_bodies):
+            created = self.rt.notes.create_note(
+                title=f"Editor Roundtrip {idx}",
+                mode="manual",
+                kind="note",
+                schema_version=2,
+                blocks=[{"type": "text", "text": body}],
+                notes_body=body,
+            )
+            reloaded = self.rt.notes.get_note_detail(created["note_id"])
+            self.assertIsNotNone(reloaded)
+            self.assertEqual(reloaded["notes_body"], body, msg=f"Body mismatch for fixture {idx}")
+            self.assertEqual(reloaded["tags"], extract_inline_tags(body))
+            self.assertEqual(reloaded["wiki_links"], extract_wiki_links(body))
+
+            edited_body = body + "\n\nAppended paragraph #extra-tag [[Extra Link]]."
+            updated = self.rt.notes.update_note(
+                created["note_id"],
+                blocks=[{"type": "text", "text": edited_body}],
+                notes_body=edited_body,
+            )
+            reloaded_2 = self.rt.notes.get_note_detail(updated["note_id"])
+            self.assertIsNotNone(reloaded_2)
+            self.assertEqual(reloaded_2["notes_body"], edited_body)
 
 
 if __name__ == "__main__":

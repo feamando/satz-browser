@@ -1439,6 +1439,45 @@ components:
   - .nv2-cloud-pre
   - .nv2-undo-toast
   - .nv2-phone-toggle
+  - .nv2-body-slot
+  - .nv2-editor-host
+  - .nv2-editor
+  - .nv2-editor-link
+  - .nv2-editor-mode-toggle
+  - .nv2-mode-btn
+  - .nv2-md-hint
+  - .nv2-chip-wikilink
+  - .nv2-chip-tag
+  - .nv2-md-block
+  - .nv2-md-block-head
+  - .nv2-md-block-src
+  - .nv2-md-block-edit
+  - .nv2-md-inline
+  - .nv2-remote-img
+  - .nv2-remote-img-host
+  - .nv2-remote-img-el
+  - .nv2-fmt-btn
+  - .nv2-editor-format-bar
+  - .nv2-fmt-sep
+  - .nv2-format-aa-btn
+  - .nv2-format-sheet
+  - .nv2-editor-bubble
+  - .nv2-slash-menu
+  - .nv2-slash-filter
+  - .nv2-slash-group
+  - .nv2-slash-item
+  - .nv2-slash-hint
+  - .nv2-editor-picker
+  - .nv2-picker-item
+  - .nv2-link-pop
+  - .nv2-link-pop-row
+  - .nv2-link-pop-err
+  - .nv2-link-pop-acts
+  - .nv2-table-ctrls
+  - .nv2-wikilink-offer
+  - .ProseMirror
+  - .is-editor-empty
+  - .is-unknown
   - .is-selected
   - .is-active
   - .is-err

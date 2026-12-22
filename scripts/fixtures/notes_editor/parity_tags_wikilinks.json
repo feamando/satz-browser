@@ -1,0 +1,143 @@
+[
+  {
+    "id": "parity_01",
+    "text": "Simple #alpine tag and [[Main Plan]].",
+    "tags": [
+      "alpine"
+    ],
+    "wiki_links": [
+      "Main Plan"
+    ]
+  },
+  {
+    "id": "parity_02",
+    "text": "Mixed case #RoadMap and #Roadmap deduped with [[Note One]] and [[note one]].",
+    "tags": [
+      "roadmap"
+    ],
+    "wiki_links": [
+      "Note One"
+    ]
+  },
+  {
+    "id": "parity_03",
+    "text": "Hyphenated #v2-ui_notes and numeric suffix #phase2.",
+    "tags": [
+      "v2-ui_notes",
+      "phase2"
+    ],
+    "wiki_links": []
+  },
+  {
+    "id": "parity_04",
+    "text": "Tag next to punctuation (#trail), #summit! and ([[Gear List]], [[Huts]]).",
+    "tags": [
+      "trail",
+      "summit"
+    ],
+    "wiki_links": [
+      "Gear List",
+      "Huts"
+    ]
+  },
+  {
+    "id": "parity_05",
+    "text": "Alias wikilink [[Target Note|Custom Display]] and plain [[Plain Target]].",
+    "tags": [],
+    "wiki_links": [
+      "Target Note",
+      "Plain Target"
+    ]
+  },
+  {
+    "id": "parity_06",
+    "text": "URL fragment https://example.org/docs#section and email mailto:a@b.c must NOT become tags.",
+    "tags": [],
+    "wiki_links": []
+  },
+  {
+    "id": "parity_07",
+    "text": "Numeric hash #1234 and word-prefixed foo#bar must NOT become tags.",
+    "tags": [],
+    "wiki_links": []
+  },
+  {
+    "id": "parity_08",
+    "text": "Heading lines:\n# Heading One\n## Subheading with #ignored\nProse line with #kept.",
+    "tags": [
+      "kept"
+    ],
+    "wiki_links": []
+  },
+  {
+    "id": "parity_09",
+    "text": "Paragraph with inline #first_tag then\n> quoted #second_tag and - list #real_tag.",
+    "tags": [
+      "first_tag",
+      "second_tag",
+      "real_tag"
+    ],
+    "wiki_links": []
+  },
+  {
+    "id": "parity_10",
+    "text": "Unicode around #tag_alpha CJK 日本語 #cjk-note and RTL שלום #rtl-test [[RTL Note]].",
+    "tags": [
+      "tag_alpha",
+      "cjk-note",
+      "rtl-test"
+    ],
+    "wiki_links": [
+      "RTL Note"
+    ]
+  },
+  {
+    "id": "parity_11",
+    "text": "Double wikilinks back-to-back [[Alpha]][[Beta]] and [[Gamma]].",
+    "tags": [],
+    "wiki_links": [
+      "Alpha",
+      "Beta",
+      "Gamma"
+    ]
+  },
+  {
+    "id": "parity_12",
+    "text": "Multi-line body\n\n- bullet with #list-tag\n- [ ] task with [[Task Target]]",
+    "tags": [
+      "list-tag"
+    ],
+    "wiki_links": [
+      "Task Target"
+    ]
+  },
+  {
+    "id": "parity_13",
+    "text": "Bold **#bold-context** is inside prose word boundary? Actually space around ** #em-tag ** vs **#nope**.",
+    "tags": [
+      "bold-context",
+      "em-tag",
+      "nope"
+    ],
+    "wiki_links": []
+  },
+  {
+    "id": "parity_14",
+    "text": "Single char tag #a and max 48 chars #a23456789012345678901234567890123456789012345678.",
+    "tags": [
+      "a",
+      "a23456789012345678901234567890123456789012345678"
+    ],
+    "wiki_links": []
+  },
+  {
+    "id": "parity_15",
+    "text": "Links inside blockquote:\n> Quoted [[Quoted Note]] and #quoted-tag",
+    "tags": [
+      "quoted-tag"
+    ],
+    "wiki_links": [
+      "Quoted Note"
+    ]
+  }
+]

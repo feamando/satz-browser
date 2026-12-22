@@ -108,7 +108,11 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
       return;
     }
 
-    if (key === "k") {
+    if (key === "k" && !e.shiftKey) {
+      const active = document.activeElement as HTMLElement | null;
+      if (active?.closest(".nv2-editor")) {
+        return;
+      }
       e.preventDefault();
       handlers.onFilterConversations();
       return;
@@ -151,7 +155,7 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
       return;
     }
 
-    if (/^[1-9]$/.test(key)) {
+    if (!e.shiftKey && /^[1-9]$/.test(key)) {
       e.preventDefault();
       handlers.onSelectTabByNumber(Number(key));
     }

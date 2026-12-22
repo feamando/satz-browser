@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="en" data-theme="light" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Satz Notes v2 WYSIWYG Prototype (v0.38 M0b)</title>
+<style>
+:root {
+  --white: #fffefe;
+  --ink: #1a1a20;
+  --muted: #5a5a66;
+  --faint: #8c8c98;
+  --line: rgba(20, 20, 30, .09);
+  --ground: #e6e6ea;
+  --dot: rgba(40, 40, 52, .16);
+  --solid: #f8f8fa;
+  --field: rgba(20, 20, 30, .05);
+  --accent: #4d4173;
+  --accent-ink: #fffefe;
+  --accent-soft: rgba(77, 65, 115, .1);
+  --hover: #e9e4f4;
+  --lilac: #b8afd0;
+  --thumb: #ffffff;
+  --thumb-shadow: 0 1px 2px rgba(20, 20, 30, .12), 0 2px 8px -3px rgba(20, 20, 30, .14);
+  --good: #2f8a5b;
+  --warn: #a86f14;
+  --danger: #c04848;
+
+  --glass-fill: rgba(255, 255, 255, .42);
+  --glass-blur: blur(28px) saturate(170%);
+  --glass-inner: rgba(255, 255, 255, .55);
+  --glass-shadow: rgba(20, 20, 30, .16);
+  --spec: rgba(255, 255, 255, .95);
+  --rim-top: rgba(255, 255, 255, .85);
+  --rim-bot: rgba(20, 20, 30, .14);
+  --shadow-bar: inset 0 1px 0 var(--glass-inner), 0 14px 30px -16px var(--glass-shadow);
+  --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
+
+  --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Besley", "Clarendon", Georgia, serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --fs-micro: 10.5px;
+  --fs-xs: 11.5px;
+  --fs-sm: 12.5px;
+  --fs-base: 13px;
+  --fs-md: 13.5px;
+  --fs-lg: 15px;
+  --fs-xl: 20px;
+
+  --lh-tight: 1.25;
+  --lh-ui: 1.45;
+  --lh-read: 1.6;
+  --tracking-label: 0.08em;
+
+  --sp-1: 4px;
+  --sp-2: 6px;
+  --sp-3: 8px;
+  --sp-4: 10px;
+  --sp-5: 12px;
+  --sp-6: 14px;
+  --sp-7: 18px;
+  --sp-8: 22px;
+  --sp-9: 28px;
+
+  --r-chip: 6px;
+  --r-sm: 8px;
+  --r-ctl: 10px;
+  --r-inner: 12px;
+  --r-glass: 16px;
+  --r-outer: 18px;
+
+  --sz-22: 22px;
+  --sz-24: 24px;
+  --sz-28: 28px;
+  --sz-32: 32px;
+  --measure: 780px;
+
+  --dur-1: 180ms;
+  --dur-2: 280ms;
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+}
+
+:root[data-theme="dark"] {
+  --ink: #ececf0;
+  --muted: #a2a2ad;
+  --faint: #6c6c78;
+  --line: rgba(255, 255, 255, .08);
+  --ground: #0b0b0e;
+  --dot: rgba(255, 255, 255, .1);
+  --solid: #151519;
+  --field: rgba(255, 255, 255, .06);
+  --accent: #5a4a8a;
+  --accent-ink: #f6f4fb;
+  --accent-soft: rgba(157, 144, 196, .14);
+  --hover: rgba(122, 104, 170, .24);
+  --lilac: #7a68aa;
+  --thumb: rgba(255, 255, 255, .16);
+  --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  --good: #5fc28d;
+  --warn: #e0a94a;
+  --danger: #ef7d7d;
+  --glass-fill: rgba(255, 255, 255, .07);
+  --glass-inner: rgba(255, 255, 255, .05);
+  --glass-shadow: rgba(0, 0, 0, .55);
+  --spec: rgba(255, 255, 255, .35);
+  --rim-top: rgba(255, 255, 255, .22);
+  --rim-bot: rgba(255, 255, 255, .04);
+  --shadow-bar: inset 0 1px 0 var(--glass-inner), 0 14px 30px -16px var(--glass-shadow);
+  --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
+  color-scheme: dark;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-1: 0ms;
+    --dur-2: 0ms;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 var(--fs-base)/var(--lh-ui) var(--font-ui);
+}
+
+.proto-chrome {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-5);
+  border-bottom: 1px solid var(--line);
+  background: var(--solid);
+}
+.proto-title {
+  font: 600 var(--fs-sm)/1 var(--font-ui);
+  color: var(--muted);
+  margin-inline-end: auto;
+}
+.proto-shell {
+  max-width: 1120px;
+  margin: var(--sp-4) auto;
+  padding: 0 var(--sp-4);
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: var(--sp-4);
+  align-items: start;
+}
+.nv2-library {
+  padding: var(--sp-4);
+  border-radius: var(--r-glass);
+  background: var(--glass-fill);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-bar);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.nv2-row {
+  padding: var(--sp-3);
+  border-radius: var(--r-ctl);
+  background: var(--thumb);
+  box-shadow: var(--thumb-shadow);
+  font-size: var(--fs-sm);
+}
+.nv2-sheet {
+  position: relative;
+  min-width: 0;
+  background: var(--solid);
+  border-radius: var(--r-outer);
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: var(--sp-7) var(--sp-8) var(--sp-9);
+}
+.nv2-inner {
+  width: 100%;
+  max-width: var(--measure);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+.nv2-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  min-width: 0;
+}
+.nv2-save-pill {
+  font: 500 var(--fs-xs)/1 var(--font-mono);
+  color: var(--muted);
+}
+.nv2-md-hint {
+  font: 500 var(--fs-xs)/1.3 var(--font-ui);
+  color: var(--warn);
+}
+.nv2-editor-acts {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+/* Segmented Rich / Markdown toggle */
+.nv2-editor-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--r-ctl);
+  background: var(--field);
+  border: 1px solid var(--line);
+  gap: 2px;
+}
+.nv2-mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  height: var(--sz-22);
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-sm);
+  font: 500 var(--fs-xs)/1 var(--font-ui);
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+.nv2-mode-btn.is-active {
+  background: var(--thumb);
+  color: var(--ink);
+  box-shadow: var(--thumb-shadow);
+}
+
+.btn {
+  height: var(--sz-28);
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--field);
+  color: var(--ink);
+  font: 500 var(--fs-xs)/1 var(--font-ui);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  cursor: pointer;
+}
+.btn:hover { background: var(--hover); }
+.btn.primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+.btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.nv2-title-input {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font: 700 var(--fs-xl)/var(--lh-tight) var(--font-display);
+  color: var(--ink);
+  padding: 0;
+}
+
+/* Fixed Format Bar */
+.nv2-format-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.nv2-editor-format-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-2);
+  border-radius: var(--r-ctl);
+  background: var(--field);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.nv2-fmt-btn {
+  height: var(--sz-24);
+  min-width: var(--sz-24);
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--ink);
+  font: 500 var(--fs-xs)/1 var(--font-ui);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--dur-1) var(--ease-out);
+}
+.nv2-fmt-btn:hover { background: var(--hover); }
+.nv2-fmt-btn.is-active {
+  background: var(--thumb);
+  box-shadow: var(--thumb-shadow);
+  color: var(--accent);
+}
+.nv2-fmt-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  margin: 0 var(--sp-1);
+}
+.nv2-format-aa-btn {
+  display: none;
+}
+
+/* Phone "Aa" sheet */
+.nv2-format-sheet {
+  display: none;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  padding: var(--sp-3);
+  border-radius: var(--r-inner);
+  background: var(--solid);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+}
+.nv2-format-sheet.is-open {
+  display: flex;
+}
+
+/* WYSIWYG Editor Surface */
+.nv2-editor-stage {
+  position: relative;
+  min-width: 0;
+}
+.nv2-editor {
+  min-height: 220px;
+  outline: none;
+  font: 400 var(--fs-md)/var(--lh-read) var(--font-ui);
+  color: var(--ink);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.nv2-editor h1,
+.nv2-editor h2,
+.nv2-editor h3 {
+  font-family: var(--font-display);
+  line-height: var(--lh-tight);
+  margin: var(--sp-5) 0 var(--sp-2);
+}
+.nv2-editor h1 { font-size: var(--fs-xl); }
+.nv2-editor h2 { font-size: 17px; }
+.nv2-editor h3 { font-size: var(--fs-lg); }
+.nv2-editor p { margin: 0 0 var(--sp-3); }
+.nv2-editor blockquote {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) var(--sp-4);
+  border-inline-start: 3px solid var(--accent);
+  background: var(--field);
+  border-radius: var(--r-chip);
+}
+.nv2-editor pre {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-sm);
+  background: var(--field);
+  border: 1px solid var(--line);
+  font: 400 var(--fs-xs)/1.5 var(--font-mono);
+  overflow-x: auto;
+  position: relative;
+}
+.nv2-code-lang {
+  font: 600 var(--fs-micro)/1 var(--font-mono);
+  color: var(--muted);
+  display: block;
+  margin-bottom: var(--sp-1);
+}
+.nv2-editor hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: var(--sp-5) 0;
+}
+.nv2-task-ul {
+  list-style: none;
+  padding-inline-start: 0;
+  margin: 0 0 var(--sp-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.nv2-task-li {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.nv2-task-li input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+/* Wikilink and Tag chips */
+.nv2-chip-wikilink,
+.nv2-chip-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 1px var(--sp-2);
+  border-radius: var(--r-chip);
+  font: 500 var(--fs-xs)/1.4 var(--font-ui);
+  cursor: pointer;
+  vertical-align: baseline;
+}
+.nv2-chip-wikilink {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--line);
+}
+.nv2-chip-wikilink.is-unknown {
+  background: transparent;
+  color: var(--muted);
+  border: 1px dashed var(--warn);
+}
+.nv2-chip-tag {
+  background: var(--field);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  border: 1px solid var(--line);
+}
+
+/* Inline GFM table + controls */
+.nv2-inline-table-box {
+  position: relative;
+  margin: var(--sp-4) 0;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--solid);
+  overflow-x: auto;
+  max-width: 100%;
+}
+.nv2-table-ctrls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-2);
+  border-bottom: 1px solid var(--line);
+  background: var(--field);
+}
+.nv2-table-gfm {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+.nv2-table-gfm th,
+.nv2-table-gfm td {
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--line);
+  border-inline-end: 1px solid var(--line);
+  min-width: 72px;
+}
+.nv2-table-gfm th:last-child,
+.nv2-table-gfm td:last-child {
+  border-inline-end: 0;
+}
+.nv2-table-gfm th {
+  font-weight: 600;
+  background: var(--field);
+}
+.align-start { text-align: start; }
+.align-center { text-align: center; }
+.align-end { text-align: end; }
+
+/* Opaque Markdown block chip & inline chip */
+.nv2-md-block {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--field);
+  border: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.nv2-md-block-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font: 600 var(--fs-micro)/1 var(--font-mono);
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-label);
+}
+.nv2-md-block-src {
+  margin: 0;
+  font: 400 var(--fs-xs)/1.4 var(--font-mono);
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.nv2-md-inline {
+  display: inline-block;
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-chip);
+  background: var(--field);
+  border: 1px dashed var(--line);
+  font: 500 var(--fs-xs)/1.4 var(--font-mono);
+  color: var(--muted);
+}
+
+/* Remote image placeholder */
+.nv2-remote-img {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  margin: var(--sp-3) 0;
+  border-radius: var(--r-inner);
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+.nv2-remote-img-host {
+  font: 500 var(--fs-xs)/1 var(--font-mono);
+  color: var(--muted);
+  margin-inline-end: auto;
+  overflow-wrap: anywhere;
+}
+
+/* Floating selection bubble & Slash menu */
+.nv2-pop-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--sp-4);
+  margin-top: var(--sp-4);
+}
+.nv2-editor-bubble {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: var(--sp-1);
+  border-radius: var(--r-ctl);
+  background: var(--solid);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+  max-width: 100%;
+}
+.nv2-slash-menu {
+  width: min(300px, 100%);
+  padding: var(--sp-2);
+  border-radius: var(--r-inner);
+  background: var(--solid);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.nv2-slash-group {
+  font: 600 var(--fs-micro)/1 var(--font-mono);
+  color: var(--faint);
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-label);
+  padding: var(--sp-1) var(--sp-2);
+}
+.nv2-slash-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  padding: var(--sp-2);
+  border-radius: var(--r-sm);
+  text-align: start;
+  font: 500 var(--fs-xs)/1.2 var(--font-ui);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  cursor: pointer;
+}
+.nv2-slash-item:hover,
+.nv2-slash-item.is-active {
+  background: var(--hover);
+}
+.nv2-slash-hint {
+  font: 500 var(--fs-micro)/1 var(--font-mono);
+  color: var(--muted);
+}
+
+.nv2-raw-md {
+  width: 100%;
+  min-height: 200px;
+  padding: var(--sp-3);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--ink);
+  font: 400 var(--fs-sm)/var(--lh-read) var(--font-mono);
+  resize: vertical;
+  display: none;
+}
+.nv2-raw-md.is-open { display: block; }
+
+@media (max-width: 760px) {
+  .proto-shell {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 0 var(--sp-2);
+  }
+  .nv2-library { display: none; }
+  .nv2-sheet { padding: var(--sp-4); }
+  .nv2-editor-format-bar { display: none; }
+  .nv2-format-aa-btn { display: inline-flex; }
+}
+</style>
+</head>
+<body>
+  <div class="proto-chrome">
+    <span class="proto-title">Satz v0.38 WYSIWYG Prototype</span>
+    <button type="button" class="btn" id="proto-theme-btn">Theme: light</button>
+    <button type="button" class="btn" id="proto-dir-btn">Dir: ltr</button>
+  </div>
+
+  <main class="proto-shell">
+    <aside class="nv2-library">
+      <div class="nv2-row">
+        <strong>Trail Route Sync</strong>
+        <div>Alpine logistics and boot check</div>
+      </div>
+      <div class="nv2-row">
+        <strong>Ultraleicht Sock Note</strong>
+        <div>Merino liner notes</div>
+      </div>
+    </aside>
+
+    <section class="nv2-sheet">
+      <div class="nv2-inner">
+        <div class="nv2-meta-bar">
+          <div class="nv2-editor-mode-toggle" role="tablist" aria-label="Editor mode">
+            <button type="button" class="nv2-mode-btn is-active" id="mode-rich-btn" role="tab" aria-selected="true">Rich</button>
+            <button type="button" class="nv2-mode-btn" id="mode-md-btn" role="tab" aria-selected="false">Markdown</button>
+          </div>
+          <span class="nv2-save-pill">Saved</span>
+          <span class="nv2-md-hint">Some parts of this note are shown as Markdown.</span>
+          <div class="nv2-editor-acts">
+            <button type="button" class="btn" id="proto-slash-toggle">+ Insert</button>
+          </div>
+        </div>
+
+        <input class="nv2-title-input" type="text" value="Trail Route Sync and Gear Check" aria-label="Note title">
+
+        <div class="nv2-format-wrap">
+          <div class="nv2-editor-format-bar" role="toolbar" aria-label="Formatting">
+            <button type="button" class="nv2-fmt-btn" title="Paragraph">P</button>
+            <button type="button" class="nv2-fmt-btn is-active" title="Heading 1">H1</button>
+            <button type="button" class="nv2-fmt-btn" title="Heading 2">H2</button>
+            <button type="button" class="nv2-fmt-btn" title="Heading 3">H3</button>
+            <span class="nv2-fmt-sep"></span>
+            <button type="button" class="nv2-fmt-btn" title="Bold"><strong>B</strong></button>
+            <button type="button" class="nv2-fmt-btn" title="Italic"><em>I</em></button>
+            <button type="button" class="nv2-fmt-btn" title="Strikethrough"><s>S</s></button>
+            <button type="button" class="nv2-fmt-btn" title="Inline code">&lt;/&gt;</button>
+            <span class="nv2-fmt-sep"></span>
+            <button type="button" class="nv2-fmt-btn" title="Bullet list">List</button>
+            <button type="button" class="nv2-fmt-btn" title="Numbered list">1.</button>
+            <button type="button" class="nv2-fmt-btn" title="Checklist">[ ]</button>
+            <button type="button" class="nv2-fmt-btn" title="Quote">"</button>
+            <button type="button" class="nv2-fmt-btn" title="Code block">{}</button>
+            <button type="button" class="nv2-fmt-btn" title="Table">Table</button>
+            <button type="button" class="nv2-fmt-btn" title="Divider">---</button>
+            <button type="button" class="nv2-fmt-btn" title="Link">Link</button>
+          </div>
+
+          <button type="button" class="btn nv2-format-aa-btn" id="aa-sheet-btn" aria-expanded="false">Aa Format</button>
+          <div class="nv2-format-sheet" id="aa-sheet" role="toolbar" aria-label="Phone formatting">
+            <button type="button" class="nv2-fmt-btn">H1</button>
+            <button type="button" class="nv2-fmt-btn">H2</button>
+            <button type="button" class="nv2-fmt-btn"><strong>B</strong></button>
+            <button type="button" class="nv2-fmt-btn"><em>I</em></button>
+            <button type="button" class="nv2-fmt-btn">[ ]</button>
+            <button type="button" class="nv2-fmt-btn">"</button>
+            <button type="button" class="nv2-fmt-btn">{}</button>
+            <button type="button" class="nv2-fmt-btn">Table</button>
+            <button type="button" class="nv2-fmt-btn">---</button>
+            <button type="button" class="nv2-fmt-btn">Link</button>
+          </div>
+        </div>
+
+        <div class="nv2-editor-stage">
+          <div class="nv2-editor" id="rich-surface" role="textbox" aria-multiline="true" aria-label="Note body">
+            <h2 dir="auto">Alpine Approach Notes</h2>
+            <p dir="auto">Focus on <strong>wet granite grip</strong> and coordinate packs with <span class="nv2-chip-wikilink">[[Ultraleicht Sock Note]]</span> or draft <span class="nv2-chip-wikilink is-unknown">[[Hut Booking Confirmations]]</span>. Tag index: <span class="nv2-chip-tag">#alpine</span> <span class="nv2-chip-tag">#gear-check</span>.</p>
+            <p dir="auto">מפת שטח מעודכנת למסלול הטיפוס הצפוני בבוקר.</p>
+
+            <ul class="nv2-task-ul" dir="auto">
+              <li class="nv2-task-li"><input type="checkbox" checked> <span>Verify crampon strap tension</span></li>
+              <li class="nv2-task-li"><input type="checkbox"> <span>Confirm refuge shuttle departure</span></li>
+            </ul>
+
+            <blockquote dir="auto">Carry 2L insulated bottle when crossing winds exceed 40 km/h.</blockquote>
+
+            <pre dir="ltr"><span class="nv2-code-lang">ts</span>const trailHours = 6.5;</pre>
+
+            <div class="nv2-inline-table-box" dir="auto">
+              <div class="nv2-table-ctrls" role="toolbar" aria-label="Table controls">
+                <button type="button" class="nv2-fmt-btn">+Row</button>
+                <button type="button" class="nv2-fmt-btn">-Row</button>
+                <button type="button" class="nv2-fmt-btn">+Col</button>
+                <button type="button" class="nv2-fmt-btn">-Col</button>
+                <span class="nv2-fmt-sep"></span>
+                <button type="button" class="nv2-fmt-btn">Align Start</button>
+                <button type="button" class="nv2-fmt-btn">Center</button>
+                <button type="button" class="nv2-fmt-btn">Align End</button>
+              </div>
+              <table class="nv2-table-gfm">
+                <thead>
+                  <tr>
+                    <th class="align-start">Item</th>
+                    <th class="align-center">Qty</th>
+                    <th class="align-end">Grams</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="align-start">Approach shoes</td>
+                    <td class="align-center">1 pair</td>
+                    <td class="align-end">720</td>
+                  </tr>
+                  <tr>
+                    <td class="align-start">Light gaiters</td>
+                    <td class="align-center">1 pair</td>
+                    <td class="align-end">95</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <hr>
+
+            <div class="nv2-remote-img" dir="auto">
+              <span>Remote image blocked by privacy rule</span>
+              <span class="nv2-remote-img-host">maps.alpenverein.org</span>
+              <button type="button" class="btn">Load image</button>
+            </div>
+
+            <div class="nv2-md-block" dir="ltr">
+              <div class="nv2-md-block-head">Markdown Block (comment)</div>
+              <pre class="nv2-md-block-src">&lt;!-- custom-external-marker v1 --&gt;</pre>
+            </div>
+
+            <p dir="auto">Reference footnote token <span class="nv2-md-inline">[^hut-rule]</span> preserved without silent edits.</p>
+          </div>
+
+          <textarea class="nv2-raw-md" id="md-surface" aria-label="Raw Markdown">## Alpine Approach Notes
+
+Focus on **wet granite grip** and [[Ultraleicht Sock Note]] #alpine.</textarea>
+
+          <div class="nv2-pop-row">
+            <div class="nv2-editor-bubble" role="toolbar" aria-label="Selection toolbar">
+              <button type="button" class="nv2-fmt-btn is-active"><strong>B</strong></button>
+              <button type="button" class="nv2-fmt-btn"><em>I</em></button>
+              <button type="button" class="nv2-fmt-btn"><s>S</s></button>
+              <button type="button" class="nv2-fmt-btn">&lt;/&gt;</button>
+              <button type="button" class="nv2-fmt-btn">Link</button>
+              <button type="button" class="nv2-fmt-btn">H v</button>
+              <button type="button" class="nv2-fmt-btn">"</button>
+              <button type="button" class="nv2-fmt-btn">Clear</button>
+            </div>
+
+            <div class="nv2-slash-menu" role="listbox" aria-label="Insert menu">
+              <div class="nv2-slash-group">Body</div>
+              <button type="button" class="nv2-slash-item is-active" role="option" aria-selected="true"><span>Heading 1</span><span class="nv2-slash-hint">#</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Bullet list</span><span class="nv2-slash-hint">-</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Checklist</span><span class="nv2-slash-hint">[]</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Inline table</span><span class="nv2-slash-hint">| |</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Divider</span><span class="nv2-slash-hint">---</span></button>
+              <div class="nv2-slash-group">Note Inserts</div>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Link card</span><span class="nv2-slash-hint">URL</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Media</span><span class="nv2-slash-hint">File</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Capture tab</span><span class="nv2-slash-hint">Tab</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Assist</span><span class="nv2-slash-hint">AI</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Action item</span><span class="nv2-slash-hint">Task</span></button>
+              <button type="button" class="nv2-slash-item" role="option" aria-selected="false"><span>Transcript</span><span class="nv2-slash-hint">Audio</span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+<script>
+const root = document.documentElement;
+document.getElementById("proto-theme-btn")?.addEventListener("click", (e) => {
+  const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+  root.setAttribute("data-theme", next);
+  e.currentTarget.textContent = "Theme: " + next;
+});
+document.getElementById("proto-dir-btn")?.addEventListener("click", (e) => {
+  const next = root.getAttribute("dir") === "rtl" ? "ltr" : "rtl";
+  root.setAttribute("dir", next);
+  e.currentTarget.textContent = "Dir: " + next;
+});
+document.getElementById("aa-sheet-btn")?.addEventListener("click", (e) => {
+  const sheet = document.getElementById("aa-sheet");
+  const open = sheet?.classList.toggle("is-open");
+  e.currentTarget.setAttribute("aria-expanded", open ? "true" : "false");
+});
+const richBtn = document.getElementById("mode-rich-btn");
+const mdBtn = document.getElementById("mode-md-btn");
+const richSurface = document.getElementById("rich-surface");
+const mdSurface = document.getElementById("md-surface");
+richBtn?.addEventListener("click", () => {
+  richBtn.classList.add("is-active");
+  mdBtn?.classList.remove("is-active");
+  if (richSurface) richSurface.style.display = "";
+  mdSurface?.classList.remove("is-open");
+});
+mdBtn?.addEventListener("click", () => {
+  mdBtn.classList.add("is-active");
+  richBtn?.classList.remove("is-active");
+  if (richSurface) richSurface.style.display = "none";
+  mdSurface?.classList.add("is-open");
+});
+</script>
+</body>
+</html>

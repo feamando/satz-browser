@@ -196,6 +196,58 @@ export function setNotesV2Enabled(enabled: boolean): void {
   }
 }
 
+const NOTES_WYSIWYG_FLAG_KEY = "notes.wysiwyg";
+let notesWysiwygFlagOverride: boolean | null = null;
+
+export function isNotesWysiwygEnabled(): boolean {
+  if (notesWysiwygFlagOverride !== null) return notesWysiwygFlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(NOTES_WYSIWYG_FLAG_KEY);
+      if (raw === "true" || raw === "1") return true;
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function setNotesWysiwygEnabled(enabled: boolean): void {
+  notesWysiwygFlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(NOTES_WYSIWYG_FLAG_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+const NOTES_EDITOR_MODE_KEY = "satz.notes.editorMode";
+
+export function getNotesEditorMode(): "rich" | "markdown" {
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(NOTES_EDITOR_MODE_KEY);
+      if (raw === "markdown") return "markdown";
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return "rich";
+}
+
+export function setNotesEditorMode(mode: "rich" | "markdown"): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(NOTES_EDITOR_MODE_KEY, mode === "markdown" ? "markdown" : "rich");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 const PASSWORDS_V2_FLAG_KEY = "passwords.v2";
 let passwordsV2FlagOverride: boolean | null = null;
 

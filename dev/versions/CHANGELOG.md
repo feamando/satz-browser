@@ -2,6 +2,15 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.7] - 2026-12-22
+### Added
+- **WYSIWYG Notes Body Editor (`v0.38`, see [`NOTES_v0.38.md`](NOTES_v0.38.md)):** Replaced the plain `<textarea>` body editor with a lazy-loaded Tiptap/ProseMirror rich Markdown editor (`src/notes_editor/`, `179.44 kB` gzipped lazy chunk via local shims in `vite.config.ts`) enabled by default via `notes.wysiwyg` (`isNotesWysiwygEnabled()` in `src/state.ts`), using `markdown-it` (`html: false, linkify: false, typographer: false`) and `prosemirror-markdown` with structural hashing and byte-exact single-block edit locality (`97/97` fixtures, `25` Python tag/wikilink parity cases).
+- **Rich Authoring UX, Tables, Pickers & Safe Clipboard Handling (`src/notes_editor/{ui,editor,markdown,schema}.ts`, `src/notes_v2.ts`, `src/keys.ts`):** Added desktop formatting toolbar / mobile (`<= 760 px`) `"Aa"` sheet, floating selection bubble toolbar, unified `/` slash and `+Insert` menu, inline GFM tables (`3x3` header default, `Tab`/`Shift+Tab` navigation, row/col/alignment controls) & dividers, scheme-validated link popover (`Mod+K` inside `.nv2-editor`, global sidebar filter unchanged outside), live `[[wikilink]]` & `#tag` chips with autocomplete pickers and unknown-note creation offer, Rich/Markdown segmented mode toggle (`satz.notes.editorMode`), pure-TypeScript HTML/Markdown/URL/file paste & drop sanitization with click-to-load HTTPS remote image placeholders (`referrerPolicy="no-referrer"`), RTL / `dir="auto"` / reduced-motion accessibility support, and `80 ms` trailing serialization debounce (`21,411` words opening in `~30 ms`, `0.2 ms` in-page typing p95).
+
+### Fixed
+- **Python Notes Body Preservation (`sidecar/satz_notes.py`):** Added fenced-code-block awareness to `parse_note_markdown` / `parse_markdown_blocks`, preserved `---` dividers in `_blocks_to_plain_body`, and kept `notes_body` byte-exact across inline GFM table/divider save and reload without altering storage format or `/notes/v2/*` APIs.
+- **Notifications Feed Surface (`src/notifications.ts`, `docs/design/v2/notifications-v1.html`):** Switched `#notif-feed-popover` from `.glass` to opaque `.notif-feed` card surface styling.
+
 ## [0.7.6] - 2026-12-22
 ### Added
 - **Password Vault & Autofill (`v0.35`, see [`NOTES_v0.35.md`](NOTES_v0.35.md)):** Upgraded encrypted vault storage to `satz-vault/2` with Mozilla PSL (`sidecar/data/public_suffix_list.dat`) eTLD+1 matching, tab save/update prompt bar (`#region-pw-bar`), Fill v2 chooser (`Mod+Shift+L`), dedicated `Passwords` settings lane (`src/passwords_view.ts`), 5-format CSV import/export (`sidecar/satz_password_import.py`), 60s re-authentication grace, clipboard auto-clear, and 6 Settings password tools (`sidecar/satz_tools/settings_passwords.py`).

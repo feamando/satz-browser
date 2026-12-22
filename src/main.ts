@@ -257,6 +257,7 @@ import {
 } from "./chat";
 import { pushDrivesNavHistory, renderDrivesView } from "./drives";
 import { refreshNotesWorkspace, renderNotesView } from "./notes";
+import { destroyNotesBodyEditorIfActive, notesEditorApi } from "./notes_v2";
 import { bindKeyboardShortcuts, shouldActivateOnClick } from "./keys";
 import { closeFindBar, findStep, isFindBarOpen, openFindBar, syncFindBarAfterRender } from "./find_bar";
 import {
@@ -5966,8 +5967,7 @@ function getNotesViewActions() {
         renderRailRegion();
         renderTabStripRegion();
         renderViewportRegion();
-        const bodyEl = document.getElementById("notes-body-editor") as HTMLTextAreaElement | null;
-        bodyEl?.focus();
+        notesEditorApi.focusEnd();
       } else {
         showAppToast(res.error || t("notes.status_error"), "danger");
       }
@@ -8033,6 +8033,15 @@ function renderViewportRegion(): void {
 function renderViewportRegionInner(): void {
   const viewport = document.getElementById("region-viewport");
   if (!viewport) return;
+
+  if (
+    state.activeTabId !== "chat" ||
+    state.activeDetail?.conversation.origin !== "notes" ||
+    state.showBrainView ||
+    state.showKnowledgeView
+  ) {
+    destroyNotesBodyEditorIfActive();
+  }
 
   if (resizeObserver) {
     resizeObserver.disconnect();

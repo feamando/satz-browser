@@ -1,0 +1,184 @@
+[
+  {
+    "id": "satz_shape_manual_prose",
+    "kind": "note",
+    "mode": "manual",
+    "schema_version": 2,
+    "title": "Route Planning Overview",
+    "notes_body": "## Logistics\n\nCheck train connections to Brixen and coordinate with [[Gear Checklist]].\n\n- Pack rain shell #weather\n- Confirm refuge key #alpine #logistics\n\n> Early departure beats midday storms.\n\nFinal note on [[Refuge List]].",
+    "tags": [
+      "weather",
+      "alpine",
+      "logistics"
+    ],
+    "body_inline_tags": [
+      "weather",
+      "alpine",
+      "logistics"
+    ],
+    "body_wiki_links": [
+      "Gear Checklist",
+      "Refuge List"
+    ],
+    "raw_markdown": "---\ntype: note\nnote_id: note-dca71f772a9f\nname: Route Planning Overview\nslug: route-planning-overview\nmode: manual\nkind: note\nschema_version: 2\ntags: &id001\n- weather\n- alpine\n- logistics\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: ''\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: manual\n  kind: note\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-dca71f772a9f\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Route Planning Overview\n\n## Summary\n\n\n## Action Items\n\n## Notes\n## Logistics\n\nCheck train connections to Brixen and coordinate with [[Gear Checklist]].\n\n- Pack rain shell #weather\n- Confirm refuge key #alpine #logistics\n\n> Early departure beats midday storms.\n\nFinal note on [[Refuge List]].\n\n## Transcript\n"
+  },
+  {
+    "id": "satz_shape_legacy_v1_manual",
+    "kind": "note",
+    "mode": "manual",
+    "schema_version": 1,
+    "title": "Legacy Manual Note",
+    "notes_body": "Legacy body paragraph mentioning [[Route Planning Overview]] and #legacy-note.",
+    "tags": [
+      "legacy-note"
+    ],
+    "body_inline_tags": [
+      "legacy-note"
+    ],
+    "body_wiki_links": [
+      "Route Planning Overview"
+    ],
+    "raw_markdown": "---\ntype: note\nnote_id: note-e96545d313d3\nname: Legacy Manual Note\nslug: legacy-manual-note\nmode: manual\nkind: note\nschema_version: 1\ntags: &id001\n- legacy-note\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: Concise legacy summary.\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: manual\n  kind: note\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-e96545d313d3\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Legacy Manual Note\n\n## Summary\nConcise legacy summary.\n\n## Action Items\n- [ ] Call outfitter\n\n## Notes\nLegacy body paragraph mentioning [[Route Planning Overview]] and #legacy-note.\n\n## Transcript\n"
+  },
+  {
+    "id": "satz_shape_meeting_transcript",
+    "kind": "meeting",
+    "mode": "meeting",
+    "schema_version": 2,
+    "title": "Trail Safety Review",
+    "notes_body": "Bring satellite communicator. Follow [[Emergency Protocol]]. #safety #meeting",
+    "tags": [
+      "safety",
+      "meeting"
+    ],
+    "body_inline_tags": [
+      "safety",
+      "meeting"
+    ],
+    "body_wiki_links": [
+      "Emergency Protocol"
+    ],
+    "raw_markdown": "---\ntype: meeting_note\nnote_id: note-febfac35d738\nname: Trail Safety Review\nslug: meeting-trail-safety-review\nmode: meeting\nkind: meeting\nschema_version: 2\ntags: &id001\n- safety\n- meeting\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: Reviewed approach trail hazards and emergency contacts.\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: meeting\n  kind: meeting\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-febfac35d738\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Trail Safety Review\n\n## Summary\nReviewed approach trail hazards and emergency contacts.\n\n## Action Items\n- [x] Share GPX track\n\n## Notes\nBring satellite communicator. Follow [[Emergency Protocol]]. #safety #meeting\n\n## Transcript\n- **[00:15 · Alex]** Snow line starts around 2400m.\n- **[01:12 · Maya]** Let us take microspikes.\n"
+  },
+  {
+    "id": "satz_shape_voice_note",
+    "kind": "voice",
+    "mode": "thought",
+    "schema_version": 2,
+    "title": "Voice Memo Trailhead",
+    "notes_body": "Quick reminder about headlamp batteries #voice-memo [[Gear Checklist]].",
+    "tags": [
+      "voice-memo"
+    ],
+    "body_inline_tags": [
+      "voice-memo"
+    ],
+    "body_wiki_links": [
+      "Gear Checklist"
+    ],
+    "raw_markdown": "---\ntype: note\nnote_id: note-47d2452a5067\nname: Voice Memo Trailhead\nslug: voice-memo-trailhead\nmode: thought\nkind: voice\nschema_version: 2\ntags: &id001\n- voice-memo\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: ''\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: thought\n  kind: voice\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-47d2452a5067\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Voice Memo Trailhead\n\n## Summary\n\n\n## Action Items\n\n## Notes\nQuick reminder about headlamp batteries #voice-memo [[Gear Checklist]].\n\n## Transcript\n- **[00:05 · You]** Check spare AAA cells.\n"
+  },
+  {
+    "id": "satz_shape_structured_link",
+    "kind": "link",
+    "mode": "manual",
+    "schema_version": 2,
+    "title": "Hut Reservation Link",
+    "notes_body": "Booking opens in spring #booking.\n\nDolomites Hut Portal",
+    "tags": [
+      "booking"
+    ],
+    "body_inline_tags": [
+      "booking"
+    ],
+    "body_wiki_links": [],
+    "raw_markdown": "---\ntype: note\nnote_id: note-4bdc20da38e0\nname: Hut Reservation Link\nslug: hut-reservation-link\nmode: manual\nkind: link\nschema_version: 2\ntags: &id001\n- booking\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: ''\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: manual\n  kind: link\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-4bdc20da38e0\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Hut Reservation Link\n\nBooking opens in spring #booking.\n\n[Dolomites Hut Portal](https://alpenverein.org/huts)\n<!-- satz:link {\"link_id\": \"lnk-shape-1\", \"url\": \"https://alpenverein.org/huts\", \"canonical_url\": \"https://alpenverein.org/huts\", \"site\": \"alpenverein.org\", \"title\": \"Dolomites Hut Portal\", \"description\": \"Online reservation guide.\", \"image_rel_path\": \"\", \"status\": \"ready\", \"error\": \"\"} -->\n"
+  },
+  {
+    "id": "satz_shape_structured_asset",
+    "kind": "note",
+    "mode": "manual",
+    "schema_version": 2,
+    "title": "Topo Sketch Asset",
+    "notes_body": "Elevation profile saved below #maps.",
+    "tags": [
+      "maps"
+    ],
+    "body_inline_tags": [
+      "maps"
+    ],
+    "body_wiki_links": [],
+    "raw_markdown": "---\ntype: note\nnote_id: note-06295820891d\nname: Topo Sketch Asset\nslug: topo-sketch-asset\nmode: manual\nkind: note\nschema_version: 2\ntags: &id001\n- maps\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: ''\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: manual\n  kind: note\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-06295820891d\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Topo Sketch Asset\n\nElevation profile saved below #maps.\n\n![Route sketch](assets/note-ast/sketch.png)\n<!-- satz:asset {\"asset_id\": \"ast-shape-1\", \"rel_path\": \"Notes/assets/note-ast/sketch.png\", \"original_name\": \"sketch.png\", \"mime\": \"image/png\", \"bytes\": 2048, \"sha256\": \"deadbeef\", \"alt\": \"Route sketch\", \"thumb_rel_path\": \"\"} -->\n"
+  },
+  {
+    "id": "satz_shape_structured_capture_generated",
+    "kind": "capture",
+    "mode": "manual",
+    "schema_version": 2,
+    "title": "Weather Clip and Summary",
+    "notes_body": "Ridge forecast looks clear until 15:00 #weather.\n\nLight NW winds below 2600m.\n\n- Morning clear window\n- Light winds",
+    "tags": [
+      "weather"
+    ],
+    "body_inline_tags": [
+      "weather"
+    ],
+    "body_wiki_links": [],
+    "raw_markdown": "---\ntype: note\nnote_id: note-04513acf536c\nname: Weather Clip and Summary\nslug: weather-clip-and-summary\nmode: manual\nkind: capture\nschema_version: 2\ntags: &id001\n- weather\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: ''\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: manual\n  kind: capture\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-04513acf536c\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Weather Clip and Summary\n\nRidge forecast looks clear until 15:00 #weather.\n\n> Light NW winds below 2600m.\n> Source: [Mountain Weather Bulletin](https://example.org/weather) (captured 2026-12-22T11:03:55Z, origin: tab)\n<!-- satz:capture {\"capture_id\": \"cap-shape-1\", \"source_url\": \"https://example.org/weather\", \"source_title\": \"Mountain Weather Bulletin\", \"captured_at\": 1797937435.761631, \"origin\": \"tab\"} -->\n\n> generated by local:gemma-4-e4b from note\n<!-- satz:generated {\"block_id\": \"gen-shape-1\", \"action\": \"summarize\", \"model\": \"local:gemma-4-e4b\", \"source\": \"note\", \"created_at\": 1797937435.761631, \"kept\": true, \"citations\": []} -->\n- Morning clear window\n- Light winds\n<!-- /satz:generated -->\n"
+  },
+  {
+    "id": "satz_shape_structured_table_divider",
+    "kind": "note",
+    "mode": "manual",
+    "schema_version": 2,
+    "title": "Table and Divider Note",
+    "notes_body": "Compare stove fuel canisters #gear.\n\n| Fuel | Weight |\n| :--- | ---: |\n| Isobutane 100g | 198 |\n\n---\n\nConfirm valve threading [[Stove Compatibility]].",
+    "tags": [
+      "gear"
+    ],
+    "body_inline_tags": [
+      "gear"
+    ],
+    "body_wiki_links": [
+      "Stove Compatibility"
+    ],
+    "raw_markdown": "---\ntype: note\nnote_id: note-shape-tbl\nname: Table and Divider Note\nslug: table-div\nmode: manual\nkind: note\nschema_version: 2\ntags: []\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: ''\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: manual\n  kind: note\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-shape-tbl\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Table and Divider Note\n\nCompare stove fuel canisters #gear.\n\n| Fuel | Weight |\n| :--- | ---: |\n| Isobutane 100g | 198 |\n\n---\n\nConfirm valve threading [[Stove Compatibility]].\n"
+  },
+  {
+    "id": "satz_shape_code_lists_tasks",
+    "kind": "note",
+    "mode": "manual",
+    "schema_version": 2,
+    "title": "GPX Export Script Notes",
+    "notes_body": "Export track command:\n\n```bash\ngpx-tool --simplify 5m route.gpx\n```\n\n1. Inspect elevation gain\n2) Verify waymarks\n\n- [ ] Upload to watch #gps\n- [x] Charge battery #prep",
+    "tags": [
+      "gps",
+      "prep"
+    ],
+    "body_inline_tags": [
+      "gps",
+      "prep"
+    ],
+    "body_wiki_links": [],
+    "raw_markdown": "---\ntype: note\nnote_id: note-576814d7c03b\nname: GPX Export Script Notes\nslug: gpx-export-script-notes\nmode: manual\nkind: note\nschema_version: 2\ntags: &id001\n- gps\n- prep\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: ''\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: manual\n  kind: note\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-576814d7c03b\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# GPX Export Script Notes\n\n## Summary\n\n\n## Action Items\n\n## Notes\nExport track command:\n\n```bash\ngpx-tool --simplify 5m route.gpx\n```\n\n1. Inspect elevation gain\n2) Verify waymarks\n\n- [ ] Upload to watch #gps\n- [x] Charge battery #prep\n\n## Transcript\n"
+  },
+  {
+    "id": "satz_shape_tags_and_links_only",
+    "kind": "note",
+    "mode": "manual",
+    "schema_version": 2,
+    "title": "Quick Index Stub",
+    "notes_body": "Tags: #index #2026-plan [[Trail Safety Review]] [[Quick Map]]",
+    "tags": [
+      "index"
+    ],
+    "body_inline_tags": [
+      "index"
+    ],
+    "body_wiki_links": [
+      "Trail Safety Review",
+      "Quick Map"
+    ],
+    "raw_markdown": "---\ntype: note\nnote_id: note-2dc08a5935a4\nname: Quick Index Stub\nslug: quick-index-stub\nmode: manual\nkind: note\nschema_version: 2\ntags: &id001\n- index\ntier: 1\npinned: false\nchat_pinned: false\nstatus: active\nsummary: ''\nduration_secs: 0.0\nsource_url: ''\nsource_title: ''\nconversation_id: ''\nattributes:\n  mode: manual\n  kind: note\n  duration_secs: 0.0\n  pinned: false\n  updated_at: '2026-12-22T11:03:55Z'\n  note_id: note-2dc08a5935a4\n  tags: *id001\ncreated_at: '2026-12-22T11:03:55Z'\nupdated_at: '2026-12-22T11:03:55Z'\ncreated: '2026-12-22'\nupdated: '2026-12-22'\n---\n\n# Quick Index Stub\n\n## Summary\n\n\n## Action Items\n\n## Notes\nTags: #index #2026-plan [[Trail Safety Review]] [[Quick Map]]\n\n## Transcript\n"
+  }
+]

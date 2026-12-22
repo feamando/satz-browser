@@ -586,3 +586,4 @@
 {"ts": "2026-12-21T16:35:10.137312+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/agents/hooks/session_start_context.py"]}
 {"ts": "2026-12-21T16:48:44.114743+00:00", "event": "pre_tool_deny", "tool": "edit_file", "category": "api_or_auth_token"}
 {"ts": "2026-12-22T00:54:22.161837+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-22T10:51:14.468240+00:00", "event": "pre_tool_deny", "tool": "Bash", "category": "policy_guard"}

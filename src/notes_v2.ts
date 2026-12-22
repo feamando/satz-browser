@@ -20,7 +20,16 @@ import { renderDisclosureHtml } from "./design-system/disclosure";
 import { icon } from "./design-system/icons";
 import { t, tCount } from "./i18n";
 import { bindInlineProfileGateEvents, renderInlineProfileGateHtml } from "./profile_prompt";
-import { escapeHtml, formatClockSecs, formatRelativeTime, MOD_LABEL, state } from "./state";
+import {
+  escapeHtml,
+  formatClockSecs,
+  formatRelativeTime,
+  getNotesEditorMode,
+  isNotesWysiwygEnabled,
+  MOD_LABEL,
+  setNotesEditorMode,
+  state,
+} from "./state";
 import type {
   NoteActionItem,
   NoteBlock,
@@ -48,6 +57,138 @@ let v2AutosaveTimer: number | null = null;
 let v2UndoTimer: number | null = null;
 let v2PendingSaveId = "";
 let v2LoadedConnId = "";
+
+type NotesEditorModule = typeof import("./notes_editor");
+type MountedNotesEditorHandle = import("./notes_editor").MountedNotesEditorHandle;
+
+let v2EditorModule: NotesEditorModule | null = null;
+let v2EditorHandle: MountedNotesEditorHandle | null = null;
+let v2EditorLoading = false;
+let v2EditorLoadFailed = false;
+let v2EditorHasMdBlocks = false;
+let v2ForceReloadNoteId = "";
+let v2MarkdownDirtyNoteId = "";
+
+function bodyHasInlineDivider(body: string): boolean {
+  return /(?:^|\n)\s*(?:---|\*\*\*|___)\s*(?:\n|$)/.test(body || "");
+}
+
+function isLegacyCardBlock(b: NoteBlock, body: string): boolean {
+  if (b.type === "table") {
+    return Array.isArray(b.headers) || Array.isArray(b.rows);
+  }
+  if (b.type === "divider") {
+    return !bodyHasInlineDivider(body);
+  }
+  return false;
+}
+
+export function destroyNotesBodyEditorIfActive(): void {
+  if (v2EditorHandle) {
+    v2EditorHandle.destroy();
+    v2EditorHandle = null;
+  }
+  v2EditorHasMdBlocks = false;
+  v2ForceReloadNoteId = "";
+  v2MarkdownDirtyNoteId = "";
+}
+
+function isRichEditorMountedForCurrentNote(): boolean {
+  const detail = state.notesActiveDetail;
+  return Boolean(
+    isNotesWysiwygEnabled() &&
+      getNotesEditorMode() === "rich" &&
+      !v2EditorLoadFailed &&
+      detail &&
+      v2EditorHandle &&
+      v2EditorHandle.noteId === detail.note_id
+  );
+}
+
+function fallbackApplyBodyChange(nextBody: string, emitSave = true): void {
+  const detail = state.notesActiveDetail;
+  if (!detail) return;
+  detail.notes_body = nextBody;
+  const textarea = document.getElementById("notes-body-editor") as HTMLTextAreaElement | null;
+  if (textarea && textarea.value !== nextBody) {
+    textarea.value = nextBody;
+  }
+  if (emitSave) {
+    const titleEl = document.getElementById("notes-title-input") as HTMLInputElement | null;
+    const rawTitle = (titleEl?.value ?? "").trim();
+    const derived =
+      !rawTitle && (isDefaultAutoTitle(detail.title) || Boolean(deriveTitleFromBody(detail.notes_body)))
+        ? deriveTitleFromBody(nextBody)
+        : "";
+    detail.title = rawTitle || derived || detail.title;
+    scheduleV2Save(detail, { title: detail.title, notes_body: nextBody });
+  }
+}
+
+export const notesEditorApi = {
+  insertMarkdownAtCursor(md: string): void {
+    const detail = state.notesActiveDetail;
+    if (!detail) return;
+    if (isRichEditorMountedForCurrentNote() && v2EditorHandle) {
+      v2EditorHandle.insertMarkdownAtCursor(md);
+      return;
+    }
+    const ta = document.getElementById("notes-body-editor") as HTMLTextAreaElement | null;
+    const cur = ta ? ta.value : detail.notes_body || "";
+    const start = ta?.selectionStart ?? cur.length;
+    const end = ta?.selectionEnd ?? start;
+    const nextBody = cur.slice(0, start) + md + cur.slice(end);
+    fallbackApplyBodyChange(nextBody, true);
+    if (ta) {
+      ta.focus();
+      const caret = start + md.length;
+      ta.setSelectionRange(caret, caret);
+    }
+  },
+  appendMarkdown(md: string): void {
+    const detail = state.notesActiveDetail;
+    if (!detail) return;
+    if (isRichEditorMountedForCurrentNote() && v2EditorHandle) {
+      v2EditorHandle.appendMarkdown(md);
+      return;
+    }
+    const cur = (detail.notes_body || "").trim();
+    const nextBody = cur ? `${cur}\n\n${md.trim()}` : md.trim();
+    fallbackApplyBodyChange(nextBody, true);
+  },
+  replaceAll(md: string, opts?: { emitSave?: boolean; resetHistory?: boolean }): void {
+    const detail = state.notesActiveDetail;
+    if (!detail) return;
+    detail.notes_body = md;
+    if (isRichEditorMountedForCurrentNote() && v2EditorHandle) {
+      v2EditorHandle.replaceAll(md, opts);
+      return;
+    }
+    fallbackApplyBodyChange(md, Boolean(opts?.emitSave));
+  },
+  focusEnd(): void {
+    if (isRichEditorMountedForCurrentNote() && v2EditorHandle) {
+      v2EditorHandle.focusEnd();
+      return;
+    }
+    const ta = document.getElementById("notes-body-editor") as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.focus();
+      const len = ta.value.length;
+      ta.setSelectionRange(len, len);
+    }
+  },
+  openInsertMenu(anchorEl: HTMLElement): void {
+    if (isRichEditorMountedForCurrentNote() && v2EditorHandle) {
+      v2EditorHandle.openInsertMenu(anchorEl);
+    }
+  },
+  refreshKnownNotes(): void {
+    if (isRichEditorMountedForCurrentNote() && v2EditorHandle) {
+      v2EditorHandle.refreshKnownNotes();
+    }
+  },
+};
 
 function isDefaultAutoTitle(title: string): boolean {
   return /^Note \d{4}-\d{2}-\d{2}(?:-\d+)?$/i.test((title || "").trim());
@@ -259,7 +400,8 @@ function renderGeneratedBlocksHtml(detail: NoteDetail): string {
 }
 
 function renderExtraStructuralBlocksHtml(detail: NoteDetail): string {
-  const extras = (detail.blocks ?? []).filter((b) => b.type === "table" || b.type === "divider");
+  const body = detail.notes_body || "";
+  const extras = (detail.blocks ?? []).filter((b) => isLegacyCardBlock(b, body));
   if (extras.length === 0) return "";
   return extras
     .map((b) => {
@@ -396,8 +538,14 @@ function buildUpdatedBlocksFromDetail(
   }
 ): NoteBlock[] {
   const existing = [...(detail.blocks ?? [])];
-  const nonText = existing.filter((b) => b.type !== "text");
   const body = (overrides?.notes_body ?? detail.notes_body ?? "").trim();
+  const nonText = existing.filter((b) => {
+    if (b.type === "text") return false;
+    if (b.type === "table" || b.type === "divider") {
+      return isLegacyCardBlock(b, body);
+    }
+    return true;
+  });
   const nextBlocks: NoteBlock[] = body ? [{ type: "text", text: body }, ...nonText] : [...nonText];
   if (overrides?.appendBlocks?.length) {
     nextBlocks.push(...overrides.appendBlocks);
@@ -521,6 +669,7 @@ export function renderNotesV2View(
   const isUnlocked = Boolean(profile?.unlocked && profile?.active_profile);
 
   if (!isUnlocked) {
+    destroyNotesBodyEditorIfActive();
     container.innerHTML = `
       <div class="notes-shell">
         <div class="drives-head-bar">
@@ -565,6 +714,19 @@ export function renderNotesV2View(
   ];
 
   const detail = state.notesActiveDetail;
+  const wysiwygEnabled = isNotesWysiwygEnabled();
+  const editorMode = getNotesEditorMode();
+  const wantRichEditor = Boolean(wysiwygEnabled && editorMode === "rich" && detail && !v2EditorLoadFailed);
+
+  // Preserve live EditorView DOM across container.innerHTML rebuilds, or destroy when switching/closing notes
+  if (!detail || !wysiwygEnabled) {
+    destroyNotesBodyEditorIfActive();
+  } else if (v2EditorHandle && v2EditorHandle.noteId !== detail.note_id) {
+    destroyNotesBodyEditorIfActive();
+  } else if (v2EditorHandle) {
+    v2EditorHandle.detach();
+  }
+
   const isDetailRecording = Boolean(
     detail &&
       state.audioRecording &&
@@ -747,8 +909,25 @@ export function renderNotesV2View(
       <div class="nv2-inner">
         <div class="nv2-meta-bar">
           <span class="badge soft">${escapeHtml(kindLabel(detail.kind || detail.mode))}</span>
-          <span id="notes-save-status" class="nv2-save-pill">${escapeHtml(state.notesSaveStatus || t("notes.status_saved"))}</span>
+          ${
+            wysiwygEnabled
+              ? `
+                <div class="nv2-editor-mode-toggle" role="tablist" aria-label="${escapeHtml(t("notes.editor.mode_switch_aria"))}">
+                  <button type="button" class="nv2-mode-btn ${editorMode === "rich" ? "is-active" : ""}" data-nv2-editor-mode="rich" role="tab" aria-selected="${editorMode === "rich" ? "true" : "false"}">${escapeHtml(t("notes.editor.mode_rich"))}</button>
+                  <button type="button" class="nv2-mode-btn ${editorMode === "markdown" ? "is-active" : ""}" data-nv2-editor-mode="markdown" role="tab" aria-selected="${editorMode === "markdown" ? "true" : "false"}">${escapeHtml(t("notes.editor.mode_markdown"))}</button>
+                </div>
+              `
+              : ""
+          }
+          <span id="notes-save-status" class="nv2-save-pill">${escapeHtml(
+            v2EditorLoadFailed ? t("notes.editor.basic_fallback") : state.notesSaveStatus || t("notes.status_saved")
+          )}</span>
           <span class="muted">${escapeHtml(t("notes.words_count", { count: detail.word_count }))}</span>
+          ${
+            wysiwygEnabled && v2EditorHasMdBlocks
+              ? `<span class="nv2-md-hint">${escapeHtml(t("notes.editor.md_blocks_hint"))}</span>`
+              : ""
+          }
           <div class="nv2-editor-acts">
             <button id="nv2-pin-chat-btn" type="button" class="btn btn--secondary btn--s ${detail.chat_pinned ? "btn--primary" : ""}">${escapeHtml(
               detail.chat_pinned ? t("notes.pinned_to_chat") : t("notes.pin_to_chat")
@@ -785,11 +964,14 @@ export function renderNotesV2View(
           placeholder="${escapeHtml(t("notes.v2_title_placeholder"))}"
         />
 
-        <textarea
-          id="notes-body-editor"
-          class="nv2-body-input"
-          placeholder="${escapeHtml(t("notes.v2_body_placeholder"))}"
-        >${escapeHtml(detail.notes_body)}</textarea>
+        <div id="nv2-body-slot" class="nv2-body-slot">
+          <textarea
+            id="notes-body-editor"
+            class="nv2-body-input"
+            ${wantRichEditor ? "readonly" : ""}
+            placeholder="${escapeHtml(t("notes.v2_body_placeholder"))}"
+          >${escapeHtml(detail.notes_body)}</textarea>
+        </div>
 
         <div class="nv2-tags-row">
           ${(detail.tags ?? [])
@@ -1003,6 +1185,443 @@ export function renderNotesV2View(
   `;
 
   bindNotesV2Events(container, actions, deps);
+  if (detail && wantRichEditor) {
+    mountOrLazyLoadWysiwyg(container, detail, actions, deps);
+  }
+}
+
+function updateMdHintInDom(container: HTMLElement, hasMd: boolean): void {
+  v2EditorHasMdBlocks = hasMd;
+  const metaBar = container.querySelector(".nv2-meta-bar");
+  if (!metaBar) return;
+  let hintEl = metaBar.querySelector(".nv2-md-hint") as HTMLElement | null;
+  if (hasMd) {
+    if (!hintEl) {
+      hintEl = document.createElement("span");
+      hintEl.className = "nv2-md-hint";
+      hintEl.textContent = t("notes.editor.md_blocks_hint");
+      const actsEl = metaBar.querySelector(".nv2-editor-acts");
+      metaBar.insertBefore(hintEl, actsEl);
+    }
+  } else if (hintEl) {
+    hintEl.remove();
+  }
+}
+
+function handleLinkParseForNote(
+  detail: NoteDetail,
+  url: string,
+  forceRefresh: boolean,
+  container: HTMLElement,
+  actions: NotesViewActions,
+  deps: NotesV2Deps
+): void {
+  const cleanUrl = url.trim();
+  if (!cleanUrl) return;
+  const pendingCard = {
+    link_id: `pending-${Date.now()}`,
+    url: cleanUrl,
+    canonical_url: cleanUrl,
+    site: cleanUrl.replace(/^https?:\/\/(?:www\.)?/i, "").split("/")[0] || cleanUrl,
+    title: cleanUrl,
+    description: "",
+    image_rel_path: "",
+    status: "pending",
+  };
+  if (!forceRefresh) {
+    detail.links = [...(detail.links ?? []).filter((l) => l.url !== cleanUrl), pendingCard];
+    renderNotesV2View(container, actions, deps);
+  }
+  updateV2SaveStatus(t("notes.link_reading"));
+  void sidecarParseNoteLink({ note_id: detail.note_id, url: cleanUrl, force_refresh: forceRefresh }).then(async (res) => {
+    if (res.link) {
+      detail.links = [
+        ...(detail.links ?? []).filter((l) => l.link_id !== pendingCard.link_id && l.url !== cleanUrl),
+        res.link,
+      ];
+      const nonDupBlocks = buildUpdatedBlocksFromDetail(detail).filter(
+        (b) => !(b.type === "link" && String(b.url || "") === cleanUrl)
+      );
+      const saved = await sidecarSaveNoteV2({
+        note_id: detail.note_id,
+        blocks: [...nonDupBlocks, { type: "link", ...res.link }],
+        schema_version: 2,
+      });
+      if (saved.ok && saved.note) {
+        state.notesActiveDetail = saved.note;
+      }
+      const linkFailed = res.link.status === "failed";
+      updateV2SaveStatus(linkFailed ? t("notes.link_failed") : t("notes.status_saved"), linkFailed);
+    } else {
+      detail.links = (detail.links ?? []).map((l) =>
+        l.link_id === pendingCard.link_id || l.url === cleanUrl
+          ? { ...l, status: "failed", error: res.error || t("notes.link_failed") }
+          : l
+      );
+      updateV2SaveStatus(t("notes.link_failed"), true);
+    }
+    renderNotesV2View(container, actions, deps);
+  });
+}
+
+function importNoteFilesForNote(
+  detail: NoteDetail,
+  files: File[],
+  isPaste: boolean,
+  container: HTMLElement,
+  actions: NotesViewActions,
+  deps: NotesV2Deps
+): void {
+  const hasTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  for (const file of files) {
+    if (file.size > MAX_NOTES_ASSET_BYTES) {
+      actions.onToast?.(t("notes.asset_too_large"), "danger");
+      continue;
+    }
+    void file.arrayBuffer().then(async (buf) => {
+      const b64 = deps.arrayBufferToBase64(buf);
+      const fallbackName = isPaste ? `pasted-${Date.now()}.png` : "attachment";
+      const rawName = file.name || fallbackName;
+      let validated: { filename: string; data_b64: string } = {
+        filename: rawName,
+        data_b64: b64,
+      };
+      if (isPaste && hasTauri) {
+        try {
+          const maybe = await apiValidateNotesPasteAsset(rawName, b64);
+          if (maybe && typeof maybe.filename === "string" && typeof maybe.data_b64 === "string") {
+            validated = maybe;
+          }
+        } catch (err) {
+          actions.onToast?.(t("notes.asset_import_failed", { error: String(err) }), "danger");
+          return;
+        }
+      }
+      const res = await sidecarImportNoteAsset({
+        note_id: detail.note_id,
+        filename: validated.filename,
+        data_b64: validated.data_b64,
+        alt: validated.filename,
+      });
+      if (res.ok && res.note) {
+        state.notesActiveDetail = res.note;
+        state.notesInsertBarOpen = false;
+        renderNotesV2View(container, actions, deps);
+      } else {
+        actions.onToast?.(
+          t("notes.asset_import_failed", { error: res.error || "Import failed" }),
+          "danger"
+        );
+      }
+    });
+  }
+}
+
+function triggerInsertAction(
+  kind: string,
+  container: HTMLElement,
+  detail: NoteDetail,
+  actions: NotesViewActions,
+  deps: NotesV2Deps,
+  fileInput: HTMLInputElement | null
+): void {
+  if (kind === "link") {
+    state.notesInsertMode = "link";
+    renderNotesV2View(container, actions, deps);
+    (document.getElementById("nv2-link-url-input") as HTMLInputElement | null)?.focus();
+  } else if (kind === "media") {
+    fileInput?.click();
+  } else if (kind === "capture_tab") {
+    actions.onClipActivePageToNote?.(detail.note_id);
+  } else if (kind === "assist") {
+    state.notesInsertMode = "assist";
+    renderNotesV2View(container, actions, deps);
+  } else if (kind === "action") {
+    const nextActions: NoteActionItem[] = [
+      ...(detail.action_items ?? []),
+      { text: t("notes.default_action_text"), done: false },
+    ];
+    void sidecarSaveNoteV2({ note_id: detail.note_id, action_items: nextActions }).then((res) => {
+      if (res.ok && res.note) {
+        state.notesActiveDetail = res.note;
+        state.notesInsertBarOpen = false;
+        renderNotesV2View(container, actions, deps);
+      }
+    });
+  } else if (kind === "transcript") {
+    state.notesTranscriptOpen = true;
+    state.notesInsertBarOpen = false;
+    renderNotesV2View(container, actions, deps);
+  } else if (kind === "table") {
+    if (isNotesWysiwygEnabled()) {
+      state.notesInsertBarOpen = false;
+      notesEditorApi.insertMarkdownAtCursor(
+        `| ${t("notes.table_col_item")} | ${t("notes.table_col_status")} | Notes |\n| --- | --- | --- |\n| ${t("notes.table_sample_row")} | ${t("notes.table_sample_status")} | |\n| | | |`
+      );
+      renderNotesV2View(container, actions, deps);
+      return;
+    }
+    const nextBlocks = buildUpdatedBlocksFromDetail(detail, {
+      appendBlocks: [
+        {
+          type: "table",
+          headers: [t("notes.table_col_item"), t("notes.table_col_status")],
+          rows: [[t("notes.table_sample_row"), t("notes.table_sample_status")]],
+        },
+      ],
+    });
+    void sidecarSaveNoteV2({
+      note_id: detail.note_id,
+      blocks: nextBlocks,
+      schema_version: 2,
+    }).then((res) => {
+      if (res.ok && res.note) {
+        state.notesActiveDetail = res.note;
+        state.notesInsertBarOpen = false;
+        renderNotesV2View(container, actions, deps);
+      }
+    });
+  } else if (kind === "divider") {
+    if (isNotesWysiwygEnabled()) {
+      state.notesInsertBarOpen = false;
+      notesEditorApi.insertMarkdownAtCursor("\n---\n");
+      renderNotesV2View(container, actions, deps);
+      return;
+    }
+    const nextBlocks = buildUpdatedBlocksFromDetail(detail, {
+      appendBlocks: [{ type: "divider" }],
+    });
+    void sidecarSaveNoteV2({
+      note_id: detail.note_id,
+      blocks: nextBlocks,
+      schema_version: 2,
+    }).then((res) => {
+      if (res.ok && res.note) {
+        state.notesActiveDetail = res.note;
+        state.notesInsertBarOpen = false;
+        renderNotesV2View(container, actions, deps);
+      }
+    });
+  }
+}
+
+function mountOrLazyLoadWysiwyg(
+  container: HTMLElement,
+  detail: NoteDetail,
+  actions: NotesViewActions,
+  deps: NotesV2Deps
+): void {
+  const slot = container.querySelector("#nv2-body-slot") as HTMLElement | null;
+  if (!slot) return;
+
+  const performMount = (mod: NotesEditorModule): void => {
+    const liveSlot = container.querySelector("#nv2-body-slot") as HTMLElement | null;
+    if (!liveSlot || state.notesActiveDetail?.note_id !== detail.note_id || getNotesEditorMode() !== "rich") {
+      return;
+    }
+    const forceReload =
+      v2ForceReloadNoteId === detail.note_id || v2MarkdownDirtyNoteId === detail.note_id;
+    if (v2ForceReloadNoteId === detail.note_id) v2ForceReloadNoteId = "";
+    if (v2MarkdownDirtyNoteId === detail.note_id) v2MarkdownDirtyNoteId = "";
+
+    const handle = mod.mountNotesBodyEditor({
+      slot: liveSlot,
+      noteId: detail.note_id,
+      markdown: detail.notes_body,
+      placeholder: t("notes.v2_body_placeholder"),
+      forceReload,
+      strings: {
+        bodyAria: t("notes.editor.body_aria"),
+        mdBlockEdit: t("notes.editor.md_block_edit"),
+        mdBlockDone: t("notes.editor.md_block_done"),
+        remoteImgLoad: t("notes.editor.remote_img_load"),
+        remoteImgBlocked: t("notes.editor.remote_img_blocked"),
+      },
+      uiStrings: {
+        toolbarAria: t("notes.editor.toolbar_aria"),
+        bubbleAria: t("notes.editor.bubble_aria"),
+        slashAria: t("notes.editor.slash_aria"),
+        slashFilterPh: t("notes.editor.slash_filter_ph"),
+        slashGroupBody: t("notes.editor.slash_group_body"),
+        slashGroupInserts: t("notes.editor.slash_group_inserts"),
+        aaBtn: t("notes.editor.aa_btn"),
+        fmtP: t("notes.editor.fmt_p"),
+        fmtH1: t("notes.editor.fmt_h1"),
+        fmtH2: t("notes.editor.fmt_h2"),
+        fmtH3: t("notes.editor.fmt_h3"),
+        fmtBold: t("notes.editor.fmt_bold"),
+        fmtItalic: t("notes.editor.fmt_italic"),
+        fmtStrike: t("notes.editor.fmt_strike"),
+        fmtCode: t("notes.editor.fmt_code"),
+        fmtLink: t("notes.editor.fmt_link"),
+        fmtBullet: t("notes.editor.fmt_bullet"),
+        fmtOrdered: t("notes.editor.fmt_ordered"),
+        fmtTask: t("notes.editor.fmt_task"),
+        fmtQuote: t("notes.editor.fmt_quote"),
+        fmtCodeblock: t("notes.editor.fmt_codeblock"),
+        fmtTable: t("notes.editor.fmt_table"),
+        fmtDivider: t("notes.editor.fmt_divider"),
+        fmtClear: t("notes.editor.fmt_clear"),
+        tblAria: t("notes.editor.tbl_aria"),
+        tblAddRow: t("notes.editor.tbl_add_row"),
+        tblDelRow: t("notes.editor.tbl_del_row"),
+        tblAddCol: t("notes.editor.tbl_add_col"),
+        tblDelCol: t("notes.editor.tbl_del_col"),
+        tblAlignLeft: t("notes.editor.tbl_align_left"),
+        tblAlignCenter: t("notes.editor.tbl_align_center"),
+        tblAlignRight: t("notes.editor.tbl_align_right"),
+        linkTextPh: t("notes.editor.link_text_ph"),
+        linkUrlPh: t("notes.editor.link_url_ph"),
+        linkApply: t("notes.editor.link_apply"),
+        linkRemove: t("notes.editor.link_remove"),
+        linkOpen: t("notes.editor.link_open"),
+        linkInvalidScheme: t("notes.editor.link_invalid_scheme"),
+        wikilinkCreateOffer: (title) => t("notes.editor.wikilink_create_offer", { title }),
+        wikilinkCreateBtn: t("notes.editor.wikilink_create_btn"),
+        pickerCreateTag: (tag) => t("notes.editor.picker_create_tag", { tag }),
+        pickerCreateNote: (title) => t("notes.editor.picker_create_note", { title }),
+        pickerEmpty: t("notes.editor.picker_empty"),
+        insertLink: t("notes.insert_link"),
+        insertMedia: t("notes.insert_media"),
+        insertCaptureTab: t("notes.insert_capture_tab"),
+        insertAssist: t("notes.insert_assist"),
+        insertAction: t("notes.insert_action"),
+        insertTranscript: t("notes.insert_transcript"),
+        cancel: t("common.cancel"),
+      },
+      uiCallbacks: {
+        getKnownNotes: () =>
+          state.notesList.map((n) => ({
+            note_id: n.note_id,
+            title: n.title,
+            slug: n.slug,
+          })),
+        getAvailableTags: () =>
+          state.notesAvailableTags.map((tg) => ({ tag: tg.tag, count: tg.count })),
+        onInsertAction: (kind) => {
+          const cur = state.notesActiveDetail;
+          if (!cur) return;
+          const fileInput = container.querySelector("#nv2-media-file-input") as HTMLInputElement | null;
+          triggerInsertAction(kind, container, cur, actions, deps, fileInput);
+        },
+        onJumpToNote: (noteIdOrTitle) => {
+          const needle = noteIdOrTitle.trim().toLowerCase();
+          const match = state.notesList.find(
+            (n) =>
+              n.note_id === noteIdOrTitle ||
+              n.title.trim().toLowerCase() === needle ||
+              n.slug.trim().toLowerCase() === needle
+          );
+          state.notesPhonePane = "editor";
+          void actions.onSelectNote(match ? match.note_id : noteIdOrTitle);
+        },
+        onCreateNoteFromWikiLink: async (title) => {
+          const clean = title.trim();
+          if (!clean) return;
+          const res = await sidecarSaveNoteV2({ title: clean, notes_body: `# ${clean}\n` });
+          if (res.ok && res.note) {
+            if (!state.notesList.some((n) => n.note_id === res.note!.note_id)) {
+              state.notesList = [res.note, ...state.notesList];
+            }
+            v2EditorHandle?.refreshKnownNotes();
+            void actions.onRefreshNotes(true);
+            actions.onToast?.(t("notes.status_saved"));
+          } else {
+            actions.onToast?.(res.error || t("notes.status_error"), "danger");
+          }
+        },
+        onFilterByTag: (tag) => {
+          state.notesTagFilter = tag.toLowerCase();
+          void actions.onRefreshNotes(true);
+        },
+        onOpenLinkUrl: (url, title) => {
+          if (url.startsWith("#")) {
+            const targetSlug = url.slice(1).toLowerCase();
+            const heading = Array.from(container.querySelectorAll(".nv2-editor h1, .nv2-editor h2, .nv2-editor h3, .nv2-editor h4, .nv2-editor h5, .nv2-editor h6")).find(
+              (el) =>
+                (el.textContent || "")
+                  .trim()
+                  .toLowerCase()
+                  .replace(/[^\w\s-]/g, "")
+                  .replace(/\s+/g, "-") === targetSlug
+            );
+            heading?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            return;
+          }
+          if (url.startsWith("note://")) {
+            const idOrSlug = url.slice("note://".length).replace(/^\/+/, "");
+            if (idOrSlug) {
+              state.notesPhonePane = "editor";
+              void actions.onSelectNote(idOrSlug);
+            }
+            return;
+          }
+          actions.onOpenSourceUrl(url, title || url);
+        },
+        onBareUrlPasted: (url) => {
+          const cur = state.notesActiveDetail;
+          if (!cur) return;
+          handleLinkParseForNote(cur, url, false, container, actions, deps);
+        },
+        onFilesAttached: (files, isPaste = false) => {
+          const cur = state.notesActiveDetail;
+          if (!cur) return;
+          importNoteFilesForNote(cur, files, isPaste, container, actions, deps);
+        },
+      },
+      onHasMdBlocksChanged: (hasMd) => {
+        updateMdHintInDom(container, hasMd);
+      },
+      onDocChanged: (nextMd, hasMd) => {
+        updateMdHintInDom(container, hasMd);
+        const curDetail = state.notesActiveDetail;
+        if (!curDetail || curDetail.note_id !== detail.note_id) return;
+        const titleEl = container.querySelector("#notes-title-input") as HTMLInputElement | null;
+        const rawTitle = (titleEl?.value ?? "").trim();
+        const derivedTitle =
+          !rawTitle && (isDefaultAutoTitle(curDetail.title) || Boolean(deriveTitleFromBody(curDetail.notes_body)))
+            ? deriveTitleFromBody(nextMd)
+            : "";
+        curDetail.title = rawTitle || derivedTitle || curDetail.title;
+        if (!rawTitle && titleEl) {
+          titleEl.placeholder = derivedTitle || t("notes.v2_title_placeholder");
+        }
+        curDetail.notes_body = nextMd;
+        scheduleV2Save(
+          curDetail,
+          { title: curDetail.title, notes_body: nextMd },
+          (saved) => {
+            const cardTitle = container.querySelector(
+              `[data-note-select="${CSS.escape(saved.note_id)}"] .nv2-row-title`
+            );
+            if (cardTitle) cardTitle.textContent = saved.title;
+          }
+        );
+      },
+    });
+    v2EditorHandle = handle;
+  };
+
+  if (v2EditorModule) {
+    performMount(v2EditorModule);
+    return;
+  }
+  if (v2EditorLoading) return;
+  v2EditorLoading = true;
+  void import("./notes_editor")
+    .then((mod) => {
+      v2EditorModule = mod;
+      v2EditorLoading = false;
+      v2EditorLoadFailed = false;
+      performMount(mod);
+    })
+    .catch(() => {
+      v2EditorLoading = false;
+      v2EditorLoadFailed = true;
+      const ta = container.querySelector("#notes-body-editor") as HTMLTextAreaElement | null;
+      if (ta) ta.readOnly = false;
+      updateV2SaveStatus(t("notes.editor.basic_fallback"), true);
+    });
 }
 
 function bindNotesV2Events(
@@ -1121,6 +1740,7 @@ function bindNotesV2Events(
         state.notesBulkSelectedIds = [];
         state.notesBulkMode = false;
         if (detail && ids.includes(detail.note_id)) {
+          destroyNotesBodyEditorIfActive();
           state.notesSelectedId = null;
           state.notesActiveDetail = null;
         }
@@ -1346,8 +1966,22 @@ function bindNotesV2Events(
     triggerBulkSoftDelete([detail.note_id]);
   });
 
+  container.querySelectorAll("[data-nv2-editor-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextMode = (btn as HTMLElement).getAttribute("data-nv2-editor-mode") as "rich" | "markdown";
+      if (!nextMode || nextMode === getNotesEditorMode()) return;
+      if (nextMode === "markdown" && isRichEditorMountedForCurrentNote() && v2EditorHandle) {
+        const md = v2EditorHandle.getMarkdown();
+        detail.notes_body = md;
+      }
+      setNotesEditorMode(nextMode);
+      renderNotesV2View(container, actions, deps);
+    });
+  });
+
   container.querySelector("#nv2-ext-reload-btn")?.addEventListener("click", () => {
     state.notesExternalEditBanner = "";
+    v2ForceReloadNoteId = detail.note_id;
     void actions.onSelectNote(detail.note_id);
   });
   container.querySelector("#nv2-ext-dismiss-btn")?.addEventListener("click", () => {
@@ -1385,6 +2019,10 @@ function bindNotesV2Events(
   };
   titleEl?.addEventListener("input", triggerSave);
   bodyEl?.addEventListener("input", () => {
+    if (bodyEl.readOnly) return;
+    if (isNotesWysiwygEnabled() && getNotesEditorMode() === "markdown") {
+      v2MarkdownDirtyNoteId = detail.note_id;
+    }
     const val = bodyEl.value;
     const pos = bodyEl.selectionStart ?? val.length;
     const before = val.slice(0, pos);
@@ -1398,100 +2036,23 @@ function bindNotesV2Events(
   });
 
   const handleLinkParse = (url: string, forceRefresh = false) => {
-    const cleanUrl = url.trim();
-    if (!cleanUrl) return;
-    const pendingCard = {
-      link_id: `pending-${Date.now()}`,
-      url: cleanUrl,
-      canonical_url: cleanUrl,
-      site: cleanUrl.replace(/^https?:\/\/(?:www\.)?/i, "").split("/")[0] || cleanUrl,
-      title: cleanUrl,
-      description: "",
-      image_rel_path: "",
-      status: "pending",
-    };
-    if (!forceRefresh) {
-      detail.links = [...(detail.links ?? []).filter((l) => l.url !== cleanUrl), pendingCard];
-      renderNotesV2View(container, actions, deps);
-    }
-    updateV2SaveStatus(t("notes.link_reading"));
-    void sidecarParseNoteLink({ note_id: detail.note_id, url: cleanUrl, force_refresh: forceRefresh }).then(async (res) => {
-      if (res.link) {
-        detail.links = [
-          ...(detail.links ?? []).filter((l) => l.link_id !== pendingCard.link_id && l.url !== cleanUrl),
-          res.link,
-        ];
-        const nonDupBlocks = buildUpdatedBlocksFromDetail(detail).filter(
-          (b) => !(b.type === "link" && String(b.url || "") === cleanUrl)
-        );
-        const saved = await sidecarSaveNoteV2({
-          note_id: detail.note_id,
-          blocks: [...nonDupBlocks, { type: "link", ...res.link }],
-          schema_version: 2,
-        });
-        if (saved.ok && saved.note) {
-          state.notesActiveDetail = saved.note;
-        }
-        const linkFailed = res.link.status === "failed";
-        updateV2SaveStatus(linkFailed ? t("notes.link_failed") : t("notes.status_saved"), linkFailed);
-      } else {
-        detail.links = (detail.links ?? []).map((l) =>
-          l.link_id === pendingCard.link_id || l.url === cleanUrl
-            ? { ...l, status: "failed", error: res.error || t("notes.link_failed") }
-            : l
-        );
-        updateV2SaveStatus(t("notes.link_failed"), true);
-      }
-      renderNotesV2View(container, actions, deps);
-    });
+    handleLinkParseForNote(detail, url, forceRefresh, container, actions, deps);
   };
 
   bodyEl?.addEventListener("paste", (ev) => {
     const items = ev.clipboardData?.items;
     if (items) {
+      const files: File[] = [];
       for (const item of Array.from(items)) {
         if (item.kind === "file") {
           const file = item.getAsFile();
-          if (file) {
-            ev.preventDefault();
-            if (file.size > MAX_NOTES_ASSET_BYTES) {
-              actions.onToast?.(t("notes.asset_too_large"), "danger");
-              return;
-            }
-            void file.arrayBuffer().then(async (buf) => {
-              const b64 = deps.arrayBufferToBase64(buf);
-              const fname = file.name || `pasted-${Date.now()}.png`;
-              let validated: { filename: string; data_b64: string };
-              const hasTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-              if (hasTauri) {
-                try {
-                  validated = await apiValidateNotesPasteAsset(fname, b64);
-                } catch (err) {
-                  actions.onToast?.(t("notes.asset_import_failed", { error: String(err) }), "danger");
-                  return;
-                }
-              } else {
-                validated = { filename: fname, data_b64: b64 };
-              }
-              const res = await sidecarImportNoteAsset({
-                note_id: detail.note_id,
-                filename: validated.filename,
-                data_b64: validated.data_b64,
-                alt: validated.filename,
-              });
-              if (res.ok && res.note) {
-                state.notesActiveDetail = res.note;
-                renderNotesV2View(container, actions, deps);
-              } else {
-                actions.onToast?.(
-                  t("notes.asset_import_failed", { error: res.error || "Import failed" }),
-                  "danger"
-                );
-              }
-            });
-            return;
-          }
+          if (file) files.push(file);
         }
+      }
+      if (files.length > 0) {
+        ev.preventDefault();
+        importNoteFilesForNote(detail, files, true, container, actions, deps);
+        return;
       }
     }
     const text = ev.clipboardData?.getData("text/plain")?.trim() || "";
@@ -1507,30 +2068,7 @@ function bindNotesV2Events(
     ev.preventDefault();
     const files = ev.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    for (const f of Array.from(files)) {
-      if (f.size > MAX_NOTES_ASSET_BYTES) {
-        actions.onToast?.(t("notes.asset_too_large"), "danger");
-        continue;
-      }
-      void f.arrayBuffer().then(async (buf) => {
-        const b64 = deps.arrayBufferToBase64(buf);
-        const res = await sidecarImportNoteAsset({
-          note_id: detail.note_id,
-          filename: f.name || "attachment",
-          data_b64: b64,
-          alt: f.name,
-        });
-        if (res.ok && res.note) {
-          state.notesActiveDetail = res.note;
-          renderNotesV2View(container, actions, deps);
-        } else {
-          actions.onToast?.(
-            t("notes.asset_import_failed", { error: res.error || "Drop failed" }),
-            "danger"
-          );
-        }
-      });
-    }
+    importNoteFilesForNote(detail, Array.from(files), false, container, actions, deps);
   });
 
   // Inline tags
@@ -1577,7 +2115,12 @@ function bindNotesV2Events(
   });
 
   // + Insert bar
-  container.querySelector("#nv2-insert-toggle")?.addEventListener("click", () => {
+  container.querySelector("#nv2-insert-toggle")?.addEventListener("click", (ev) => {
+    if (isRichEditorMountedForCurrentNote() && v2EditorHandle) {
+      state.notesInsertBarOpen = false;
+      v2EditorHandle.openInsertMenu(ev.currentTarget as HTMLElement);
+      return;
+    }
     state.notesInsertBarOpen = !state.notesInsertBarOpen;
     if (!state.notesInsertBarOpen) state.notesInsertMode = "";
     renderNotesV2View(container, actions, deps);
@@ -1591,98 +2134,14 @@ function bindNotesV2Events(
   fileInput?.addEventListener("change", () => {
     const f = fileInput.files?.[0];
     if (!f) return;
-    if (f.size > MAX_NOTES_ASSET_BYTES) {
-      actions.onToast?.(t("notes.asset_too_large"), "danger");
-      fileInput.value = "";
-      return;
-    }
-    void f.arrayBuffer().then(async (buf) => {
-      const res = await sidecarImportNoteAsset({
-        note_id: detail.note_id,
-        filename: f.name,
-        data_b64: deps.arrayBufferToBase64(buf),
-        alt: f.name,
-      });
-      if (res.ok && res.note) {
-        state.notesActiveDetail = res.note;
-        state.notesInsertBarOpen = false;
-        renderNotesV2View(container, actions, deps);
-      } else {
-        actions.onToast?.(
-          t("notes.asset_import_failed", { error: res.error || "Upload failed" }),
-          "danger"
-        );
-      }
-    });
+    importNoteFilesForNote(detail, [f], false, container, actions, deps);
+    fileInput.value = "";
   });
 
   container.querySelectorAll("[data-nv2-insert]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const kind = (btn as HTMLElement).getAttribute("data-nv2-insert") ?? "";
-      if (kind === "link") {
-        state.notesInsertMode = "link";
-        renderNotesV2View(container, actions, deps);
-        (document.getElementById("nv2-link-url-input") as HTMLInputElement | null)?.focus();
-      } else if (kind === "media") {
-        fileInput?.click();
-      } else if (kind === "capture_tab") {
-        actions.onClipActivePageToNote?.(detail.note_id);
-      } else if (kind === "assist") {
-        state.notesInsertMode = "assist";
-        renderNotesV2View(container, actions, deps);
-      } else if (kind === "action") {
-        const nextActions: NoteActionItem[] = [
-          ...(detail.action_items ?? []),
-          { text: t("notes.default_action_text"), done: false },
-        ];
-        void sidecarSaveNoteV2({ note_id: detail.note_id, action_items: nextActions }).then((res) => {
-          if (res.ok && res.note) {
-            state.notesActiveDetail = res.note;
-            state.notesInsertBarOpen = false;
-            renderNotesV2View(container, actions, deps);
-          }
-        });
-      } else if (kind === "transcript") {
-        state.notesTranscriptOpen = true;
-        state.notesInsertBarOpen = false;
-        renderNotesV2View(container, actions, deps);
-      } else if (kind === "table") {
-        const nextBlocks = buildUpdatedBlocksFromDetail(detail, {
-          appendBlocks: [
-            {
-              type: "table",
-              headers: [t("notes.table_col_item"), t("notes.table_col_status")],
-              rows: [[t("notes.table_sample_row"), t("notes.table_sample_status")]],
-            },
-          ],
-        });
-        void sidecarSaveNoteV2({
-          note_id: detail.note_id,
-          blocks: nextBlocks,
-          schema_version: 2,
-        }).then((res) => {
-          if (res.ok && res.note) {
-            state.notesActiveDetail = res.note;
-            state.notesInsertBarOpen = false;
-            renderNotesV2View(container, actions, deps);
-          }
-        });
-      } else if (kind === "divider") {
-        const nextBlocks = buildUpdatedBlocksFromDetail(detail, {
-          appendBlocks: [{ type: "divider" }],
-        });
-        void sidecarSaveNoteV2({
-          note_id: detail.note_id,
-          blocks: nextBlocks,
-          schema_version: 2,
-        }).then((res) => {
-          if (res.ok && res.note) {
-            state.notesActiveDetail = res.note;
-            state.notesInsertBarOpen = false;
-            renderNotesV2View(container, actions, deps);
-          }
-        });
-      }
+      triggerInsertAction(kind, container, detail, actions, deps, fileInput);
     });
   });
 
@@ -1891,6 +2350,8 @@ function bindNotesV2Events(
       void sidecarRestoreNoteVersion(detail.note_id, vid).then((res) => {
         if (res.ok && res.note) {
           state.notesActiveDetail = res.note;
+          v2ForceReloadNoteId = res.note.note_id;
+          notesEditorApi.replaceAll(res.note.notes_body, { emitSave: false, resetHistory: true });
           void actions.onRefreshNotes(true);
         }
       });
@@ -1901,19 +2362,8 @@ function bindNotesV2Events(
     btn.addEventListener("click", () => {
       const title = (btn as HTMLElement).getAttribute("data-nv2-wikilink") ?? "";
       if (!title) return;
-      const nextBody = `${detail.notes_body || ""}\n\n[[${title}]]`.trim();
-      detail.notes_body = nextBody;
-      const nextBlocks = buildUpdatedBlocksFromDetail(detail, { notes_body: nextBody });
-      void sidecarSaveNoteV2({
-        note_id: detail.note_id,
-        notes_body: nextBody,
-        blocks: nextBlocks,
-      }).then((res) => {
-        if (res.ok && res.note) {
-          state.notesActiveDetail = res.note;
-          void loadBrainConnections(detail.note_id, container, actions, deps);
-        }
-      });
+      notesEditorApi.appendMarkdown(`[[${title}]]`);
+      void loadBrainConnections(detail.note_id, container, actions, deps);
     });
   });
 }

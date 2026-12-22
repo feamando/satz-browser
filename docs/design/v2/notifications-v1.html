@@ -480,11 +480,12 @@ button, input, select { font: inherit; color: inherit; }
   width: 100%;
   max-width: 310px;
   max-height: 460px;
-  background: var(--glass-fill);
-  backdrop-filter: var(--glass-blur);
+  background: var(--solid);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   border: 1px solid var(--line);
-  border-radius: var(--r-16);
-  box-shadow: var(--shadow-pop);
+  border-radius: var(--r-12);
+  box-shadow: 0 18px 36px -16px var(--glass-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -537,7 +538,7 @@ button, input, select { font: inherit; color: inherit; }
   gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-10);
-  background: var(--solid);
+  background: var(--field);
   border: 1px solid var(--line);
   cursor: pointer;
   transition: background var(--dur-2) var(--ease-out);
@@ -557,7 +558,7 @@ button, input, select { font: inherit; color: inherit; }
   padding: 20px 14px;
   text-align: center;
   border-radius: var(--r-12);
-  background: var(--solid);
+  background: var(--field);
   border: 1px dashed var(--line);
   color: var(--muted);
 }

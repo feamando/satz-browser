@@ -65,6 +65,7 @@ function parseArgs(argv) {
     else if (a === "--check-chat") opts.checkChat = true;
     else if (a === "--check-passwords") opts.checkPasswords = true;
     else if (a === "--check-notifications") opts.checkNotifications = true;
+    else if (a === "--check-notes-editor") opts.checkNotesEditor = true;
     else if (a === "--check-reduced-motion") opts.checkReducedMotion = true;
     else if (a === "--bench-glass") opts.benchGlass = true;
     else if (a === "--check-all-screens") opts.checkAllScreens = true;
@@ -78,7 +79,14 @@ function parseArgs(argv) {
 function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {}) {
   const nowSec = Math.floor(Date.now() / 1000);
   const nowIso = new Date().toISOString();
-  const mockState = { unlocked: true, profilesEmpty: false, slowUnlockMs: 550 };
+  const mockState = {
+    unlocked: true,
+    profilesEmpty: false,
+    slowUnlockMs: 550,
+    note1Body: "Focus on wet granite grip and [[Ultraleicht Sock Note]]. #alpine #roadmap",
+    note1UpdatedAt: nowSec - 300,
+    note1SaveCalls: [],
+  };
 
   const json = (res, data, status = 200) => {
     res.writeHead(status, { "Content-Type": "application/json" });
@@ -99,11 +107,18 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
             if (typeof patch.unlocked === "boolean") mockState.unlocked = patch.unlocked;
             if (typeof patch.profilesEmpty === "boolean") mockState.profilesEmpty = patch.profilesEmpty;
             if (typeof patch.slowUnlockMs === "number") mockState.slowUnlockMs = patch.slowUnlockMs;
+            if (typeof patch.note1Body === "string") mockState.note1Body = patch.note1Body;
+            if (typeof patch.note1UpdatedAt === "number") mockState.note1UpdatedAt = patch.note1UpdatedAt;
+            if (patch.resetNotesSaveCalls) mockState.note1SaveCalls = [];
           } catch {
             // ignore
           }
           json(res, { ok: true, ...mockState });
         });
+        return;
+      }
+      if (allScreens && reqUrl === "/__probe/notes-calls") {
+        json(res, { ok: true, calls: mockState.note1SaveCalls, note1Body: mockState.note1Body });
         return;
       }
 
@@ -460,55 +475,76 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
           });
           return;
         }
-        if (reqUrl === "/notes/v2/detail" || reqUrl === "/notes/v2/save") {
-          json(res, {
-            ok: true,
-            note: {
-              note_id: "note-1",
-              slug: "trail-sync",
-              entity_type: "meeting_note",
-              mode: "meeting",
-              kind: "meeting",
-              schema_version: 2,
-              tags: ["alpine", "roadmap"],
-              title: "Trail Route Sync and Gear Check",
-              md_rel_path: "Notes/Meetings/trail-sync.md",
-              abs_path: "~/.satz/brain/Notes/Meetings/trail-sync.md",
-              summary: "Confirmed 3-day loop & wide-fit boots test.",
-              action_items: [{ text: "Order gaiters", done: false }],
-              action_items_count: 1,
-              source_url: "",
-              source_title: "",
-              conversation_id: "conv-1",
-              duration_secs: 420,
-              word_count: 180,
-              pinned: true,
-              chat_pinned: true,
-              created_at: nowSec - 900,
-              updated_at: nowSec - 300,
-              created_iso: nowIso,
-              updated_iso: nowIso,
-              notes_body: "Focus on wet granite grip and [[Ultraleicht Sock Note]]. #alpine #roadmap",
-              transcript: [{ ts_secs: 12, ts_label: "00:12", speaker: "You", text: "Test wide toe box boots first." }],
-              transcript_text: "Test wide toe box boots first.",
-              raw_markdown: "# Trail Route Sync",
-              blocks: [
-                { type: "text", text: "Focus on wet granite grip." },
-                { type: "generated", block_id: "gen-1", action: "summarize", model: "local:gemma-4-e4b", source: "local", created_at: nowSec - 200, kept: false, content: "Key focus: wet granite outsole grip and gaiter order." },
-              ],
-              links: [
-                { link_id: "lnk-1", url: "https://alpenverein.org/huts", canonical_url: "https://alpenverein.org/huts", site: "alpenverein.org", title: "Dolomites Hut Reservation Guide", description: "Refuge booking window opens March 1.", image_rel_path: "", status: "ready" },
-              ],
-              captures: [
-                { capture_id: "cap-1", origin: "tab", source_url: "https://alpenverein.org/weather", source_title: "Alpine Forecast", quote: "Afternoon clearing above 2400m.", captured_at: nowSec - 500 },
-              ],
-              assets: [
-                { asset_id: "ast-1", rel_path: "Notes/assets/note-1/map.png", original_name: "route-elevation-profile.png", mime: "image/png", bytes: 245000, alt: "Elevation", thumb_rel_path: "" },
-              ],
-              versions: [],
-              wiki_links: ["Ultraleicht Sock Note"],
-            },
-          });
+        if (reqUrl === "/notes/v2/detail" || reqUrl === "/notes/v2/save" || reqUrl === "/notes/v2/versions/restore") {
+          const handleNoteReq = (postData) => {
+            if (reqUrl === "/notes/v2/save" && postData) {
+              mockState.note1SaveCalls.push(postData);
+              if (typeof postData.notes_body === "string") mockState.note1Body = postData.notes_body;
+            }
+            if (reqUrl === "/notes/v2/versions/restore") {
+              mockState.note1Body = "Restored version snapshot #restored";
+              mockState.note1UpdatedAt = Math.floor(Date.now() / 1000);
+            }
+            json(res, {
+              ok: true,
+              note: {
+                note_id: "note-1",
+                slug: "trail-sync",
+                entity_type: "meeting_note",
+                mode: "meeting",
+                kind: "meeting",
+                schema_version: 2,
+                tags: ["alpine", "roadmap"],
+                title: "Trail Route Sync and Gear Check",
+                md_rel_path: "Notes/Meetings/trail-sync.md",
+                abs_path: "~/.satz/brain/Notes/Meetings/trail-sync.md",
+                summary: "Confirmed 3-day loop & wide-fit boots test.",
+                action_items: [{ text: "Order gaiters", done: false }],
+                action_items_count: 1,
+                source_url: "",
+                source_title: "",
+                conversation_id: "conv-1",
+                duration_secs: 420,
+                word_count: 180,
+                pinned: true,
+                chat_pinned: true,
+                created_at: nowSec - 900,
+                updated_at: mockState.note1UpdatedAt,
+                created_iso: nowIso,
+                updated_iso: nowIso,
+                notes_body: mockState.note1Body,
+                transcript: [{ ts_secs: 12, ts_label: "00:12", speaker: "You", text: "Test wide toe box boots first." }],
+                transcript_text: "Test wide toe box boots first.",
+                raw_markdown: `# Trail Route Sync\n\n${mockState.note1Body}`,
+                blocks: [
+                  { type: "text", text: mockState.note1Body },
+                  { type: "generated", block_id: "gen-1", action: "summarize", model: "local:gemma-4-e4b", source: "local", created_at: nowSec - 200, kept: false, content: "Key focus: wet granite outsole grip and gaiter order." },
+                ],
+                links: [
+                  { link_id: "lnk-1", url: "https://alpenverein.org/huts", canonical_url: "https://alpenverein.org/huts", site: "alpenverein.org", title: "Dolomites Hut Reservation Guide", description: "Refuge booking window opens March 1.", image_rel_path: "", status: "ready" },
+                ],
+                captures: [
+                  { capture_id: "cap-1", origin: "tab", source_url: "https://alpenverein.org/weather", source_title: "Alpine Forecast", quote: "Afternoon clearing above 2400m.", captured_at: nowSec - 500 },
+                ],
+                assets: [
+                  { asset_id: "ast-1", rel_path: "Notes/assets/note-1/map.png", original_name: "route-elevation-profile.png", mime: "image/png", bytes: 245000, alt: "Elevation", thumb_rel_path: "" },
+                ],
+                versions: [],
+                wiki_links: ["Ultraleicht Sock Note"],
+              },
+            });
+          };
+          if (req.method === "POST") {
+            let raw = "";
+            req.on("data", (c) => (raw += c));
+            req.on("end", () => {
+              let parsed = null;
+              try { parsed = JSON.parse(raw || "{}"); } catch {}
+              handleNoteReq(parsed);
+            });
+          } else {
+            handleNoteReq(null);
+          }
           return;
         }
         if (reqUrl === "/notes/v2/versions") {
@@ -530,6 +566,69 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
         }
         if (reqUrl === "/notes/v2/ask" || reqUrl === "/notes/v2/assist/run") {
           json(res, { ok: true, model: "local:gemma-4-e4b", is_cloud: false, content: "Order gaiters and test wide toe box boots [1].", citations: [{ index: 1, note_id: "note-1", slug: "trail-sync", title: "Trail Route Sync", block_type: "note", excerpt: "Order gaiters" }] });
+          return;
+        }
+        if (reqUrl === "/notes/v2/links/parse") {
+          let raw = "";
+          req.on("data", (c) => (raw += c));
+          req.on("end", () => {
+            let parsedUrl = "https://example.org/";
+            try {
+              const p = JSON.parse(raw || "{}");
+              if (p.url) parsedUrl = String(p.url);
+            } catch {}
+            json(res, {
+              ok: true,
+              link: {
+                link_id: `lnk-${Date.now()}`,
+                url: parsedUrl,
+                canonical_url: parsedUrl,
+                site: parsedUrl.replace(/^https?:\/\/(?:www\.)?/i, "").split("/")[0] || parsedUrl,
+                title: `Parsed: ${parsedUrl}`,
+                description: "Extracted link summary",
+                image_rel_path: "",
+                status: "ok",
+              },
+            });
+          });
+          return;
+        }
+        if (reqUrl === "/notes/v2/assets/import") {
+          let raw = "";
+          req.on("data", (c) => (raw += c));
+          req.on("end", () => {
+            let fname = "pasted.png";
+            let noteId = "note-1";
+            try {
+              const p = JSON.parse(raw || "{}");
+              if (p.filename) fname = String(p.filename);
+              if (p.note_id) noteId = String(p.note_id);
+            } catch {}
+            mockState.note1Assets = mockState.note1Assets || [];
+            mockState.note1Assets.push({
+              asset_id: `ast-${Date.now()}-${mockState.note1Assets.length}`,
+              original_name: fname,
+              rel_path: `assets/${fname}`,
+              mime: fname.endsWith(".pdf") ? "application/pdf" : "image/png",
+              bytes: 128,
+            });
+            json(res, {
+              ok: true,
+              note: {
+                note_id: noteId,
+                slug: "trail-sync",
+                title: "Trail Route Sync",
+                kind: "manual",
+                notes_body: mockState.note1Body || "",
+                tags: ["alpine", "roadmap"],
+                pinned: false,
+                archived: false,
+                chat_pinned: false,
+                updated_at: nowSec,
+                assets: mockState.note1Assets,
+              },
+            });
+          });
           return;
         }
         if (reqUrl === "/audio/status") {
@@ -847,6 +946,12 @@ function tauriStubScript(baseUrl, { allScreens = false, hardening = false } = {}
       },
       unregisterCallback(id) { cbs.delete(id); },
       async invoke(cmd, args) {
+        if (cmd === "validate_notes_paste_asset") {
+          return {
+            filename: (args && (args.filename || args.fileName)) || "pasted.png",
+            data_b64: (args && (args.dataB64 || args.data_b64)) || "",
+          };
+        }
         if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe", verified: true };
         if (cmd === "get_conversation" || cmd === "get_conversation_bundle") {
           const cid = (args && (args.conversationId || args.conversation_id)) || "conv-1";
@@ -1219,10 +1324,10 @@ async function run() {
     throw new Error("dist/index.html missing; run `npm run build` first");
   }
   const chromeBin = findChrome();
-  const useMockShell = Boolean(opts.checkAllScreens || opts.checkPasswords || opts.checkNotifications || opts.checkHardening);
+  const useMockShell = Boolean(opts.checkAllScreens || opts.checkPasswords || opts.checkNotifications || opts.checkHardening || opts.checkNotesEditor);
   const { server, baseUrl } = await startStaticServer(DIST_DIR, {
     allScreens: useMockShell,
-    cspHeader: opts.checkHardening ? TARGET_MAIN_UI_CSP : "",
+    cspHeader: opts.checkHardening || opts.checkNotesEditor ? TARGET_MAIN_UI_CSP : "",
   });
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-cdp-"));
 
@@ -1296,6 +1401,7 @@ async function run() {
             localStorage.setItem("satz.ui.layout", "floating");
             ${opts.checkPasswords ? 'localStorage.setItem("passwords.v2", "true");' : ""}
             ${opts.checkNotifications ? 'localStorage.setItem("notifications.v1", "true");' : ""}
+            ${opts.checkNotesEditor ? 'localStorage.setItem("notes.wysiwyg", "true");' : ""}
           `,
         });
         await client.send("Page.reload", { ignoreCache: true });
@@ -2132,6 +2238,13 @@ async function run() {
                 await new Promise(r => setTimeout(r, 50));
               }
               const initialFeedCount = document.querySelectorAll("#notif-feed-popover .notif-row").length;
+              const popEl = document.getElementById("notif-feed-popover");
+              const popCs = popEl ? getComputedStyle(popEl) : null;
+              const bgStr = popCs ? popCs.backgroundColor : "";
+              const rgbaMatch = bgStr.match(/rgba?\\(([^)]+)\\)/);
+              const bgParts = rgbaMatch ? rgbaMatch[1].split(",").map((v) => Number(v.trim())) : [];
+              const bgAlpha = bgParts.length === 4 ? bgParts[3] : (bgParts.length === 3 ? 1 : 0);
+              const feedOpaqueOk = Boolean(popEl && !popEl.classList.contains("glass") && bgAlpha >= 0.99 && (popCs?.backdropFilter || "none") === "none");
               const scrollEl = document.getElementById("notif-feed-scroll-list");
               if (scrollEl) {
                 scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -2160,6 +2273,8 @@ async function run() {
                 stackCapped: visBanners > 0 && visBanners <= maxExpected && moreVisible,
                 initialFeedCount,
                 pagedFeedCount,
+                feedBg: bgStr,
+                feedOpaqueOk,
                 feedPaged: initialFeedCount >= 50 && pagedFeedCount > initialFeedCount,
                 jumpedConv,
                 activatedOk,
@@ -2181,6 +2296,7 @@ async function run() {
                 (s1?.overflowAfterArrival ?? 1) <= 0 &&
                 rightClickOk &&
                 s3?.stackCapped &&
+                s3?.feedOpaqueOk &&
                 s3?.feedPaged &&
                 s3?.jumpedToTarget &&
                 (s3?.rtlOverflow ?? 1) <= 0
@@ -2189,6 +2305,10 @@ async function run() {
             rightClickOk,
             ...s3,
           };
+        }
+
+        if (opts.checkNotesEditor) {
+          metrics.notesEditorCheck = await runNotesEditorProbe({ baseUrl, client, vp, theme });
         }
 
         if (opts.checkReducedMotion && vp.name === "desktop-1200") {
@@ -2254,6 +2374,7 @@ async function run() {
           (!c.notificationsCheck || c.notificationsCheck.ok) &&
           (!c.allScreens || c.allScreens.ok) &&
           (!c.hardeningCheck || c.hardeningCheck.ok) &&
+          (!c.notesEditorCheck || c.notesEditorCheck.ok) &&
           (!c.reducedMotionCheck || c.reducedMotionCheck.ok)
       ),
       checkV2Tokens: opts.checkV2Tokens,
@@ -2509,8 +2630,10 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   await waitForSel(".nv2-shell");
   await waitForSel(".nv2-row");
   await clickSel(".nv2-row");
+  await waitForSel(".nv2-editor .ProseMirror");
   await clickSel("#nv2-insert-toggle");
-  await waitForSel(".nv2-insert-bar");
+  await waitForSel(".nv2-slash-menu, .nv2-insert-bar");
+  await pressEscape();
   const checkNotesSidebarLayout = async (phase) => {
     const info = await evalJs(`(() => {
       const lib = document.querySelector(".nv2-library");
@@ -2657,6 +2780,956 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
     loggedErrors: { ...loggedErrors, errLogTexts },
     preReloadCspViolations: preReloadCsp,
     screens,
+  };
+}
+
+async function runNotesEditorProbe({ baseUrl, client, vp, theme }) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const evalJs = async (expression) => {
+    const res = await client.send("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.text || res.exceptionDetails.exception?.description || "Runtime exception");
+    }
+    return res.result?.value;
+  };
+  const waitFor = async (sel, timeoutMs = 4000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const ok = await evalJs(`Boolean(document.querySelector(${JSON.stringify(sel)}))`);
+      if (ok) return true;
+      await sleep(40);
+    }
+    return false;
+  };
+
+  await fetch(`${baseUrl}/__probe/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      resetNotesSaveCalls: true,
+      note1Body: "Focus on wet granite grip and [[Ultraleicht Sock Note]]. #alpine #roadmap",
+      note1UpdatedAt: Math.floor(Date.now() / 1000) - 300,
+    }),
+  });
+
+  // 1. Open Notes & wait for lazy WYSIWYG mount (switch to editor pane on 390px mobile)
+  await evalJs(`document.querySelector('#region-rail [data-conv-id="sys-notes"]')?.click()`);
+  if (vp.width < 600) {
+    await sleep(120);
+    await evalJs(`document.querySelector('[data-nv2-phone-pane="editor"]')?.click()`);
+  }
+  const mounted = await waitFor(".nv2-editor .ProseMirror", 5000);
+  if (!mounted) throw new Error("Notes WYSIWYG editor failed to mount");
+  await sleep(650);
+  const afterOpenCalls = (await (await fetch(`${baseUrl}/__probe/notes-calls`)).json()).calls.length;
+
+  // 2. Focus, select text, toggle Markdown -> Rich, force library re-render: zero saves!
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    pm?.focus();
+    const walker = document.createTreeWalker(pm, NodeFilter.SHOW_TEXT);
+    const t = walker.nextNode();
+    if (t && t.nodeValue && t.nodeValue.length > 5) {
+      const r = document.createRange();
+      r.setStart(t, 0);
+      r.setEnd(t, 5);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(r);
+    }
+    document.querySelector('[data-nv2-editor-mode="markdown"]')?.click();
+  })()`);
+  await sleep(100);
+  const mdTextareaVal = await evalJs(`document.getElementById("notes-body-editor")?.value || ""`);
+  await evalJs(`document.querySelector('[data-nv2-editor-mode="rich"]')?.click()`);
+  await waitFor(".nv2-editor .ProseMirror", 2000);
+  await evalJs(`document.getElementById("nv2-history-btn")?.click()`);
+  await sleep(650);
+  const afterNoEditCalls = (await (await fetch(`${baseUrl}/__probe/notes-calls`)).json()).calls.length;
+
+  // 3. Type real characters, verify save fires, select word, force re-render, verify selection & Undo survive!
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    pm?.focus();
+    const sel = window.getSelection();
+    if (sel && pm) sel.collapse(pm.firstChild || pm, 0);
+  })()`);
+  await client.send("Input.insertText", { text: "TypedToken " });
+  await sleep(750);
+  const afterTypeCalls = (await (await fetch(`${baseUrl}/__probe/notes-calls`)).json()).calls;
+  const savedTyped = afterTypeCalls.some((c) => String(c.notes_body || "").includes("TypedToken"));
+
+  // Select inside TypedToken and force re-render via History toggle
+  const selSurvives = await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    pm?.focus();
+    const w = document.createTreeWalker(pm, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = w.nextNode())) {
+      const idx = (node.nodeValue || "").indexOf("TypedToken");
+      if (idx >= 0) {
+        const r = document.createRange();
+        r.setStart(node, idx);
+        r.setEnd(node, idx + 5);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+        break;
+      }
+    }
+    const before = window.getSelection()?.toString() || "";
+    document.getElementById("nv2-history-btn")?.click();
+    const after = window.getSelection()?.toString() || "";
+    const active = Boolean(document.activeElement && pm?.contains(document.activeElement));
+    return { before, after, active, same: before === "Typed" && after === "Typed" && active };
+  })()`);
+
+  // Dispatch Mod+Z Undo after re-render
+  const isMac = process.platform === "darwin";
+  await client.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "z",
+    code: "KeyZ",
+    windowsVirtualKeyCode: 90,
+    modifiers: isMac ? 4 : 2,
+    commands: ["undo"],
+  });
+  await client.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "z",
+    code: "KeyZ",
+    windowsVirtualKeyCode: 90,
+    modifiers: isMac ? 4 : 2,
+  });
+  await sleep(100);
+  const afterUndoText = await evalJs(`document.querySelector(".nv2-editor .ProseMirror")?.textContent || ""`);
+  const undoWorked = !afterUndoText.includes("TypedToken");
+
+  // Wait past debounce so autosave settles, then test external-edit Reload
+  await sleep(700);
+  const callsBeforeReload = (await (await fetch(`${baseUrl}/__probe/notes-calls`)).json()).calls.length;
+  await fetch(`${baseUrl}/__probe/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      note1Body: "Reloaded from disk with [[Target]] and #diskcheck.",
+      note1UpdatedAt: Math.floor(Date.now() / 1000) + 60,
+    }),
+  });
+  await evalJs(`document.querySelector('[data-nv2-kind="all"]')?.click()`);
+  if (vp.width < 600) {
+    await sleep(150);
+    await evalJs(`document.querySelector('[data-nv2-phone-pane="editor"]')?.click()`);
+  }
+  const bannerShown = await waitFor("#nv2-ext-reload-btn", 2000);
+  await evalJs(`document.getElementById("nv2-ext-reload-btn")?.click()`);
+  await sleep(200);
+  const afterReloadText = await evalJs(`document.querySelector(".nv2-editor .ProseMirror")?.textContent || ""`);
+  const callsAfterReload = (await (await fetch(`${baseUrl}/__probe/notes-calls`)).json()).calls.length;
+
+  const typeChars = async (str) => {
+    for (const ch of str) {
+      await client.send("Input.insertText", { text: ch });
+    }
+  };
+  const sendKey = async (key, code, vk, modifiers = 0, commands) => {
+    const payload = { type: "keyDown", key, code, windowsVirtualKeyCode: vk, modifiers };
+    if (commands) payload.commands = commands;
+    await client.send("Input.dispatchKeyEvent", payload);
+    await client.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      modifiers,
+    });
+  };
+  const modBit = process.platform === "darwin" ? 4 : 2;
+  const focusEditorEnd = async () => {
+    await evalJs(`(() => {
+      const pm = document.querySelector(".nv2-editor .ProseMirror");
+      pm?.focus();
+      const range = document.createRange();
+      range.selectNodeContents(pm);
+      range.collapse(false);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    })()`);
+  };
+
+  // M3 checks: Format bar / phone Aa sheet, InputRules, Shortcuts, Slash+Insert, Table, Links, Wikilinks, Tags
+  const phoneSheetOk = await evalJs(`(() => {
+    const aa = document.querySelector(".nv2-format-aa-btn");
+    const bar = document.querySelector(".nv2-editor-format-bar");
+    const isPhone = window.innerWidth <= 760;
+    if (!aa || !bar) return false;
+    if (!isPhone) return getComputedStyle(bar).display !== "none" && getComputedStyle(aa).display === "none";
+    aa.click();
+    const open = Boolean(document.querySelector(".nv2-format-sheet.is-open"));
+    aa.click();
+    return open && getComputedStyle(bar).display === "none" && getComputedStyle(aa).display !== "none";
+  })()`);
+
+  // Ensure clean slate by appending new paragraph at end and testing all InputRules
+  await focusEditorEnd();
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("# H1Rule");
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("## H2Rule");
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("### H3Rule");
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("- DashItem");
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("* StarItem");
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("1. NumItem");
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("[] TaskBracket");
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("- [ ] TaskDash");
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("> QuoteRule");
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("```js ");
+  await typeChars("const k = 1;");
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("---");
+  await typeChars("Check **boldrule** *itrule* ~~strkrule~~ `coderule` [[WikiRule]] #tagrule ");
+
+  const inputRuleDom = await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    return {
+      h1: Array.from(pm.querySelectorAll("h1")).some((n) => n.textContent.includes("H1Rule")),
+      h2: Array.from(pm.querySelectorAll("h2")).some((n) => n.textContent.includes("H2Rule")),
+      h3: Array.from(pm.querySelectorAll("h3")).some((n) => n.textContent.includes("H3Rule")),
+      ulCount: pm.querySelectorAll("ul:not([data-type='taskList']) > li").length,
+      ol: pm.querySelectorAll("ol").length >= 1,
+      taskCount: pm.querySelectorAll("li[data-type='taskItem']").length,
+      quote: Array.from(pm.querySelectorAll("blockquote")).some((n) => n.textContent.includes("QuoteRule")),
+      codeblock: Array.from(pm.querySelectorAll("pre")).some((n) => n.textContent.includes("const k = 1;")),
+      hr: pm.querySelectorAll("hr").length >= 1,
+      strong: Array.from(pm.querySelectorAll("strong")).some((n) => n.textContent === "boldrule"),
+      em: Array.from(pm.querySelectorAll("em")).some((n) => n.textContent === "itrule"),
+      strike: Array.from(pm.querySelectorAll("s")).some((n) => n.textContent === "strkrule"),
+      code: Array.from(pm.querySelectorAll("p code")).some((n) => n.textContent === "coderule"),
+      wikilink: Boolean(pm.querySelector('[data-nv2-wikilink="WikiRule"].nv2-chip-wikilink.is-unknown')),
+      tag: Boolean(pm.querySelector('[data-nv2-tag="tagrule"].nv2-chip-tag')),
+    };
+  })()`);
+
+  // Test Shortcuts: Mod+Shift+7/8/9, Mod+Alt+1/2/3/0, Mod+B/I/Shift+X/E, Mod+Enter on taskItem
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("ShortcutText");
+  await sendKey("1", "Digit1", 49, modBit | 1);
+  const scH1 = await evalJs(`Array.from(document.querySelectorAll(".nv2-editor h1")).some((n) => n.textContent.includes("ShortcutText"))`);
+  await sendKey("2", "Digit2", 50, modBit | 1);
+  const scH2 = await evalJs(`Array.from(document.querySelectorAll(".nv2-editor h2")).some((n) => n.textContent.includes("ShortcutText"))`);
+  await sendKey("3", "Digit3", 51, modBit | 1);
+  const scH3 = await evalJs(`Array.from(document.querySelectorAll(".nv2-editor h3")).some((n) => n.textContent.includes("ShortcutText"))`);
+  await sendKey("0", "Digit0", 48, modBit | 1);
+  const scP = await evalJs(`Array.from(document.querySelectorAll(".nv2-editor p")).some((n) => n.textContent.includes("ShortcutText"))`);
+  await sendKey("7", "Digit7", 55, modBit | 8);
+  const scOl = await evalJs(`Array.from(document.querySelectorAll(".nv2-editor ol")).some((n) => n.textContent.includes("ShortcutText"))`);
+  await sendKey("8", "Digit8", 56, modBit | 8);
+  const scUl = await evalJs(`Array.from(document.querySelectorAll(".nv2-editor ul:not([data-type='taskList'])")).some((n) => n.textContent.includes("ShortcutText"))`);
+  await sendKey("8", "Digit8", 56, modBit | 8); // lift back out of bulletList before blockquote toggle
+  await sendKey("9", "Digit9", 57, modBit | 8);
+  const scQuote = await evalJs(`Array.from(document.querySelectorAll(".nv2-editor blockquote")).some((n) => n.textContent.includes("ShortcutText"))`);
+  await sendKey("9", "Digit9", 57, modBit | 8);
+
+  // Select inline word "ShortcutText" for Mod+B / I / Shift+X / E / K
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const w = document.createTreeWalker(pm, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = w.nextNode())) {
+      const idx = (node.nodeValue || "").indexOf("ShortcutText");
+      if (idx >= 0) {
+        const r = document.createRange();
+        r.setStart(node, idx);
+        r.setEnd(node, idx + 8);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+        break;
+      }
+    }
+  })()`);
+  await sleep(50);
+  const bubbleVisible = await evalJs(`!document.querySelector(".nv2-editor-bubble")?.hidden`);
+  await sendKey("b", "KeyB", 66, modBit);
+  await sendKey("i", "KeyI", 73, modBit);
+  await sendKey("x", "KeyX", 88, modBit | 8);
+  const scInlineBeforeCode = await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    return {
+      b: Array.from(pm.querySelectorAll("strong")).some((n) => n.textContent.includes("Shortcut")),
+      i: Array.from(pm.querySelectorAll("em")).some((n) => n.textContent.includes("Shortcut")),
+      x: Array.from(pm.querySelectorAll("s")).some((n) => n.textContent.includes("Shortcut")),
+    };
+  })()`);
+  await sendKey("e", "KeyE", 69, modBit);
+  const scCode = await evalJs(`Array.from(document.querySelectorAll(".nv2-editor p code")).some((n) => n.textContent.includes("Shortcut"))`);
+  await sendKey("e", "KeyE", 69, modBit); // unwrap inline code so Mod+K can test href link marks cleanly
+  const scInline = { ...scInlineBeforeCode, c: Boolean(scCode) };
+
+  // Mod+K inside editor: invalid scheme rejection + valid https link
+  await sendKey("k", "KeyK", 75, modBit);
+  await waitFor(".nv2-link-pop:not([hidden])", 1500);
+  const linkCheck = await evalJs(`(() => {
+    const pop = document.querySelector(".nv2-link-pop");
+    const inputs = pop?.querySelectorAll("input");
+    const urlIn = inputs?.[1];
+    const applyBtn = pop?.querySelector(".btn--primary");
+    if (!urlIn || !applyBtn) return { ok: false };
+    urlIn.value = "javascript:alert(1)";
+    applyBtn.click();
+    const errText = pop.querySelector(".nv2-link-pop-err")?.textContent?.trim() || "";
+    const hasBad = Boolean(document.querySelector('.nv2-editor a[href^="javascript:"]'));
+    urlIn.value = "https://example.org/spec";
+    applyBtn.click();
+    const linkEl = document.querySelector('.nv2-editor a.nv2-editor-link[href="https://example.org/spec"]');
+    return {
+      rejectedBad: Boolean(errText) && !hasBad,
+      createdGood: Boolean(linkEl),
+    };
+  })()`);
+
+  // Mod+Enter toggles a task item
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const p = document.querySelector('.nv2-editor li[data-type="taskItem"] p');
+    if (!p) return;
+    pm?.focus();
+    const r = document.createRange();
+    r.selectNodeContents(p);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  })()`);
+  await sendKey("Enter", "Enter", 13, modBit);
+  const taskToggled = await evalJs(`Boolean(document.querySelector('.nv2-editor li[data-type="taskItem"][data-checked="true"]'))`);
+
+  // Global Mod+K outside editor still focuses sidebar search input
+  await evalJs(`document.getElementById("notes-title-input")?.focus()`);
+  await sendKey("k", "KeyK", 75, modBit);
+  const globalModKOk = await evalJs(`document.activeElement?.id === "nv2-cmd-input" || (window.innerWidth < 600 && document.querySelector(".nv2-shell.is-phone-library"))`);
+  if (vp.width < 600) {
+    await evalJs(`document.querySelector('[data-nv2-phone-pane="editor"]')?.click()`);
+    await sleep(80);
+  }
+
+  // Slash `/` menu + Unified `+Insert` button + Table 3x3 + Tab cell nav + +Row/+Col + Alignment
+  await focusEditorEnd();
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("/");
+  const slashOpened = await waitFor(".nv2-slash-menu:not([hidden])", 1500);
+  await evalJs(`document.querySelector('.nv2-slash-menu [data-nv2-slash-id="table"]')?.click()`);
+  await sleep(80);
+  const tableInit = await evalJs(`(() => {
+    const tbl = document.querySelector(".nv2-editor table");
+    return tbl ? { rows: tbl.querySelectorAll("tr").length, cols: tbl.querySelectorAll("tr:first-child th, tr:first-child td").length } : null;
+  })()`);
+  // Navigate cell with Tab + click +Row/+Col/Center align
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const firstTh = document.querySelector(".nv2-editor table th p");
+    if (!firstTh) return;
+    pm?.focus();
+    const r = document.createRange();
+    r.selectNodeContents(firstTh);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  })()`);
+  await sendKey("Tab", "Tab", 9);
+  const activeColAfterTab = await evalJs(`(() => {
+    const sel = window.getSelection()?.anchorNode;
+    const cell = (sel instanceof Element ? sel : sel?.parentElement)?.closest("th,td");
+    const row = cell?.parentElement;
+    return row ? Array.from(row.children).indexOf(cell) : -1;
+  })()`);
+  await evalJs(`document.querySelector('[data-nv2-tbl-act="add_row"]')?.click()`);
+  await evalJs(`document.querySelector('[data-nv2-tbl-act="add_col"]')?.click()`);
+  await evalJs(`document.querySelector('[data-nv2-tbl-act="align_center"]')?.click()`);
+  const tableAfterEdit = await evalJs(`(() => {
+    const tbl = document.querySelector(".nv2-editor table");
+    return tbl ? {
+      rows: tbl.querySelectorAll("tr").length,
+      cols: tbl.querySelectorAll("tr:first-child th, tr:first-child td").length,
+      centeredCells: tbl.querySelectorAll('[data-align="center"]').length,
+    } : null;
+  })()`);
+
+  // Toggle Markdown view -> confirm :boldrule:, :---, :[[WikiRule]]:, #tagrule:, table alignment
+  await evalJs(`document.querySelector('[data-nv2-editor-mode="markdown"]')?.click()`);
+  await sleep(100);
+  const m3Markdown = await evalJs(`document.getElementById("notes-body-editor")?.value || ""`);
+  await evalJs(`document.querySelector('[data-nv2-editor-mode="rich"]')?.click()`);
+  await waitFor(".nv2-editor .ProseMirror", 2000);
+
+  // Unknown wikilink click -> offer popover -> create note -> becomes solid, plus tag chip filter
+  await evalJs(`document.querySelector('[data-nv2-wikilink="WikiRule"]')?.click()`);
+  const offerShown = await waitFor(".nv2-wikilink-offer:not([hidden])", 1500);
+  await evalJs(`document.querySelector(".nv2-wikilink-offer .btn--primary")?.click()`);
+  await sleep(200);
+  await evalJs(`document.querySelector('[data-nv2-tag="tagrule"]')?.click()`);
+  await sleep(150);
+  const tagFilterSelected = await evalJs(`document.getElementById("nv2-tag-select")?.value || ""`);
+  await evalJs(`(() => { const s = document.getElementById("nv2-tag-select"); if (s) { s.value = ""; s.dispatchEvent(new Event("change", { bubbles: true })); } })()`);
+  await sleep(150);
+  if (vp.width < 600) {
+    await evalJs(`document.querySelector('[data-nv2-phone-pane="editor"]')?.click()`);
+    await sleep(80);
+  }
+  await evalJs(`document.getElementById("nv2-insert-toggle")?.click()`);
+  const insertBtnOpensUnified = await waitFor(".nv2-slash-menu:not([hidden])", 1500);
+  await evalJs(`document.querySelector('.nv2-slash-menu [data-nv2-slash-id="link"]')?.click()`);
+  const slashInsertLinkOpened = await waitFor("#nv2-link-url-input", 1500);
+  await evalJs(`document.getElementById("nv2-insert-cancel")?.click()`);
+
+  const m3Ok = Boolean(
+    phoneSheetOk &&
+      inputRuleDom.h1 &&
+      inputRuleDom.h2 &&
+      inputRuleDom.h3 &&
+      inputRuleDom.ulCount >= 2 &&
+      inputRuleDom.ol &&
+      inputRuleDom.taskCount >= 2 &&
+      inputRuleDom.quote &&
+      inputRuleDom.codeblock &&
+      inputRuleDom.hr &&
+      inputRuleDom.strong &&
+      inputRuleDom.em &&
+      inputRuleDom.strike &&
+      inputRuleDom.code &&
+      inputRuleDom.wikilink &&
+      inputRuleDom.tag &&
+      scH1 &&
+      scH2 &&
+      scH3 &&
+      scP &&
+      scOl &&
+      scUl &&
+      scQuote &&
+      bubbleVisible &&
+      scInline.b &&
+      scInline.i &&
+      scInline.x &&
+      scInline.c &&
+      linkCheck.rejectedBad &&
+      linkCheck.createdGood &&
+      taskToggled &&
+      globalModKOk &&
+      slashOpened &&
+      tableInit?.rows === 3 &&
+      tableInit?.cols === 3 &&
+      activeColAfterTab === 1 &&
+      tableAfterEdit?.rows === 4 &&
+      tableAfterEdit?.cols === 4 &&
+      tableAfterEdit?.centeredCells >= 4 &&
+      m3Markdown.includes("**boldrule**") &&
+      m3Markdown.includes(":---:") &&
+      m3Markdown.includes("[[WikiRule]]") &&
+      m3Markdown.includes("#tagrule") &&
+      offerShown &&
+      tagFilterSelected === "tagrule" &&
+      insertBtnOpensUnified &&
+      slashInsertLinkOpened
+  );
+
+  // M4 checks: paste bare URL, paste URL over selection, paste Markdown, paste hostile HTML + remote_image click-to-load, paste/drop file, copy Markdown+HTML
+  const pasteHtmlRes = await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    pm?.focus();
+    const sel = window.getSelection();
+    const r = document.createRange();
+    r.selectNodeContents(pm);
+    r.collapse(false);
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    return true;
+  })()`);
+  await sendKey("Enter", "Enter", 13);
+
+  // 4a. Paste Markdown text
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "## PastedMD\\n\\n- **mdBold** item");
+    pm.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+  })()`);
+
+  // 4b. Paste hostile Google Docs / web HTML with script, onerror, javascript: link, and remote HTTPS + HTTP img
+  await focusEditorEnd();
+  await sendKey("Enter", "Enter", 13);
+  await sendKey("Enter", "Enter", 13);
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const dt = new DataTransfer();
+    dt.setData("text/html", '<h2 onclick="alert(1)">SanitizedTitle</h2><script>window.__xssPasted=true</script><p><b style="font-weight:normal">NormalDocs</b> <b>RealBold</b> <a href="javascript:alert(2)">Bad</a> <a href="https://docs.example.org">Good</a> <img src="https://cdn.example.org/pic.png" alt="Chart" onerror="window.__xssPasted=true"> <img src="http://plain.example.org/x.png" alt="Insecure"></p>');
+    dt.setData("text/plain", "SanitizedTitle fallback");
+    pm.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+  })()`);
+  await sleep(60);
+  const m4Html = await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const mdHeading = Array.from(pm.querySelectorAll("h2")).some((n) => n.textContent === "PastedMD");
+    const htmlHeading = Array.from(pm.querySelectorAll("h2")).some((n) => n.textContent === "SanitizedTitle");
+    const normalDocsNotBold = !Array.from(pm.querySelectorAll("strong")).some((n) => n.textContent.includes("NormalDocs"));
+    const realBold = Array.from(pm.querySelectorAll("strong")).some((n) => n.textContent.includes("RealBold"));
+    const noBadScriptOrHref = !window.__xssPasted && !pm.querySelector('script, [onclick], a[href^="javascript:"]');
+    const noAutoImg = pm.querySelectorAll("img:not(.ProseMirror-separator)").length === 0;
+    const placeholders = pm.querySelectorAll(".nv2-remote-img");
+    const httpsBtn = placeholders[0]?.querySelector("button");
+    const httpBtn = placeholders[1]?.querySelector("button");
+    const httpsPending = httpsBtn && !httpsBtn.disabled && httpsBtn.textContent === "Load image";
+    const httpBlocked = httpBtn && httpBtn.disabled;
+    httpsBtn?.click();
+    const imgAfterClick = Boolean(placeholders[0]?.querySelector("img.nv2-remote-img-el"));
+    return {
+      mdHeading,
+      htmlHeading,
+      normalDocsNotBold,
+      realBold,
+      noBadScriptOrHref,
+      noAutoImg,
+      httpsPending,
+      httpBlocked,
+      imgAfterClick,
+    };
+  })()`);
+
+  // 4c. Paste URL over selection -> becomes link mark
+  await focusEditorEnd();
+  await sendKey("Enter", "Enter", 13);
+  await typeChars("WrapSelection");
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const w = document.createTreeWalker(pm, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = w.nextNode())) {
+      const idx = (node.nodeValue || "").indexOf("WrapSelection");
+      if (idx >= 0) {
+        const r = document.createRange();
+        r.setStart(node, idx);
+        r.setEnd(node, idx + "WrapSelection".length);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+        break;
+      }
+    }
+  })()`);
+  await sleep(40);
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "https://wrapped.example.org");
+    pm.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+  })()`);
+  const urlWrappedOk = await evalJs(`Boolean(document.querySelector('.nv2-editor a.nv2-editor-link[href="https://wrapped.example.org"]'))`);
+
+  // 4d. Copy selected heading + next paragraph -> writes full Markdown to text/plain and schema HTML to text/html
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const h = Array.from(pm.querySelectorAll("h2")).find((n) => n.textContent === "SanitizedTitle");
+    const p = h?.nextElementSibling;
+    if (!h || !p) return false;
+    const r = document.createRange();
+    r.setStart(h.firstChild || h, 0);
+    r.setEnd(p, p.childNodes.length);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    return true;
+  })()`);
+  await sleep(60);
+  const copyOut = await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const dt = new DataTransfer();
+    pm.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: dt }));
+    return {
+      plain: dt.getData("text/plain"),
+      html: dt.getData("text/html"),
+      ok:
+        dt.getData("text/plain").includes("## SanitizedTitle") &&
+        dt.getData("text/plain").includes("**RealBold**") &&
+        dt.getData("text/html").includes("<h2") &&
+        dt.getData("text/html").includes("<strong>"),
+    };
+  })()`);
+
+  // 4e. Paste bare URL on empty block -> becomes link card
+  await focusEditorEnd();
+  await sendKey("Enter", "Enter", 13);
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "https://card.example.org/guide");
+    pm.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+  })()`);
+  const bareUrlCardOk = await waitFor('.nv2-link-card', 2000);
+  await sleep(700); // wait for debounced autosave from earlier edits to finish before testing asset paste/drop
+
+  // 4f. Paste image file -> triggers asset import flow
+  await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const dt = new DataTransfer();
+    const f = new File([new Uint8Array([137, 80, 78, 71])], "pasted-m4.png", { type: "image/png" });
+    dt.items.add(f);
+    pm.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+  })()`);
+  let pastedRendered = false;
+  for (let i = 0; i < 40; i++) {
+    pastedRendered = await evalJs(`Boolean(Array.from(document.querySelectorAll("#notes-v2-assets-list .nv2-tile-meta b")).some((el) => (el.textContent || "").includes("pasted-m4.png")))`);
+    if (pastedRendered) break;
+    await sleep(50);
+  }
+  const filePastedOk = pastedRendered;
+  if (vp.width < 600) {
+    await evalJs(`document.querySelector('[data-nv2-phone-pane="editor"]')?.click()`);
+    await sleep(60);
+  }
+  const dropOk = await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    if (!pm) return false;
+    const p = pm.querySelector("p");
+    p?.scrollIntoView({ block: "center" });
+    const rect = (p || pm).getBoundingClientRect();
+    const cx = Math.round(rect.left + Math.min(24, rect.width / 2));
+    const cy = Math.round(rect.top + Math.min(10, rect.height / 2));
+    const dt = new DataTransfer();
+    const f = new File(["pdf"], "dropped-m4.pdf", { type: "application/pdf" });
+    dt.items.add(f);
+    window.__probeDropEvtDebug = { dtFilesLen: dt.files.length, dtItemsLen: dt.items.length, cx, cy, targetTag: (p || pm).tagName };
+    pm.dispatchEvent(new DragEvent("dragover", {
+      bubbles: true,
+      cancelable: true,
+      clientX: cx,
+      clientY: cy,
+      dataTransfer: dt,
+    }));
+    pm.dispatchEvent(new DragEvent("drop", {
+      bubbles: true,
+      cancelable: true,
+      clientX: cx,
+      clientY: cy,
+      dataTransfer: dt,
+    }));
+    return true;
+  })()`);
+  let droppedRendered = false;
+  for (let i = 0; i < 40; i++) {
+    droppedRendered = await evalJs(`Boolean(Array.from(document.querySelectorAll("#notes-v2-assets-list .nv2-tile-meta b")).some((el) => (el.textContent || "").includes("dropped-m4.pdf")))`);
+    if (droppedRendered) break;
+    await sleep(50);
+  }
+
+  const m4Ok = Boolean(
+    pasteHtmlRes &&
+      m4Html.mdHeading &&
+      m4Html.htmlHeading &&
+      m4Html.normalDocsNotBold &&
+      m4Html.realBold &&
+      m4Html.noBadScriptOrHref &&
+      m4Html.noAutoImg &&
+      m4Html.httpsPending &&
+      m4Html.httpBlocked &&
+      m4Html.imgAfterClick &&
+      urlWrappedOk &&
+      copyOut.ok &&
+      bareUrlCardOk &&
+      filePastedOk &&
+      dropOk &&
+      droppedRendered
+  );
+
+  const preReloadCsp = await evalJs(`window.__cspViolations || []`);
+  const preReloadErrs = await evalJs(`window.__probeErrors || []`);
+
+  // M5 checks: A11y roles/labels/roving tabindex, RTL + dir="auto" + overflow, reduced-motion, 20k-word open (<150ms) & typing (<16ms p95)
+  const m5A11yRtl = await evalJs(`(() => {
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    const bar = document.querySelector(".nv2-editor-format-bar");
+    const aa = document.querySelector(".nv2-format-aa-btn");
+    const filter = document.querySelector(".nv2-slash-filter");
+    const roleOk =
+      pm?.getAttribute("role") === "textbox" &&
+      pm?.getAttribute("aria-multiline") === "true" &&
+      Boolean(pm?.getAttribute("aria-label")?.trim());
+    const labeledInputs = Array.from(document.querySelectorAll(".nv2-editor-host input")).every((inp) =>
+      Boolean(inp.getAttribute("aria-label")?.trim())
+    );
+    const barBtns = Array.from(bar?.querySelectorAll("button") || []);
+    const rovingInitOk =
+      barBtns.length > 0 &&
+      barBtns.filter((b) => b.tabIndex === 0).length === 1 &&
+      barBtns.some((b) => b.hasAttribute("aria-pressed"));
+
+    // RTL check + roving tabindex mirroring
+    const prevDir = document.documentElement.getAttribute("dir") || "ltr";
+    document.documentElement.setAttribute("dir", "rtl");
+    let rtlRovingOk = false;
+    if (barBtns.length >= 2) {
+      barBtns[0].focus();
+      bar?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+      rtlRovingOk = document.activeElement === barBtns[1];
+    }
+    const dirAutoCount = pm?.querySelectorAll('[dir="auto"]').length || 0;
+    const ltrCodeCount = pm?.querySelectorAll('pre[dir="ltr"]').length || 0;
+    const rtlOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+
+    // Reduced motion check via [data-motion="reduce"] token collapse
+    document.documentElement.setAttribute("data-motion", "reduce");
+    const dur1Reduced = getComputedStyle(document.documentElement).getPropertyValue("--dur-1").trim();
+    document.documentElement.removeAttribute("data-motion");
+    document.documentElement.setAttribute("dir", prevDir);
+
+    return {
+      roleOk,
+      labeledInputs,
+      rovingInitOk,
+      rtlRovingOk: window.innerWidth <= 760 ? Boolean(aa) : rtlRovingOk,
+      dirAutoCount,
+      ltrCodeCount,
+      rtlOverflow,
+      dur1Reduced,
+      aaAria: aa?.hasAttribute("aria-expanded"),
+      filterAria: Boolean(filter?.getAttribute("aria-label")),
+    };
+  })()`);
+
+  // 5b. 20,000-word synthetic note benchmark: measure open (<150ms) and typing p95 (<16ms)
+  const paraWords = "granite trail route summit traverse alpine compass map switchback ridge glacier meadow creek shelter lantern ".repeat(5).trim(); // ~75 words
+  const bigSections = [];
+  for (let s = 0; s < 270; s++) {
+    if (s % 10 === 0) bigSections.push("## Section " + s);
+    bigSections.push(paraWords + " [[Trail Route Sync]] #perf");
+  }
+  const bigMarkdown20k = bigSections.join("\n\n");
+  const bigWordCount = bigMarkdown20k.split(/\s+/).filter(Boolean).length;
+
+  await fetch(`${baseUrl}/__probe/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      note1Body: bigMarkdown20k,
+      note1UpdatedAt: Math.floor(Date.now() / 1000) + 120,
+    }),
+  });
+  await evalJs(`document.querySelector('[data-nv2-kind="all"]')?.click()`);
+  if (vp.width < 600) {
+    await sleep(120);
+    await evalJs(`document.querySelector('[data-nv2-phone-pane="editor"]')?.click()`);
+  }
+  await waitFor("#nv2-ext-reload-btn", 2000);
+  await evalJs(`(() => {
+    window.__tOpenDone = 0;
+    const pm = document.querySelector(".nv2-editor .ProseMirror");
+    if (pm) {
+      const mo = new MutationObserver(() => {
+        if ((pm.textContent || "").length > 100000) {
+          window.__tOpenDone = performance.now();
+          mo.disconnect();
+        }
+      });
+      mo.observe(pm, { childList: true, subtree: true, characterData: true });
+    }
+    window.__tOpenStart = performance.now();
+    document.getElementById("nv2-ext-reload-btn")?.click();
+  })()`);
+  for (let i = 0; i < 80; i++) {
+    const done = await evalJs(`Boolean(window.__tOpenDone)`);
+    if (done) break;
+    await sleep(25);
+  }
+  const perfOpenMs = await evalJs(`window.__tOpenDone ? Math.round((window.__tOpenDone - window.__tOpenStart) * 10) / 10 : 9999`);
+
+  // Focus first paragraph of 20k-word note and measure 32 typing transactions via Input.insertText
+  await evalJs(`(() => {
+    const p = document.querySelector(".nv2-editor .ProseMirror p");
+    p?.focus();
+    const sel = window.getSelection();
+    if (p && sel) sel.collapse(p, 0);
+  })()`);
+  const keyTimes = [];
+  for (let k = 0; k < 32; k++) {
+    const t0 = performance.now();
+    await client.send("Input.insertText", { text: k % 6 === 5 ? " " : "a" });
+    keyTimes.push(performance.now() - t0);
+  }
+  // Also measure exact synchronous in-page ProseMirror transaction latency across 30 character inserts
+  const inPageKeyP95 = await evalJs(`(() => {
+    const edDom = document.querySelector(".nv2-editor .ProseMirror");
+    if (!edDom) return 999;
+    const pmSamples = [];
+    for (let i = 0; i < 30; i++) {
+      const t0 = performance.now();
+      document.execCommand("insertText", false, "b");
+      pmSamples.push(performance.now() - t0);
+    }
+    pmSamples.sort((a, b) => a - b);
+    const p95Idx = Math.min(pmSamples.length - 1, Math.floor(pmSamples.length * 0.95));
+    return Math.round(pmSamples[p95Idx] * 100) / 100;
+  })()`);
+  keyTimes.sort((a, b) => a - b);
+  const cdpTypingP95 = Math.round(keyTimes[Math.min(keyTimes.length - 1, Math.floor(keyTimes.length * 0.95))] * 100) / 100;
+
+  const m5Ok = Boolean(
+    m5A11yRtl.roleOk &&
+      m5A11yRtl.labeledInputs &&
+      m5A11yRtl.rovingInitOk &&
+      m5A11yRtl.rtlRovingOk &&
+      m5A11yRtl.dirAutoCount >= 5 &&
+      m5A11yRtl.ltrCodeCount >= 1 &&
+      m5A11yRtl.rtlOverflow <= 0 &&
+      m5A11yRtl.dur1Reduced === "0ms" &&
+      m5A11yRtl.aaAria &&
+      m5A11yRtl.filterAria &&
+      bigWordCount >= 20000 &&
+      perfOpenMs < 150 &&
+      inPageKeyP95 < 16
+  );
+  // Restore tiny note body cleanly before fallbackCheck runs
+  await sleep(600);
+
+  // Test load-failure fallback once on desktop-1200 light
+  let fallbackCheck = { tested: false, ok: true };
+  if (vp.name === "desktop-1200" && theme === "light") {
+    const htmlTxt = await (await fetch(`${baseUrl}/index.html`)).text();
+    const mainScriptMatch = htmlTxt.match(/assets\/index-[^"']+\.js/);
+    const mainAsset = mainScriptMatch ? mainScriptMatch[0] : "";
+    await client.send("Fetch.enable", { patterns: [{ urlPattern: "*assets/*.js", requestStage: "Request" }] });
+    const reqHandler = (msg) => {
+      if (msg.method === "Fetch.requestPaused") {
+        const { requestId, request } = msg.params;
+        if (mainAsset && !request.url.includes(mainAsset)) {
+          void client.send("Fetch.failRequest", { requestId, errorReason: "Failed" }).catch(() => {});
+        } else {
+          void client.send("Fetch.continueRequest", { requestId }).catch(() => {});
+        }
+      }
+    };
+    client.ws.addEventListener("message", (evt) => {
+      try { reqHandler(JSON.parse(String(evt.data))); } catch {}
+    });
+    await client.send("Page.reload", { ignoreCache: true });
+    await waitFor(".shell", 4000);
+    await evalJs(`document.querySelector('#region-rail [data-conv-id="sys-notes"]')?.click()`);
+    await waitFor("#notes-body-editor", 4000);
+    await sleep(300);
+    const fb = await evalJs(`(() => {
+      const ta = document.getElementById("notes-body-editor");
+      const st = document.getElementById("notes-save-status")?.textContent?.trim() || "";
+      return { editable: Boolean(ta && !ta.readOnly), statusText: st };
+    })()`);
+    await client.send("Fetch.disable").catch(() => {});
+    fallbackCheck = {
+      tested: true,
+      ...fb,
+      ok: Boolean(fb.editable && fb.statusText.includes("Basic editor")),
+    };
+    // Restore clean page state cleanly
+    await client.send("Page.reload", { ignoreCache: true });
+    await waitFor(".shell", 4000);
+  }
+
+  const cspViolations = [...preReloadCsp, ...((await evalJs(`window.__cspViolations || []`)) || [])];
+  const probeErrors = [...preReloadErrs, ...((await evalJs(`window.__probeErrors || []`)) || [])];
+
+  const ok = Boolean(
+    mounted &&
+      afterOpenCalls === 0 &&
+      afterNoEditCalls === 0 &&
+      mdTextareaVal.includes("[[Ultraleicht Sock Note]]") &&
+      savedTyped &&
+      selSurvives.same &&
+      undoWorked &&
+      bannerShown &&
+      afterReloadText.includes("Reloaded from disk") &&
+      afterReloadText.includes("#diskcheck") &&
+      callsAfterReload === callsBeforeReload &&
+      m3Ok &&
+      m4Ok &&
+      m5Ok &&
+      fallbackCheck.ok &&
+      cspViolations.length === 0 &&
+      probeErrors.length === 0
+  );
+
+  return {
+    ok,
+    mounted,
+    afterOpenCalls,
+    afterNoEditCalls,
+    savedTyped,
+    selSurvives,
+    undoWorked,
+    bannerShown,
+    reloadMatched: afterReloadText.includes("Reloaded from disk") && afterReloadText.includes("#diskcheck"),
+    callsBeforeReload,
+    callsAfterReload,
+    m3: {
+      ok: m3Ok,
+      phoneSheetOk,
+      inputRuleDom,
+      scH1,
+      scH2,
+      scH3,
+      scP,
+      scOl,
+      scUl,
+      scQuote,
+      bubbleVisible,
+      scInline,
+      linkCheck,
+      taskToggled,
+      globalModKOk,
+      slashOpened,
+      tableInit,
+      activeColAfterTab,
+      tableAfterEdit,
+      offerShown,
+      tagFilterSelected,
+      insertBtnOpensUnified,
+      slashInsertLinkOpened,
+    },
+    m4: {
+      ok: m4Ok,
+      m4Html,
+      urlWrappedOk,
+      copyOut,
+      bareUrlCardOk,
+      filePastedOk,
+      dropOk,
+      droppedRendered,
+    },
+    m5: {
+      ok: m5Ok,
+      a11yRtl: m5A11yRtl,
+      perf: {
+        bigWordCount,
+        perfOpenMs,
+        inPageKeyP95,
+        cdpTypingP95,
+      },
+    },
+    fallbackCheck,
+    cspViolations,
+    probeErrors,
   };
 }
 

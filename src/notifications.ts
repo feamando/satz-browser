@@ -676,7 +676,7 @@ export function renderNotifFeed(): void {
     : "";
 
   host.innerHTML = `
-    <div id="notif-feed-popover" class="notif-feed glass" role="dialog" aria-label="${escapeHtml(t("notif.feed_title"))}">
+    <div id="notif-feed-popover" class="notif-feed" role="dialog" aria-label="${escapeHtml(t("notif.feed_title"))}">
       <div class="notif-feed-head">
         <strong>${escapeHtml(t("notif.feed_title"))}</strong>
         ${dndActive ? `<span class="badge soft">${escapeHtml(t("notif.dnd_active_badge"))}</span>` : ""}
