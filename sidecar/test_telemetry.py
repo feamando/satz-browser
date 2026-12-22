@@ -477,6 +477,230 @@ class TestSatzTelemetry(unittest.TestCase):
             finally:
                 rt.close()
 
+    def test_password_vault_telemetry_never_records_secrets_or_usernames(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpd:
+            sgs_root = REPO_ROOT.parent / "sgs"
+            rt = SatzSidecarRuntime(sgs_root=sgs_root, store_path=Path(tmpd) / "planck_store.sqlite")
+            rt.mail.pipeline.stop_worker()
+            native_tok = "ntok-telemetry-test"
+            srv = make_sidecar_server(rt, port=0, auth_token="utok-telemetry-test", native_token=native_tok)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def _post(path: str, body: dict, hdrs: dict[str, str] | None = None) -> tuple[int, dict]:
+                    headers = {"Content-Type": "application/json", "X-Satz-Token": "utok-telemetry-test"}
+                    if hdrs:
+                        headers.update(hdrs)
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return int(resp.status), json.loads(resp.read().decode("utf-8"))
+
+                rt.passwords.create_profile("teluser", "654321")
+                c_code, c_res = _post(
+                    "/passwords/logins",
+                    {
+                        "title": "SecretPortal",
+                        "origins": ["https://secretportal.example.org"],
+                        "username": "private_alice@example.org",
+                        "password": "TelUniquePassword!9876",
+                        "notes": "private_note_xyz",
+                    },
+                )
+                self.assertEqual(c_code, 200)
+                lid = c_res["login"]["id"]
+                _post("/passwords/logins/reveal", {"id": lid, "pin": "654321"})
+                _post(
+                    "/passwords/fill_payload",
+                    {"url": "https://secretportal.example.org/login", "login_id": lid},
+                    hdrs={"X-Satz-Native-Token": native_tok},
+                )
+                _post("/passwords/export", {"pin": "654321"})
+
+                batch = rt.telemetry.export_pending_batch(limit=500)
+                dumped = json.dumps(batch)
+                for needle in (
+                    "TelUniquePassword!9876",
+                    "private_alice@example.org",
+                    "private_note_xyz",
+                    "654321",
+                    native_tok,
+                    "secretportal.example.org",
+                ):
+                    self.assertNotIn(needle, dumped)
+
+                conn = sqlite3.connect(str(rt.telemetry.db_path))
+                try:
+                    raw_rows = json.dumps(conn.execute("SELECT subsystem, event_name, error_code, metrics_json FROM telemetry_events").fetchall())
+                finally:
+                    conn.close()
+                for needle in ("TelUniquePassword!9876", "private_alice@example.org", "private_note_xyz", "654321", native_tok):
+                    self.assertNotIn(needle, raw_rows)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                rt.close()
+
+    def test_notification_settings_telemetry_never_logs_pii_or_content(self) -> None:
+        from satz_tools.settings_staging import execute_confirm_gate
+        from satz_web_harness import WebSearchSessionHarness
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            sgs_root = REPO_ROOT.parent / "sgs"
+            rt = SatzSidecarRuntime(sgs_root=sgs_root, store_path=Path(tmpd) / "planck_store.sqlite")
+            rt.mail.pipeline.stop_worker()
+            try:
+                tel_pid = rt.passwords.create_profile("TelNotifUser", "246810")["active_profile_id"]
+                rt.passwords.unlock_profile(tel_pid, "246810")
+
+                secret_origin = "https://private-banking-notify.example.org"
+                secret_title = "PRIVATE WIRE CONFIRMATION 9981"
+                secret_body = "Confidential mail subject line 7742"
+
+                def notif_bridge(method: str, path: str, payload: dict | None = None):
+                    if method == "GET" and path == "/notifications/settings":
+                        return {
+                            "ok": True,
+                            "settings": {"master_enabled": True, "dnd_enabled": False},
+                            "site_permissions": [{"origin": secret_origin, "state": "allow", "title": secret_title, "body": secret_body}],
+                        }
+                    if method == "POST" and path == "/notifications/site_permission":
+                        return {"ok": True, "origin": (payload or {}).get("origin"), "state": (payload or {}).get("state")}
+                    return {"ok": False}
+
+                rt.webview_bridge_hook = notif_bridge
+                h = WebSearchSessionHarness(
+                    rt,
+                    combined_sources=[],
+                    hydrated_sources=[],
+                    used_source_ids=[],
+                    cited_web_sources=[],
+                    source_stats_list=[],
+                    user_msg="Check my notification permissions",
+                    conversation_origin="settings",
+                )
+                h._dispatch_tool_call("settings_get_notification_settings", {})
+                h._dispatch_tool_call(
+                    "settings_prepare_set_site_notification_permission",
+                    {"origin": secret_origin, "state": "block"},
+                )
+                tok = h.ui_cards[-1]["confirm_token"]
+                execute_confirm_gate(rt, confirm_token=tok)
+
+                rt.telemetry.record("notifications", "permission_set", ok=True, metrics={"decision": "block"})
+                batch = rt.telemetry.export_pending_batch(limit=500)
+                dumped = json.dumps(batch)
+                conn = sqlite3.connect(str(rt.telemetry.db_path))
+                try:
+                    raw_rows = json.dumps(conn.execute("SELECT subsystem, event_name, error_code, metrics_json FROM telemetry_events").fetchall())
+                finally:
+                    conn.close()
+
+                for forbidden in (secret_origin, "private-banking-notify", secret_title, secret_body):
+                    self.assertNotIn(forbidden, dumped)
+                    self.assertNotIn(forbidden, raw_rows)
+            finally:
+                rt.close()
+
+    def test_shared_scrubber_covers_tokens_jwt_luhn_and_prose(self) -> None:
+        from satz_eval_store import _scrub_secret_text
+        from satz_evals import sanitize_text_for_eval
+        from satz_scrubber import luhn_is_valid, scrub_secrets
+        from satz_telemetry import _scrub_value
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import security_audit
+
+        # Build sample secret strings dynamically so static repo scans stay clean.
+        jwt_tok = "eyJhbGciOi" + "JIUzI1NiJ9." + "eyJzdWIiOiIx" + "MjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        goog_access = "ya29." + "a0AfH6SMFakeAccessToken123456"
+        goog_refresh = "1//0" + "gFakeRefreshToken1234567890"
+        aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+        slack_tok = "xoxb-" + "123456789012-123456789012-FakeSlackTok"
+        luhn_card = "4532" + " 0151 " + "1283 0366"
+        non_luhn = "4532 0151 1283 0367"
+
+        self.assertTrue(luhn_is_valid("4532015112830366"))
+        self.assertFalse(luhn_is_valid("4532015112830367"))
+
+        sample_tokens = f"jwt={jwt_tok} g={goog_access} r={goog_refresh} aws={aws_key} slack={slack_tok}"
+        sample_cards_prose = (
+            f"card={luhn_card} ref={non_luhn} "
+            "my password is Hunter2! and the pin is 839201; "
+            "note: password is required and pin is invalid."
+        )
+
+        # All four consumers scrub every secret pattern while keeping non-Luhn refs & benign English status phrases
+        for res in (
+            scrub_secrets(sample_tokens),
+            _scrub_secret_text(sample_tokens),
+            sanitize_text_for_eval(sample_tokens),
+            _scrub_value("detail", sample_tokens),
+        ):
+            for secret_piece in (
+                "eyJzdWIi",
+                "a0AfH6SMFakeAccessToken",
+                "gFakeRefreshToken",
+                "IOSFODNN7EXAMPLE",
+                "FakeSlackTok",
+            ):
+                self.assertNotIn(secret_piece, res)
+
+        for res in (
+            scrub_secrets(sample_cards_prose),
+            _scrub_secret_text(sample_cards_prose),
+            sanitize_text_for_eval(sample_cards_prose),
+            _scrub_value("detail", sample_cards_prose),
+        ):
+            for secret_piece in ("1283 0366", "Hunter2!", "839201"):
+                self.assertNotIn(secret_piece, res)
+            self.assertIn(non_luhn, res)
+            self.assertIn("password is required", res)
+            self.assertIn("pin is invalid", res)
+
+        # security_audit catches every new pattern on non-test doc paths
+        combined_sample = f"{sample_tokens} {sample_cards_prose}"
+        findings = security_audit.scan_text_content("dev/docs/sample.md", combined_sample)
+        cats = {f["category"] for f in findings}
+        self.assertIn("api_or_auth_token", cats)
+        self.assertIn("payment_card_number", cats)
+        self.assertIn("credential_prose", cats)
+        self.assertEqual(security_audit.scan_text_content("dev/docs/sample.md", scrub_secrets(combined_sample)), [])
+
+    def test_hosted_sync_endpoint_hostname_validation(self) -> None:
+        from satz_telemetry import SatzTelemetryManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = SatzTelemetryManager(Path(tmp))
+            for bad_url in (
+                "http://localhost.evil.com/ingest",
+                "http://127.0.0.1.attacker.example/ingest",
+                "http://example.com/ingest",
+                "ftp://127.0.0.1/ingest",
+                "https:///no-host",
+            ):
+                with self.assertRaises(ValueError, msg=bad_url):
+                    eng.set_hosted_sync(enabled=True, endpoint=bad_url)
+
+            for ok_url in ("https://telemetry.example.com/ingest", "http://127.0.0.1:8080/ingest", "http://localhost:9000/ingest"):
+                res = eng.set_hosted_sync(enabled=True, endpoint=ok_url)
+                self.assertTrue(res["ok"])
+
+            # Pre-tampered instance metadata with lookalike hostname is also blocked on flush
+            meta = eng.get_instance_meta()
+            meta["hosted_sync_enabled"] = True
+            meta["hosted_endpoint"] = "http://localhost.evil.com/ingest"
+            eng.instance_path.write_text(json.dumps(meta), encoding="utf-8")
+            eng.record("test", "evt", metrics={"count": 1})
+            flush_res = eng.flush_hosted_sync()
+            self.assertFalse(flush_res["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

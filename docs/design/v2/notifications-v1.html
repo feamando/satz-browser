@@ -1,0 +1,986 @@
+<!doctype html>
+<html lang="en" data-theme="light" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Satz Notifications v0.36 Prototype</title>
+<style>
+:root {
+  --white: #fffefe;
+  --ink: #1a1a20;
+  --muted: #5a5a66;
+  --faint: #8c8c98;
+  --line: rgba(20, 20, 30, .09);
+  --ground: #e6e6ea;
+  --dot: rgba(40, 40, 52, .16);
+  --solid: #f8f8fa;
+  --field: rgba(20, 20, 30, .05);
+  --accent: #4d4173;
+  --accent-ink: #fffefe;
+  --accent-soft: rgba(77, 65, 115, .1);
+  --hover: #e9e4f4;
+  --lilac: #b8afd0;
+  --thumb: #ffffff;
+  --thumb-shadow: 0 1px 2px rgba(20, 20, 30, .12), 0 2px 8px -3px rgba(20, 20, 30, .14);
+  --good: #2f8a5b;
+  --warn: #a86f14;
+  --danger: #c04848;
+
+  --glass-fill: rgba(255, 255, 255, .42);
+  --glass-blur: blur(28px) saturate(170%);
+  --glass-inner: rgba(255, 255, 255, .55);
+  --glass-shadow: rgba(20, 20, 30, .16);
+  --spec: rgba(255, 255, 255, .95);
+  --rim-top: rgba(255, 255, 255, .85);
+  --rim-bot: rgba(20, 20, 30, .14);
+  --shadow-bar: inset 0 1px 0 var(--glass-inner), 0 14px 30px -16px var(--glass-shadow);
+  --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
+
+  --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Besley", "Clarendon", Georgia, serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --fs-micro: 10.5px;
+  --fs-xs: 11.5px;
+  --fs-sm: 12.5px;
+  --fs-base: 13px;
+  --sp-1: 4px;
+  --sp-2: 6px;
+  --sp-3: 8px;
+  --sp-4: 10px;
+  --sp-5: 12px;
+  --sp-6: 14px;
+  --sp-7: 18px;
+  --r-6: 6px;
+  --r-8: 8px;
+  --r-10: 10px;
+  --r-12: 12px;
+  --r-16: 16px;
+  --r-18: 18px;
+  --sz-22: 22px;
+  --sz-24: 24px;
+  --sz-28: 28px;
+  --sz-32: 32px;
+  --dur-1: 180ms;
+  --dur-2: 280ms;
+  --dur-3: 420ms;
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+  --ease-emph: cubic-bezier(.4, 0, .2, 1);
+}
+
+:root[data-theme="dark"] {
+  --ink: #ececf0;
+  --muted: #a2a2ad;
+  --faint: #6c6c78;
+  --line: rgba(255, 255, 255, .08);
+  --ground: #0b0b0e;
+  --dot: rgba(255, 255, 255, .1);
+  --solid: #151519;
+  --field: rgba(255, 255, 255, .06);
+  --accent: #5a4a8a;
+  --accent-ink: #f6f4fb;
+  --accent-soft: rgba(157, 144, 196, .14);
+  --hover: rgba(122, 104, 170, .24);
+  --lilac: #7a68aa;
+  --thumb: rgba(255, 255, 255, .16);
+  --thumb-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  --good: #5fc28d;
+  --warn: #e0a94a;
+  --danger: #ef7d7d;
+  --glass-fill: rgba(255, 255, 255, .07);
+  --glass-inner: rgba(255, 255, 255, .05);
+  --glass-shadow: rgba(0, 0, 0, .55);
+  --spec: rgba(255, 255, 255, .35);
+  --rim-top: rgba(255, 255, 255, .22);
+  --rim-bot: rgba(255, 255, 255, .04);
+  color-scheme: dark;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; }
+}
+:root[data-motion="reduce"] { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; max-width: 100%; overflow-x: hidden; }
+body {
+  background-color: var(--ground);
+  background-image: radial-gradient(var(--dot) 1px, transparent 1.25px);
+  background-size: 16px 16px;
+  color: var(--ink);
+  font: 400 var(--fs-base)/1.45 var(--font-ui);
+}
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.page {
+  width: 100%;
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.proto-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-radius: var(--r-16);
+  background: var(--solid);
+  border: 1px solid var(--line);
+}
+.proto-bar h1 {
+  margin: 0;
+  font: 700 18px/1.2 var(--font-display);
+}
+.proto-bar .sub {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.proto-controls {
+  margin-inline-start: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  height: var(--sz-28);
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-8);
+  border: 1px solid var(--line);
+  background: var(--solid);
+  color: var(--ink);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out), transform var(--dur-1) var(--ease-out);
+}
+.btn:hover { background: var(--hover); }
+.btn:active { transform: scale(.97); }
+.btn--s { height: var(--sz-24); padding: 0 var(--sp-3); border-radius: var(--r-8); }
+.btn--primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.btn--primary:hover { background: var(--accent); opacity: 0.92; }
+.btn--ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn--ghost:hover { background: var(--hover); color: var(--ink); }
+.btn.is-on {
+  background: var(--thumb);
+  box-shadow: var(--thumb-shadow);
+  border-color: var(--lilac);
+}
+
+.ibtn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sz-28);
+  height: var(--sz-28);
+  padding: 0;
+  border-radius: var(--r-8);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out);
+}
+.ibtn--s { width: var(--sz-24); height: var(--sz-24); }
+.ibtn:hover { background: var(--hover); color: var(--ink); }
+.ibtn.active, .ibtn.on { background: var(--thumb); color: var(--ink); box-shadow: var(--thumb-shadow); }
+.ico { width: 15px; height: 15px; display: block; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--sz-22);
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-6);
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out);
+}
+.chip:hover { background: var(--hover); color: var(--ink); }
+.chip.is-on {
+  background: var(--thumb);
+  color: var(--ink);
+  box-shadow: var(--thumb-shadow);
+  font-weight: 600;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.panel-card {
+  background: var(--solid);
+  border: 1px solid var(--line);
+  border-radius: var(--r-16);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.panel-card h2 {
+  margin: 0;
+  font: 600 14px/1.3 var(--font-ui);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.panel-card .spec-note {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+/* Mock rail column showing bell button, banners stacked above .side-foot, and feed popover */
+.rail-sim {
+  position: relative;
+  width: 100%;
+  max-width: 264px;
+  background: var(--glass-fill);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--line);
+  border-radius: var(--r-16);
+  box-shadow: var(--shadow-bar);
+  display: flex;
+  flex-direction: column;
+  min-height: 430px;
+  overflow: visible;
+}
+.rail-sim-body {
+  flex: 1 1 auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rail-conv {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-10);
+  font-size: var(--fs-sm);
+  color: var(--ink);
+}
+.rail-conv:hover { background: var(--hover); }
+.rail-conv .lbl { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.dot--accent { background: var(--accent); }
+.dot--warn { background: var(--warn); }
+
+.notif-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-3) var(--sp-2);
+}
+
+.notif-banner {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-12);
+  background: var(--solid);
+  border: 1px solid var(--line);
+  box-shadow: var(--thumb-shadow);
+  cursor: pointer;
+  text-align: start;
+  min-width: 0;
+  transition: background var(--dur-2) var(--ease-out), opacity var(--dur-1) var(--ease-out), transform var(--dur-2) var(--ease-out);
+}
+.notif-banner:hover { background: var(--hover); }
+.notif-banner.is-dismissed {
+  opacity: 0.65;
+  border-style: dashed;
+}
+.notif-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--r-6);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-micro);
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-top: 2px;
+}
+.notif-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.notif-meta-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-micro);
+  color: var(--muted);
+  min-width: 0;
+}
+.notif-source {
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.notif-conv {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.notif-time {
+  margin-inline-start: auto;
+  flex: none;
+  color: var(--faint);
+}
+.notif-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notif-body {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.notif-badges {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-top: 2px;
+}
+.notif-pin-tag {
+  font-size: var(--fs-micro);
+  padding: 0 5px;
+  border-radius: var(--r-6);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.notif-close {
+  position: absolute;
+  top: 4px;
+  inset-inline-end: 4px;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: var(--r-6);
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  cursor: pointer;
+}
+.notif-banner:hover .notif-close,
+.notif-banner:focus-within .notif-close,
+.notif-row:hover .notif-close,
+.notif-row:focus-within .notif-close {
+  opacity: 1;
+}
+.notif-close:hover { background: var(--hover); color: var(--ink); }
+
+.notif-more-btn {
+  width: 100%;
+  justify-content: center;
+  height: var(--sz-24);
+  font-size: var(--fs-xs);
+}
+
+.side-foot {
+  margin-top: auto;
+  padding: var(--sp-2) var(--sp-3);
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.notif-bell {
+  position: relative;
+}
+.notif-badge-count {
+  position: absolute;
+  top: 1px;
+  inset-inline-end: 0;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: var(--r-6);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+}
+.avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-8);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+  font-size: var(--fs-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Feed popover inside the rail */
+.notif-feed {
+  width: 100%;
+  max-width: 310px;
+  max-height: 460px;
+  background: var(--glass-fill);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--line);
+  border-radius: var(--r-16);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.notif-feed-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+}
+.notif-feed-head strong { font-size: var(--fs-base); }
+.notif-feed-filters {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+}
+.notif-undo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-xs);
+}
+.notif-feed-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--sp-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.notif-group-hdr {
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--faint);
+}
+.notif-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-10);
+  background: var(--solid);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  transition: background var(--dur-2) var(--ease-out);
+}
+.notif-row:hover { background: var(--hover); }
+.notif-row-acts {
+  display: none;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-top: 4px;
+}
+.notif-row:hover .notif-row-acts,
+.notif-row:focus-within .notif-row-acts {
+  display: flex;
+}
+.notif-empty {
+  padding: 20px 14px;
+  text-align: center;
+  border-radius: var(--r-12);
+  background: var(--solid);
+  border: 1px dashed var(--line);
+  color: var(--muted);
+}
+.notif-empty strong { display: block; color: var(--ink); margin-bottom: 4px; }
+
+.notif-menu-pop {
+  margin: var(--sp-2) var(--sp-3);
+  padding: var(--sp-1);
+  border-radius: var(--r-12);
+  background: var(--solid);
+  border: 1px solid var(--line);
+  box-shadow: var(--thumb-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--r-8);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-xs);
+  text-align: start;
+  cursor: pointer;
+}
+.menu-item:hover { background: var(--hover); }
+.menu-item.danger { color: var(--danger); }
+
+/* Chrome bar + quiet chip */
+.chrome-sim {
+  background: var(--glass-fill);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--line);
+  border-radius: var(--r-16);
+  box-shadow: var(--shadow-bar);
+  overflow: hidden;
+}
+.addr-sim {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  min-width: 0;
+}
+.addr-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--sz-28);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-10);
+  background: var(--field);
+  border: 1px solid var(--line);
+  font-size: var(--fs-xs);
+}
+.addr-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.notif-quiet-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-6);
+  background: var(--solid);
+  border: 1px solid var(--line);
+  color: var(--warn);
+  font-size: var(--fs-micro);
+  cursor: pointer;
+  flex: none;
+}
+.notif-quiet-chip:hover { background: var(--hover); }
+
+.notif-perm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  border-top: 1px solid var(--line);
+  background: var(--glass-fill);
+}
+.notif-perm-lead {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  flex: 1 1 180px;
+  font-size: var(--fs-sm);
+}
+.notif-perm-acts {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="proto-bar">
+    <div>
+      <h1>Notifications System v0.36 Prototype</h1>
+      <div class="sub">Rail bell, bottom-left banners, scrollable feed, permission bar, and quiet chip</div>
+    </div>
+    <div class="proto-controls">
+      <button class="btn btn--s is-on" type="button" data-theme-set="light" aria-pressed="true">Light</button>
+      <button class="btn btn--s" type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      <button class="btn btn--s is-on" type="button" data-dir-set="ltr" aria-pressed="true">LTR</button>
+      <button class="btn btn--s" type="button" data-dir-set="rtl" aria-pressed="false">RTL</button>
+      <button class="btn btn--s" type="button" id="toggle-dnd-btn" aria-pressed="false">DND: Off</button>
+      <button class="btn btn--s" type="button" id="toggle-motion-btn" aria-pressed="false">Reduced motion</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- 1. Rail footer bell + single banner state -->
+    <section class="panel-card" id="notif-bell">
+      <h2>
+        <span>1. Bell next to Brain &amp; 1 Banner</span>
+        <span class="spec-note">Never switches tab</span>
+      </h2>
+      <div class="rail-sim">
+        <div class="rail-sim-body">
+          <div class="rail-conv">
+            <span class="lbl">Weekly planning</span>
+            <span class="dot dot--accent" title="Unread notification in conversation"></span>
+          </div>
+          <div class="rail-conv">
+            <span class="lbl">Support inbox</span>
+          </div>
+        </div>
+        <div class="notif-stack" aria-live="polite">
+          <div class="notif-banner" tabindex="0">
+            <span class="notif-avatar">M</span>
+            <div class="notif-main">
+              <div class="notif-meta-row">
+                <span class="notif-source">meet.example</span>
+                <span>·</span>
+                <span class="notif-conv">Weekly planning</span>
+                <span class="notif-time">now</span>
+              </div>
+              <div class="notif-title">Design sync starts in 5 min</div>
+              <div class="notif-body">Room link posted by Alex for Q1 planning.</div>
+            </div>
+            <button class="notif-close" type="button" aria-label="Dismiss banner">×</button>
+          </div>
+        </div>
+        <div class="side-foot">
+          <div class="foot-actions">
+            <button class="ibtn ibtn--s" type="button" title="Brain">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 0V4zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 0"/></svg>
+            </button>
+            <button class="ibtn ibtn--s notif-bell active" id="bell-demo-btn" type="button" aria-label="Notifications, 4 unread">
+              <svg class="ico" id="bell-demo-svg" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+              <span class="notif-badge-count" id="bell-demo-count">9+</span>
+            </button>
+            <button class="ibtn ibtn--s" type="button" title="Settings">
+              <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
+            </button>
+          </div>
+          <span class="avatar">N</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Stacked 3 banners + "+n more" + right-click dismissed state -->
+    <section class="panel-card" id="notif-banners">
+      <h2>
+        <span>2. Banner Stack (3 + "+2 more") &amp; Dismissed</span>
+        <span class="spec-note">6s hover pause</span>
+      </h2>
+      <div class="rail-sim">
+        <div class="rail-sim-body">
+          <div class="spec-note">Right-click dismissed state (banner leaves feed row as read):</div>
+          <div class="notif-banner is-dismissed" tabindex="0">
+            <span class="notif-avatar">S</span>
+            <div class="notif-main">
+              <div class="notif-meta-row">
+                <span class="notif-source">slack.example</span>
+                <span class="notif-time">1m</span>
+              </div>
+              <div class="notif-title">Right-clicked to dismiss</div>
+              <div class="notif-body">Fires page onclose; stays in feed as read.</div>
+            </div>
+          </div>
+        </div>
+        <div class="notif-stack">
+          <button class="btn btn--secondary notif-more-btn" type="button">+2 more notifications</button>
+          <div class="notif-banner" tabindex="0">
+            <span class="notif-avatar">G</span>
+            <div class="notif-main">
+              <div class="notif-meta-row">
+                <span class="notif-source">github.example</span>
+                <span class="notif-time">2m</span>
+              </div>
+              <div class="notif-title">CI build passed on main</div>
+              <div class="notif-body">All release gates green.</div>
+            </div>
+            <button class="notif-close" type="button" aria-label="Dismiss banner">×</button>
+          </div>
+          <div class="notif-banner" tabindex="0">
+            <span class="notif-avatar">C</span>
+            <div class="notif-main">
+              <div class="notif-meta-row">
+                <span class="notif-source">calendar.example</span>
+                <span class="notif-time">1m</span>
+              </div>
+              <div class="notif-title">Release readiness review</div>
+              <div class="notif-body">Starts now (pinned until clicked or dismissed).</div>
+              <div class="notif-badges"><span class="notif-pin-tag">requireInteraction</span></div>
+            </div>
+            <button class="notif-close" type="button" aria-label="Dismiss banner">×</button>
+          </div>
+          <div class="notif-banner" tabindex="0">
+            <span class="notif-avatar">M</span>
+            <div class="notif-main">
+              <div class="notif-meta-row">
+                <span class="notif-source">Mail</span>
+                <span class="notif-time">now</span>
+              </div>
+              <div class="notif-title">New email from Elena Rossi</div>
+              <div class="notif-body">Q4 vendor contract signature ready for review</div>
+            </div>
+            <button class="notif-close" type="button" aria-label="Dismiss banner">×</button>
+          </div>
+        </div>
+        <div class="side-foot">
+          <div class="foot-actions">
+            <button class="ibtn ibtn--s" type="button" title="Brain"><svg class="ico" viewBox="0 0 24 24"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 0V4zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 0"/></svg></button>
+            <button class="ibtn ibtn--s notif-bell" type="button"><svg class="ico" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span class="notif-badge-count">5</span></button>
+          </div>
+          <span class="avatar">N</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Scrollable feed popover (Today / Yesterday / Earlier, undo, filters, menu) -->
+    <section class="panel-card" id="notif-feed">
+      <h2>
+        <span>3. Feed Popover &amp; Undo Row</span>
+        <span class="spec-note">Right-click row removes</span>
+      </h2>
+      <div class="notif-feed">
+        <div class="notif-feed-head">
+          <strong>Notifications</strong>
+          <button class="btn btn--ghost btn--s" style="margin-inline-start:auto" type="button">Mark read</button>
+          <button class="ibtn ibtn--s" type="button" id="feed-overflow-toggle" aria-expanded="true" aria-label="Feed menu">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
+          </button>
+        </div>
+        <div class="notif-feed-filters">
+          <button class="chip is-on" type="button">All</button>
+          <button class="chip" type="button">Unread</button>
+        </div>
+        <div class="notif-undo-row" role="status">
+          <span>Removed from feed</span>
+          <button class="btn btn--primary btn--s" type="button">Undo (5s)</button>
+        </div>
+        <div class="notif-menu-pop" id="feed-overflow-menu" role="menu">
+          <button class="menu-item" type="button">Mark all as read</button>
+          <button class="menu-item" type="button">Do not disturb (1 hour / 08:00)</button>
+          <button class="menu-item" type="button">Notification settings</button>
+          <button class="menu-item danger" type="button">Clear all</button>
+        </div>
+        <div class="notif-feed-list">
+          <div class="notif-group-hdr">Today</div>
+          <div class="notif-row" tabindex="0">
+            <span class="dot dot--accent" style="margin-top:6px"></span>
+            <div class="notif-main">
+              <div class="notif-meta-row">
+                <span class="notif-source">mail.example</span>
+                <span class="notif-time">5m ago</span>
+              </div>
+              <div class="notif-title">3 new emails synced</div>
+              <div class="notif-body">Elena, Marcus, Billing team</div>
+              <div class="notif-row-acts">
+                <button class="btn btn--s" type="button">Mute mail.example</button>
+              </div>
+            </div>
+            <button class="notif-close" type="button" aria-label="Remove notification">×</button>
+          </div>
+          <div class="notif-group-hdr">Yesterday</div>
+          <div class="notif-row" tabindex="0">
+            <span class="notif-avatar">U</span>
+            <div class="notif-main">
+              <div class="notif-meta-row">
+                <span class="notif-source">System</span>
+                <span class="notif-time">1d ago</span>
+              </div>
+              <div class="notif-title">Satz 0.8.0 is ready to install</div>
+              <div class="notif-body">Click to open Settings, Updates section.</div>
+            </div>
+            <button class="notif-close" type="button" aria-label="Remove notification">×</button>
+          </div>
+          <div class="notif-group-hdr">Earlier</div>
+          <div class="notif-row" tabindex="0">
+            <span class="notif-avatar">D</span>
+            <div class="notif-main">
+              <div class="notif-meta-row">
+                <span class="notif-source">Models</span>
+                <span class="notif-time">4d ago</span>
+              </div>
+              <div class="notif-title">Qwen 2.5 7B is ready</div>
+              <div class="notif-body">Download complete and verified locally.</div>
+            </div>
+            <button class="notif-close" type="button" aria-label="Remove notification">×</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Permission bar, quiet chip, and empty state -->
+    <section class="panel-card" id="notif-perm-bar">
+      <h2>
+        <span>4. Permission Bar, Quiet Chip &amp; Empty</span>
+        <span class="spec-note">Shared chrome slot</span>
+      </h2>
+      <div class="chrome-sim">
+        <div class="addr-sim">
+          <div class="addr-box">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+            <span class="addr-url">https://app.slack.com/client/T01/C02</span>
+            <button class="notif-quiet-chip" type="button" title="Notifications blocked for this page">
+              <svg class="ico" style="width:12px;height:12px" viewBox="0 0 24 24"><path d="m2 2 20 20"/><path d="M8.7 8.7A6 6 0 0 0 6 13c0 4-2 5-2 5h13"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="M18 13a6 6 0 0 0-8.6-5.4"/></svg>
+              <span>Blocked</span>
+            </button>
+          </div>
+        </div>
+        <div class="notif-perm-bar">
+          <div class="notif-perm-lead">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span><strong>app.slack.com</strong> wants to show notifications</span>
+          </div>
+          <div class="notif-perm-acts">
+            <button class="btn btn--primary btn--s" type="button">Allow</button>
+            <button class="btn btn--s" type="button">Block</button>
+            <button class="btn btn--ghost btn--s" type="button">Not now</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="notif-empty" id="notif-empty">
+        <strong>No notifications yet</strong>
+        <div>Web alerts, mail pings, and local download updates will collect here without moving your active tab.</div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+(function () {
+  const root = document.documentElement;
+  document.querySelectorAll("[data-theme-set]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const th = btn.getAttribute("data-theme-set");
+      root.setAttribute("data-theme", th);
+      document.querySelectorAll("[data-theme-set]").forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    });
+  });
+
+  document.querySelectorAll("[data-dir-set]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const dir = btn.getAttribute("data-dir-set");
+      root.setAttribute("dir", dir);
+      document.querySelectorAll("[data-dir-set]").forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    });
+  });
+
+  const motionBtn = document.getElementById("toggle-motion-btn");
+  motionBtn?.addEventListener("click", () => {
+    const on = root.getAttribute("data-motion") !== "reduce";
+    root.setAttribute("data-motion", on ? "reduce" : "full");
+    motionBtn.classList.toggle("is-on", on);
+    motionBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+
+  const dndBtn = document.getElementById("toggle-dnd-btn");
+  const bellSvg = document.getElementById("bell-demo-svg");
+  const bellCount = document.getElementById("bell-demo-count");
+  let dndOn = false;
+  dndBtn?.addEventListener("click", () => {
+    dndOn = !dndOn;
+    dndBtn.textContent = dndOn ? "DND: On" : "DND: Off";
+    dndBtn.classList.toggle("is-on", dndOn);
+    dndBtn.setAttribute("aria-pressed", dndOn ? "true" : "false");
+    if (bellSvg) {
+      bellSvg.innerHTML = dndOn
+        ? '<path d="m2 2 20 20"/><path d="M8.7 8.7A6 6 0 0 0 6 13c0 4-2 5-2 5h13"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="M18 13a6 6 0 0 0-8.6-5.4"/>'
+        : '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>';
+    }
+    if (bellCount) bellCount.hidden = dndOn;
+  });
+
+  const ovBtn = document.getElementById("feed-overflow-toggle");
+  const ovMenu = document.getElementById("feed-overflow-menu");
+  ovBtn?.addEventListener("click", () => {
+    const hidden = Boolean(ovMenu?.hidden);
+    if (ovMenu) ovMenu.hidden = !hidden;
+    ovBtn.setAttribute("aria-expanded", hidden ? "true" : "false");
+  });
+})();
+</script>
+</body>
+</html>

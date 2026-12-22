@@ -39,12 +39,15 @@ def _classify_open_tab_dom(runtime: Any, tab: dict[str, Any]) -> dict[str, Any] 
     url = str(tab.get("url") or "").strip()
     if not tid or not url.startswith(("http://", "https://")):
         return None
+    parsed_u = urllib.parse.urlsplit(url)
+    expected_origin = f"{parsed_u.scheme}://{parsed_u.netloc}" if parsed_u.scheme and parsed_u.netloc else ""
     try:
         res = runtime.call_webview_bridge(
             "POST",
             "/tab/action",
             {
                 "tab_id": tid,
+                "expected_origin": expected_origin,
                 "action_kind": "capture_products",
                 "target": "",
                 "value": "",

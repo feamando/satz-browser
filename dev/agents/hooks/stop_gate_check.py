@@ -195,7 +195,7 @@ def main() -> None:
     try:
         block_reason = evaluate_stop(payload)
         if block_reason:
-            append_behavior_log({"event": "stop_gate_block", "reason": block_reason})
+            append_behavior_log({"event": "stop_gate_block", "category": "stop_gate", "reason": block_reason})
             emit_stop_block(block_reason, payload=payload)
             return
     except Exception:

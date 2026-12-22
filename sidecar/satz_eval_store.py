@@ -26,28 +26,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from satz_scrubber import scrub_secrets
+
 DEFAULT_RETENTION_DAYS = 30
 DEFAULT_MAX_DB_BYTES = 100 * 1024 * 1024  # 100 MB per store
 DEFAULT_EXPORT_MAX_BYTES = 1_000_000  # ~1 MB plaintext JSONL email cap
 
-_API_SECRET_RE = re.compile(
-    r"(?:AIza[0-9A-Za-z\-_]{20,}|sk-(?:ant-|proj-)?[0-9A-Za-z\-_]{16,}|"
-    r"hf_[0-9A-Za-z]{10,}|gh[pousr]_[0-9A-Za-z]{16,}|"
-    r"Bearer\s+[0-9A-Za-z\-._~+/]+=*)",
-    re.IGNORECASE,
-)
-_URL_SECRET_PARAM_RE = re.compile(
-    r"([?&](?:token|tok|auth|secret|api_key|apikey|password|passwd|pwd|session|sid|sig|signature|key|code|u)=)"
-    r"([^&#\s\"'<>]+)",
-    re.IGNORECASE,
-)
-_CREDENTIAL_KV_RE = re.compile(
-    r"((?:\"(?:password|passwd|pwd|secret|api_key|apikey|client_secret|access_token|refresh_token|pin|passcode|token)\"\s*:\s*\")|"
-    r"(?:\b(?:password|passwd|pwd|secret|api_key|apikey|client_secret|access_token|refresh_token|pin)\s*[=:]\s*))"
-    r"([^\"\n\r,}]+)",
-    re.IGNORECASE,
-)
-_SETTINGS_PIN_RE = re.compile(r"\b(\d{6})\b")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SENSITIVE_FIELD_NAMES = frozenset(
     {
@@ -134,6 +118,7 @@ def _collect_live_secret_literals(passwords: Any) -> list[str]:
     """Reads currently unlocked vault secrets strictly to scrub accidental echoes before disk writes."""
     if passwords is None or not getattr(passwords, "unlocked", False):
         return []
+    seen_secrets: set[str] = set()
     secrets_out: list[str] = []
     lock = getattr(passwords, "lock", None)
     try:
@@ -144,10 +129,31 @@ def _collect_live_secret_literals(passwords: Any) -> list[str]:
             for k, v in env_map.items():
                 ks = str(k or "").upper()
                 vs = str(v or "")
-                if len(vs) >= 8 and any(
-                    tok in ks for tok in ("KEY", "SECRET", "PASS", "TOKEN", "AUTH", "CREDENTIAL", "PWD")
+                if (
+                    len(vs) >= 8
+                    and vs not in seen_secrets
+                    and any(tok in ks for tok in ("KEY", "SECRET", "PASS", "TOKEN", "AUTH", "CREDENTIAL", "PWD"))
                 ):
+                    seen_secrets.add(vs)
                     secrets_out.append(vs)
+        logins_list = getattr(passwords, "_unlocked_logins_cache", None)
+        if isinstance(logins_list, list):
+            for entry in logins_list:
+                if not isinstance(entry, dict):
+                    continue
+                pw = str(entry.get("password") or "")
+                if len(pw) >= 8 and pw not in seen_secrets:
+                    seen_secrets.add(pw)
+                    secrets_out.append(pw)
+                hist = entry.get("history")
+                if isinstance(hist, list):
+                    for h in hist:
+                        if not isinstance(h, dict):
+                            continue
+                        hpw = str(h.get("password") or "")
+                        if len(hpw) >= 8 and hpw not in seen_secrets:
+                            seen_secrets.add(hpw)
+                            secrets_out.append(hpw)
     except Exception:
         return []
     finally:
@@ -157,7 +163,7 @@ def _collect_live_secret_literals(passwords: Any) -> list[str]:
             except Exception:
                 pass
     secrets_out.sort(key=len, reverse=True)
-    return secrets_out[:48]
+    return secrets_out[:128]
 
 
 def _scrub_secret_text(
@@ -167,21 +173,13 @@ def _scrub_secret_text(
     is_settings: bool = False,
     max_len: int | None = None,
 ) -> str:
-    txt = str(raw or "")
-    if not txt:
-        return ""
-    if live_secrets:
-        for sec in live_secrets:
-            if sec and sec in txt:
-                txt = txt.replace(sec, "[REDACTED_SECRET]")
-    txt = _API_SECRET_RE.sub("[REDACTED_SECRET]", txt)
-    txt = _URL_SECRET_PARAM_RE.sub(r"\1[REDACTED]", txt)
-    txt = _CREDENTIAL_KV_RE.sub(r"\1[REDACTED]", txt)
-    if is_settings:
-        txt = _SETTINGS_PIN_RE.sub("[REDACTED_PIN]", txt)
-    if max_len is not None and len(txt) > max_len:
-        txt = txt[:max_len] + "...[truncated]"
-    return txt
+    return scrub_secrets(
+        raw,
+        live_secrets=live_secrets,
+        is_settings=is_settings,
+        secret_repl="[REDACTED_SECRET]",
+        max_len=max_len,
+    )
 
 
 def _scrub_secret_obj(

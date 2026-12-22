@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: Request on Click</title>
+</head>
+<body>
+  <h1>Request Notification Permission on User Gesture</h1>
+  <button id="req-btn" type="button">Enable notifications</button>
+  <pre id="status">permission=initial</pre>
+  <script>
+    const st = document.getElementById("status");
+    const render = () => {
+      st.textContent = "permission=" + (window.Notification ? Notification.permission : "unsupported");
+    };
+    render();
+    document.getElementById("req-btn").addEventListener("click", async () => {
+      const res = await Notification.requestPermission();
+      st.textContent = "result=" + res + " current=" + Notification.permission;
+    });
+  </script>
+</body>
+</html>

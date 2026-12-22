@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import shutil
 import sqlite3
 import sys
@@ -127,14 +128,15 @@ class TestM18BrainIntegrity(unittest.TestCase):
                 rt.brain.upsert_entity(entity_type="note", name="Should Fail", summary="No profile")
             self.assertIn("unlock a profile to save to your Brain", str(ctx_guard.exception))
 
-            # ── Unlock `demo` profile -> triggers migration of the 50-passage v0.4 store ──
-            rt.passwords.create_profile("demo", "123456")
-            self.assertEqual(rt.passwords.active_profile_id, "demo")
+            # ── Unlock demo profile -> triggers migration of the 50-passage v0.4 store ──
+            demo_created = rt.passwords.create_profile("demo", "123456")
+            demo_pid = demo_created["active_profile_id"]
+            self.assertRegex(demo_pid, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
             self.assertTrue((self.tmp / "planck_store.sqlite.v04.bak").exists())
             self.assertFalse(self.store_path.exists(), "Legacy top-level planck_store.sqlite must be removed after migration")
-            demo_store_path = rt.passwords.get_profile_store_path("demo")
+            demo_store_path = rt.passwords.get_profile_store_path(demo_pid)
             self.assertTrue(demo_store_path.exists())
-            self.assertEqual(rt.last_migration_counts.get("demo"), 50)
+            self.assertEqual(rt.last_migration_counts.get(demo_pid), 50)
 
             # ── Check (b): Top topics contain no `bookmark` after migration ──
             kb_demo = rt.get_knowledge_summary()
@@ -365,12 +367,14 @@ class TestM18BrainIntegrity(unittest.TestCase):
             digest_urls = [rt._norm_digest_url(it["url"]) for it in digest_items if it.get("url")]
             self.assertEqual(len(digest_urls), len(set(digest_urls)), "Digest must contain no repeated URL")
 
-            # Check B3: Enqueue mail job under `demo`, then lock `demo` and create `other` -> job dropped for `other`
-            rt.mail.pipeline.enqueue_messages([mid_order], profile_id="demo")
-            # Check (a): Lock `demo`, create `other`, query "contract review" -> 0 passages
+            # Check B3: Enqueue mail job under demo, then lock demo and create other -> job dropped for other
+            rt.mail.pipeline.enqueue_messages([mid_order], profile_id=demo_pid)
+            # Check (a): Lock demo, create other, query "contract review" -> 0 passages
             rt.passwords.lock_profile()
-            rt.passwords.create_profile("other", "654321")
-            self.assertEqual(rt.passwords.active_profile_id, "other")
+            other_created = rt.passwords.create_profile("other", "654321")
+            other_pid = other_created["active_profile_id"]
+            self.assertEqual(rt.passwords.active_profile_id, other_pid)
+            self.assertNotEqual(other_pid, demo_pid)
 
             # Drain pipeline while `other` is active -> `demo` job must be dropped and not leak into `other`
             processed_in_other = rt.mail.pipeline.process_all_queued_sync()
@@ -382,8 +386,8 @@ class TestM18BrainIntegrity(unittest.TestCase):
             ).fetchone()[0]
             self.assertEqual(contract_rows_in_other, 0)
 
-            # Switch back to `demo` and verify its 50+ passages and contract review are intact
-            rt.passwords.unlock_profile("demo", "123456")
+            # Switch back to demo and verify its 50+ passages and contract review are intact
+            rt.passwords.unlock_profile(demo_pid, "123456")
             contract_rows_in_demo = rt.store.db.execute(
                 "SELECT COUNT(*) FROM passages WHERE LOWER(text) LIKE '%contract review%'"
             ).fetchone()[0]
@@ -465,6 +469,85 @@ class TestM18BrainIntegrity(unittest.TestCase):
             except Exception:
                 pass
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_brain_registry_ref_containment_and_bundle_import_validation(self) -> None:
+        from satz_brain import SatzBrain, _dump_yaml, safe_brain_ref_path
+        from satz_profile_bundle import _merge_brain_directory
+
+        outer = Path(tempfile.mkdtemp(prefix="satz_brain_scope_"))
+        try:
+            outside_secret = outer / "outside.md"
+            outside_secret.write_text("---\ntitle: Outside\n---\nSECRET_OUTSIDE_CONTENT\n", encoding="utf-8")
+            brain_copy = outer / "brain_copy"
+            sb = SatzBrain(brain_copy, locked=False)
+            sb.upsert_entity(entity_type="note", name="Local Note", summary="Safe inside brain")
+            safe_doc = safe_brain_ref_path(brain_copy, "Notes/Local_Note.md")
+            self.assertIsNotNone(safe_doc)
+            self.assertIsNone(safe_brain_ref_path(brain_copy, "../outside.md"))
+            self.assertIsNone(safe_brain_ref_path(brain_copy, "/etc/passwd.md"))
+            self.assertIsNone(safe_brain_ref_path(brain_copy, "C:\\Windows\\escape.md"))
+            self.assertIsNone(safe_brain_ref_path(brain_copy, "Notes/not_markdown.txt"))
+
+            # Inject unsafe $ref values into a copied registry and verify load sanitization + zero outside deletion/reads
+            reg = sb._load_registry(copy_for_write=True)
+            reg["entities"]["escape-rel"] = {
+                "$type": "note",
+                "$ref": "../outside.md",
+                "name": "Escape Rel",
+                "summary": "bad path",
+                "tier": 2,
+                "updated": "2026-10-01T00:00:00Z",
+            }
+            reg["entities"]["local-recoverable"] = {
+                "$type": "note",
+                "$ref": "../../bad.md",
+                "name": "Local Note",
+                "summary": "recovered",
+                "tier": 2,
+                "updated": "2026-10-01T00:00:00Z",
+            }
+            sb._save_registry(reg)
+            sb2 = SatzBrain(brain_copy, locked=False)
+            cleaned_reg = sb2._load_registry()
+            self.assertEqual(cleaned_reg["entities"]["escape-rel"]["$ref"], "")
+            self.assertTrue(cleaned_reg["entities"]["escape-rel"].get("$invalid_ref"))
+            self.assertEqual(cleaned_reg["entities"]["local-recoverable"]["$ref"], "Notes/Local_Note.md")
+
+            got = sb2.get_entity("escape-rel")
+            self.assertIsNotNone(got)
+            assert got is not None
+            self.assertNotIn("SECRET_OUTSIDE_CONTENT", got["body"])
+            hits = sb2.load_hot_entities("Escape Rel")
+            self.assertTrue(hits)
+            self.assertEqual(hits[0]["path"], "")
+            self.assertTrue(sb2.delete_entity("escape-rel"))
+            self.assertTrue(outside_secret.exists(), "External file must never be unlinked")
+
+            # Bundle unpack / merge ignores path-traversal files and sanitizes unsafe $ref
+            import_brain = outer / "brain_imported"
+            evil_reg = {
+                "$schema": "brain://registry/v2",
+                "$version": 2,
+                "entities": {
+                    "bad-imp": {
+                        "$type": "note",
+                        "$ref": "../outside.md",
+                        "name": "Bad Imp",
+                        "summary": "unsafe ref",
+                        "tier": 2,
+                    }
+                },
+            }
+            brain_files = {
+                "../escaped.md": {"b64": base64.b64encode(b"pwn").decode("ascii"), "mtime": time.time()},
+                "registry.yaml": {"b64": base64.b64encode(_dump_yaml(evil_reg).encode("utf-8")).decode("ascii"), "mtime": time.time()},
+            }
+            _merge_brain_directory(import_brain, brain_files, is_merge=False)
+            self.assertFalse((outer / "escaped.md").exists())
+            sb_imp = SatzBrain(import_brain, locked=False)
+            self.assertEqual(sb_imp._load_registry()["entities"]["bad-imp"]["$ref"], "")
+        finally:
+            shutil.rmtree(outer, ignore_errors=True)
 
 
 if __name__ == "__main__":

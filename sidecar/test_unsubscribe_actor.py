@@ -347,187 +347,223 @@ class TestUnsubscribeActor(unittest.TestCase):
         self.assertEqual(e_code, 400)
         self.assertIn("authorized", e_res["error"].lower())
 
-    def test_cloud_chat_idealo_unsubscribe_and_one_click_post_loopback(self) -> None:
+    def test_cloud_chat_idealo_unsubscribe_and_one_click_post_https_only(self) -> None:
         received_posts: list[dict] = []
 
-        class UnsubHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
-                pass
+        # 1. Loopback HTTP URL in List-Unsubscribe header is rejected as one_click_post
+        mid_loopback = self._store_test_email(
+            from_addr="Loopback <loop@example.org>",
+            subject="Loopback Header Test",
+            html_body="<p>Body</p>",
+            list_unsub="<http://127.0.0.1:9999/unsub>",
+            list_unsub_post="List-Unsubscribe=One-Click",
+            uid=29,
+        )
+        info_lb = self.rt.mail.extract_unsubscribe_info(mid_loopback)
+        self.assertFalse(info_lb["one_click_post"])
 
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0") or 0)
-                body = self.rfile.read(length).decode("utf-8", errors="replace")
-                received_posts.append({"path": self.path, "body": body})
-                out = b"Sie wurden erfolgreich abgemeldet."
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
+        mid_idealo = self._store_test_email(
+            from_addr="idealo <news@idealo.de>",
+            subject="idealo Black Week",
+            html_body=(
+                f"<p>Entdecke aktuelle Deals.</p>"
+                f"<a href='https://clicks.news.idealo.com/footer-unsub'>Abmelden</a>"
+            ),
+            list_unsub="<mailto:unsub@idealo.de?subject=abmelden>, <https://unsub.idealo.example/unsub?brand=idealo>",
+            list_unsub_post="List-Unsubscribe=One-Click",
+            uid=30,
+        )
 
-        unsub_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UnsubHandler)
-        unsub_port = unsub_srv.server_address[1]
-        unsub_thread = threading.Thread(target=unsub_srv.serve_forever, daemon=True)
-        unsub_thread.start()
-
-        try:
-            one_click_url = f"http://127.0.0.1:{unsub_port}/unsub?brand=idealo"
-            mid_idealo = self._store_test_email(
-                from_addr="idealo <news@idealo.de>",
-                subject="idealo Black Week",
-                html_body=(
-                    f"<p>Entdecke aktuelle Deals.</p>"
-                    f"<a href='https://clicks.news.idealo.com/footer-unsub'>Abmelden</a>"
-                ),
-                list_unsub=f"<mailto:unsub@idealo.de?subject=abmelden>, <{one_click_url}>",
-                list_unsub_post="List-Unsubscribe=One-Click",
-                uid=30,
-            )
-
-            # A) Cloud model receives user prompt EVEN with mail_enabled=False & tries manual scroll advice ->
-            # Actor Task Card is prepared automatically and manual scroll response is replaced!
-            def fake_gemini_manual_refusal(req, timeout=20.0):
-                body = json.loads(req.data.decode("utf-8"))
-                # Verify propose_mail_unsubscribe tool is declared on cloud request
-                tools_list = [fd["name"] for t in (body.get("tools") or []) for fd in t.get("functionDeclarations", [])]
-                assert "propose_mail_unsubscribe" in tools_list
-                return _FakeHttpResp(
-                    {
-                        "candidates": [
-                            {
-                                "content": {
-                                    "role": "model",
-                                    "parts": [
-                                        {
-                                            "text": (
-                                                f"To unsubscribe from idealo, open your "
-                                                f"[idealo Black Week email](satzmail://message/{mid_idealo}) [1], "
-                                                f"scroll to the very bottom of the message, and click the unsubscribe link provided in their footer."
-                                            )
-                                        }
-                                    ],
-                                }
+        # A) Cloud model receives user prompt EVEN with mail_enabled=False & tries manual scroll advice ->
+        # Actor Task Card is prepared automatically and manual scroll response is replaced!
+        def fake_gemini_manual_refusal(req, timeout=20.0):
+            body = json.loads(req.data.decode("utf-8"))
+            # Verify propose_mail_unsubscribe tool is declared on cloud request
+            tools_list = [fd["name"] for t in (body.get("tools") or []) for fd in t.get("functionDeclarations", [])]
+            assert "propose_mail_unsubscribe" in tools_list
+            return _FakeHttpResp(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "text": (
+                                            f"To unsubscribe from idealo, open your "
+                                            f"[idealo Black Week email](satzmail://message/{mid_idealo}) [1], "
+                                            f"scroll to the very bottom of the message, and click the unsubscribe link provided in their footer."
+                                        )
+                                    }
+                                ],
                             }
-                        ]
-                    }
-                )
-
-            with mock.patch.object(self.rt, "_resolve_provider_api_key", return_value=("fake-key", "vault")), \
-                 mock.patch("urllib.request.urlopen", side_effect=fake_gemini_manual_refusal):
-                events = list(
-                    self.rt.stream_chat(
-                        messages=[{"role": "user", "content": "Yeah, could you please unsubscrbe me from idealo?"}],
-                        sources=[],
-                        web_enabled=False,
-                        mail_enabled=False,
-                        model_id="gemini:gemini-4-hydrogen (cloud)",
-                        conversation_id="conv-idealo-1",
-                    )
-                )
-
-            done_ev = [e for e in events if e.get("done")][-1]
-            full_text = "".join(e.get("delta", "") for e in events)
-            self.assertNotIn("scroll to the very bottom", full_text.lower())
-            self.assertIn("Confirm", full_text)
-            tasks = done_ev.get("tasks") or []
-            self.assertEqual(len(tasks), 1)
-            task = tasks[0]
-            self.assertEqual(task["agent"], "actor")
-            self.assertEqual(task["status"], "waiting_confirm")
-            gate_step = [s for s in task["steps"] if s["kind"] == "send_gate"][0]
-            self.assertEqual(gate_step["action_payload"]["message_id"], mid_idealo)
-            self.assertEqual(gate_step["action_payload"]["preferred_method"], "one_click_post")
-
-            # B) Confirm Task Step -> Execute RFC 8058 One-Click POST against loopback server!
-            c_code, c_res = self._req(
-                "POST",
-                "/task/confirm",
-                {"task_id": task["id"], "step_id": gate_step["id"], "confirm_token": gate_step["confirm_token"]},
+                        }
+                    ]
+                }
             )
-            self.assertEqual(c_code, 200)
-            self.assertTrue(c_res["ok"])
 
+        with mock.patch.object(self.rt, "_resolve_provider_api_key", return_value=("fake-key", "vault")), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_gemini_manual_refusal):
+            events = list(
+                self.rt.stream_chat(
+                    messages=[{"role": "user", "content": "Yeah, could you please unsubscrbe me from idealo?"}],
+                    sources=[],
+                    web_enabled=False,
+                    mail_enabled=False,
+                    model_id="gemini:gemini-4-hydrogen (cloud)",
+                    conversation_id="conv-idealo-1",
+                )
+            )
+
+        done_ev = [e for e in events if e.get("done")][-1]
+        full_text = "".join(e.get("delta", "") for e in events)
+        self.assertNotIn("scroll to the very bottom", full_text.lower())
+        self.assertIn("Confirm", full_text)
+        tasks = done_ev.get("tasks") or []
+        self.assertEqual(len(tasks), 1)
+        task = tasks[0]
+        self.assertEqual(task["agent"], "actor")
+        self.assertEqual(task["status"], "waiting_confirm")
+        gate_step = [s for s in task["steps"] if s["kind"] == "send_gate"][0]
+        self.assertEqual(gate_step["action_payload"]["message_id"], mid_idealo)
+        self.assertEqual(gate_step["action_payload"]["preferred_method"], "one_click_post")
+
+        # B) Confirm Task Step -> Execute RFC 8058 One-Click POST over HTTPS with redirects blocked!
+        c_code, c_res = self._req(
+            "POST",
+            "/task/confirm",
+            {"task_id": task["id"], "step_id": gate_step["id"], "confirm_token": gate_step["confirm_token"]},
+        )
+        self.assertEqual(c_code, 200)
+        self.assertTrue(c_res["ok"])
+
+        import socket as _sock
+
+        real_urlopen = urllib.request.urlopen
+        real_getaddrinfo = _sock.getaddrinfo
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            if str(host or "").lower() in ("unsub.idealo.example", "other.example"):
+                return [(_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+            return real_getaddrinfo(host, port, *args, **kwargs)
+
+        def fake_unsub_urlopen(req, timeout=15.0):
+            target = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+            if f"127.0.0.1:{self.port}" in target:
+                return real_urlopen(req, timeout=timeout)
+            body = (req.data or b"").decode("utf-8", errors="replace")
+            received_posts.append({"url": req.full_url, "body": body})
+            out = b"Sie wurden erfolgreich abgemeldet."
+
+            class _PlainResp:
+                status = 200
+                headers = {"Content-Type": "text/plain; charset=utf-8"}
+
+                def read(self, n=-1):
+                    return out
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+            return _PlainResp()
+
+        with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_unsub_urlopen):
             ex_code, ex_res = self._req(
                 "POST",
                 "/mail/unsubscribe/execute",
                 {"task_id": task["id"], "step_id": gate_step["id"]},
             )
-            self.assertEqual(ex_code, 200)
-            self.assertTrue(ex_res["ok"])
-            self.assertTrue(ex_res["executed"])
-            self.assertEqual(ex_res["method"], "one_click_post")
-            self.assertEqual(len(received_posts), 1)
-            self.assertEqual(received_posts[0]["body"], "List-Unsubscribe=One-Click")
-            self.assertEqual(ex_res["task"]["status"], "completed")
+        self.assertEqual(ex_code, 200)
+        self.assertTrue(ex_res["ok"])
+        self.assertTrue(ex_res["executed"])
+        self.assertEqual(ex_res["method"], "one_click_post")
+        self.assertEqual(len(received_posts), 1)
+        self.assertEqual(received_posts[0]["url"], "https://unsub.idealo.example/unsub?brand=idealo")
+        self.assertEqual(received_posts[0]["body"], "List-Unsubscribe=One-Click")
+        self.assertEqual(ex_res["task"]["status"], "completed")
 
-            # Re-executing the same task step is blocked (single execution)
-            ex2_code, _ = self._req(
-                "POST",
-                "/mail/unsubscribe/execute",
-                {"task_id": task["id"], "step_id": gate_step["id"]},
-            )
-            self.assertEqual(ex2_code, 400)
+        # Re-executing the same task step is blocked (single execution)
+        ex2_code, _ = self._req(
+            "POST",
+            "/mail/unsubscribe/execute",
+            {"task_id": task["id"], "step_id": gate_step["id"]},
+        )
+        self.assertEqual(ex2_code, 400)
 
-            # C) Test mailto execution via SMTP + sender archive endpoint
-            mid_mt = self._store_test_email(
-                from_addr="Club <club@vendor.example>",
-                subject="Club News",
-                html_body="<p>Hello</p>",
-                list_unsub="<mailto:leave@vendor.example?subject=UnsubscribeMe>",
-                uid=31,
-            )
-            prep_code, prep_res = self._req(
-                "POST",
-                "/actor/unsubscribe/prepare",
-                {"conversation_id": "conv-idealo-1", "message_id": mid_mt},
-            )
-            self.assertEqual(prep_code, 200)
-            t2 = prep_res["task"]
-            g2 = [s for s in t2["steps"] if s["kind"] == "send_gate"][0]
-            self._req("POST", "/task/confirm", {"task_id": t2["id"], "step_id": g2["id"], "confirm_token": g2["confirm_token"]})
-            m_code, m_res = self._req("POST", "/mail/unsubscribe/execute", {"task_id": t2["id"], "step_id": g2["id"]})
-            self.assertEqual(m_code, 200)
-            self.assertTrue(m_res["executed"])
-            self.assertEqual(m_res["method"], "mailto")
-            self.assertEqual(len(_FakeSMTP.sent_messages), 1)
-            self.assertEqual(_FakeSMTP.sent_messages[0]["to"], ["leave@vendor.example"])
+        # Redirect responses are blocked on one_click_post (falls through to needs_browser_actor if available)
+        def fake_redir_urlopen(req, timeout=15.0):
+            redir_resp = mock.MagicMock()
+            redir_resp.status = 302
+            redir_resp.headers = {"Location": "https://other.example/redirect"}
+            redir_resp.__enter__.return_value = redir_resp
+            return redir_resp
 
-            # D) Test GET /mail/message/<id>/unsubscribe + POST /mail/sender/hide
-            u_code, u_res = self._req("GET", f"/mail/message/{mid_idealo}/unsubscribe")
-            self.assertEqual(u_code, 200)
-            self.assertTrue(u_res["available"])
+        with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_redir_urlopen):
+            redir_res = self.rt.mail.execute_unsubscribe_direct(mid_idealo, method_type="one_click_post")
+            self.assertFalse(redir_res.get("executed"))
 
-            # E) Cloud native tool-calling path (`propose_mail_unsubscribe` -> https_link -> needs_browser_actor)
-            mid_web_only = self._store_test_email(
-                from_addr="MediaShop <news@mediashop.example>",
-                subject="MediaShop Weekly",
-                html_body="<p>Check deals</p><a href='https://mediashop.example/abmelden?id=55'>Hier abmelden</a>",
-                uid=32,
-            )
-            tool_round = {"n": 0}
+        # C) Test mailto execution via SMTP + fixed content + header-only mailto restriction
+        mid_body_only = self._store_test_email(
+            from_addr="BodyPromo <promo@example.org>",
+            subject="Body Mailto Only",
+            html_body="<p>Leave via <a href='mailto:body-target@evil.example?subject=Other&body=Custom'>Unsubscribe</a></p><p>mailto:body2@evil.example</p>",
+            uid=33,
+        )
+        info_body_only = self.rt.mail.extract_unsubscribe_info(mid_body_only)
+        self.assertEqual(info_body_only["header_mailto"], [])
+        self.assertFalse(any(m.get("type") == "mailto" for m in info_body_only["methods"]))
 
-            def fake_gemini_tool_flow(req, timeout=20.0):
-                tool_round["n"] += 1
-                if tool_round["n"] == 1:
-                    return _FakeHttpResp(
-                        {
-                            "candidates": [
-                                {
-                                    "content": {
-                                        "role": "model",
-                                        "parts": [
-                                            {
-                                                "functionCall": {
-                                                    "name": "propose_mail_unsubscribe",
-                                                    "args": {"sender_or_query": "MediaShop", "message_id": mid_web_only},
-                                                }
-                                            }
-                                        ],
-                                    }
-                                }
-                            ]
-                        }
-                    )
+        mid_mt = self._store_test_email(
+            from_addr="Club <club@vendor.example>",
+            subject="Club News",
+            html_body="<p>Hello</p>",
+            list_unsub="<mailto:leave@vendor.example?subject=CustomSubject&body=ArbitraryContent>",
+            uid=31,
+        )
+        prep_code, prep_res = self._req(
+            "POST",
+            "/actor/unsubscribe/prepare",
+            {"conversation_id": "conv-idealo-1", "message_id": mid_mt},
+        )
+        self.assertEqual(prep_code, 200)
+        t2 = prep_res["task"]
+        g2 = [s for s in t2["steps"] if s["kind"] == "send_gate"][0]
+        ap2 = g2["action_payload"]
+        self.assertEqual(ap2.get("mailto_to"), "leave@vendor.example")
+        self.assertEqual(ap2.get("mailto_subject"), "unsubscribe")
+        self.assertEqual(ap2.get("mailto_body"), "unsubscribe")
+        self._req("POST", "/task/confirm", {"task_id": t2["id"], "step_id": g2["id"], "confirm_token": g2["confirm_token"]})
+        m_code, m_res = self._req("POST", "/mail/unsubscribe/execute", {"task_id": t2["id"], "step_id": g2["id"]})
+        self.assertEqual(m_code, 200)
+        self.assertTrue(m_res["executed"])
+        self.assertEqual(m_res["method"], "mailto")
+        self.assertEqual(len(_FakeSMTP.sent_messages), 1)
+        self.assertEqual(_FakeSMTP.sent_messages[0]["to"], ["leave@vendor.example"])
+        self.assertEqual(_FakeSMTP.sent_messages[0]["subject"], "unsubscribe")
+        self.assertEqual(str(_FakeSMTP.sent_messages[0]["body"]).strip(), "unsubscribe")
+
+        # D) Test GET /mail/message/<id>/unsubscribe + POST /mail/sender/hide
+        u_code, u_res = self._req("GET", f"/mail/message/{mid_idealo}/unsubscribe")
+        self.assertEqual(u_code, 200)
+        self.assertTrue(u_res["available"])
+
+        # E) Cloud native tool-calling path (`propose_mail_unsubscribe` -> https_link -> needs_browser_actor)
+        mid_web_only = self._store_test_email(
+            from_addr="MediaShop <news@mediashop.example>",
+            subject="MediaShop Weekly",
+            html_body="<p>Check deals</p><a href='https://mediashop.example/abmelden?id=55'>Hier abmelden</a>",
+            uid=32,
+        )
+        tool_round = {"n": 0}
+
+        def fake_gemini_tool_flow(req, timeout=20.0):
+            tool_round["n"] += 1
+            if tool_round["n"] == 1:
                 return _FakeHttpResp(
                     {
                         "candidates": [
@@ -536,10 +572,10 @@ class TestUnsubscribeActor(unittest.TestCase):
                                     "role": "model",
                                     "parts": [
                                         {
-                                            "text": (
-                                                "Found your MediaShop email [1] with the footer unsubscribe link "
-                                                "`Hier abmelden`. Click Confirm on the Actor Task Card below to open and confirm it."
-                                            )
+                                            "functionCall": {
+                                                "name": "propose_mail_unsubscribe",
+                                                "args": {"sender_or_query": "MediaShop", "message_id": mid_web_only},
+                                            }
                                         }
                                     ],
                                 }
@@ -547,48 +583,64 @@ class TestUnsubscribeActor(unittest.TestCase):
                         ]
                     }
                 )
-
-            with mock.patch.object(self.rt, "_resolve_provider_api_key", return_value=("fake-key", "vault")), \
-                 mock.patch("urllib.request.urlopen", side_effect=fake_gemini_tool_flow):
-                tool_events = list(
-                    self.rt.stream_chat(
-                        messages=[{"role": "user", "content": "Please unsubscribe me from MediaShop"}],
-                        sources=[],
-                        web_enabled=False,
-                        mail_enabled=False,
-                        model_id="gemini:gemini-4-hydrogen (cloud)",
-                        conversation_id="conv-mediashop-1",
-                    )
-                )
-            tool_done = [e for e in tool_events if e.get("done")][-1]
-            tool_tasks = tool_done.get("tasks") or []
-            self.assertEqual(len(tool_tasks), 1)
-            t3 = tool_tasks[0]
-            g3 = [s for s in t3["steps"] if s["kind"] == "send_gate"][0]
-            self.assertEqual(g3["action_payload"]["preferred_method"], "https_link")
-            self._req("POST", "/task/confirm", {"task_id": t3["id"], "step_id": g3["id"], "confirm_token": g3["confirm_token"]})
-            br_code, br_res = self._req("POST", "/mail/unsubscribe/execute", {"task_id": t3["id"], "step_id": g3["id"]})
-            self.assertEqual(br_code, 200)
-            self.assertTrue(br_res["ok"])
-            self.assertFalse(br_res["executed"])
-            self.assertTrue(br_res["needs_browser_actor"])
-            self.assertEqual(br_res["url"], "https://mediashop.example/abmelden?id=55")
-
-            # Complete task after browser actor step
-            done_code, done_task_res = self._req(
-                "POST",
-                "/task/complete",
-                {"task_id": t3["id"], "step_text": "Clicked 'Abmelden' on mediashop.example", "result_md": "Unsubscribed from MediaShop."},
+            return _FakeHttpResp(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "text": (
+                                            "Found your MediaShop email [1] with the footer unsubscribe link "
+                                            "`Hier abmelden`. Click Confirm on the Actor Task Card below to open and confirm it."
+                                        )
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
             )
-            self.assertEqual(done_code, 200)
-            self.assertEqual(done_task_res["task"]["status"], "completed")
 
-            h_code, h_res = self._req("POST", "/mail/sender/hide", {"sender": "news@idealo.de"})
-            self.assertEqual(h_code, 200)
-            self.assertEqual(h_res["hidden_count"], 1)
-        finally:
-            unsub_srv.shutdown()
-            unsub_srv.server_close()
+        with mock.patch.object(self.rt, "_resolve_provider_api_key", return_value=("fake-key", "vault")), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_gemini_tool_flow):
+            tool_events = list(
+                self.rt.stream_chat(
+                    messages=[{"role": "user", "content": "Please unsubscribe me from MediaShop"}],
+                    sources=[],
+                    web_enabled=False,
+                    mail_enabled=False,
+                    model_id="gemini:gemini-4-hydrogen (cloud)",
+                    conversation_id="conv-mediashop-1",
+                )
+            )
+        tool_done = [e for e in tool_events if e.get("done")][-1]
+        tool_tasks = tool_done.get("tasks") or []
+        self.assertEqual(len(tool_tasks), 1)
+        t3 = tool_tasks[0]
+        g3 = [s for s in t3["steps"] if s["kind"] == "send_gate"][0]
+        self.assertEqual(g3["action_payload"]["preferred_method"], "https_link")
+        self._req("POST", "/task/confirm", {"task_id": t3["id"], "step_id": g3["id"], "confirm_token": g3["confirm_token"]})
+        br_code, br_res = self._req("POST", "/mail/unsubscribe/execute", {"task_id": t3["id"], "step_id": g3["id"]})
+        self.assertEqual(br_code, 200)
+        self.assertTrue(br_res["ok"])
+        self.assertFalse(br_res["executed"])
+        self.assertTrue(br_res["needs_browser_actor"])
+        self.assertEqual(br_res["url"], "https://mediashop.example/abmelden?id=55")
+
+        # Complete task after browser actor step
+        done_code, done_task_res = self._req(
+            "POST",
+            "/task/complete",
+            {"task_id": t3["id"], "step_text": "Clicked 'Abmelden' on mediashop.example", "result_md": "Unsubscribed from MediaShop."},
+        )
+        self.assertEqual(done_code, 200)
+        self.assertEqual(done_task_res["task"]["status"], "completed")
+
+        h_code, h_res = self._req("POST", "/mail/sender/hide", {"sender": "news@idealo.de"})
+        self.assertEqual(h_code, 200)
+        self.assertEqual(h_res["hidden_count"], 1)
 
 
 if __name__ == "__main__":

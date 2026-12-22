@@ -59,14 +59,13 @@ function renderProfileUploadInnerHtml(prefix: string): string {
       <div class="form-row">
         <input
           id="${escapeHtml(prefix)}-import-pin-input"
-          class="input pin"
+          class="input"
           type="password"
-          inputmode="numeric"
-          maxlength="6"
+          maxlength="256"
           spellcheck="false"
           autocorrect="off"
           autocapitalize="off"
-          placeholder="${escapeHtml(t("profile.pin6_placeholder"))}"
+          placeholder="${escapeHtml(t("profile.upload_secret_ph"))}"
           data-prof-import-pin="${escapeHtml(prefix)}"
           ${dis}
         />
@@ -138,11 +137,18 @@ export function bindProfileUploadSectionEvents(
         const buf = await f.arrayBuffer();
         const bytes = new Uint8Array(buf);
         const bundleB64 = encodeBytesToBase64(bytes);
+        let isV2 = false;
+        try {
+          const headText = new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.byteLength, 512)));
+          isV2 = headText.includes('"satz-profile-v2"') || /"v"\s*:\s*2\b/.test(headText);
+        } catch {
+          isV2 = false;
+        }
         state.profileImportDraft = {
           filename: f.name || "profile.satzprofile",
           bundleB64,
           sizeBytes: bytes.byteLength,
-          needLocalPin: false,
+          needLocalPin: isV2,
         };
         state.profileStatusMessage = "";
         host.innerHTML = renderProfileUploadInnerHtml(prefix);

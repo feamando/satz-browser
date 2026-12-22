@@ -27,7 +27,7 @@ from typing import Any
 
 import yaml
 
-from satz_notes_assets import NotesAssetsManager
+from satz_notes_assets import NotesAssetsManager, is_safe_note_id
 from satz_notes_assist import NotesAssistManager
 from satz_notes_capture import NotesCaptureManager
 from satz_notes_links import NotesLinksManager
@@ -1279,12 +1279,16 @@ class NotesManager:
         return brain_dir
 
     def _resolve_note_path(self, brain_dir: Path, rel_path: str) -> Path:
+        rel_s = str(rel_path or "").strip().replace("\\", "/")
+        if not rel_s or "\x00" in rel_s or rel_s.startswith("/") or ":" in rel_s:
+            raise ValueError(f"Invalid note path: {rel_path}")
+        clean_rel = Path(rel_s)
+        if clean_rel.drive or clean_rel.root or clean_rel.is_absolute() or ".." in clean_rel.parts:
+            raise ValueError(f"Invalid note path outside Notes/: {rel_path}")
         notes_root = (brain_dir / "Notes").resolve()
-        candidate = (brain_dir / rel_path).resolve()
-        try:
-            candidate.relative_to(notes_root)
-        except ValueError as exc:
-            raise ValueError(f"Invalid note path outside Notes/: {rel_path}") from exc
+        candidate = (brain_dir / clean_rel).resolve()
+        if candidate == notes_root or not candidate.is_relative_to(notes_root):
+            raise ValueError(f"Invalid note path outside Notes/: {rel_path}")
         return candidate
 
     def _rel_path_for(self, *, mode: str, slug: str, created_ts: float) -> str:
@@ -2307,14 +2311,11 @@ class NotesManager:
                 self.runtime.brain.unregister_note(slug, delete_file=False, rebuild_index=True)
 
             self.assets.delete_note_asset_files(brain_dir, note_id)
-            vers_dir = (brain_dir / "Notes" / "versions" / note_id).resolve()
-            vers_root = (brain_dir / "Notes" / "versions").resolve()
-            try:
-                vers_dir.relative_to(vers_root)
-                if vers_dir.is_dir():
+            if is_safe_note_id(note_id):
+                vers_root = (brain_dir / "Notes" / "versions").resolve()
+                vers_dir = (vers_root / note_id).resolve()
+                if vers_dir != vers_root and vers_dir.is_relative_to(vers_root) and vers_dir.is_dir():
                     shutil.rmtree(vers_dir, ignore_errors=True)
-            except ValueError:
-                pass
 
             if md_rel:
                 try:

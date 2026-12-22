@@ -308,10 +308,22 @@ class TestLocalModelsPackaging(unittest.TestCase):
             srv.server_close()
 
     def test_huggingface_search_inspect_download_and_cancel(self) -> None:
+        import hashlib
+
+        def _git_oid(raw: bytes) -> str:
+            return hashlib.sha1(f"blob {len(raw)}\0".encode("utf-8") + raw).hexdigest()
+
+        rev_tiny = "a" * 40
+        rev_slow = "b" * 40
+        cfg_bytes = b'{"architectures": ["Qwen2ForCausalLM"]}'
+        tok_bytes = b'{"version": "1.0"}'
+        wt_bytes = b"0123456789abcdef" * 4096
+        wt_sha256 = hashlib.sha256(wt_bytes).hexdigest()
+
         file_blobs = {
-            "/demo/Tiny-LLM/resolve/main/config.json": b'{"architectures": ["Qwen2ForCausalLM"]}',
-            "/demo/Tiny-LLM/resolve/main/tokenizer.json": b'{"version": "1.0"}',
-            "/demo/Tiny-LLM/resolve/main/model.safetensors": b"0123456789abcdef" * 4096,
+            f"/demo/Tiny-LLM/resolve/{rev_tiny}/config.json": cfg_bytes,
+            f"/demo/Tiny-LLM/resolve/{rev_tiny}/tokenizer.json": tok_bytes,
+            f"/demo/Tiny-LLM/resolve/{rev_tiny}/model.safetensors": wt_bytes,
         }
         slow_release = threading.Event()
 
@@ -374,12 +386,17 @@ class TestLocalModelsPackaging(unittest.TestCase):
                 payload = json.dumps(
                     {
                         "id": "demo/Tiny-LLM",
+                        "sha": rev_tiny,
                         "gated": False,
                         "pipeline_tag": "text-generation",
                         "siblings": [
-                            {"rfilename": "config.json", "size": len(file_blobs["/demo/Tiny-LLM/resolve/main/config.json"])},
-                            {"rfilename": "tokenizer.json", "size": len(file_blobs["/demo/Tiny-LLM/resolve/main/tokenizer.json"])},
-                            {"rfilename": "model.safetensors", "size": len(file_blobs["/demo/Tiny-LLM/resolve/main/model.safetensors"])},
+                            {"rfilename": "config.json", "size": len(cfg_bytes), "oid": _git_oid(cfg_bytes)},
+                            {"rfilename": "tokenizer.json", "size": len(tok_bytes), "oid": _git_oid(tok_bytes)},
+                            {
+                                "rfilename": "model.safetensors",
+                                "size": len(wt_bytes),
+                                "lfs": {"sha256": wt_sha256, "size": len(wt_bytes)},
+                            },
                         ],
                     }
                 ).encode("utf-8")
@@ -392,10 +409,15 @@ class TestLocalModelsPackaging(unittest.TestCase):
                 payload = json.dumps(
                     {
                         "id": "demo/Slow-LLM",
+                        "sha": rev_slow,
                         "gated": False,
                         "siblings": [
-                            {"rfilename": "config.json", "size": 2},
-                            {"rfilename": "model.safetensors", "size": 65536},
+                            {"rfilename": "config.json", "size": 2, "oid": _git_oid(b"{}")},
+                            {
+                                "rfilename": "model.safetensors",
+                                "size": 65536,
+                                "lfs": {"sha256": "f" * 64, "size": 65536},
+                            },
                         ],
                     }
                 ).encode("utf-8")
@@ -404,10 +426,10 @@ class TestLocalModelsPackaging(unittest.TestCase):
                 resp.__enter__ = lambda s=resp: s
                 resp.__exit__ = lambda *a: None
                 return resp
-            if url.startswith("https://huggingface.co/demo/Tiny-LLM/resolve/main/"):
+            if url.startswith(f"https://huggingface.co/demo/Tiny-LLM/resolve/{rev_tiny}/"):
                 local_url = url.replace("https://huggingface.co", f"http://127.0.0.1:{hf_port}")
                 return real_urlopen(local_url, timeout=timeout)
-            if url.startswith("https://huggingface.co/demo/Slow-LLM/resolve/main/"):
+            if url.startswith(f"https://huggingface.co/demo/Slow-LLM/resolve/{rev_slow}/"):
                 if url.endswith("config.json"):
                     resp = io.BytesIO(b"{}")
                     resp.status = 200
@@ -440,6 +462,11 @@ class TestLocalModelsPackaging(unittest.TestCase):
                 self.assertEqual(final_job["state"], "completed", f"Unexpected download state: {final_job}")
                 self.assertEqual(final_job["pct"], 100.0)
                 self.assertEqual(final_job["model_id"], "local:demo/Tiny-LLM")
+                self.assertEqual(final_job["revision"], rev_tiny)
+                pinned_meta = json.loads(
+                    (Path(final_job["target_dir"]) / "pinned_revision.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(pinned_meta["revision"], rev_tiny)
                 self.assertEqual(
                     self.rt.get_model_management_config()["roles"]["chat"],
                     "local:demo/Tiny-LLM",
@@ -479,6 +506,250 @@ class TestLocalModelsPackaging(unittest.TestCase):
             res = self.rt.run_answer("What is Satz?", session_id="onboard-demo")
         self.assertEqual(res["answer"], "Satz is a local-first browser.")
         self.assertEqual(res["confidence10"], 8.7)
+
+    def test_model_loading_safety_bundle_weights_only_trust_hash_and_hf_pinning(self) -> None:
+        import hashlib
+        import re
+        import types
+        import torch
+        from planck_vendor.src.planck3.ckpt_io import (
+            SHIPPED_PLANCK_ALLOWED_SHA256,
+            UntrustedCheckpointError,
+            ensure_safe_torch_version,
+            load_sharded_or_pt,
+            safe_torch_load,
+            verify_planck_manifest_integrity,
+        )
+        from satz_local_models import SHIPPED_PLANCK_ENCODER, SHIPPED_PLANCK_READER, build_safe_from_pretrained_kwargs
+
+        scripts_dir = SIDECAR_DIR.parent / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import prepare_sidecar_bundle
+
+        # 1. Torch >= 2.6 floor in runtime requirements and runtime verifier
+        req_text = (SIDECAR_DIR / "requirements-runtime.txt").read_text(encoding="utf-8")
+        self.assertIn("torch>=2.6.0", req_text)
+        self.assertGreaterEqual(ensure_safe_torch_version(torch), (2, 6))
+        with self.assertRaises(RuntimeError):
+            ensure_safe_torch_version(types.SimpleNamespace(__version__="2.5.1+cpu"))
+
+        # 2. Bundle staging omits non-shipped models and reports skipped count
+        fake_sidecar = self.temp_dir / "fake_sidecar_src"
+        (fake_sidecar / "models" / "planck").mkdir(parents=True)
+        (fake_sidecar / "models" / "gemma-4-e4b-it").mkdir(parents=True)
+        (fake_sidecar / "models" / "gemma-4-e4b-it" / "model.safetensors").write_bytes(b"weights")
+        (fake_sidecar / "config").mkdir(parents=True)
+        (fake_sidecar / "config" / "extra_model.bin").write_bytes(b"legacy-bin")
+        (fake_sidecar / "satz_models.py").write_text("# stub\n", encoding="utf-8")
+
+        stage_out = self.temp_dir / "bundle_stage"
+        rep = prepare_sidecar_bundle.stage_sidecar_with_report(stage_out, sidecar_src=fake_sidecar)
+        self.assertEqual(rep["skipped_model_count"], 2)
+        self.assertFalse((stage_out / "sidecar" / "models" / "gemma-4-e4b-it").exists())
+        self.assertFalse((stage_out / "sidecar" / "config" / "extra_model.bin").exists())
+
+        # 3. Shipped Planck shard allowlists and integrity verification
+        for mod_name, man_path in (
+            ("planck13", SHIPPED_PLANCK_ENCODER),
+            ("xreader_planck", SHIPPED_PLANCK_READER),
+        ):
+            _, digest = verify_planck_manifest_integrity(man_path, require_allowlist=True)
+            self.assertEqual(digest, SHIPPED_PLANCK_ALLOWED_SHA256[mod_name])
+
+        # Path traversal and tampered shards fail closed
+        bad_man_dir = self.temp_dir / "bad_planck_manifest"
+        bad_man_dir.mkdir(parents=True)
+        (bad_man_dir / "manifest.json").write_text(
+            json.dumps({"parts": ["../outside.pt"], "sha256": "0" * 64}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            verify_planck_manifest_integrity(bad_man_dir / "manifest.json", require_allowlist=False)
+
+        tamper_dir = self.temp_dir / "tampered_manifest"
+        tamper_dir.mkdir(parents=True)
+        part_bytes = b"tampered-shard"
+        (tamper_dir / "model.pt.part000").write_bytes(part_bytes)
+        (tamper_dir / "manifest.json").write_text(
+            json.dumps({"parts": ["model.pt.part000"], "sha256": hashlib.sha256(part_bytes).hexdigest()}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(RuntimeError):
+            verify_planck_manifest_integrity(tamper_dir / "manifest.json", require_allowlist=True)
+
+        # 4. weights_only=True enforcement and trust-once per-SHA-256 confirmation
+        legacy_ckpt = self.temp_dir / "legacy_custom.pt"
+        torch.save({"pattern": re.compile("safe_test"), "weight": torch.ones(2)}, legacy_ckpt)
+        ckpt_sha = hashlib.sha256(legacy_ckpt.read_bytes()).hexdigest()
+
+        with self.assertRaises(UntrustedCheckpointError) as uce_ctx:
+            safe_torch_load(legacy_ckpt)
+        self.assertEqual(uce_ctx.exception.sha256, ckpt_sha)
+
+        srv = make_sidecar_server(self.rt, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        tok = srv.auth_token
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            st_prompt, res_prompt = _post_json(
+                base,
+                "/models/local/add",
+                {"role_slot": "reader_hertz", "path": str(legacy_ckpt)},
+                token=tok,
+            )
+            self.assertEqual(st_prompt, 409)
+            self.assertFalse(res_prompt["ok"])
+            self.assertTrue(res_prompt.get("requires_trust_confirmation"))
+            self.assertEqual(res_prompt.get("sha256"), ckpt_sha)
+
+            # Confirm exact SHA-256 hash once -> linking and safe_torch_load succeed
+            st_trust, res_trust = _post_json(
+                base,
+                "/models/local/trust",
+                {"sha256": ckpt_sha, "path": str(legacy_ckpt)},
+                token=tok,
+            )
+            self.assertEqual(st_trust, 200)
+            self.assertTrue(res_trust["ok"])
+
+            st_ok, res_ok = _post_json(
+                base,
+                "/models/local/add",
+                {"role_slot": "reader_hertz", "path": str(legacy_ckpt)},
+                token=tok,
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(res_ok["ok"])
+            loaded = load_sharded_or_pt(
+                legacy_ckpt,
+                is_hash_trusted=self.rt.local_models.is_checkpoint_hash_trusted,
+            )
+            self.assertIn("weight", loaded)
+
+            # Modifying the checkpoint file changes its SHA-256 and revokes implicit trust
+            torch.save({"pattern": re.compile("modified_test"), "weight": torch.zeros(2)}, legacy_ckpt)
+            new_sha = hashlib.sha256(legacy_ckpt.read_bytes()).hexdigest()
+            self.assertNotEqual(new_sha, ckpt_sha)
+            st_reprompt, res_reprompt = _post_json(
+                base,
+                "/models/local/add",
+                {"role_slot": "reader_hertz", "path": str(legacy_ckpt)},
+                token=tok,
+            )
+            self.assertEqual(st_reprompt, 409)
+            self.assertTrue(res_reprompt.get("requires_trust_confirmation"))
+            self.assertEqual(res_reprompt.get("sha256"), new_sha)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. Safetensors preference and trust_remote_code=False kwargs helper
+        st_dir = self.temp_dir / "st_model"
+        st_dir.mkdir(parents=True)
+        (st_dir / "model.safetensors").write_bytes(b"st")
+        kw_st = build_safe_from_pretrained_kwargs(st_dir, dtype="fp16")
+        self.assertTrue(kw_st["use_safetensors"])
+        self.assertFalse(kw_st["trust_remote_code"])
+
+        # 6. HF unpinned commit and SHA-256 mismatch rejection
+        def bad_hf_urlopen(req, timeout=15.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "bad/no-sha" in url:
+                payload = json.dumps({"id": "bad/no-sha", "siblings": []}).encode("utf-8")
+            elif "bad/hash-mismatch" in url and "/api/models/" in url:
+                payload = json.dumps(
+                    {
+                        "id": "bad/hash-mismatch",
+                        "sha": "c" * 40,
+                        "siblings": [
+                            {"rfilename": "config.json", "size": 2},
+                            {"rfilename": "model.safetensors", "size": 5, "lfs": {"sha256": "0" * 64}},
+                        ],
+                    }
+                ).encode("utf-8")
+            else:
+                payload = b"wrong"
+            resp = io.BytesIO(payload)
+            resp.status = 200
+            resp.__enter__ = lambda s=resp: s
+            resp.__exit__ = lambda *a: None
+            return resp
+
+        class BadOpener:
+            def open(self, req, timeout=15.0):
+                return bad_hf_urlopen(req, timeout=timeout)
+
+        with mock.patch("satz_local_models.urllib.request.urlopen", side_effect=bad_hf_urlopen), mock.patch(
+            "satz_local_models.urllib.request.build_opener", return_value=BadOpener()
+        ):
+            r_unpinned = self.rt.local_models.inspect_hf_repo("bad/no-sha")
+            self.assertFalse(r_unpinned["ok"])
+            self.assertIn("unpinned", r_unpinned["error"].lower())
+
+            r_dl = self.rt.local_models.start_hf_download(repo_id="bad/hash-mismatch", use_as_chat=False)
+            self.assertTrue(r_dl["ok"])
+            dl_id = r_dl["download"]["download_id"]
+            deadline = time.time() + 5.0
+            st_dl = None
+            while time.time() < deadline:
+                st_dl = next(
+                    (d for d in self.rt.local_models.list_hf_downloads() if d["download_id"] == dl_id),
+                    None,
+                )
+                if st_dl and st_dl["state"] in ("completed", "error", "cancelled"):
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(st_dl)
+            self.assertEqual(st_dl["state"], "error")
+            self.assertIn("sha-256", st_dl["error"].lower())
+            self.assertFalse((self.rt.local_models.models_dir / "bad--hash-mismatch" / "model.safetensors").exists())
+
+    def test_runtime_lockfiles_hashed_and_current(self):
+        scripts_dir = SIDECAR_DIR.parent / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import prepare_sidecar_bundle
+
+        res = prepare_sidecar_bundle.verify_runtime_lockfiles()
+        self.assertTrue(res["ok"])
+        self.assertIn("requirements-runtime.lock", res["locks"])
+        self.assertIn("requirements-runtime-win-cpu.lock", res["locks"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            req_copy = td / "requirements-runtime.txt"
+            req_copy.write_text(
+                prepare_sidecar_bundle.REQ_FILE.read_text(encoding="utf-8") + "\nextra-pkg>=1.0\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                prepare_sidecar_bundle.verify_runtime_lockfiles(req_file=req_copy)
+
+            unhashed_lock = td / "bad.lock"
+            unhashed_lock.write_text(
+                f"# inputs-sha256: {res['inputs_sha256']}\nnh3==0.3.8\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                prepare_sidecar_bundle.verify_runtime_lockfiles(
+                    req_file=prepare_sidecar_bundle.REQ_FILE,
+                    lock_files=(unhashed_lock,),
+                )
+
+    def test_remove_whisper_model_refuses_invalid_or_root_ids(self) -> None:
+        whisper_root = self.rt.local_models.whisper_dir
+        whisper_root.mkdir(parents=True, exist_ok=True)
+        sentinel = whisper_root / "keep-whisper-model" / "model.bin"
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_bytes(b"whisper-weights")
+
+        for bad_id in ("whisper:", "whisper:.", "whisper:..", "whisper:../outside", "whisper:a\\b"):
+            res = self.rt.local_models.remove_local_model(model_id=bad_id, delete_files=True)
+            self.assertFalse(res["ok"], bad_id)
+        self.assertTrue(whisper_root.is_dir())
+        self.assertTrue(sentinel.is_file())
 
 
 if __name__ == "__main__":

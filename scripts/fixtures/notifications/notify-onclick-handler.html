@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: onclick &amp; close() Handlers</title>
+</head>
+<body>
+  <h1>Notification Event Lifecycle (onshow, onclick, onclose)</h1>
+  <button id="spawn-btn" type="button">Spawn notification</button>
+  <button id="close-btn" type="button">Close from page</button>
+  <pre id="events">events:</pre>
+  <script>
+    let activeNotif = null;
+    const log = (msg) => {
+      document.getElementById("events").textContent += "\n" + msg;
+    };
+    document.getElementById("spawn-btn").addEventListener("click", () => {
+      activeNotif = new Notification("Click me in Satz", {
+        body: "Left-click jumps tab & fires onclick; right-click dismisses & fires onclose.",
+        requireInteraction: true,
+      });
+      activeNotif.onshow = () => log("onshow");
+      activeNotif.onclick = () => log("onclick");
+      activeNotif.onclose = () => log("onclose");
+    });
+    document.getElementById("close-btn").addEventListener("click", () => {
+      if (activeNotif) activeNotif.close();
+    });
+  </script>
+</body>
+</html>

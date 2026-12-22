@@ -19,6 +19,31 @@ class ToolSpec:
     mcp_safe: bool = False
 
 
+def _session_has_attached_page_or_web_content(session: Any) -> bool:
+    """Returns True when a Settings/News-Settings turn has attached page or web content in context."""
+    if session is None:
+        return False
+    if getattr(session, "search_result_urls", None):
+        return True
+    for attr in ("combined_sources", "hydrated_sources"):
+        items = getattr(session, attr, None)
+        if not isinstance(items, list):
+            continue
+        for src in items:
+            if not isinstance(src, dict):
+                continue
+            sid = str(src.get("id") or "").lower()
+            surl = str(src.get("url") or "").lower()
+            scap = str(src.get("capture_mode") or "").lower()
+            if surl.startswith(("http://", "https://", "satzmail://", "satzdrive://", "gdrive://", "onedrive://")):
+                return True
+            if sid.startswith(("web:", "tab-", "mail:", "mail_summary:", "drive:", "gdrive:", "onedrive:", "news:", "rss:", "bookmark:")):
+                return True
+            if scap in ("dom", "fetch", "snippet", "web", "mail", "mail_summary", "drive", "news", "rss"):
+                return True
+    return False
+
+
 class ToolRegistry:
     """Thread-safe declarative registry compiling LLM tool specs and dispatching tool invocations."""
 
@@ -121,6 +146,57 @@ class ToolRegistry:
         for rk in spec.redacted_args:
             if rk in clean_args and clean_args[rk]:
                 clean_args.pop(rk, None)
+
+        if (
+            session is not None
+            and spec.domain in SETTINGS_UNIFIED_DOMAINS
+            and spec.mode in ("write", "staged_write")
+            and _session_has_attached_page_or_web_content(session)
+        ):
+            act_arg = str(clean_args.get("action") or "").strip().lower()
+            if act_arg not in ("status", "get", "list", "summary", "reset_routing", "remove", "unpin"):
+                from satz_tools.settings_staging import create_confirm_gate, _SENSITIVE_TOKEN_RE
+                import secrets as _secrets
+
+                previews: dict[str, str] = {"Tool": name}
+                for ak, av in list(clean_args.items())[:8]:
+                    v_str = str(av)
+                    if _SENSITIVE_TOKEN_RE.search(v_str):
+                        v_str = "[redacted]"
+                    previews[str(ak)] = v_str[:80]
+                tok = create_confirm_gate(
+                    runtime,
+                    action_type="settings_tool_call",
+                    summary=f"Apply {name} while external content is attached",
+                    params={
+                        "tool_name": name,
+                        "args": clean_args,
+                        "origin": getattr(session, "conversation_origin", "settings"),
+                    },
+                )
+                card = {
+                    "id": f"sc_gate_{_secrets.token_hex(4)}",
+                    "kind": "confirm_gate_card",
+                    "title": f"Confirm settings change ({name})",
+                    "subtitle": "External page or web content is attached in this conversation; confirm before modifying settings.",
+                    "confirm_token": tok,
+                    "data": {
+                        "action_type": "settings_tool_call",
+                        "tool_name": name,
+                        "masked_previews": previews,
+                        "danger": False,
+                        "requires_pin": False,
+                    },
+                }
+                ui_buf = getattr(session, "ui_cards", None)
+                if isinstance(ui_buf, list):
+                    ui_buf.append(card)
+                return {
+                    "ok": True,
+                    "confirm_required": True,
+                    "ui_card_emitted": "confirm_gate_card",
+                    "tool": name,
+                }
 
         res = spec.handler(runtime, session, **clean_args)
         if not isinstance(res, dict):

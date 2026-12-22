@@ -58,7 +58,9 @@ rec:'<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="3" fill="currentC
 sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
 moon:'<path d="M19 14.5A7.5 7.5 0 1 1 9.5 5a6 6 0 0 0 9.5 9.5z"/>',
 auto:'<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none"/>',
-share:'<path d="M12 3v12M8 7l4-4 4 4M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/>'
+share:'<path d="M12 3v12M8 7l4-4 4 4M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/>',
+bell:'<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+"bell-off":'<path d="m2 2 20 20"/><path d="M8.7 8.7A6 6 0 0 0 6 13c0 4-2 5-2 5h13"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="M18 13a6 6 0 0 0-8.6-5.4"/>'
 } as const;
 
 export type IconName = keyof typeof ICONS;

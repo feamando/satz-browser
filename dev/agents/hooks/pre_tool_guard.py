@@ -16,6 +16,7 @@ from hook_common import (
     emit_tool_pass,
     extract_candidate_paths,
     extract_tool_info,
+    filter_tracked_repo_paths,
     is_sgs_repo_path,
     read_payload,
     resolve_against_repo,
@@ -197,7 +198,11 @@ def main() -> None:
         reason = evaluate_tool_call(payload)
         if reason:
             tool_name, args = extract_tool_info(payload)
-            append_behavior_log({"event": "pre_tool_deny", "tool": tool_name, "reason": reason})
+            cat_m = re.search(r"\(([a-z_]+)\)", reason)
+            deny_category = cat_m.group(1) if cat_m else "policy_guard"
+            if "security-private" in reason:
+                reason = f"Blocked security/privacy leak ({deny_category}) when writing a gitignored private file."
+            append_behavior_log({"event": "pre_tool_deny", "tool": tool_name, "category": deny_category, "reason": reason})
             try:
                 import behavior_eval_store
 
@@ -206,7 +211,7 @@ def main() -> None:
                     conv_id=str(payload.get("conversationId") or payload.get("session_id") or "default"),
                     event_type="pre_tool_deny",
                     tool_name=tool_name,
-                    rel_paths=[to_repo_relative(p) for p in extract_candidate_paths(payload)],
+                    rel_paths=filter_tracked_repo_paths(extract_candidate_paths(payload)),
                     ok=False,
                     error_text=reason,
                     prompt_text=str(payload.get("lastUserInput") or "")[:300],

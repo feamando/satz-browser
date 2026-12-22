@@ -63,6 +63,7 @@ import type {
   LocalModelId,
   MailComposeDraft,
   NewsStoryCluster,
+  RoutingSuggestionItem,
   SettingsUiCard,
   SourceItem,
   StagedSettingsFile,
@@ -194,10 +195,43 @@ interface HoverPopoverPayload {
   displayUrl: string;
   hint: string;
   loading?: boolean;
+  grounded?: boolean;
   citationIndex?: number;
   sourceId?: string | null;
   brainSlug?: string;
   brainLabel?: string;
+}
+
+function collectGroundedMessageUrls(
+  _msgId: string,
+  msg: ChatMessage | undefined,
+  citedSources: CitedSourcePreview[],
+  answerMeta: AnswerMeta | undefined,
+  findings: FindingItem[] | undefined
+): Set<string> {
+  const out = new Set<string>();
+  const addU = (raw?: string | null) => {
+    const clean = (raw || "").trim();
+    if (!/^https?:\/\//i.test(clean)) return;
+    out.add(normalizePreviewUrlKey(clean));
+  };
+  for (const cs of citedSources) addU(cs.url);
+  for (const ms of answerMeta?.sources ?? []) addU(ms.url);
+  for (const fd of findings ?? []) addU(fd.page_url);
+  let sourceIds: string[] = [];
+  if (msg?.source_ids_json) {
+    try {
+      sourceIds = JSON.parse(msg.source_ids_json) as string[];
+    } catch {
+      sourceIds = [];
+    }
+  }
+  if (!Array.isArray(sourceIds)) sourceIds = [];
+  for (const sid of sourceIds) {
+    const dbSrc = findSourceAcrossDetails(sid);
+    addU(dbSrc?.url || (sid.startsWith("http") ? sid : ""));
+  }
+  return out;
 }
 
 export function closeChatLinkPreviewPopover(): void {
@@ -313,7 +347,7 @@ function findSourceAcrossDetails(sourceId: string): SourceItem | undefined {
   );
 }
 
-function buildHoverPopoverPayload(trigger: HTMLElement): HoverPopoverPayload | null {
+export function buildHoverPopoverPayload(trigger: HTMLElement): HoverPopoverPayload | null {
   const msgEl = trigger.closest("[data-msg-id]") as HTMLElement | null;
   const msgId = msgEl?.getAttribute("data-msg-id") ?? "";
   const msg = findMessageAcrossDetails(msgId);
@@ -347,6 +381,7 @@ function buildHoverPopoverPayload(trigger: HTMLElement): HoverPopoverPayload | n
       badge: bs?.entity_type || brainKey,
       displayUrl: bs?.path || bs?.slug || brainKey,
       hint: t("chat.open_brain_card", { name: title }),
+      grounded: true,
       brainSlug: bs?.slug || slug,
       brainLabel: brainKey,
     };
@@ -406,6 +441,7 @@ function buildHoverPopoverPayload(trigger: HTMLElement): HoverPopoverPayload | n
         displayUrl: formatPreviewDisplayPath(pv.url),
         hint: t("chat.preview_open_tab"),
         loading: needsEnrich && !pv.snippet,
+        grounded: true,
         citationIndex: idx,
         sourceId: rawSid || null,
       };
@@ -442,6 +478,31 @@ function buildHoverPopoverPayload(trigger: HTMLElement): HoverPopoverPayload | n
     (trigger.textContent || "").replace(/↗\s*$/, "").trim() ||
     openUrl;
   const normKey = normalizePreviewUrlKey(openUrl);
+  const groundedUrls = collectGroundedMessageUrls(
+    msgId,
+    msg,
+    citedSources,
+    answerMeta,
+    findings
+  );
+  const isGrounded = groundedUrls.has(normKey);
+  if (!isGrounded) {
+    const hostOnly = extractDomain(openUrl) || openUrl;
+    return {
+      kind: "url",
+      url: openUrl,
+      domain: hostOnly,
+      title: hostOnly,
+      snippet: "",
+      image_url: "",
+      favicon_url: undefined,
+      badge: undefined,
+      displayUrl: formatPreviewDisplayPath(openUrl),
+      hint: t("chat.preview_open_tab"),
+      loading: false,
+      grounded: false,
+    };
+  }
   const citedMatch = citedSources.find(
     (cs) => cs.url === openUrl || normalizePreviewUrlKey(cs.url) === normKey
   );
@@ -471,6 +532,7 @@ function buildHoverPopoverPayload(trigger: HTMLElement): HoverPopoverPayload | n
     displayUrl: formatPreviewDisplayPath(pv.url),
     hint: t("chat.preview_open_tab"),
     loading: needsEnrich && !pv.snippet,
+    grounded: true,
   };
 }
 
@@ -547,7 +609,12 @@ function renderLinkPreviewPopoverDom(
     payload.kind === "brain"
       ? icon("brain", "ico-sm")
       : payload.url
-        ? renderSiteFaviconHtml(payload.url, payload.favicon_url, "globe")
+        ? renderSiteFaviconHtml(
+            payload.url,
+            payload.grounded === false ? undefined : payload.favicon_url,
+            "globe",
+            payload.grounded === false ? { cacheOnly: true } : undefined
+          )
         : icon("globe", "ico-sm");
 
   const mediaHtml = payload.image_url
@@ -606,7 +673,7 @@ function renderLinkPreviewPopoverDom(
   positionPopoverAroundTrigger(pop, anchor);
   pop.style.visibility = "visible";
 
-  if (payload.url && (!payload.image_url || !payload.snippet)) {
+  if (payload.url && payload.grounded === true && (!payload.image_url || !payload.snippet)) {
     const urlKey = normalizePreviewUrlKey(payload.url);
     if (!hoverEnrichAttempted.has(urlKey)) {
       hoverEnrichAttempted.add(urlKey);
@@ -1018,7 +1085,7 @@ export interface ChatActions {
   onSettingsCardSaveApiKey?: (msgId: string, cardId: string, providerId: string, apiKey: string) => Promise<void>;
   onSettingsCardAddMail?: (msgId: string, cardId: string, payload: Record<string, unknown>) => Promise<void>;
   onSettingsCardSaveProvider?: (msgId: string, cardId: string, payload: Record<string, unknown>) => Promise<void>;
-  onSettingsCardConfirmGate?: (msgId: string, cardId: string, confirmToken: string, pin?: string) => Promise<void>;
+  onSettingsCardConfirmGate?: (msgId: string, cardId: string, confirmToken: string, pin?: string, alwaysAllow?: boolean) => Promise<void>;
   onSettingsCardCancelGate?: (msgId: string, cardId: string) => void;
   onSettingsCardTranslateLanguage?: (msgId: string, cardId: string, lang: string, force?: boolean) => Promise<void>;
   onSettingsCardSwitchLanguage?: (msgId: string, cardId: string, lang: string) => Promise<void>;
@@ -1033,6 +1100,12 @@ export interface ChatActions {
   onSettingsCardUpdateContentTranslation?: (msgId: string, cardId: string, patch: { auto_translate_mail?: boolean; mail_include_promos_pings?: boolean; auto_translate_news?: boolean }) => Promise<void> | void;
   onChangeModel: (model: LocalModelId) => void;
   onUsePlanckInstead?: (text: string, msgId?: string) => void;
+  onApplyRoutingSuggestion?: (
+    kind: "enable_web" | "enable_mail" | "switch_model",
+    model: string,
+    prompt: string,
+    msgId?: string
+  ) => void;
   onOpenModelsSettings?: () => void;
   onFlaggedCitationClick?: (
     citeLabel: string,
@@ -1512,9 +1585,11 @@ export function renderChatPanel(
                       m.email_draft,
                       m.images,
                       m.staged_files,
-                      state.messageUiCards[m.id] ?? m.ui_cards,
+                      m.ui_cards ?? state.messageUiCards[m.id],
                       m.result_shape ?? state.messageResultShape[m.id],
-                      m.chat_artifacts ?? state.messageArtifacts[m.id]
+                      m.chat_artifacts ?? state.messageArtifacts[m.id],
+                      m.cloud_private_disclosure ?? state.messageCloudDisclosures[m.id],
+                      m.routing_suggestions ?? state.messageRoutingSuggestions[m.id]
                     )
                   )
                   .join("")
@@ -2163,6 +2238,11 @@ function renderSettingsUiCardsHtml(
                       `<span class="badge soft"><b>${escapeHtml(k)}</b><span>${escapeHtml(v)}</span></span>`
                   )
                   .join("")}</div>`
+              : ""
+          }
+          ${
+            d.allow_always_site && d.site
+              ? `<label class="sc-gate-always"><input type="checkbox" data-sc-gate-always-allow="${escapeHtml(c.id)}" ${isCardBusy ? "disabled" : ""} /><span>${escapeHtml(t("chat.egress_always_allow", { site: String(d.site) }))}</span></label>`
               : ""
           }
           <div class="form-row">
@@ -2942,7 +3022,9 @@ export function renderMessageBlock(
   stagedFiles?: StagedSettingsFile[],
   uiCards?: SettingsUiCard[],
   resultShape?: ChatResultShape,
-  chatArtifacts?: ChatArtifact[]
+  chatArtifacts?: ChatArtifact[],
+  cloudDisclosure?: import("./types").CloudPrivateDisclosure,
+  routingSuggestions?: RoutingSuggestionItem[]
 ): string {
   let sourceIds: string[] = [];
   if (sourceIdsJson) {
@@ -2967,7 +3049,9 @@ export function renderMessageBlock(
   const debugExpanded = Boolean(state.expandedDebugMessages[msgId]);
   const formattedBody = plainErr
     ? escapeHtml(plainErr.summary)
-    : formatCitationsInText(content, sourceIds, citationCheck, brainSources);
+    : formatCitationsInText(content, sourceIds, citationCheck, brainSources, {
+        formatEmailBlocks: role !== "user",
+      });
 
   if (role === "user") {
     const attached = Array.isArray(images) ? images : [];
@@ -3134,11 +3218,12 @@ export function renderMessageBlock(
   for (const cs of citedSources ?? []) {
     addYtIfMatch(cs.url, cs.title);
   }
-  const inlineYtMatches = content.matchAll(
-    /https?:\/\/(?:www\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/)([A-Za-z0-9_-]{11})/g
-  );
-  for (const m of inlineYtMatches) {
-    addYtIfMatch(m[0], t("chat.yt_video", { id: m[1] }));
+  for (const sid of sourceIds) {
+    const dbSrc = findSourceAcrossDetails(sid);
+    const candUrl = (dbSrc?.url || (sid.startsWith("http") ? sid : "")).trim();
+    if (candUrl) {
+      addYtIfMatch(candUrl, dbSrc?.title || t("chat.yt_video", { id: candUrl }));
+    }
   }
 
   const embeddedVideosHtml =
@@ -3159,7 +3244,7 @@ export function renderMessageBlock(
                 data-open-tab-title="${escapeHtml(v.title)}"
                 title="${escapeHtml(v.title)}"
               >
-                <img src="https://i.ytimg.com/vi/${escapeHtml(v.videoId)}/hqdefault.jpg" alt="${escapeHtml(v.title)}" loading="lazy" />
+                <img src="https://i.ytimg.com/vi/${escapeHtml(v.videoId)}/hqdefault.jpg" alt="${escapeHtml(v.title)}" loading="lazy" referrerpolicy="no-referrer" />
                 <span class="badge accent chat-video-play">${icon("external", "ico-sm")}</span>
               </button>
               <div class="card-h">
@@ -3198,19 +3283,23 @@ export function renderMessageBlock(
     effectiveCitedSources.map((cs) => cs.url.trim()).filter(Boolean)
   );
   if (allowPagePreviewCards && role === "assistant" && !isErrorMsg) {
-    // 1. Hydrate from inline Markdown links `[Title](https://...)` (excluding YouTube already rendered as players)
-    for (const mLink of content.matchAll(
-      /\[([^\][]+)\]\((https?:\/\/[^\s)]+)\)/g
-    )) {
-      const lTitle = mLink[1].trim();
-      const lUrl = mLink[2].trim();
+    // 1. Hydrate from grounded AnswerMeta sources when present
+    for (const ms of answerMeta?.sources ?? []) {
+      const mUrl = (ms.url || "").trim();
       if (
-        lUrl &&
-        !seenPreviewUrls.has(lUrl) &&
-        !/(?:youtube\.com\/watch\?v=|youtu\.be\/)/.test(lUrl)
+        mUrl.startsWith("http") &&
+        !seenPreviewUrls.has(mUrl) &&
+        !/(?:youtube\.com\/watch\?v=|youtu\.be\/)/.test(mUrl)
       ) {
-        seenPreviewUrls.add(lUrl);
-        effectiveCitedSources.push({ url: lUrl, title: lTitle || lUrl });
+        seenPreviewUrls.add(mUrl);
+        effectiveCitedSources.push({
+          url: mUrl,
+          title: ms.title || mUrl,
+          domain: ms.domain,
+          snippet: ms.snippet,
+          image_url: ms.image_url,
+          trust: ms.trust?.effective ?? null,
+        });
       }
     }
     // 2. Hydrate from HTTP(S) `sourceIds` or matching `state.activeDetail.sources`
@@ -3329,6 +3418,7 @@ export function renderMessageBlock(
                 src="${escapeHtml(f.image_url)}"
                 alt="${escapeHtml(f.title)}"
                 loading="lazy"
+                referrerpolicy="no-referrer"
               />
               <div>
                 <div class="truncate">${escapeHtml(f.title)}</div>
@@ -3503,6 +3593,49 @@ export function renderMessageBlock(
       `
       : "";
 
+  const privKindLabelMap: Record<string, string> = {
+    mail: t("chat.priv_src_mail"),
+    brain: t("chat.priv_src_brain"),
+    notes: t("chat.priv_src_notes"),
+    drive: t("chat.priv_src_drive"),
+    credential: t("chat.priv_src_credential"),
+  };
+  const cloudDisclosureHtml =
+    role === "assistant" && !isErrorMsg && cloudDisclosure?.host
+      ? `<div class="cloud-disclosure-chip"><span class="badge soft">${escapeHtml(
+          t("chat.cloud_private_disclosure", {
+            host: cloudDisclosure.host,
+            sources:
+              (cloudDisclosure.source_kinds ?? [])
+                .map((k) => privKindLabelMap[k] ?? k)
+                .join(", ") || t("chat.priv_src_mail"),
+          })
+        )}</span></div>`
+      : "";
+
+  const routingSuggestHtml =
+    role === "assistant" &&
+    !isErrorMsg &&
+    !isSettingsConv &&
+    regenPrompt &&
+    routingSuggestions &&
+    routingSuggestions.length > 0
+      ? `<div class="routing-suggestion-row">${routingSuggestions
+          .slice(0, 2)
+          .map((sug) => {
+            const label =
+              sug.kind === "enable_web"
+                ? t("chat.suggest_enable_web")
+                : sug.kind === "enable_mail"
+                  ? t("chat.suggest_enable_mail")
+                  : sug.scope === "cloud"
+                    ? t("chat.suggest_switch_cloud", { model: sug.model || "" })
+                    : t("chat.suggest_switch_model", { model: sug.model || "" });
+            return `<button type="button" class="routing-suggestion-chip" data-routing-suggest-kind="${escapeHtml(sug.kind)}" data-routing-suggest-model="${escapeHtml(sug.model || "")}" data-routing-suggest-prompt="${escapeHtml(regenPrompt)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(label)}</button>`;
+          })
+          .join("")}</div>`
+      : "";
+
   return `
     <div class="msg msg-bot asst" data-msg-id="${escapeHtml(msgId)}" data-more-open="${moreOpen ? "true" : "false"}">
       <div class="asst-head">
@@ -3511,7 +3644,9 @@ export function renderMessageBlock(
         ${v2ActionsBarHtml}
       </div>
       <div class="asst-body">
+        ${cloudDisclosureHtml}
         ${formattedBody.trim() && !hideSummaryEmptyText ? `<div class="msg-text">${formattedBody}</div>` : ""}
+        ${routingSuggestHtml}
         ${answerAuditHtml}
         ${readFooterHtml}
         ${brainCitationsListHtml}
@@ -3921,7 +4056,7 @@ function renderChatMailResultHtml(
   return renderReferencedEmailsSectionHtml(msgId, cards);
 }
 
-function renderTaskCardBlock(task: AgentTaskCard): string {
+export function renderTaskCardBlock(task: AgentTaskCard): string {
   const isBusy = Boolean(state.pendingTaskIds[task.id]);
   const isRunning =
     task.status === "running" || task.status === "waiting_confirm";
@@ -3937,11 +4072,25 @@ function renderTaskCardBlock(task: AgentTaskCard): string {
         const apUrl = typeof ap.url === "string" && ap.url.startsWith("http") ? ap.url : "";
         const apMid = typeof ap.message_id === "string" ? ap.message_id : "";
         const apSubj = typeof ap.subject === "string" ? ap.subject : t("common.mail");
+        const isMailtoUnsub =
+          ap.action_type === "mail_unsubscribe" &&
+          ap.preferred_method === "mailto" &&
+          typeof ap.mailto_to === "string" &&
+          ap.mailto_to.length > 0;
+        const mailtoPreviewHtml = isMailtoUnsub
+          ? `<div class="draft-msg-preview">
+               ${ap.mailto_from ? `<div><strong>${escapeHtml(t("chat.unsub_msg_from"))}</strong> ${escapeHtml(String(ap.mailto_from))}</div>` : ""}
+               <div><strong>${escapeHtml(t("chat.unsub_msg_to"))}</strong> ${escapeHtml(String(ap.mailto_to))}</div>
+               <div><strong>${escapeHtml(t("chat.unsub_msg_subject"))}</strong> ${escapeHtml(String(ap.mailto_subject || "unsubscribe"))}</div>
+               <div><strong>${escapeHtml(t("chat.unsub_msg_body"))}</strong> ${escapeHtml(String(ap.mailto_body || "unsubscribe"))}</div>
+             </div>`
+          : "";
         if (step.status === "waiting_confirm") {
           return `
             <div class="draft">
               <div class="gate">${escapeHtml(t("chat.send_gate_req"))}</div>
               <div>${escapeHtml(summary)}</div>
+              ${mailtoPreviewHtml}
               <div class="acts">
                 <button
                   type="button"
@@ -4067,14 +4216,402 @@ function renderMarkdownTablesInHtml(escapedWithCites: string): string {
   return out.join("\n");
 }
 
+type EmailHeaderKey =
+  | "from"
+  | "to"
+  | "cc"
+  | "bcc"
+  | "reply_to"
+  | "date"
+  | "subject"
+  | "attachments";
+
+interface ParsedEmailHeaderRow {
+  key: EmailHeaderKey;
+  valueHtml: string;
+}
+
+const EMAIL_HEADER_ORDER: readonly EmailHeaderKey[] = [
+  "from",
+  "to",
+  "cc",
+  "bcc",
+  "reply_to",
+  "date",
+  "attachments",
+];
+
+function isEmailRuleFence(line: string): boolean {
+  return /^\s*(?:---|[*]{3}|_{3})\s*$/.test(line);
+}
+
+function parseEmailHeaderLine(line: string): ParsedEmailHeaderRow | null {
+  const trimmed = line.trim().replace(/^[-*•]\s+/, "");
+  if (!trimmed || trimmed.startsWith("<div ") || trimmed.startsWith("<table")) return null;
+  const m = trimmed.match(
+    /^(?:<strong>\s*)?(From|To|Cc|Bcc|Reply-To|Date|Sent|Received|Subject|Attachments)(?:\s*:\s*<\/strong>|<\/strong>\s*:|\s*:)\s*(.+)$/i
+  );
+  if (!m) return null;
+  const keyMap: Record<string, EmailHeaderKey> = {
+    from: "from",
+    to: "to",
+    cc: "cc",
+    bcc: "bcc",
+    "reply-to": "reply_to",
+    date: "date",
+    sent: "date",
+    received: "date",
+    subject: "subject",
+    attachments: "attachments",
+  };
+  const key = keyMap[m[1].toLowerCase()];
+  if (!key) return null;
+  let val = m[2].trim();
+  const opens = (val.match(/<strong>/g) ?? []).length;
+  const closes = (val.match(/<\/strong>/g) ?? []).length;
+  if (closes > opens && val.endsWith("</strong>")) {
+    val = val.slice(0, -"</strong>".length).trim();
+  } else if (val.startsWith("<strong>") && val.endsWith("</strong>")) {
+    const inner = val.slice("<strong>".length, -"</strong>".length);
+    if (!inner.includes("<strong>") && !inner.includes("</strong>")) {
+      val = inner.trim();
+    }
+  }
+  if (!val) return null;
+  return { key, valueHtml: val };
+}
+
+function getEmailHeaderLabel(key: EmailHeaderKey): string {
+  switch (key) {
+    case "from":
+      return t("chat.email_hdr_from");
+    case "to":
+      return t("chat.email_hdr_to");
+    case "cc":
+      return t("chat.email_hdr_cc");
+    case "bcc":
+      return t("chat.email_hdr_bcc");
+    case "reply_to":
+      return t("chat.email_hdr_reply_to");
+    case "date":
+      return t("chat.email_hdr_date");
+    case "subject":
+      return t("chat.email_hdr_subject");
+    case "attachments":
+      return t("chat.email_hdr_attachments");
+  }
+}
+
+function formatEmailHeaderValueHtml(key: EmailHeaderKey, valueHtml: string): string {
+  if (key === "from" || key === "to" || key === "cc" || key === "bcc" || key === "reply_to") {
+    return valueHtml.replace(
+      /&lt;([^&<>\s]+@[^&<>\s]+)&gt;/g,
+      '&lt;<span class="muted">$1</span>&gt;'
+    );
+  }
+  return valueHtml;
+}
+
+function normalizeFlattenedEmailLines(textWithTokens: string): string {
+  return textWithTokens
+    .split("\n")
+    .map((line) => {
+      const hasCollapsedFromAndPeer =
+        /(?:^|[\s:])(?:<strong>)?From(?::?<\/strong>|:)\s+\S.+?\s+(?:<strong>)?(?:Subject|To)(?::?<\/strong>|:)\s+/i.test(
+          line
+        );
+      if (!hasCollapsedFromAndPeer) return line;
+      let out = line.replace(
+        /\s+(---|[*]{3})\s+(?=(?:<strong>)?From(?::?<\/strong>|:))/gi,
+        "\n$1\n"
+      );
+      out = out.replace(/\s+(---|[*]{3})\s*$/g, "\n$1");
+      out = out.replace(
+        /\s+(?=(?:<strong>)?(?:From|To|Cc|Bcc|Reply-To|Date|Sent|Received|Subject|Attachments)(?::?<\/strong>|:)\s+\S)/gi,
+        "\n"
+      );
+      out = out.replace(
+        /\s+(?=<strong>(?:Key Points|Summary|Overview|Highlights|Details|Body|Message|Action Items|Next Steps|Timeline):?<\/strong>)/gi,
+        "\n\n"
+      );
+      out = out.replace(/\s+-\s+(?=(?:<strong>|[^-\n:]{2,40}:|\uE000))/g, "\n- ");
+      out = out.replace(/\s+(?=\d+[.)]\s+<strong>)/g, "\n");
+      return out;
+    })
+    .join("\n");
+}
+
+function tryReadEmailHeaderBlock(
+  lines: string[],
+  startIdx: number
+): { rows: ParsedEmailHeaderRow[]; hasOpeningFence: boolean; nextIdx: number } | null {
+  let idx = startIdx;
+  let hasOpeningFence = false;
+  if (isEmailRuleFence(lines[idx] ?? "")) {
+    hasOpeningFence = true;
+    idx += 1;
+    while (idx < lines.length && lines[idx].trim() === "") idx += 1;
+  }
+  const rows: ParsedEmailHeaderRow[] = [];
+  const seenKeys = new Set<EmailHeaderKey>();
+  let cur = idx;
+  while (cur < lines.length) {
+    const trimmed = lines[cur].trim();
+    if (!trimmed) {
+      let probe = cur + 1;
+      while (probe < lines.length && lines[probe].trim() === "") probe += 1;
+      const peek = probe < lines.length ? parseEmailHeaderLine(lines[probe]) : null;
+      if (peek && rows.length > 0 && !(peek.key === "from" || peek.key === "subject" ? seenKeys.has(peek.key) : false)) {
+        cur = probe;
+        continue;
+      }
+      break;
+    }
+    const parsed = parseEmailHeaderLine(trimmed);
+    if (!parsed) break;
+    if ((parsed.key === "from" || parsed.key === "subject") && seenKeys.has(parsed.key)) {
+      break;
+    }
+    rows.push(parsed);
+    seenKeys.add(parsed.key);
+    cur += 1;
+  }
+  if (
+    rows.length < 2 ||
+    seenKeys.size < 2 ||
+    !(seenKeys.has("subject") || seenKeys.has("from") || seenKeys.has("to"))
+  ) {
+    return null;
+  }
+  return { rows, hasOpeningFence, nextIdx: cur };
+}
+
+function renderEmailBodyLinesHtml(bodyLines: string[]): string {
+  const blocks: string[] = [];
+  let paraLines: string[] = [];
+  let listKind: "ul" | "ol" | null = null;
+  let listItems: string[] = [];
+
+  const flushPara = () => {
+    if (paraLines.length === 0) return;
+    blocks.push(`<p>${paraLines.join("\n")}</p>`);
+    paraLines = [];
+  };
+  const flushList = () => {
+    if (!listKind || listItems.length === 0) {
+      listKind = null;
+      listItems = [];
+      return;
+    }
+    blocks.push(`<${listKind}>${listItems.map((it) => `<li>${it}</li>`).join("")}</${listKind}>`);
+    listKind = null;
+    listItems = [];
+  };
+
+  for (const rawLine of bodyLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    if (trimmed.startsWith("<div class=\"table-wrap\">")) {
+      flushPara();
+      flushList();
+      blocks.push(trimmed);
+      continue;
+    }
+    const mdHeading = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (mdHeading) {
+      flushPara();
+      flushList();
+      blocks.push(`<div class="chat-email-sec">${mdHeading[1].trim()}</div>`);
+      continue;
+    }
+    const boldSec = trimmed.match(/^<strong>([^<\n]{2,72}:?)<\/strong>$/);
+    if (boldSec && listKind === null && paraLines.length === 0) {
+      flushList();
+      blocks.push(`<div class="chat-email-sec">${boldSec[1].trim()}</div>`);
+      continue;
+    }
+    const ulMatch = rawLine.match(/^\s*[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      flushPara();
+      if (listKind && listKind !== "ul") flushList();
+      listKind = "ul";
+      listItems.push(ulMatch[1].trim());
+      continue;
+    }
+    const olMatch = rawLine.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (olMatch) {
+      flushPara();
+      if (listKind && listKind !== "ol") flushList();
+      listKind = "ol";
+      listItems.push(olMatch[1].trim());
+      continue;
+    }
+    if (listKind) flushList();
+    paraLines.push(trimmed);
+  }
+  flushPara();
+  flushList();
+  return blocks.join("");
+}
+
+function buildChatEmailReplyCardHtml(
+  rows: ParsedEmailHeaderRow[],
+  bodyLines: string[]
+): string {
+  const subjRow = rows.find((r) => r.key === "subject");
+  const metaRows = EMAIL_HEADER_ORDER.flatMap((key) =>
+    rows.filter((r) => r.key === key)
+  );
+  const subjHtml = subjRow
+    ? `<div class="chat-email-subj">${subjRow.valueHtml}</div>`
+    : "";
+  const metaHtml =
+    metaRows.length > 0
+      ? `<div class="chat-email-meta">${metaRows
+          .map(
+            (r) =>
+              `<span class="chat-email-k">${escapeHtml(getEmailHeaderLabel(r.key))}</span><span class="chat-email-v">${formatEmailHeaderValueHtml(r.key, r.valueHtml)}</span>`
+          )
+          .join("")}</div>`
+      : "";
+  const bodyInner = renderEmailBodyLinesHtml(bodyLines);
+  const bodyHtml = bodyInner
+    ? `<div class="chat-email-body">${bodyInner}</div>`
+    : "";
+  return `<div class="chat-email-reply"><div class="chat-email-head">${subjHtml}${metaHtml}</div>${bodyHtml}</div>`;
+}
+
+function formatStructuredEmailRepliesInHtml(html: string): string {
+  const tokens: string[] = [];
+  const hold = (segment: string) => {
+    const id = tokens.length;
+    tokens.push(segment);
+    return `\uE000${id}\uE001`;
+  };
+  let work = html
+    .replace(/<div class="table-wrap">.*?<\/div>/g, hold)
+    .replace(/<button\b[^>]*>.*?<\/button>/g, hold);
+  work = normalizeFlattenedEmailLines(work);
+
+  const lines = work.split("\n");
+  const chunks: Array<{ kind: "text"; text: string } | { kind: "card"; html: string }> = [];
+  let i = 0;
+  let foundAnyEmail = false;
+
+  while (i < lines.length) {
+    const headerBlock = tryReadEmailHeaderBlock(lines, i);
+    if (!headerBlock) {
+      chunks.push({ kind: "text", text: lines[i] });
+      i += 1;
+      continue;
+    }
+    foundAnyEmail = true;
+    let bodyStart = headerBlock.nextIdx;
+    while (bodyStart < lines.length && lines[bodyStart].trim() === "") {
+      bodyStart += 1;
+    }
+    const bodyLines: string[] = [];
+    let j = bodyStart;
+    while (j < lines.length) {
+      if (isEmailRuleFence(lines[j])) {
+        j += 1;
+        break;
+      }
+      if (
+        j > bodyStart &&
+        lines[j - 1].trim() === "" &&
+        tryReadEmailHeaderBlock(lines, j) !== null
+      ) {
+        break;
+      }
+      bodyLines.push(lines[j]);
+      j += 1;
+    }
+    while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === "") {
+      bodyLines.pop();
+    }
+    while (chunks.length > 0) {
+      const lastChunk = chunks[chunks.length - 1];
+      if (lastChunk.kind !== "text" || lastChunk.text.trim() !== "") break;
+      chunks.pop();
+    }
+    chunks.push({
+      kind: "card",
+      html: buildChatEmailReplyCardHtml(headerBlock.rows, bodyLines),
+    });
+    while (j < lines.length && lines[j].trim() === "") {
+      j += 1;
+    }
+    i = j;
+  }
+
+  if (!foundAnyEmail) return html;
+  let rebuilt = "";
+  let textBuf: string[] = [];
+  const flushTextBuf = () => {
+    if (textBuf.length === 0) return;
+    const joined = textBuf.join("\n");
+    textBuf = [];
+    if (joined.trim()) {
+      rebuilt += `<span>${joined}</span>`;
+    }
+  };
+  for (let idx = 0; idx < chunks.length; idx += 1) {
+    const ch = chunks[idx];
+    if (ch.kind === "card") {
+      flushTextBuf();
+      rebuilt += ch.html;
+    } else {
+      textBuf.push(ch.text);
+    }
+  }
+  flushTextBuf();
+  return rebuilt.replace(/\uE000(\d+)\uE001/g, (_m, n) => tokens[Number(n)] ?? "");
+}
+
 export function formatCitationsInText(
   text: string,
   sourceIds: string[],
   citationCheck?: CitationCheckEntry[],
-  brainSources?: BrainCitationItem[]
+  brainSources?: BrainCitationItem[],
+  opts?: { formatEmailBlocks?: boolean }
 ): string {
   const unsourcedLbl = escapeHtml(t("chat.cite_unsourced"));
-  const escaped = escapeHtml(text).replace(
+  const linkTokens: string[] = [];
+  const escapedWithLinksTokenized = escapeHtml(text)
+    .replace(/[\uE002\uE003]/g, "")
+    .replace(
+      /\[([^\][]+)\]\((satzmail:\/\/message\/([A-Za-z0-9_.-]+)[^\s)]*)\)/g,
+      (_m, labelTxt, _fullUrl, mid) => {
+        const idxTok =
+          linkTokens.push(
+            `<button type="button" class="link inline-page-link" data-chat-open-email-tab="${mid}" data-email-subj="${labelTxt}" title="${escapeHtml(t("chat.open_email_tab_title"))}">${labelTxt} ↗</button>`
+          ) - 1;
+        return `\uE002${idxTok}\uE003`;
+      }
+    )
+    .replace(
+      /\[([^\][]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      (_m, labelTxt, urlTxt) => {
+        const hostDisp = extractDomain(urlTxt);
+        const labelLow = labelTxt.toLowerCase();
+        const hostHtml =
+          hostDisp && !labelLow.includes(hostDisp.toLowerCase())
+            ? ` <span class="link-host">(${escapeHtml(hostDisp)})</span>`
+            : "";
+        const idxTok =
+          linkTokens.push(
+            `<button type="button" class="link inline-page-link" data-open-tab-url="${urlTxt}" data-open-tab-title="${labelTxt}" title="${escapeHtml(hostDisp || urlTxt)}" aria-label="${escapeHtml(t("chat.open_url_tab_title", { url: urlTxt }))}">${labelTxt}${hostHtml} ↗</button>`
+          ) - 1;
+        return `\uE002${idxTok}\uE003`;
+      }
+    );
+
+  const escaped = escapedWithLinksTokenized.replace(
     /\[unsourced\]/g,
     `<button type="button" class="cite flagged" data-flagged-unsourced="1" title="${escapeHtml(t("chat.cite_outside"))}">${unsourcedLbl}</button>`
   );
@@ -4134,18 +4671,13 @@ export function formatCitationsInText(
     return `<button type="button" class="cite" data-brain-cite="${escapeHtml(bKey)}" data-brain-slug="${escapeHtml(slug)}" aria-label="${escapeHtml(t("chat.open_brain_card", { name: labelName }))}">${escapeHtml(bKey)}</button>`;
   });
   const withMdLinksAndBold = withBrainCites
-    .replace(
-      /\[([^\][]+)\]\((satzmail:\/\/message\/([A-Za-z0-9_.-]+)[^\s)]*)\)/g,
-      (_m, labelTxt, _fullUrl, mid) =>
-        `<button type="button" class="link inline-page-link" data-chat-open-email-tab="${mid}" data-email-subj="${labelTxt}" title="${escapeHtml(t("chat.open_email_tab_title"))}">${labelTxt} ↗</button>`
-    )
-    .replace(
-      /\[([^\][]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      (_m, labelTxt, urlTxt) =>
-        `<button type="button" class="link inline-page-link" data-open-tab-url="${urlTxt}" data-open-tab-title="${labelTxt}" aria-label="${escapeHtml(t("chat.open_url_tab_title", { url: urlTxt }))}">${labelTxt} ↗</button>`
-    )
-    .replace(/\*\*((?:[^*\n]|\*(?!\*))+?)\*\*/g, "<strong>$1</strong>");
-  return renderMarkdownTablesInHtml(withMdLinksAndBold);
+    .replace(/\*\*((?:[^*\n]|\*(?!\*))+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/\uE002(\d+)\uE003/g, (_m, n) => linkTokens[Number(n)] ?? "");
+  const withTables = renderMarkdownTablesInHtml(withMdLinksAndBold);
+  if (opts?.formatEmailBlocks === false) {
+    return withTables;
+  }
+  return formatStructuredEmailRepliesInHtml(withTables);
 }
 
 function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
@@ -4862,7 +5394,9 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       const mid = el.getAttribute("data-sc-msg") ?? "";
       const pinEl = container.querySelector(`[data-sc-gate-pin="${cid}"]`) as HTMLInputElement | null;
       const pin = (pinEl?.value ?? "").trim() || undefined;
-      void actions.onSettingsCardConfirmGate?.(mid, cid, tok, pin);
+      const alwaysEl = container.querySelector(`[data-sc-gate-always-allow="${cid}"]`) as HTMLInputElement | null;
+      const alwaysAllow = Boolean(alwaysEl?.checked);
+      void actions.onSettingsCardConfirmGate?.(mid, cid, tok, pin, alwaysAllow);
     });
   });
 
@@ -5311,6 +5845,22 @@ export function bindChatThreadEvents(
         actions.onChangeModel("planck3 (web)");
         actions.onSendMessage(prompt);
       }
+    });
+  });
+
+  container.querySelectorAll("[data-routing-suggest-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (isConvStreaming(activeConvId)) return;
+      const el = btn as HTMLElement;
+      const kind = (el.getAttribute("data-routing-suggest-kind") ?? "") as
+        | "enable_web"
+        | "enable_mail"
+        | "switch_model";
+      const model = el.getAttribute("data-routing-suggest-model") ?? "";
+      const prompt = el.getAttribute("data-routing-suggest-prompt") ?? "";
+      const msgId = el.getAttribute("data-msg-id") ?? undefined;
+      if (!kind || !prompt) return;
+      actions.onApplyRoutingSuggestion?.(kind, model, prompt, msgId);
     });
   });
 

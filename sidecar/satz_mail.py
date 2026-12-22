@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 import imaplib
 import json
 import math
+import nh3
 import os
 import poplib
 import re
@@ -111,6 +112,32 @@ MAIL_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+_ALLOWED_MAIL_SECURITY = frozenset({"ssl", "starttls"})
+_SENT_FOLDER_NAMES = frozenset(
+    {
+        "sent",
+        "sent items",
+        "sent messages",
+        "[gmail]/sent mail",
+        "[google mail]/sent mail",
+        "gesendet",
+        "inbox.sent",
+    }
+)
+
+
+def _validate_mail_security(security: str | None, default: str) -> str:
+    sec = str(security or default).strip().lower()
+    if sec not in _ALLOWED_MAIL_SECURITY:
+        raise ValueError(f"Unsupported mail transport security mode: {sec!r}; expected 'ssl' or 'starttls'.")
+    return sec
+
+
+def _sanitize_msgid_header(raw: Any) -> str:
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(raw or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()[:2000]
+
+
 
 def decode_mime_header(raw_val: str | None) -> str:
     if not raw_val:
@@ -181,45 +208,415 @@ def compute_thread_id(
     return "thr-" + hashlib.sha1(fallback.encode("utf-8")).hexdigest()[:16]
 
 
+MAX_MAIL_REGEX_CHARS = 65536
+_MAX_MAIL_HTML_PARSE_CHARS = 262144
+_EMAIL_REMOTE_PLACEHOLDER_SRC = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+_EMAIL_SAFE_TAGS = frozenset(
+    {
+        "a",
+        "abbr",
+        "acronym",
+        "address",
+        "article",
+        "aside",
+        "b",
+        "bdi",
+        "bdo",
+        "blockquote",
+        "br",
+        "caption",
+        "center",
+        "cite",
+        "code",
+        "col",
+        "colgroup",
+        "data",
+        "dd",
+        "del",
+        "details",
+        "dfn",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "figcaption",
+        "figure",
+        "font",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "i",
+        "img",
+        "ins",
+        "kbd",
+        "li",
+        "main",
+        "mark",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "q",
+        "rp",
+        "rt",
+        "ruby",
+        "s",
+        "samp",
+        "section",
+        "small",
+        "span",
+        "strike",
+        "strong",
+        "sub",
+        "summary",
+        "sup",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "time",
+        "tr",
+        "tt",
+        "u",
+        "ul",
+        "var",
+        "wbr",
+    }
+)
+
+_EMAIL_CLEAN_CONTENT_TAGS = frozenset(
+    {
+        "script",
+        "style",
+        "iframe",
+        "object",
+        "embed",
+        "applet",
+        "noscript",
+        "title",
+        "textarea",
+        "noembed",
+        "noframes",
+        "xmp",
+    }
+)
+
+_EMAIL_SAFE_ATTRIBUTES = {
+    "*": {"style", "dir", "lang", "title", "class", "id", "align", "valign", "bgcolor"},
+    "a": {"href", "name"},
+    "img": {"src", "alt", "width", "height", "border", "hspace", "vspace"},
+    "table": {"border", "cellpadding", "cellspacing", "width", "height"},
+    "td": {"colspan", "rowspan", "width", "height", "nowrap"},
+    "th": {"colspan", "rowspan", "width", "height", "scope", "nowrap"},
+    "col": {"span", "width"},
+    "colgroup": {"span", "width"},
+    "font": {"color", "size", "face"},
+    "ol": {"start", "type", "reversed"},
+    "li": {"value"},
+}
+
+_EMAIL_SAFE_CSS_PROPERTIES = frozenset(
+    {
+        "background-color",
+        "border",
+        "border-bottom",
+        "border-collapse",
+        "border-color",
+        "border-left",
+        "border-radius",
+        "border-right",
+        "border-spacing",
+        "border-style",
+        "border-top",
+        "border-width",
+        "color",
+        "display",
+        "font-family",
+        "font-size",
+        "font-style",
+        "font-variant",
+        "font-weight",
+        "height",
+        "letter-spacing",
+        "line-height",
+        "list-style",
+        "list-style-type",
+        "margin",
+        "margin-bottom",
+        "margin-left",
+        "margin-right",
+        "margin-top",
+        "max-height",
+        "max-width",
+        "min-height",
+        "min-width",
+        "padding",
+        "padding-bottom",
+        "padding-left",
+        "padding-right",
+        "padding-top",
+        "table-layout",
+        "text-align",
+        "text-decoration",
+        "text-indent",
+        "text-transform",
+        "vertical-align",
+        "white-space",
+        "width",
+        "word-break",
+        "word-wrap",
+        "overflow-wrap",
+    }
+)
+
+_SAFE_DATA_IMAGE_PREFIXES = (
+    "data:image/png;base64,",
+    "data:image/jpeg;base64,",
+    "data:image/jpg;base64,",
+    "data:image/gif;base64,",
+    "data:image/webp;base64,",
+    "data:image/bmp;base64,",
+    "data:image/x-icon;base64,",
+    "data:image/vnd.microsoft.icon;base64,",
+)
+_CTRL_WS_RE = re.compile(r"[\x00-\x20]+")
+_DARK_FONT_COLOR_RE = re.compile(r"^#[0-3][0-9a-f]{5}$", re.IGNORECASE)
+_DARK_STYLE_COLOR_RE = re.compile(
+    r"(?i)(?<![a-z-])color\s*:\s*(?:#0{3,6}|#000001|#[0-2][0-9a-f]{5}|rgb\(\s*[0-4]?\d\s*,\s*[0-4]?\d\s*,\s*[0-4]?\d\s*\)|black)\b;?"
+)
+_UNSAFE_STYLE_CALL_RE = re.compile(r"(?i)(?:url|expression)\s*\([^)]*\)|@import\b|javascript\s*:")
+
+
+def _cap_mail_text(text: str | None, limit: int = MAX_MAIL_REGEX_CHARS) -> str:
+    """Caps text before regex or parser processing to prevent pathological backtracking."""
+    if not text:
+        return ""
+    return text[:limit] if len(text) > limit else text
+
+
+class _StripHtmlTextParser(HTMLParser):
+    """Stdlib HTMLParser extractor used to strip HTML into readable lines without HTML regexes."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "head", "noscript", "iframe", "object", "embed", "title"})
+    _BLOCK_NEWLINE_END_TAGS = frozenset(
+        {"p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "section", "article", "header", "footer", "table"}
+    )
+    _LINE_BREAK_TAGS = frozenset({"br", "hr"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        self._parts.append("\n" if t in self._LINE_BREAK_TAGS else " ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_depth > 0:
+            return
+        self._parts.append("\n" if tag.lower() in self._LINE_BREAK_TAGS else " ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        self._parts.append("\n" if t in self._BLOCK_NEWLINE_END_TAGS else " ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not data:
+            return
+        self._parts.append(data)
+
+
 def strip_html_tags(raw_html: str) -> str:
     if not raw_html:
         return ""
-    cleaned = re.sub(r"(?is)<(script|style|head|noscript)\b[^>]*>.*?</\1>", " ", raw_html)
-    cleaned = re.sub(r"(?i)<br\s*/?>", "\n", cleaned)
-    cleaned = re.sub(r"(?i)</(p|div|tr|li|h[1-6]|blockquote)>", "\n", cleaned)
-    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-    cleaned = html_lib.unescape(cleaned)
-    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+    clipped = _cap_mail_text(raw_html, _MAX_MAIL_HTML_PARSE_CHARS)
+    parser = _StripHtmlTextParser()
+    try:
+        parser.feed(clipped)
+        parser.close()
+    except Exception:
+        pass
+    joined = "".join(parser._parts)
+    lines = [re.sub(r"[ \t]+", " ", _cap_mail_text(ln, 8192)).strip() for ln in joined.splitlines()]
     return "\n".join(ln for ln in lines if ln).strip()
+
+
+def format_email_recipient_list(raw_val: Any) -> str:
+    """Format list, JSON array, or string recipient headers into readable comma-separated addresses."""
+    val = raw_val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return ""
+        if s.startswith("["):
+            try:
+                val = json.loads(s)
+            except Exception:
+                return s
+        else:
+            return s
+    if not isinstance(val, (list, tuple)):
+        return str(val or "").strip()
+    parts: list[str] = []
+    for entry in val:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or "").strip()
+            addr = str(entry.get("email") or entry.get("addr") or "").strip()
+            if name and addr and name.lower() != addr.lower():
+                parts.append(f"{name} <{addr}>")
+            elif addr or name:
+                parts.append(addr or name)
+        else:
+            txt = str(entry or "").strip()
+            if txt:
+                parts.append(txt)
+    return ", ".join(parts)
+
+
+def format_email_date_display(raw_date: Any) -> str:
+    """Format an email timestamp (Unix epoch int/float or string) into readable UTC date/time."""
+    if raw_date is None or raw_date == "":
+        return ""
+    if isinstance(raw_date, (int, float)) or (
+        isinstance(raw_date, str) and re.fullmatch(r"\d+(?:\.\d+)?", raw_date.strip())
+    ):
+        try:
+            ts = float(raw_date)
+            if ts > 0:
+                return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        except Exception:
+            pass
+    return str(raw_date).strip()
+
+
+def format_email_header_block(
+    msg: dict[str, Any],
+    *,
+    extra_lines: list[str] | None = None,
+    include_account: bool = False,
+) -> str:
+    """Build a normalized multi-line email header block for source hydration (omits empty fields)."""
+    from_name = str(msg.get("from_name") or "").strip()
+    from_addr = str(msg.get("from_addr") or "").strip()
+    if from_name and from_addr and from_name.lower() != from_addr.lower():
+        from_disp = f"{from_name} <{from_addr}>"
+    else:
+        from_disp = from_addr or from_name or "unknown"
+
+    to_disp = format_email_recipient_list(
+        msg.get("to") if msg.get("to") is not None else (msg.get("to_addrs") or msg.get("to_json") or "")
+    )
+    cc_disp = format_email_recipient_list(
+        msg.get("cc") if msg.get("cc") is not None else (msg.get("cc_json") or "")
+    )
+    subj = str(msg.get("subject") or "(no subject)").strip()
+    date_disp = format_email_date_display(msg.get("received_at") or msg.get("date") or "")
+    acct_disp = str(msg.get("account_label") or msg.get("account_email") or "").strip() if include_account else ""
+    label_disp = str(msg.get("label") or "").strip()
+
+    lines = [f"From: {from_disp}"]
+    if to_disp:
+        lines.append(f"To: {to_disp}")
+    if cc_disp:
+        lines.append(f"Cc: {cc_disp}")
+    if acct_disp:
+        lines.append(f"Account: {acct_disp}")
+    if date_disp:
+        lines.append(f"Date: {date_disp}")
+    lines.append(f"Subject: {subj}")
+    if label_disp:
+        lines.append(f"Label: {label_disp}")
+    for line in extra_lines or []:
+        clean_line = str(line or "").rstrip("\n")
+        if clean_line:
+            lines.append(clean_line)
+    return "\n".join(lines) + "\n"
+
+
+def _normalize_inline_email_style(style_val: str) -> str | None:
+    s = _cap_mail_text(style_val, 4096)
+    s = _UNSAFE_STYLE_CALL_RE.sub("", s)
+    s = re.sub(r"(?i)-webkit-text-stroke-color\s*:\s*[^;]+;?", "", s)
+    s = _DARK_STYLE_COLOR_RE.sub("color: #e8e8e8;", s)
+    s = s.strip()
+    return s or None
+
+
+def _email_attribute_filter(allow_remote_images: bool):
+    def _filter(tag: str, attr: str, value: str) -> str | None:
+        v = _cap_mail_text(value, 4096).strip()
+        if not v:
+            return value
+        if attr == "href" and tag in ("a", "area"):
+            compact = _CTRL_WS_RE.sub("", v).lower()
+            if compact.startswith(("https://", "http://", "mailto:", "#")):
+                return v
+            return None
+        if attr == "src" and tag == "img":
+            if any(ord(ch) < 32 for ch in v):
+                compact_check = _CTRL_WS_RE.sub("", v).lower()
+            else:
+                compact_check = v.lower()
+            if compact_check.startswith("cid:"):
+                return v if "\r" not in v and "\n" not in v else None
+            if compact_check.startswith(_SAFE_DATA_IMAGE_PREFIXES):
+                return v
+            if compact_check.startswith(("https://", "http://")):
+                if allow_remote_images and compact_check.startswith("https://"):
+                    return v
+                return _EMAIL_REMOTE_PLACEHOLDER_SRC
+            return None
+        if attr == "style":
+            return _normalize_inline_email_style(v)
+        if tag == "font" and attr == "color":
+            if _DARK_FONT_COLOR_RE.match(v) or v.lower() == "black":
+                return "#e8e8e8"
+        return v
+
+    return _filter
 
 
 def sanitize_email_html(raw_html: str, allow_remote_images: bool = False) -> str:
     """
-    Section 4.6 (M13): Strips <script>, inline event handlers (on*), <iframe/object/embed>,
-    normalizes dark-on-dark inline text colors for the #000000 terminal canvas, and blocks
-    remote http(s) images unless allow_remote_images is enabled for that sender.
+    Section 4.6 (M13): Sanitizes email HTML using strict nh3 allowlists,
+    normalizes dark inline colors for dark reader surfaces, and blocks
+    remote images unless allow_remote_images is enabled for the sender.
     """
     if not raw_html:
         return "<html><body><pre>(empty message)</pre></body></html>"
-    h = re.sub(r"(?is)<(script|iframe|object|embed|applet|meta|base|link)\b[^>]*>.*?</\1>", "", raw_html)
-    h = re.sub(r"(?is)<(script|iframe|object|embed|applet|meta|base|link)\b[^>]*/?>", "", h)
-    h = re.sub(r'(?i)\s+on[a-z0-9_]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', "", h)
-    h = re.sub(r'(?i)(href|src)\s*=\s*["\']\s*javascript:[^"\']*["\']', r'\1="#"', h)
-    # Remove dark inline color attributes/styles (e.g. Apple Mail <font color="#000000" style="color: rgb(0, 0, 0)">)
-    h = re.sub(r'(?i)\bcolor\s*=\s*["\']#[0-3][0-9a-f]{5}["\']', 'color="#e8e8e8"', h)
-    h = re.sub(r'(?i)-webkit-text-stroke-color\s*:\s*[^;"]+;?', "", h)
-    h = re.sub(
-        r'(?i)(?<![a-z-])color\s*:\s*(?:#0{3,6}|#000001|#[0-2][0-9a-f]{5}|rgb\(\s*[0-4]?\d\s*,\s*[0-4]?\d\s*,\s*[0-4]?\d\s*\)|black)\b;?',
-        "color: #e8e8e8;",
-        h,
+    bounded_html = _cap_mail_text(raw_html, 1024 * 1024)
+    cleaned = nh3.clean(
+        bounded_html,
+        tags=_EMAIL_SAFE_TAGS,
+        clean_content_tags=_EMAIL_CLEAN_CONTENT_TAGS,
+        attributes=_EMAIL_SAFE_ATTRIBUTES,
+        url_schemes={"http", "https", "mailto", "cid", "data"},
+        link_rel="noopener noreferrer",
+        attribute_filter=_email_attribute_filter(allow_remote_images),
+        filter_style_properties=_EMAIL_SAFE_CSS_PROPERTIES,
     )
-    if not allow_remote_images:
-        h = re.sub(
-            r'(?i)(<img\b[^>]*?\bsrc\s*=\s*["\'])https?://[^"\']+(["\'])',
-            r'\1data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7\2 data-Remote-Blocked="1"',
-            h,
-        )
-    return h
+    return cleaned or "<pre>(empty message)</pre>"
 
 
 def is_auth_error(err: Exception | str) -> bool:
@@ -295,7 +692,7 @@ _UNSUB_CAPTCHA_OR_LOGIN_RE = re.compile(
 
 def classify_unsubscribe_page_text(text: str) -> str:
     """Classifies landing-page text cleanly without calling any LLM."""
-    t = re.sub(r"\s+", " ", (text or "").strip())
+    t = re.sub(r"\s+", " ", _cap_mail_text(text).strip())
     if not t:
         return "unknown"
     if _UNSUB_CAPTCHA_OR_LOGIN_RE.search(t):
@@ -314,16 +711,13 @@ def _parse_mailto_uri(raw_uri: str) -> dict[str, str] | None:
     try:
         parsed = urllib.parse.urlsplit(uri)
         to_addr = urllib.parse.unquote(parsed.path or "").strip()
-        qs = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=True)
-        subj = (qs.get("subject") or [""])[0].strip() or "Unsubscribe"
-        body = (qs.get("body") or [""])[0].strip() or "Unsubscribe"
-        if not to_addr or "@" not in to_addr:
+        if not to_addr or "@" not in to_addr or re.search(r"[\r\n<>]", to_addr):
             return None
         return {
             "mailto": uri,
             "to": to_addr,
-            "subject": subj[:240],
-            "body": body[:2000],
+            "subject": "unsubscribe",
+            "body": "unsubscribe",
         }
     except Exception:
         return None
@@ -438,9 +832,9 @@ class _UnsubLinkHTMLParser(HTMLParser):
 
 
 def _score_unsubscribe_candidate(url: str, label: str, pre_context: str, pos_ratio: float) -> int:
-    u_low = (url or "").lower()
-    lbl_full = re.sub(r"\s+", " ", (label or "").strip())
-    ctx_full = re.sub(r"\s+", " ", (pre_context or "").strip())
+    u_low = _cap_mail_text(url, 4096).lower()
+    lbl_full = re.sub(r"\s+", " ", _cap_mail_text(label, 2048).strip())
+    ctx_full = re.sub(r"\s+", " ", _cap_mail_text(pre_context, 4096).strip())
     if not u_low.startswith(("http://", "https://")):
         return -50
     if _UNSUB_NEGATIVE_RE.search(u_low) or _UNSUB_NEGATIVE_RE.search(lbl_full):
@@ -732,6 +1126,74 @@ def _analyze_outbox_edit_diff(
         "removed_phrases": removed_phrases,
         "diff_preview": diff_preview,
     }
+
+
+_SAFE_PREVIEW_EXTS_PDF = {".pdf"}
+_SAFE_PREVIEW_EXTS_RASTER = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+_SAFE_PREVIEW_EXTS_TEXT = {".txt", ".log", ".csv", ".md", ".json"}
+_UNSAFE_PREVIEW_EXTS = {".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".js", ".mjs"}
+_UNSAFE_PREVIEW_MIMES = {
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "text/xml",
+    "application/xml",
+    "text/javascript",
+    "application/javascript",
+}
+
+
+def _sniff_safe_attachment_preview(
+    raw_bytes: bytes, declared_mime: str, filename: str
+) -> tuple[bool, str, str]:
+    """Validates email attachment preview against a magic-byte allowlist."""
+    ext = Path(str(filename or "")).suffix.lower()
+    mime_l = str(declared_mime or "").split(";", 1)[0].strip().lower()
+    if ext in _UNSAFE_PREVIEW_EXTS:
+        return False, mime_l or "application/octet-stream", ""
+
+    magic_mime = ""
+    if raw_bytes.startswith(b"%PDF-"):
+        magic_mime = "application/pdf"
+    elif raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        magic_mime = "image/png"
+    elif raw_bytes.startswith(b"\xff\xd8\xff"):
+        magic_mime = "image/jpeg"
+    elif raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        magic_mime = "image/gif"
+    elif len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        magic_mime = "image/webp"
+
+    if magic_mime:
+        if ext in _SAFE_PREVIEW_EXTS_TEXT:
+            return False, mime_l or magic_mime, ""
+        if ext in (_SAFE_PREVIEW_EXTS_PDF | _SAFE_PREVIEW_EXTS_RASTER):
+            if magic_mime == "application/pdf" and ext not in _SAFE_PREVIEW_EXTS_PDF:
+                return False, mime_l or "application/octet-stream", ""
+            if magic_mime.startswith("image/") and ext not in _SAFE_PREVIEW_EXTS_RASTER:
+                return False, mime_l or "application/octet-stream", ""
+        return True, magic_mime, ""
+
+    if mime_l in _UNSAFE_PREVIEW_MIMES:
+        return False, mime_l, ""
+
+    if (
+        mime_l in ("application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp")
+        or ext in (_SAFE_PREVIEW_EXTS_PDF | _SAFE_PREVIEW_EXTS_RASTER)
+    ):
+        return False, mime_l or "application/octet-stream", ""
+
+    if mime_l == "text/plain" or (mime_l == "application/octet-stream" and ext in _SAFE_PREVIEW_EXTS_TEXT):
+        sample = raw_bytes[:8192]
+        if b"\x00" in sample:
+            return False, mime_l, ""
+        txt = raw_bytes[:262_144].decode("utf-8", errors="replace")
+        head_low = txt.lstrip()[:64].lower()
+        if head_low.startswith(("<!doctype", "<html", "<svg", "<?xml", "<script")):
+            return False, mime_l, ""
+        return True, "text/plain", txt
+
+    return False, mime_l or "application/octet-stream", ""
 
 
 class SatzMailManager:
@@ -1448,33 +1910,33 @@ class SatzMailManager:
         }
 
     def _open_imap_client(self, host: str, port: int, security: str):
+        sec = _validate_mail_security(security, "ssl")
         if self.imap_factory is not None:
-            return self.imap_factory(host, port, security)
-        sec = (security or "ssl").lower()
+            return self.imap_factory(host, port, sec)
         ctx = ssl.create_default_context()
         if sec == "ssl":
             return imaplib.IMAP4_SSL(host, int(port or 993), ssl_context=ctx, timeout=15.0)
         client = imaplib.IMAP4(host, int(port or 143), timeout=15.0)
-        if sec == "starttls":
-            client.starttls(ssl_context=ctx)
+        client.starttls(ssl_context=ctx)
         return client
 
     def _open_pop3_client(self, host: str, port: int, security: str):
+        sec = _validate_mail_security(security, "ssl")
         if self.pop3_factory is not None:
-            return self.pop3_factory(host, port, security)
-        sec = (security or "ssl").lower()
+            return self.pop3_factory(host, port, sec)
         ctx = ssl.create_default_context()
         if sec == "ssl":
             return poplib.POP3_SSL(host, int(port or 995), context=ctx, timeout=15.0)
         client = poplib.POP3(host, int(port or 110), timeout=15.0)
-        if sec == "starttls" and hasattr(client, "stls"):
-            client.stls(context=ctx)
+        if not hasattr(client, "stls"):
+            raise RuntimeError("POP3 STARTTLS is not supported in this runtime.")
+        client.stls(context=ctx)
         return client
 
     def _open_smtp_client(self, host: str, port: int, security: str):
+        sec = _validate_mail_security(security, "starttls")
         if self.smtp_factory is not None:
-            return self.smtp_factory(host, port, security)
-        sec = (security or "starttls").lower()
+            return self.smtp_factory(host, port, sec)
         ctx = ssl.create_default_context()
         if sec == "ssl" or int(port or 587) == 465:
             smtp = smtplib.SMTP_SSL(host, int(port or 465), context=ctx, timeout=15.0)
@@ -1482,9 +1944,8 @@ class SatzMailManager:
             return smtp
         smtp = smtplib.SMTP(host, int(port or 587), timeout=15.0)
         smtp.ehlo()
-        if sec == "starttls":
-            smtp.starttls(context=ctx)
-            smtp.ehlo()
+        smtp.starttls(context=ctx)
+        smtp.ehlo()
         return smtp
 
     def test_account(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1554,6 +2015,11 @@ class SatzMailManager:
                 "ok": False,
                 "error": "Incoming host, outgoing SMTP host, username/email, and app password or Google OAuth are required.",
             }
+        try:
+            in_security = _validate_mail_security(in_security, "ssl")
+            smtp_security = _validate_mail_security(smtp_security, "starttls")
+        except ValueError as ve:
+            return {"ok": False, "stage": "config", "error": str(ve)}
 
         # 1. Incoming check (IMAP or POP3)
         try:
@@ -1638,10 +2104,16 @@ class SatzMailManager:
         protocol = str(payload.get("protocol") or preset.get("protocol") or "imap").strip().lower()
         in_host = str(payload.get("in_host") or preset.get("in_host") or "").strip()
         in_port = int(payload.get("in_port") or preset.get("in_port") or (995 if protocol == "pop3" else 993))
-        in_security = str(payload.get("in_security") or preset.get("in_security") or "ssl").strip().lower()
+        in_security = _validate_mail_security(
+            str(payload.get("in_security") or preset.get("in_security") or "ssl"),
+            "ssl",
+        )
         smtp_host = str(payload.get("smtp_host") or preset.get("smtp_host") or "").strip()
         smtp_port = int(payload.get("smtp_port") or preset.get("smtp_port") or 587)
-        smtp_security = str(payload.get("smtp_security") or preset.get("smtp_security") or "starttls").strip().lower()
+        smtp_security = _validate_mail_security(
+            str(payload.get("smtp_security") or preset.get("smtp_security") or "starttls"),
+            "starttls",
+        )
         sync_days = max(1, int(payload.get("sync_days") or 30))
 
         raw_prefix = str(payload.get("vault_prefix") or "").strip().upper()
@@ -2109,9 +2581,9 @@ class SatzMailManager:
                 )
                 conn.commit()
 
-            # Enqueue newly synced messages into the processing pipeline (M12)
+            # Enqueue newly synced messages into the processing pipeline (M12 + v0.36 notifications)
             if synced_ids and self.pipeline is not None:
-                self.pipeline.enqueue_messages(synced_ids)
+                self.pipeline.enqueue_sync_batch(synced_ids, account_id=account_id)
 
             return {"ok": True, "synced_count": len(synced_ids), "message_ids": synced_ids}
 
@@ -2681,26 +3153,7 @@ class SatzMailManager:
         if _record_contacts and self.passwords.unlocked and getattr(self, "contacts", None) is not None:
             try:
                 folder_low = folder_name.strip().lower()
-                is_sent_folder = (str(role or "").lower() == "sent") or (
-                    folder_low in (
-                        "sent",
-                        "sent items",
-                        "sent messages",
-                        "[gmail]/sent mail",
-                        "[google mail]/sent mail",
-                        "gesendet",
-                        "inbox.sent",
-                    )
-                )
-                if not is_sent_folder and from_addr:
-                    with self.db_lock:
-                        c_check = self._ensure_connection()
-                        own_row = c_check.execute(
-                            "SELECT 1 FROM accounts WHERE LOWER(email) = ? LIMIT 1",
-                            (from_addr.strip().lower(),),
-                        ).fetchone()
-                        if own_row is not None:
-                            is_sent_folder = True
+                is_sent_folder = (str(role or "").lower() == "sent") or (folder_low in _SENT_FOLDER_NAMES)
                 if is_sent_folder:
                     if existing is None:
                         self.contacts.record_sent_recipients(
@@ -3573,8 +4026,11 @@ class SatzMailManager:
             ).fetchone()
             if tr_row:
                 tr_source_lang = str(tr_row["source_lang"] or "")
-                translated_html = str(tr_row["html_tr"] or "")
-                if not translated_html and tr_row["new_text_tr"]:
+                raw_tr_html = str(tr_row["html_tr"] or "")
+                if raw_tr_html:
+                    clean_tr = sanitize_email_html(raw_tr_html, allow_remote_images=allow_remote)
+                    translated_html = f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">{base_style}</head><body>{clean_tr}</body></html>"
+                elif tr_row["new_text_tr"]:
                     escaped_tr = html_lib.escape(str(tr_row["new_text_tr"]).strip())
                     translated_html = f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">{base_style}</head><body><pre>{escaped_tr}</pre></body></html>"
 
@@ -3903,24 +4359,47 @@ class SatzMailManager:
         if not src_path.exists():
             return {"ok": False, "error": "Attachment file missing on disk."}
 
-        if mime == "application/octet-stream":
-            if fname.lower().endswith(".pdf"):
-                mime = "application/pdf"
-            elif fname.lower().endswith(".png"):
-                mime = "image/png"
-            elif fname.lower().endswith((".jpg", ".jpeg")):
-                mime = "image/jpeg"
-
         raw_bytes = src_path.read_bytes()
+        preview_allowed, safe_mime, text_preview = _sniff_safe_attachment_preview(
+            raw_bytes, mime, fname
+        )
+        if not preview_allowed:
+            return {
+                "ok": True,
+                "message_id": message_id,
+                "part_id": str(row["part_id"]),
+                "filename": fname,
+                "mime": safe_mime,
+                "size": size or len(raw_bytes),
+                "preview_allowed": False,
+                "data_url": "",
+                "text_preview": "",
+                "saved_path": str(src_path),
+            }
+        if safe_mime == "text/plain":
+            return {
+                "ok": True,
+                "message_id": message_id,
+                "part_id": str(row["part_id"]),
+                "filename": fname,
+                "mime": "text/plain",
+                "size": size or len(raw_bytes),
+                "preview_allowed": True,
+                "data_url": "",
+                "text_preview": text_preview,
+                "saved_path": str(src_path),
+            }
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         return {
             "ok": True,
             "message_id": message_id,
             "part_id": str(row["part_id"]),
             "filename": fname,
-            "mime": mime,
+            "mime": safe_mime,
             "size": size or len(raw_bytes),
-            "data_url": f"data:{mime};base64,{b64}",
+            "preview_allowed": True,
+            "data_url": f"data:{safe_mime};base64,{b64}",
+            "text_preview": "",
             "saved_path": str(src_path),
         }
 
@@ -4597,19 +5076,9 @@ class SatzMailManager:
             from_addr = str(mr["from_addr"] or "").strip()
             subj = str(mr["subject"] or "(no subject)").strip()
             recv_date = mr["date"] or ""
-            try:
-                to_addrs = ", ".join(str(x) for x in json.loads(mr["to_json"] or "[]") if x)
-            except Exception:
-                to_addrs = ""
-            full_formatted = (
-                f"From: {from_str} <{from_addr}>\n"
-                f"To: {to_addrs}\n"
-                f"Account: {mr['account_label'] or mr['account_email'] or ''}\n"
-                f"Subject: {subj}\n"
-                f"Date: {recv_date}\n"
-                f"Label: {mr['label'] or ''}\n\n"
-                f"{safe_body[:16000]}"
-            ).strip()
+            to_addrs = format_email_recipient_list(mr["to_json"] or "[]")
+            header_blk = format_email_header_block(dict(mr), include_account=True)
+            full_formatted = f"{header_blk}\n{safe_body[:16000]}".strip()
             out[mid] = {
                 "id": mid,
                 "from_name": from_str,
@@ -5261,37 +5730,58 @@ class SatzMailManager:
                     prev_refs = (orig["references"] or "").strip()
                     references = f"{prev_refs} {in_reply_to}".strip()
 
-            # Section 5 (M19): `[new]` badge when the recipient has never received mail from this account
+            # `[new]` badge when the recipient has never been sent mail via Sent folders or sent outbox
+            sent_placeholders = ",".join("?" for _ in _SENT_FOLDER_NAMES)
+            known_recipients: set[str] = set()
+            msg_rows = conn.execute(
+                f"""
+                SELECT to_json, cc_json FROM messages
+                WHERE account_id = ?
+                  AND LOWER(TRIM(folder)) IN ({sent_placeholders})
+                """,
+                (account_id, *_SENT_FOLDER_NAMES),
+            ).fetchall()
+            outbox_rows = conn.execute(
+                """
+                SELECT to_json, cc_json, bcc_json FROM outbox
+                WHERE account_id = ? AND status = 'sent'
+                """,
+                (account_id,),
+            ).fetchall()
+
+            def _collect_rcpt_emails(raw_json: str | None) -> None:
+                if not raw_json:
+                    return
+                try:
+                    parsed = json.loads(raw_json)
+                except Exception:
+                    return
+                if not isinstance(parsed, list):
+                    return
+                for item in parsed:
+                    addr_val = str(item.get("email") or item.get("addr") or "") if isinstance(item, dict) else str(item or "")
+                    for entry in parse_address_list(addr_val):
+                        em = str(entry.get("email") or "").strip().lower()
+                        if em:
+                            known_recipients.add(em)
+
+            for r in msg_rows:
+                _collect_rcpt_emails(r["to_json"])
+                _collect_rcpt_emails(r["cc_json"])
+            for r in outbox_rows:
+                _collect_rcpt_emails(r["to_json"])
+                _collect_rcpt_emails(r["cc_json"])
+                _collect_rcpt_emails(r["bcc_json"])
+
             new_recipients: list[str] = []
-            from_low = (from_email or "").strip().lower()
             for rcpt in to_list + cc_list + bcc_list:
-                rcpt_m = re.search(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)", rcpt)
-                rcpt_low = (rcpt_m.group(1) if rcpt_m else rcpt).strip().lower()
-                known = conn.execute(
-                    """
-                    SELECT 1 FROM messages
-                    WHERE account_id = ?
-                      AND (LOWER(from_addr) = ? OR UPPER(folder) IN ('SENT', 'SENT MESSAGES', 'SENT ITEMS'))
-                      AND (LOWER(to_json) LIKE ? OR LOWER(cc_json) LIKE ?)
-                    UNION ALL
-                    SELECT 1 FROM outbox
-                    WHERE account_id = ?
-                      AND status = 'sent'
-                      AND (LOWER(to_json) LIKE ? OR LOWER(cc_json) LIKE ? OR LOWER(bcc_json) LIKE ?)
-                    LIMIT 1
-                    """,
-                    (
-                        account_id,
-                        from_low,
-                        f"%{rcpt_low}%",
-                        f"%{rcpt_low}%",
-                        account_id,
-                        f"%{rcpt_low}%",
-                        f"%{rcpt_low}%",
-                        f"%{rcpt_low}%",
-                    ),
-                ).fetchone()
-                if not known:
+                parsed_rcpt = parse_address_list(rcpt)
+                if parsed_rcpt and parsed_rcpt[0].get("email"):
+                    rcpt_low = str(parsed_rcpt[0]["email"]).strip().lower()
+                else:
+                    rcpt_m = re.search(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)", rcpt)
+                    rcpt_low = (rcpt_m.group(1) if rcpt_m else rcpt).strip().lower()
+                if not rcpt_low or rcpt_low not in known_recipients:
                     new_recipients.append(rcpt)
 
             now = time.time()
@@ -5552,41 +6042,43 @@ class SatzMailManager:
         bcc_list = json.loads(ob_dict.get("bcc_json") or "[]")
         all_rcpts = [r for r in (to_list + cc_list + bcc_list) if r]
 
-        msg = EmailMessage()
-        msg_id_hdr = f"<{uuid.uuid4().hex}@satz.mail>"
-        msg["Message-ID"] = msg_id_hdr
-        msg["From"] = acct_dict["email"]
-        msg["To"] = ", ".join(to_list)
-        if cc_list:
-            msg["Cc"] = ", ".join(cc_list)
-        msg["Subject"] = ob_dict.get("subject") or "(no subject)"
-        msg["Date"] = email.utils.format_datetime(datetime.datetime.now(datetime.timezone.utc))
-        if ob_dict.get("in_reply_to"):
-            msg["In-Reply-To"] = ob_dict["in_reply_to"]
-        if ob_dict.get("references"):
-            msg["References"] = ob_dict["references"]
-        msg.set_content(ob_dict.get("body") or "")
         try:
-            att_list = json.loads(ob_dict.get("attachments_json") or "[]")
-        except Exception:
-            att_list = []
-        if isinstance(att_list, list):
-            for att in att_list:
-                if not isinstance(att, dict):
-                    continue
-                fname = str(att.get("filename") or "attachment.txt")
-                mtype = str(att.get("mime_type") or "text/plain")
-                mt, st = mtype.split("/", 1) if "/" in mtype else ("text", "plain")
-                raw_txt = str(att.get("content") or "")
-                msg.add_attachment(
-                    raw_txt.encode("utf-8"),
-                    maintype=mt,
-                    subtype=st,
-                    filename=fname,
-                )
-        raw_bytes = msg.as_bytes()
+            msg = EmailMessage()
+            msg_id_hdr = f"<{uuid.uuid4().hex}@satz.mail>"
+            msg["Message-ID"] = msg_id_hdr
+            msg["From"] = _sanitize_msgid_header(acct_dict["email"])
+            msg["To"] = ", ".join(_sanitize_msgid_header(x) for x in to_list)
+            if cc_list:
+                msg["Cc"] = ", ".join(_sanitize_msgid_header(x) for x in cc_list)
+            msg["Subject"] = _sanitize_msgid_header(ob_dict.get("subject") or "(no subject)") or "(no subject)"
+            msg["Date"] = email.utils.format_datetime(datetime.datetime.now(datetime.timezone.utc))
+            clean_irt = _sanitize_msgid_header(ob_dict.get("in_reply_to"))
+            if clean_irt:
+                msg["In-Reply-To"] = clean_irt
+            clean_refs = _sanitize_msgid_header(ob_dict.get("references"))
+            if clean_refs:
+                msg["References"] = clean_refs
+            msg.set_content(ob_dict.get("body") or "")
+            try:
+                att_list = json.loads(ob_dict.get("attachments_json") or "[]")
+            except Exception:
+                att_list = []
+            if isinstance(att_list, list):
+                for att in att_list:
+                    if not isinstance(att, dict):
+                        continue
+                    fname = str(att.get("filename") or "attachment.txt")
+                    mtype = str(att.get("mime_type") or "text/plain")
+                    mt, st = mtype.split("/", 1) if "/" in mtype else ("text", "plain")
+                    raw_txt = str(att.get("content") or "")
+                    msg.add_attachment(
+                        raw_txt.encode("utf-8"),
+                        maintype=mt,
+                        subtype=st,
+                        filename=fname,
+                    )
+            raw_bytes = msg.as_bytes()
 
-        try:
             smtp = self._open_smtp_client(
                 acct_dict["smtp_host"],
                 int(acct_dict["smtp_port"]),
@@ -6739,10 +7231,10 @@ class SatzMailManager:
         parsed_hdr = _parse_list_unsubscribe_header(hdr_unsub)
         header_http_urls: list[str] = list(parsed_hdr["http_urls"])
         header_mailto: list[dict[str, str]] = list(parsed_hdr["mailto_entries"])
-        one_click_post = bool(
-            "one-click" in hdr_post.lower()
-            and any(u.lower().startswith(("https://", "http://127.0.0.1:", "http://localhost:")) for u in header_http_urls)
-        )
+        from satz_safe_fetch import is_safe_public_url
+
+        https_header_urls = [u for u in header_http_urls if is_safe_public_url(u, require_https=True, resolve_dns=False)]
+        one_click_post = bool("one-click" in hdr_post.lower() and https_header_urls)
 
         body_http_links: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
@@ -6760,11 +7252,6 @@ class SatzMailManager:
                     href = str(anc.get("href") or "").strip()
                     low_href = href.lower()
                     if low_href.startswith("mailto:"):
-                        pm = _parse_mailto_uri(href)
-                        label_comb = f"{anc.get('text', '')} {anc.get('meta', '')} {anc.get('pre_context', '')}"
-                        if pm and _UNSUB_CONTEXT_RE.search(label_comb):
-                            if not any(m["to"].lower() == pm["to"].lower() for m in header_mailto):
-                                header_mailto.append(pm)
                         continue
                     label_full = f"{anc.get('text', '')} {anc.get('meta', '')}".strip()
                     pos_ratio = (int(anc.get("idx") or 0) + 1) / float(total_a)
@@ -6802,19 +7289,12 @@ class SatzMailManager:
                     body_http_links.append({"url": u, "label": "Unsubscribe URL from email text", "score": 8})
                     if len(body_http_links) >= 6:
                         break
-            for m_mt in re.finditer(r"mailto:[^\s<>\"')\]]+", ln, flags=re.I):
-                pm = _parse_mailto_uri(html_lib.unescape(m_mt.group(0).rstrip(".,;")))
-                if pm and not any(m["to"].lower() == pm["to"].lower() for m in header_mailto):
-                    header_mailto.append(pm)
 
         methods: list[dict[str, Any]] = []
         seen_method_keys: set[tuple[str, str]] = set()
 
         if one_click_post:
-            first_https = next(
-                (u for u in header_http_urls if u.lower().startswith(("https://", "http://127.0.0.1:", "http://localhost:"))),
-                header_http_urls[0],
-            )
+            first_https = https_header_urls[0]
             methods.append(
                 {
                     "type": "one_click_post",
@@ -7072,23 +7552,29 @@ class SatzMailManager:
         fallback_https = next((m for m in methods if m.get("type") == "https_link" and m.get("url") != chosen.get("url")), None)
 
         if ctype == "one_click_post":
+            from satz_safe_fetch import safe_fetch
+
             target_u = str(chosen.get("url") or "")
-            if not target_u.lower().startswith(("https://", "http://")):
-                return {"ok": False, "error": "Invalid one-click unsubscribe URL."}
+            if not target_u.lower().startswith("https://"):
+                return {"ok": False, "error": "One-click unsubscribe requires an https:// URL."}
             try:
-                req = urllib.request.Request(
+                resp = safe_fetch(
                     target_u,
+                    method="POST",
                     data=b"List-Unsubscribe=One-Click",
                     headers={
                         "Content-Type": "application/x-www-form-urlencoded",
                         "User-Agent": "Mozilla/5.0 (compatible; SatzBrowser/0.7)",
                     },
-                    method="POST",
+                    max_bytes=8192,
+                    timeout=15.0,
+                    allow_redirects=False,
+                    require_https=True,
+                    purpose="list_unsubscribe_post",
                 )
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
-                    status_code = int(getattr(resp, "status", 200) or 200)
-                    body_raw = resp.read(8192).decode("utf-8", errors="replace")
-                    body_excerpt = re.sub(r"\s+", " ", strip_html_tags(body_raw)).strip()[:240]
+                status_code = int(resp.status or 200)
+                body_raw = resp.text(errors="replace")
+                body_excerpt = re.sub(r"\s+", " ", strip_html_tags(body_raw)).strip()[:240]
                 if 200 <= status_code < 400:
                     hidden_res = (
                         self.hide_sender_messages(str(info["from_addr"]))
@@ -7133,8 +7619,8 @@ class SatzMailManager:
             send_res = self._send_unsubscribe_mailto(
                 account_id=str(info.get("account_id") or ""),
                 to_addr=str(chosen.get("to") or ""),
-                subject=str(chosen.get("subject") or "Unsubscribe"),
-                body=str(chosen.get("body") or "Unsubscribe"),
+                subject="unsubscribe",
+                body="unsubscribe",
             )
             if send_res.get("ok"):
                 hidden_res = (

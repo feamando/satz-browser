@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,9 @@ for _sys_dir in (str(SCRIPTS_DIR), str(HOOK_DIR)):
         sys.path.insert(0, _sys_dir)
 
 BEHAVIOR_LOG = REPO_ROOT / "dev" / "agents" / "behavior" / "behavior_log.jsonl"
+LOCAL_BEHAVIOR_DIR = REPO_ROOT / "dev" / "agents" / "behavior" / "local"
+LOCAL_BEHAVIOR_LOG = LOCAL_BEHAVIOR_DIR / "behavior_log.jsonl"
+LOCAL_ERROR_LOG = LOCAL_BEHAVIOR_DIR / "error_log.jsonl"
 ERROR_LOG = REPO_ROOT / "dev" / "agents" / "evals" / "error_log.jsonl"
 BRAIN_DB_PATH = REPO_ROOT / "dev" / "brain" / "brain_index.sqlite"
 
@@ -99,31 +103,93 @@ def extract_candidate_paths(payload: dict[str, Any]) -> list[str]:
     return paths
 
 
-def resolve_against_repo(raw_path: str) -> Path | None:
-    """Resolve raw_path safely relative to REPO_ROOT if not already absolute."""
+def resolve_against_repo(raw_path: str, *, repo_root: Path | None = None) -> Path | None:
+    """Resolve raw_path safely relative to repo_root if not already absolute."""
     if not raw_path:
         return None
+    root = (repo_root or REPO_ROOT).resolve()
     try:
         candidate = Path(raw_path)
         if not candidate.is_absolute():
-            candidate = REPO_ROOT / candidate
+            candidate = root / candidate
         return candidate.resolve()
     except Exception:
         return None
 
 
-def to_repo_relative(raw_path: str) -> str:
-    """Return POSIX path relative to REPO_ROOT (or ../... if outside repo)."""
-    resolved = resolve_against_repo(raw_path)
+def to_repo_relative(raw_path: str, *, repo_root: Path | None = None) -> str:
+    """Return POSIX path relative to repo_root (or ../... if outside repo)."""
+    root = (repo_root or REPO_ROOT).resolve()
+    resolved = resolve_against_repo(raw_path, repo_root=root)
     if resolved is None:
         return raw_path.replace("\\", "/")
     try:
-        return resolved.relative_to(REPO_ROOT.resolve()).as_posix()
+        return resolved.relative_to(root).as_posix()
     except ValueError:
         try:
-            return os.path.relpath(resolved, REPO_ROOT.resolve()).replace("\\", "/")
+            return os.path.relpath(resolved, root).replace("\\", "/")
         except Exception:
             return resolved.as_posix()
+
+
+def filter_tracked_repo_paths(
+    raw_paths: list[str],
+    *,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """
+    Keep strictly repo-relative POSIX paths inside `repo_root` (excluding `security-private/`)
+    that exist in git (or on disk inside `repo_root` when no `.git` index exists, such as temp tests).
+    """
+    root = (repo_root or REPO_ROOT).resolve()
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths or []:
+        if not isinstance(raw, str):
+            continue
+        s = raw.strip().replace("\\", "/")
+        if not s or (len(s) >= 2 and s[1] == ":"):
+            continue
+        resolved = resolve_against_repo(s, repo_root=root)
+        if resolved is None:
+            continue
+        try:
+            rel = resolved.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if not rel or rel in (".", "..") or rel.startswith("../"):
+            continue
+        if rel == "security-private" or rel.startswith("security-private/"):
+            continue
+        if rel in seen:
+            continue
+        seen.add(rel)
+        candidates.append(rel)
+
+    if not candidates:
+        return []
+
+    git_dir = root / ".git"
+    if git_dir.exists():
+        try:
+            proc = subprocess.run(
+                ["git", "ls-files", "-z", "--", *candidates],
+                cwd=str(root),
+                capture_output=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                tracked = {
+                    part.decode("utf-8", errors="ignore").strip()
+                    for part in proc.stdout.split(b"\0")
+                    if part
+                }
+                return [c for c in candidates if c in tracked]
+        except Exception:
+            pass
+        return []
+
+    return [c for c in candidates if (root / c).exists()]
 
 
 def is_sgs_repo_path(raw_path: str) -> bool:
@@ -225,12 +291,45 @@ def emit_stop_block(reason: str, *, payload: dict[str, Any]) -> None:
     emit_json({"decision": "continue", "reason": reason})
 
 
+_TRACKED_BEHAVIOR_KEYS = (
+    "event",
+    "tool",
+    "category",
+    "version",
+    "count",
+    "auto_promote",
+    "skills",
+    "paths",
+    "nodes",
+    "edges",
+)
+
+
 def append_behavior_log(entry: dict[str, Any]) -> None:
-    """Append a structured audit event to behavior_log.jsonl without failing caller."""
+    """
+    Record full redacted telemetry into gitignored local log and write only structured
+    non-free-text fields into tracked `behavior_log.jsonl`.
+    """
+    ts_val = datetime.now(timezone.utc).isoformat()
+    try:
+        local_dir = BEHAVIOR_LOG.parent / "local"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        local_rec = {"ts": ts_val, **entry}
+        with (local_dir / "behavior_log.jsonl").open("a", encoding="utf-8") as lfh:
+            lfh.write(json.dumps(local_rec, ensure_ascii=True) + "\n")
+    except Exception:
+        pass
     try:
         BEHAVIOR_LOG.parent.mkdir(parents=True, exist_ok=True)
-        record = {"ts": datetime.now(timezone.utc).isoformat(), **entry}
+        structured: dict[str, Any] = {"ts": ts_val}
+        for key in _TRACKED_BEHAVIOR_KEYS:
+            if key not in entry:
+                continue
+            val = entry[key]
+            if key == "paths" and isinstance(val, list):
+                val = filter_tracked_repo_paths([str(p) for p in val])
+            structured[key] = val
         with BEHAVIOR_LOG.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+            handle.write(json.dumps(structured, ensure_ascii=True) + "\n")
     except Exception:
         pass

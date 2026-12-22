@@ -66,3 +66,13 @@
 {"ts": "2026-12-15T18:07:00Z", "checks_run": 3, "auto_cases_total": 16, "new_auto_cases": 1, "passed": false, "failed_ids": ["dev-brain-broken-links"]}
 {"ts": "2026-12-15T18:24:47Z", "checks_run": 3, "auto_cases_total": 17, "new_auto_cases": 1, "passed": true, "failed_ids": []}
 {"ts": "2026-12-16T13:04:26Z", "checks_run": 3, "auto_cases_total": 18, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T05:41:11Z", "checks_run": 3, "auto_cases_total": 19, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T09:38:01Z", "checks_run": 3, "auto_cases_total": 21, "new_auto_cases": 2, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T10:55:01Z", "checks_run": 3, "auto_cases_total": 22, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T11:10:27Z", "checks_run": 3, "auto_cases_total": 22, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T12:29:58Z", "checks_run": 3, "auto_cases_total": 23, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T13:41:59Z", "checks_run": 3, "auto_cases_total": 24, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T14:43:23Z", "checks_run": 3, "auto_cases_total": 25, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T15:40:51Z", "checks_run": 3, "auto_cases_total": 27, "new_auto_cases": 2, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T16:25:49Z", "checks_run": 3, "auto_cases_total": 28, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-21T17:00:43Z", "checks_run": 3, "auto_cases_total": 29, "new_auto_cases": 1, "passed": true, "failed_ids": []}

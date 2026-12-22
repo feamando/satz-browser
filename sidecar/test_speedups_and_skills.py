@@ -229,6 +229,7 @@ class TestSpeedupsAndSkills(unittest.TestCase):
             used_source_ids=[],
             cited_web_sources=[],
             source_stats_list=[],
+            allow_web_tools=True,
         )
 
         def fake_search(q: str):

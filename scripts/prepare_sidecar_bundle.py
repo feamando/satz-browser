@@ -8,21 +8,142 @@ import argparse
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SIDECAR_SRC = REPO_ROOT / "sidecar"
 DOCS_EVALS_SRC = REPO_ROOT / "docs" / "evals"
 DEFAULT_STAGE_DIR = REPO_ROOT / "src-tauri" / "target" / "staged-resources"
 REQ_FILE = SIDECAR_SRC / "requirements-runtime.txt"
+REQ_LOCK_FILE = SIDECAR_SRC / "requirements-runtime.lock"
+REQ_WIN_CPU_LOCK_FILE = SIDECAR_SRC / "requirements-runtime-win-cpu.lock"
 
 _SKIP_DIR_NAMES = {"__pycache__", ".pytest_cache", ".git", ".mypy_cache"}
-_SIDECAR_SUBDIRS = ("satz_tools", "planck_vendor", "models", "config")
+_SIDECAR_SUBDIRS = ("satz_tools", "planck_vendor", "models", "config", "data")
 _SIDECAR_EXTRA_FILES = ("news_registry_overlay.json", "requirements.txt", "requirements-runtime.txt")
+_MODEL_WEIGHT_EXTS = (".pt", ".pth", ".bin", ".safetensors", ".gguf", ".ckpt", ".onnx", ".tflite")
+_MAX_PLANCK_SHARD_BYTES = 90 * 1024 * 1024
+
+
+def _normalize_dist_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def _parse_top_level_requirements(req_path: Path) -> list[tuple[str, str]]:
+    """Return normalized `(package_name, specifier_text)` pairs from `requirements-runtime.txt`."""
+    parsed: list[tuple[str, str]] = []
+    for raw in req_path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$", line)
+        if not m:
+            raise RuntimeError(f"Unrecognized requirement line in {req_path}: {line!r}")
+        parsed.append((_normalize_dist_name(m.group(1)), m.group(2).strip()))
+    return parsed
+
+
+def _parse_hashed_lockfile(lock_path: Path) -> tuple[str, dict[str, tuple[str, list[str]]]]:
+    """
+    Parse a compiled lockfile returning `(inputs_sha256, {norm_name: (version, [sha256_hashes])})`.
+    Refuses unpinned entries, URL/VCS requirements, or entries without SHA-256 hashes.
+    """
+    if not lock_path.is_file():
+        raise RuntimeError(f"Missing runtime lockfile: {lock_path}")
+    raw_lines = lock_path.read_text(encoding="utf-8").splitlines()
+    inputs_sha = ""
+    joined_entries: list[str] = []
+    buf = ""
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped.startswith("# inputs-sha256:") and not inputs_sha:
+            inputs_sha = stripped.split(":", 1)[1].strip().lower()
+        if not stripped or stripped.startswith("#"):
+            if buf:
+                joined_entries.append(buf.strip())
+                buf = ""
+            continue
+        # Strip inline `# via ...` comments while keeping line continuations.
+        code_part = line.split(" #", 1)[0].rstrip()
+        if code_part.endswith("\\"):
+            buf += " " + code_part[:-1].strip()
+        else:
+            buf += " " + code_part.strip()
+            joined_entries.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        joined_entries.append(buf.strip())
+
+    locked: dict[str, tuple[str, list[str]]] = {}
+    for entry in joined_entries:
+        if any(bad in entry for bad in ("git+", "http://", "https://", "file:", " -e ", "@")):
+            raise RuntimeError(f"Unsupported URL or editable entry in {lock_path}: {entry[:120]}")
+        tokens = entry.split()
+        if not tokens:
+            continue
+        pkg_spec = tokens[0].rstrip(";")
+        if ";" in tokens[0]:
+            pkg_spec = tokens[0].split(";", 1)[0]
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.+!_-]+)$", pkg_spec)
+        if not m:
+            raise RuntimeError(f"Lock entry must use exact == version pin in {lock_path}: {entry[:120]}")
+        norm_name = _normalize_dist_name(m.group(1))
+        version_str = m.group(2)
+        hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})", entry, flags=re.I)
+        if not hashes:
+            raise RuntimeError(f"Lock entry missing --hash=sha256 digest in {lock_path}: {pkg_spec}")
+        locked[norm_name] = (version_str, hashes)
+    if not locked:
+        raise RuntimeError(f"Lockfile contains no locked packages: {lock_path}")
+    return inputs_sha, locked
+
+
+def verify_runtime_lockfiles(
+    req_file: Path = REQ_FILE,
+    lock_files: tuple[Path, ...] = (REQ_LOCK_FILE, REQ_WIN_CPU_LOCK_FILE),
+) -> dict[str, Any]:
+    """
+    Verify that every hashed lockfile matches `requirements-runtime.txt` (`# inputs-sha256`),
+    pins exact package versions satisfying all input specifiers, and carries `--hash=sha256`.
+    """
+    try:
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+    except ImportError:
+        SpecifierSet = None
+        Version = None
+
+    if not req_file.is_file():
+        raise RuntimeError(f"Missing runtime requirements file: {req_file}")
+    expected_sha = hashlib.sha256(req_file.read_bytes()).hexdigest().lower()
+    reqs = _parse_top_level_requirements(req_file)
+    report: dict[str, int] = {}
+
+    for lf in lock_files:
+        inputs_sha, locked = _parse_hashed_lockfile(lf)
+        if inputs_sha != expected_sha:
+            raise RuntimeError(
+                f"Stale lockfile {lf.name}: # inputs-sha256 ({inputs_sha or 'missing'}) != "
+                f"{req_file.name} sha256 ({expected_sha}). Recompile lockfiles with uv pip compile --generate-hashes."
+            )
+        for pkg_name, spec_text in reqs:
+            if pkg_name not in locked:
+                raise RuntimeError(f"Package {pkg_name!r} from {req_file.name} missing in {lf.name}")
+            ver_str, _ = locked[pkg_name]
+            if spec_text and SpecifierSet is not None and Version is not None:
+                base_ver = ver_str.split("+", 1)[0]
+                if not SpecifierSet(spec_text).contains(Version(base_ver), prereleases=True):
+                    raise RuntimeError(
+                        f"Locked version {pkg_name}=={ver_str} in {lf.name} violates {spec_text!r}"
+                    )
+        report[lf.name] = len(locked)
+    return {"ok": True, "inputs_sha256": expected_sha, "locks": report}
 
 
 def _parse_requirements(req_path: Path) -> tuple[list[str], list[str]]:
@@ -39,6 +160,29 @@ def _parse_requirements(req_path: Path) -> tuple[list[str], list[str]]:
     return torch_reqs, other_reqs
 
 
+def _is_model_weight_filename(name: str) -> bool:
+    low = name.lower()
+    if ".pt.part" in low:
+        return True
+    return low.endswith(_MODEL_WEIGHT_EXTS)
+
+
+def _ignore_sidecar_entries_collecting(skipped: list[str]):
+    def _ignore(cur_dir: str, names: list[str]) -> set[str]:
+        ignored: set[str] = set()
+        for n in names:
+            if n in _SKIP_DIR_NAMES or n.endswith((".pyc", ".pyo")) or n.startswith("test_"):
+                ignored.add(n)
+                continue
+            p = Path(cur_dir) / n
+            if p.is_file() and _is_model_weight_filename(n):
+                ignored.add(n)
+                skipped.append(str(p))
+        return ignored
+
+    return _ignore
+
+
 def _ignore_sidecar_entries(_dir: str, names: list[str]) -> set[str]:
     ignored: set[str] = set()
     for n in names:
@@ -47,27 +191,65 @@ def _ignore_sidecar_entries(_dir: str, names: list[str]) -> set[str]:
     return ignored
 
 
-def stage_sidecar(out_dir: Path) -> Path:
+def _verify_staged_planck_manifests(planck_dest: Path) -> None:
+    if not planck_dest.is_dir():
+        return
+    for manifest_path in sorted(planck_dest.rglob("manifest.json")):
+        import json as _json
+
+        meta = _json.loads(manifest_path.read_text(encoding="utf-8"))
+        parts = [manifest_path.parent / str(p) for p in (meta.get("parts") or [])]
+        if not parts:
+            raise RuntimeError(f"Invalid Planck manifest with no parts: {manifest_path}")
+        h = hashlib.sha256()
+        for part in parts:
+            if not part.is_file():
+                raise RuntimeError(f"Missing Planck shard: {part}")
+            sz = part.stat().st_size
+            if sz >= _MAX_PLANCK_SHARD_BYTES:
+                raise RuntimeError(f"Planck shard exceeds 90 MB bundle limit ({sz} bytes): {part}")
+            h.update(part.read_bytes())
+        expected = str(meta.get("sha256") or "").strip().lower()
+        if expected and h.hexdigest().lower() != expected:
+            raise RuntimeError(f"Planck shard digest mismatch in {manifest_path}")
+
+
+def stage_sidecar_with_report(
+    out_dir: Path,
+    *,
+    sidecar_src: Path | None = None,
+) -> dict[str, Any]:
+    src_root = (sidecar_src or SIDECAR_SRC).resolve()
     dest = out_dir / "sidecar"
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)
 
-    for py_file in sorted(SIDECAR_SRC.glob("*.py")):
+    skipped_models: list[str] = []
+
+    for py_file in sorted(src_root.glob("*.py")):
         if py_file.name.startswith("test_"):
             continue
         shutil.copy2(py_file, dest / py_file.name)
 
+    for top_item in sorted(src_root.iterdir()):
+        if top_item.is_file() and _is_model_weight_filename(top_item.name):
+            skipped_models.append(top_item.name)
+
     for fname in _SIDECAR_EXTRA_FILES:
-        src = SIDECAR_SRC / fname
+        src = src_root / fname
         if src.is_file():
             shutil.copy2(src, dest / fname)
 
     for sub in _SIDECAR_SUBDIRS:
-        src_sub = SIDECAR_SRC / sub
+        src_sub = src_root / sub
         if src_sub.is_dir():
             if sub == "models":
-                # Stage shipped Planck artifacts only; never sweep dev user downloads
+                # Omit downloadable/custom LLM/Whisper/GGUF models from bundles; count skipped items.
+                for item in sorted(src_sub.iterdir()):
+                    if item.name == "planck":
+                        continue
+                    skipped_models.append(f"models/{item.name}")
                 planck_src = src_sub / "planck"
                 if planck_src.is_dir():
                     shutil.copytree(
@@ -75,11 +257,12 @@ def stage_sidecar(out_dir: Path) -> Path:
                         dest / "models" / "planck",
                         ignore=_ignore_sidecar_entries,
                     )
+                    _verify_staged_planck_manifests(dest / "models" / "planck")
             else:
                 shutil.copytree(
                     src_sub,
                     dest / sub,
-                    ignore=_ignore_sidecar_entries,
+                    ignore=_ignore_sidecar_entries_collecting(skipped_models),
                 )
 
     evals_dest = out_dir / "docs" / "evals"
@@ -94,8 +277,19 @@ def stage_sidecar(out_dir: Path) -> Path:
             if eval_json.is_file():
                 shutil.copy2(eval_json, evals_dest / eval_json.name)
 
-    print(f"[stage] sidecar staged at {dest}", flush=True)
-    return dest
+    print(
+        f"[stage] sidecar staged at {dest} (omitted {len(skipped_models)} non-shipped model item(s))",
+        flush=True,
+    )
+    return {
+        "dest": dest,
+        "skipped_model_count": len(skipped_models),
+        "skipped_models": skipped_models,
+    }
+
+
+def stage_sidecar(out_dir: Path) -> Path:
+    return Path(stage_sidecar_with_report(out_dir)["dest"])
 
 
 def _find_uv() -> str:
@@ -130,7 +324,7 @@ def _verify_staged_python(py_exe: Path) -> bool:
     check_code = (
         "import torch, transformers, sentencepiece, safetensors, huggingface_hub, "
         "cryptography, argon2, keyring, yaml, httpx, requests, lxml, trafilatura, "
-        "ddgs, PIL, sklearn, numpy; print('OK', torch.__version__)"
+        "ddgs, PIL, sklearn, numpy, nh3; print('OK', torch.__version__)"
     )
     proc = subprocess.run(
         [str(py_exe), "-I", "-c", check_code],
@@ -181,9 +375,12 @@ def stage_python_runtime(
     force: bool = False,
     slim: bool = True,
 ) -> Path:
+    verify_runtime_lockfiles()
+    lock_file = REQ_WIN_CPU_LOCK_FILE if (sys.platform == "win32" and not cuda) else REQ_LOCK_FILE
     py_root = out_dir / "python-runtime"
-    req_hash = hashlib.sha256(REQ_FILE.read_bytes()).hexdigest()[:16]
-    stamp_val = f"standalone-v2-{sys.platform}-{platform.machine().lower()}-{'cuda' if cuda else 'cpu'}-{req_hash}"
+    req_hash = hashlib.sha256(REQ_FILE.read_bytes()).hexdigest()[:8]
+    lock_hash = hashlib.sha256(lock_file.read_bytes()).hexdigest()[:8]
+    stamp_val = f"standalone-v3-{sys.platform}-{platform.machine().lower()}-{'cuda' if cuda else 'cpu'}-{req_hash}-{lock_hash}"
     stamp_file = py_root / ".satz_runtime_stamp"
 
     staged_py = _staged_python_exe(py_root)
@@ -230,38 +427,22 @@ def stage_python_runtime(
         em.unlink(missing_ok=True)
 
     staged_py_tmp = _staged_python_exe(tmp_root)
-    torch_reqs, other_reqs = _parse_requirements(REQ_FILE)
-
-    if torch_reqs:
-        cmd_torch = [
-            uv,
-            "pip",
-            "install",
-            "--python",
-            str(staged_py_tmp),
-            "--break-system-packages",
-            "--no-cache",
-        ]
-        if sys.platform == "win32" and not cuda:
-            cmd_torch.extend(["--index-url", "https://download.pytorch.org/whl/cpu"])
-        cmd_torch.extend(torch_reqs)
-        print(f"[stage] installing PyTorch ({'cuda' if cuda else 'cpu'}): {' '.join(torch_reqs)}", flush=True)
-        subprocess.run(cmd_torch, check=True)
-
-    if other_reqs:
-        cmd_other = [
-            uv,
-            "pip",
-            "install",
-            "--python",
-            str(staged_py_tmp),
-            "--break-system-packages",
-            "--no-cache",
-            "--no-upgrade",
-            *other_reqs,
-        ]
-        print(f"[stage] installing {len(other_reqs)} runtime packages...", flush=True)
-        subprocess.run(cmd_other, check=True)
+    cmd_install = [
+        uv,
+        "pip",
+        "install",
+        "--python",
+        str(staged_py_tmp),
+        "--break-system-packages",
+        "--no-cache",
+        "--require-hashes",
+        "-r",
+        str(lock_file),
+    ]
+    if sys.platform == "win32" and not cuda:
+        cmd_install.extend(["--extra-index-url", "https://download.pytorch.org/whl/cpu"])
+    print(f"[stage] installing hashed runtime packages from {lock_file.name}...", flush=True)
+    subprocess.run(cmd_install, check=True)
 
     if slim:
         _slim_python_tree(tmp_root)
@@ -284,7 +465,13 @@ def main() -> int:
     parser.add_argument("--force-python", action="store_true", help="Rebuild python-runtime even if stamp matches.")
     parser.add_argument("--cuda", action="store_true", help="Use default/CUDA PyTorch wheel on Windows instead of CPU.")
     parser.add_argument("--no-slim", action="store_true", help="Keep stdlib test/tk folders & __pycache__.")
+    parser.add_argument("--check-locks", action="store_true", help="Verify hashed runtime lockfiles are current and exit.")
     args = parser.parse_args()
+
+    if args.check_locks:
+        res = verify_runtime_lockfiles()
+        print(f"[stage] lockfiles verified: {res['locks']}", flush=True)
+        return 0
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import json
 import shutil
 import sys
@@ -205,13 +206,16 @@ class TestM19MailColdStart(unittest.TestCase):
             "information": 1.0,
             "promotion": 1.2,
         }
+        future_expiry = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
         raw_otto = (
             b"Message-ID: <otto-relabel-1@otto.de>\r\n"
             b"From: Otto <kontakt@otto.de>\r\n"
             b"To: nikita@satz.local\r\n"
             b"Subject: Winter voucher inside\r\n"
             b"Date: Wed, 04 Nov 2026 15:00:00 +0000\r\n\r\n"
-            b"Save 30% off winter coats at otto.de with code: OTTOWINTER30 valid until 2026-12-20.\r\n"
+            + f"Save 30% off winter coats at otto.de with code: OTTOWINTER30 valid until {future_expiry}.\r\n".encode(
+                "utf-8"
+            )
         )
         mid_otto = self.rt.mail._store_parsed_raw_email(
             "acct-demo", "INBOX", "inbox", 3001, "", raw_otto, 0, 0, 0
@@ -229,7 +233,7 @@ class TestM19MailColdStart(unittest.TestCase):
         self.assertEqual(relabel_res["old_label"], "email")
         self.assertEqual(relabel_res["new_label"], "promotion")
         self.assertEqual(relabel_res["extracts"].get("voucher_code"), "OTTOWINTER30")
-        self.assertEqual(relabel_res["extracts"].get("expiry"), "2026-12-20")
+        self.assertEqual(relabel_res["extracts"].get("expiry"), future_expiry)
 
         otto_codes = self.rt.mail.get_active_codes_for_domain("otto.de")
         self.assertEqual(len(otto_codes), 1)

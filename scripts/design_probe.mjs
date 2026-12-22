@@ -40,11 +40,15 @@ function findChrome() {
   throw new Error(`No Chrome/Chromium binary found (checked ${CHROME_CANDIDATES.join(", ")})`);
 }
 
+const TARGET_MAIN_UI_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*; frame-src 'self' satzmail:; object-src 'none'; base-uri 'none'";
+
 function parseArgs(argv) {
   const opts = {
     out: "",
     screenshots: "",
     checkV2Tokens: false,
+    checkHardening: false,
     viewports: [
       { name: "desktop-1200", width: 1200, height: 800 },
       { name: "mobile-390", width: 390, height: 844 },
@@ -59,16 +63,19 @@ function parseArgs(argv) {
     else if (a === "--check-v2-tokens") opts.checkV2Tokens = true;
     else if (a === "--check-sidebar-row") opts.checkSidebarRow = true;
     else if (a === "--check-chat") opts.checkChat = true;
+    else if (a === "--check-passwords") opts.checkPasswords = true;
+    else if (a === "--check-notifications") opts.checkNotifications = true;
     else if (a === "--check-reduced-motion") opts.checkReducedMotion = true;
     else if (a === "--bench-glass") opts.benchGlass = true;
     else if (a === "--check-all-screens") opts.checkAllScreens = true;
+    else if (a === "--check-hardening") opts.checkHardening = true;
     else if (a === "--vp") { const v = argv[++i]; opts.viewports = opts.viewports.filter((x) => x.name === v); }
     else if (a === "--theme") { const th = argv[++i]; opts.themes = opts.themes.filter((x) => x === th); }
   }
   return opts;
 }
 
-function startStaticServer(rootDir, { allScreens = false } = {}) {
+function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {}) {
   const nowSec = Math.floor(Date.now() / 1000);
   const nowIso = new Date().toISOString();
   const mockState = { unlocked: true, profilesEmpty: false, slowUnlockMs: 550 };
@@ -641,6 +648,65 @@ function startStaticServer(rootDir, { allScreens = false } = {}) {
           });
           return;
         }
+        if (reqUrl === "/passwords/logins") {
+          json(res, {
+            ok: true,
+            unlocked: mockState.unlocked,
+            reauth_grace_seconds: 180,
+            never_save: ["intranet.example"],
+            logins: [
+              {
+                id: "login-gh",
+                title: "GitHub",
+                origins: ["https://github.com"],
+                etld1: "github.com",
+                username: "alex@example.org",
+                notes: "Work engineering org",
+                created_at: nowSec - 86400,
+                updated_at: nowSec - 3600,
+                last_used_at: nowSec - 1200,
+                times_used: 14,
+                history_count: 1,
+                needs_review: false,
+              },
+              {
+                id: "login-pm",
+                title: "Proton Mail",
+                origins: ["https://account.proton.me", "https://mail.proton.me"],
+                etld1: "proton.me",
+                username: "alex.sec@proton.example",
+                notes: "",
+                created_at: nowSec - 172800,
+                updated_at: nowSec - 7200,
+                last_used_at: 0,
+                times_used: 0,
+                history_count: 0,
+                needs_review: false,
+              },
+            ],
+          });
+          return;
+        }
+        if (reqUrl === "/passwords/pending") {
+          json(res, { ok: true, unlocked: mockState.unlocked, pending: [] });
+          return;
+        }
+        if (reqUrl === "/passwords/match") {
+          json(res, { ok: true, primary: [], related: [], legacy_available: false, never_saved: false });
+          return;
+        }
+        if (reqUrl === "/passwords/generate") {
+          json(res, {
+            ok: true,
+            mode: "random",
+            length: 20,
+            password: "v2-Probe-Generated-94!",
+            entropy_bits: 82,
+            score: 4,
+            label: "strong",
+          });
+          return;
+        }
       }
 
       if (reqUrl.startsWith("/api/")) {
@@ -663,7 +729,11 @@ function startStaticServer(rootDir, { allScreens = false } = {}) {
         return;
       }
       const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+      const hdrs = { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" };
+      if (cspHeader && ext === ".html") {
+        hdrs["Content-Security-Policy"] = cspHeader;
+      }
+      res.writeHead(200, hdrs);
       fs.createReadStream(filePath).pipe(res);
     });
     server.on("error", reject);
@@ -674,7 +744,7 @@ function startStaticServer(rootDir, { allScreens = false } = {}) {
   });
 }
 
-function tauriStubScript(baseUrl, { allScreens = false } = {}) {
+function tauriStubScript(baseUrl, { allScreens = false, hardening = false } = {}) {
   const now = new Date().toISOString();
   const sampleConvs = allScreens
     ? [
@@ -700,11 +770,72 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
       ]
     : [];
   return `(() => {
+    ${hardening ? "try { Object.freeze(Object.prototype); } catch (_) {}" : ""}
     window.__probeErrors = [];
+    window.__cspViolations = [];
+    window.addEventListener("securitypolicyviolation", (e) => {
+      window.__cspViolations.push({
+        violatedDirective: e.violatedDirective || "",
+        effectiveDirective: e.effectiveDirective || "",
+        blockedURI: e.blockedURI || "",
+        sourceFile: e.sourceFile || "",
+        lineNumber: e.lineNumber || 0
+      });
+    });
     window.addEventListener("error", (e) => window.__probeErrors.push("err: " + (e.error?.stack || e.message)));
     window.addEventListener("unhandledrejection", (e) => window.__probeErrors.push("rej: " + (e.reason?.stack || String(e.reason))));
     let cbId = 1;
     const cbs = new Map();
+    const eventListeners = new Map();
+    const nowIso = new Date().toISOString();
+    const seededNotifs = Array.from({ length: 65 }, (_, i) => ({
+      id: "notif-seed-" + (i + 1),
+      created_at: new Date(Date.now() - i * 3_600_000).toISOString(),
+      source_kind: (i + 1) % 5 === 0 ? "mail" : (i + 1) % 7 === 0 ? "system" : "web",
+      source_id: (i + 1) % 5 === 0 ? "mail:m" + i : (i + 1) % 7 === 0 ? "update" : "https://app.example",
+      origin: (i + 1) % 5 === 0 || (i + 1) % 7 === 0 ? "" : "https://app.example",
+      profile_id: null,
+      conversation_id: (i + 1) % 5 === 0 ? "sys-mail" : "conv-2",
+      tab_id: (i + 1) % 5 === 0 ? "lane:inbox" : "tab-1",
+      page_url: "https://app.example/thread",
+      title: "Notification #" + (i + 1),
+      body: "Body preview #" + (i + 1),
+      tag: "",
+      require_interaction: false,
+      silent: false,
+      read_at: i < 4 ? null : nowIso,
+      dismissed_at: null,
+      clicked_at: null,
+      removed_at: null,
+    }));
+    let notifSettings = {
+      master_enabled: true,
+      banners_enabled: true,
+      os_enabled: true,
+      badge_enabled: true,
+      dnd_enabled: false,
+      dnd_until: null,
+      dnd_schedule_enabled: false,
+      dnd_schedule_start: "22:00",
+      dnd_schedule_end: "08:00",
+      mail_enabled: true,
+      mail_include_subject: true,
+      system_enabled: true,
+      retention_days: 30,
+      os_permission_hint_dismissed: false,
+    };
+    const notifPerms = [{ origin: "https://app.example", kind: "notifications", state: "allow", updated_at: nowIso }];
+    const notifCalls = { dismissed: [], activated: [], removed: [] };
+    window.__probeEmitTauriEvent = (evName, payload) => {
+      const listeners = eventListeners.get(evName) || [];
+      for (const hid of listeners) {
+        const entry = cbs.get(hid);
+        if (entry && typeof entry.fn === "function") {
+          entry.fn({ event: evName, id: hid, payload });
+        }
+      }
+    };
+    window.__probeNotifDebug = { seededNotifs, notifCalls };
     const convs = ${JSON.stringify(sampleConvs)};
     const bookmarks = ${JSON.stringify(sampleBookmarks)};
     window.__TAURI_INTERNALS__ = {
@@ -716,7 +847,7 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
       },
       unregisterCallback(id) { cbs.delete(id); },
       async invoke(cmd, args) {
-        if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe" };
+        if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe", verified: true };
         if (cmd === "get_conversation" || cmd === "get_conversation_bundle") {
           const cid = (args && (args.conversationId || args.conversation_id)) || "conv-1";
           const extraSysConvs = {
@@ -790,7 +921,12 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
                 source_ids_json: JSON.stringify(["src-1", "src-2"]),
                 citations_ok: 2,
                 citations_flagged: 0,
-                extras_json: JSON.stringify({ chat_artifacts: chatArtifacts }),
+                extras_json: JSON.stringify({
+                  chat_artifacts: chatArtifacts,
+                  cited_sources: [
+                    { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", title: "Boot Review" },
+                  ],
+                }),
                 created_at: ${JSON.stringify(now)}
               }
             ] : []
@@ -893,7 +1029,114 @@ function tauriStubScript(baseUrl, { allScreens = false } = {}) {
         if (cmd === "ensure_news_settings_conversation") return { id: "sys-news-settings", title: "News Settings", origin: "news_settings", pinned: false, status: "active", created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)}, tab_count: 0, source_count: 0 };
         if (cmd === "ensure_news_perspectives_conversation") return { id: "sys-news-persp", title: "News Perspectives", origin: "news_perspectives", pinned: false, status: "active", created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)}, tab_count: 0, source_count: 0 };
         if (cmd.startsWith("ensure_")) return convs[0];
-        if (cmd.startsWith("plugin:event|listen")) return 1;
+        if (cmd === "notifications_set_feature_enabled" || cmd === "notifications_resolve_permission_request") return null;
+        if (cmd === "notifications_settings_get") return notifSettings;
+        if (cmd === "notifications_settings_set") {
+          notifSettings = { ...notifSettings, ...(args?.settings || {}) };
+          return notifSettings;
+        }
+        if (cmd === "site_permission_list") return notifPerms;
+        if (cmd === "site_permission_get") {
+          const hit = notifPerms.find((p) => p.origin === args?.origin);
+          return hit ? hit.state : "ask";
+        }
+        if (cmd === "site_permission_set") {
+          const orig = String(args?.origin || "");
+          const st = String(args?.state || "allow");
+          const existing = notifPerms.find((p) => p.origin === orig);
+          if (existing) existing.state = st;
+          else notifPerms.push({ origin: orig, kind: "notifications", state: st, updated_at: nowIso });
+          return { origin: orig, kind: "notifications", state: st, updated_at: nowIso };
+        }
+        if (cmd === "site_permission_remove") return true;
+        if (cmd === "notifications_unread_count") return seededNotifs.filter((n) => !n.read_at && !n.removed_at).length;
+        if (cmd === "notifications_list") {
+          const filter = args?.filter === "unread" ? "unread" : "all";
+          const limit = Number(args?.limit || 50);
+          const cursor = args?.cursor || null;
+          const visible = seededNotifs.filter((n) => !n.removed_at && (filter === "all" || !n.read_at));
+          const startIdx = cursor ? Math.max(0, visible.findIndex((n) => n.id === cursor) + 1) : 0;
+          const slice = visible.slice(startIdx, startIdx + limit);
+          const has_more = startIdx + slice.length < visible.length;
+          return {
+            items: slice,
+            next_cursor: has_more && slice.length > 0 ? slice[slice.length - 1].id : null,
+            has_more,
+            unread_count: seededNotifs.filter((n) => !n.read_at && !n.removed_at).length,
+          };
+        }
+        if (cmd === "notifications_dismiss") {
+          notifCalls.dismissed.push(args?.id);
+          const hit = seededNotifs.find((n) => n.id === args?.id);
+          if (hit) { hit.read_at = hit.read_at || nowIso; hit.dismissed_at = nowIso; }
+          return seededNotifs.filter((n) => !n.read_at && !n.removed_at).length;
+        }
+        if (cmd === "notifications_remove") {
+          notifCalls.removed.push(args?.id);
+          const hit = seededNotifs.find((n) => n.id === args?.id);
+          if (hit) hit.removed_at = nowIso;
+          return seededNotifs.filter((n) => !n.read_at && !n.removed_at).length;
+        }
+        if (cmd === "notifications_restore") {
+          const hit = seededNotifs.find((n) => n.id === args?.id);
+          if (hit) hit.removed_at = null;
+          return [hit || null, seededNotifs.filter((n) => !n.read_at && !n.removed_at).length];
+        }
+        if (cmd === "notifications_mark_read") {
+          for (const n of seededNotifs) n.read_at = n.read_at || nowIso;
+          return 0;
+        }
+        if (cmd === "notifications_clear_all") {
+          for (const n of seededNotifs) n.removed_at = nowIso;
+          return 0;
+        }
+        if (cmd === "notifications_activate") {
+          notifCalls.activated.push(args?.id);
+          const hit = seededNotifs.find((n) => n.id === args?.id) || {
+            id: args?.id,
+            created_at: nowIso,
+            source_kind: "web",
+            source_id: "https://app.example",
+            origin: "https://app.example",
+            profile_id: null,
+            conversation_id: "conv-2",
+            tab_id: "tab-1",
+            page_url: "https://app.example/thread",
+            title: "Incoming ping",
+            body: "Ping body",
+            tag: "",
+            require_interaction: false,
+            silent: false,
+            read_at: nowIso,
+            dismissed_at: nowIso,
+            clicked_at: nowIso,
+            removed_at: null,
+          };
+          hit.read_at = nowIso;
+          return {
+            ok: true,
+            item: hit,
+            conversation_id: hit.conversation_id || "conv-2",
+            tab_id: hit.tab_id || "tab-1",
+            reopened_tab: null,
+            conversation_missing: false,
+            page_url: hit.page_url || "",
+            source_kind: hit.source_kind || "web",
+            source_id: hit.source_id || "https://app.example",
+            unread_count: seededNotifs.filter((n) => !n.read_at && !n.removed_at).length,
+          };
+        }
+        if (cmd === "notifications_set_active_profile") return seededNotifs.filter((n) => !n.read_at && !n.removed_at).length;
+        if (cmd.startsWith("plugin:event|listen")) {
+          const evName = args && args.event;
+          const hid = args && args.handler;
+          if (evName && hid != null) {
+            if (!eventListeners.has(evName)) eventListeners.set(evName, []);
+            eventListeners.get(evName).push(hid);
+          }
+          return hid || 1;
+        }
+        if (cmd.startsWith("plugin:event|unlisten")) return null;
         if (cmd.startsWith("plugin:app|version")) return "0.6.1";
         return null;
       }
@@ -976,7 +1219,11 @@ async function run() {
     throw new Error("dist/index.html missing; run `npm run build` first");
   }
   const chromeBin = findChrome();
-  const { server, baseUrl } = await startStaticServer(DIST_DIR, { allScreens: Boolean(opts.checkAllScreens) });
+  const useMockShell = Boolean(opts.checkAllScreens || opts.checkPasswords || opts.checkNotifications || opts.checkHardening);
+  const { server, baseUrl } = await startStaticServer(DIST_DIR, {
+    allScreens: useMockShell,
+    cspHeader: opts.checkHardening ? TARGET_MAIN_UI_CSP : "",
+  });
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-cdp-"));
 
   // Allocate ephemeral debug port via temporary Node server close
@@ -1010,9 +1257,9 @@ async function run() {
     await client.send("Page.enable");
     await client.send("Runtime.enable");
     await client.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: tauriStubScript(baseUrl, { allScreens: Boolean(opts.checkAllScreens) }),
+      source: tauriStubScript(baseUrl, { allScreens: useMockShell, hardening: opts.checkHardening }),
     });
-    if (opts.checkAllScreens) {
+    if (opts.checkAllScreens || opts.checkHardening) {
       await client.send("Browser.setPermission", {
         permission: { name: "clipboard-write" },
         setting: "granted",
@@ -1047,6 +1294,8 @@ async function run() {
             localStorage.clear();
             localStorage.setItem("satz.ui.theme", ${JSON.stringify(theme)});
             localStorage.setItem("satz.ui.layout", "floating");
+            ${opts.checkPasswords ? 'localStorage.setItem("passwords.v2", "true");' : ""}
+            ${opts.checkNotifications ? 'localStorage.setItem("notifications.v1", "true");' : ""}
           `,
         });
         await client.send("Page.reload", { ignoreCache: true });
@@ -1654,7 +1903,60 @@ async function run() {
           }
         }
 
-        if (opts.checkAllScreens) {
+        if (opts.checkPasswords) {
+          await client.send("Runtime.evaluate", {
+            awaitPromise: true,
+            expression: `(async () => {
+              document.getElementById("rail-open-knowledge-btn")?.click();
+              for (let i = 0; i < 40; i++) {
+                const pwTab = document.querySelector('[data-tab-id="passwords-lane"]');
+                if (pwTab) { pwTab.click(); break; }
+                await new Promise(r => setTimeout(r, 50));
+              }
+              for (let i = 0; i < 40; i++) {
+                if (document.querySelector(".pw-shell") && document.querySelector(".pw-list-item")) break;
+                await new Promise(r => setTimeout(r, 50));
+              }
+              await new Promise(r => setTimeout(r, 150));
+            })()`,
+          });
+          const pwRes = await client.send("Runtime.evaluate", {
+            awaitPromise: true,
+            returnByValue: true,
+            expression: `(async () => {
+              const listCount = document.querySelectorAll(".pw-list-item").length;
+              const hasDetailCard = Boolean(document.querySelector(".pw-detail-card"));
+              const masterOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+              document.getElementById("pw-add-btn")?.click();
+              await new Promise(r => setTimeout(r, 80));
+              document.getElementById("pw-gen-run-btn")?.click();
+              await new Promise(r => setTimeout(r, 150));
+              const hasGenPreview = Boolean(document.querySelector(".pw-gen-preview"));
+              const formOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+              document.getElementById("pw-import-open-btn")?.click();
+              await new Promise(r => setTimeout(r, 80));
+              const hasImportPaste = Boolean(document.getElementById("pw-import-paste-input"));
+              const importOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+              document.getElementById("pw-mode-back-btn")?.click();
+              await new Promise(r => setTimeout(r, 80));
+              const probeErrors = window.__probeErrors || [];
+              return {
+                ok: listCount >= 2 && hasDetailCard && hasGenPreview && hasImportPaste && masterOverflow <= 0 && formOverflow <= 0 && importOverflow <= 0 && probeErrors.length === 0,
+                listCount,
+                hasDetailCard,
+                hasGenPreview,
+                hasImportPaste,
+                masterOverflow,
+                formOverflow,
+                importOverflow,
+                probeErrors,
+              };
+            })()`,
+          });
+          metrics.passwordsCheck = pwRes.result.value;
+        }
+
+        if (opts.checkAllScreens || opts.checkHardening) {
           metrics.allScreens = await runAll18ScreensProbe({
             baseUrl,
             client,
@@ -1662,6 +1964,231 @@ async function run() {
             theme,
             screenshotsDir: opts.screenshots,
           });
+        }
+        if (opts.checkHardening) {
+          const distHtml = fs.readFileSync(path.join(DIST_DIR, "index.html"), "utf-8");
+          const scriptMatches = [...distHtml.matchAll(/<script\b([^>]*)>/gi)];
+          const inlineScripts = scriptMatches.filter((m) => !/\bsrc\s*=/i.test(m[1] || ""));
+          const cspEval = await client.send("Runtime.evaluate", {
+            returnByValue: true,
+            expression: `({
+              violations: window.__cspViolations || [],
+              prototypeFrozen: Object.isFrozen(Object.prototype),
+            })`,
+          });
+          const cspVal = cspEval.result?.value || {};
+          const preCsp = metrics.allScreens?.preReloadCspViolations || [];
+          const allViolations = [...preCsp, ...(cspVal.violations || [])];
+          metrics.hardeningCheck = {
+            ok: inlineScripts.length === 0 && allViolations.length === 0 && Boolean(cspVal.prototypeFrozen) && Boolean(metrics.allScreens?.ok),
+            inlineScriptCount: inlineScripts.length,
+            prototypeFrozen: Boolean(cspVal.prototypeFrozen),
+            cspViolationCount: allViolations.length,
+            cspViolations: allViolations.slice(0, 20),
+          };
+        }
+
+        if (opts.checkNotifications) {
+          // Clean reload so prior probes (e.g., archiving conv-2 or opening Passwords) leave zero state contamination.
+          await client.send("Page.reload", { ignoreCache: true });
+          await new Promise((r) => setTimeout(r, 350));
+          await client.send("Runtime.evaluate", {
+            awaitPromise: true,
+            expression: `(async () => {
+              for (let i = 0; i < 40; i++) {
+                if (document.getElementById("rail-notifications-btn") && document.querySelector('#region-rail .conv-row[data-conv-id="conv-1"]')) break;
+                await new Promise(r => setTimeout(r, 50));
+              }
+              const firstConv = document.querySelector('#region-rail .conv-row[data-conv-id="conv-1"]');
+              if (firstConv) firstConv.click();
+              await new Promise(r => setTimeout(r, 250));
+            })()`,
+          });
+
+          const step1Res = await client.send("Runtime.evaluate", {
+            awaitPromise: true,
+            returnByValue: true,
+            expression: `(async () => {
+              const brainBtn = document.getElementById("rail-open-brain-btn");
+              const bellBtn = document.getElementById("rail-notifications-btn");
+              const bellAfterBrain = Boolean(brainBtn && bellBtn && (brainBtn.compareDocumentPosition(bellBtn) & Node.DOCUMENT_POSITION_FOLLOWING));
+              const beforeActiveConv = document.querySelector("#region-rail .conv-row.on")?.getAttribute("data-conv-id") || "";
+              const beforeAddr = document.querySelector(".address-input")?.value || "";
+              window.__probeEmitTauriEvent("notification-added", {
+                item: {
+                  id: "live-rc-1",
+                  created_at: new Date().toISOString(),
+                  source_kind: "web",
+                  source_id: "https://app.example",
+                  origin: "https://app.example",
+                  profile_id: null,
+                  conversation_id: "conv-2",
+                  tab_id: "tab-1",
+                  page_url: "https://app.example/live-rc-1",
+                  title: "Right-click test alert",
+                  body: "Right click must dismiss without focus shift",
+                  tag: "",
+                  require_interaction: true,
+                  silent: false,
+                  read_at: null,
+                  dismissed_at: null,
+                  clicked_at: null,
+                  removed_at: null,
+                },
+                unread_count: 5,
+                show_banner: true,
+                is_replacement: false,
+              });
+              await new Promise(r => setTimeout(r, 120));
+              const afterActiveConv = document.querySelector("#region-rail .conv-row.on")?.getAttribute("data-conv-id") || "";
+              const afterAddr = document.querySelector(".address-input")?.value || "";
+              const banner = document.querySelector('#region-notif-banners [data-notif-banner-id="live-rc-1"]');
+              const toastEmpty = (document.getElementById("region-toast")?.querySelectorAll(".notif-banner").length || 0) === 0;
+              const rail = document.getElementById("region-rail");
+              const foot = rail?.querySelector(".side-foot");
+              const bRect = banner?.getBoundingClientRect();
+              const rRect = rail?.getBoundingClientRect();
+              const fRect = foot?.getBoundingClientRect();
+              const hasRect = Boolean(bRect && bRect.width > 0 && bRect.height > 0);
+              const insideRailWidth = !hasRect || Boolean(bRect && rRect && bRect.left >= rRect.left - 1 && bRect.right <= rRect.right + 1);
+              const aboveFoot = !hasRect || Boolean(bRect && fRect && bRect.bottom <= fRect.top + 2);
+              const overflowAfterArrival = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+              return {
+                bellAfterBrain,
+                unchangedOnArrival: beforeActiveConv === "conv-1" && beforeActiveConv === afterActiveConv && beforeAddr === afterAddr,
+                beforeActiveConv,
+                afterActiveConv,
+                bannerVisible: Boolean(banner),
+                toastEmpty,
+                hasRect,
+                insideRailWidth,
+                aboveFoot,
+                overflowAfterArrival,
+                rect: hasRect && bRect ? { x: bRect.left + bRect.width / 2, y: bRect.top + bRect.height / 2 } : null,
+              };
+            })()`,
+          });
+          const s1 = step1Res.result.value;
+
+          let rightClickOk = true;
+          if (vp.width >= 1000) {
+            rightClickOk = false;
+            if (s1?.rect) {
+              await client.send("Input.dispatchMouseEvent", { type: "mousePressed", x: s1.rect.x, y: s1.rect.y, button: "right", clickCount: 1 });
+              await client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: s1.rect.x, y: s1.rect.y, button: "right", clickCount: 1 });
+              await new Promise((r) => setTimeout(r, 140));
+              const rcCheck = await client.send("Runtime.evaluate", {
+                returnByValue: true,
+                expression: `(() => {
+                  const stillBanner = Boolean(document.querySelector('#region-notif-banners [data-notif-banner-id="live-rc-1"]'));
+                  const activeConv = document.querySelector("#region-rail .conv-row.on")?.getAttribute("data-conv-id") || "";
+                  const dismissed = window.__probeNotifDebug.notifCalls.dismissed;
+                  return { dismissedBanner: !stillBanner, stayedOnSameConv: activeConv === ${JSON.stringify(s1.beforeActiveConv)}, recordedDismiss: dismissed.includes("live-rc-1") };
+                })()`,
+              });
+              rightClickOk = Boolean(rcCheck.result.value?.dismissedBanner && rcCheck.result.value?.stayedOnSameConv && rcCheck.result.value?.recordedDismiss);
+            }
+          }
+
+          const step3Res = await client.send("Runtime.evaluate", {
+            awaitPromise: true,
+            returnByValue: true,
+            expression: `(async () => {
+              for (let i = 1; i <= 5; i++) {
+                window.__probeEmitTauriEvent("notification-added", {
+                  item: {
+                    id: "live-flood-" + i,
+                    created_at: new Date().toISOString(),
+                    source_kind: "web",
+                    source_id: "https://app.example",
+                    origin: "https://app.example",
+                    profile_id: null,
+                    conversation_id: "conv-2",
+                    tab_id: "tab-1",
+                    page_url: "https://app.example/f/" + i,
+                    title: "Stack alert " + i,
+                    body: "Body " + i,
+                    tag: "",
+                    require_interaction: true,
+                    silent: false,
+                    read_at: null,
+                    dismissed_at: null,
+                    clicked_at: null,
+                    removed_at: null,
+                  },
+                  unread_count: 5 + i,
+                  show_banner: true,
+                  is_replacement: false,
+                });
+              }
+              await new Promise(r => setTimeout(r, 100));
+              const visBanners = document.querySelectorAll("#region-notif-banners .notif-banner").length;
+              const moreVisible = Boolean(document.getElementById("notif-banners-more-btn"));
+              const maxExpected = window.innerHeight < 560 ? 1 : 3;
+
+              document.getElementById("rail-notifications-btn")?.click();
+              for (let i = 0; i < 20; i++) {
+                if (document.querySelectorAll("#notif-feed-popover .notif-row").length >= 50) break;
+                await new Promise(r => setTimeout(r, 50));
+              }
+              const initialFeedCount = document.querySelectorAll("#notif-feed-popover .notif-row").length;
+              const scrollEl = document.getElementById("notif-feed-scroll-list");
+              if (scrollEl) {
+                scrollEl.scrollTop = scrollEl.scrollHeight;
+                scrollEl.dispatchEvent(new Event("scroll"));
+              }
+              for (let i = 0; i < 20; i++) {
+                if (document.querySelectorAll("#notif-feed-popover .notif-row").length > initialFeedCount) break;
+                await new Promise(r => setTimeout(r, 50));
+              }
+              const pagedFeedCount = document.querySelectorAll("#notif-feed-popover .notif-row").length;
+
+              document.querySelector('#notif-feed-popover [data-notif-row-id="notif-seed-1"]')?.click();
+              await new Promise(r => setTimeout(r, 250));
+              const jumpedConv = document.querySelector("#region-rail .conv-row.on")?.getAttribute("data-conv-id") || "";
+              const activatedOk = window.__probeNotifDebug.notifCalls.activated.includes("notif-seed-1");
+
+              document.documentElement.dir = "rtl";
+              await new Promise(r => setTimeout(r, 80));
+              const rtlOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+              document.documentElement.dir = "ltr";
+
+              return {
+                visBanners,
+                maxExpected,
+                moreVisible,
+                stackCapped: visBanners > 0 && visBanners <= maxExpected && moreVisible,
+                initialFeedCount,
+                pagedFeedCount,
+                feedPaged: initialFeedCount >= 50 && pagedFeedCount > initialFeedCount,
+                jumpedConv,
+                activatedOk,
+                jumpedToTarget: jumpedConv === "conv-2" && activatedOk,
+                rtlOverflow,
+              };
+            })()`,
+          });
+          const s3 = step3Res.result.value;
+          metrics.notificationsCheck = {
+            ok: Boolean(
+              s1?.bellAfterBrain &&
+                s1?.unchangedOnArrival &&
+                s1?.bannerVisible &&
+                s1?.toastEmpty &&
+                s1?.insideRailWidth &&
+                s1?.aboveFoot &&
+                (vp.width < 1000 || s1?.hasRect) &&
+                (s1?.overflowAfterArrival ?? 1) <= 0 &&
+                rightClickOk &&
+                s3?.stackCapped &&
+                s3?.feedPaged &&
+                s3?.jumpedToTarget &&
+                (s3?.rtlOverflow ?? 1) <= 0
+            ),
+            ...s1,
+            rightClickOk,
+            ...s3,
+          };
         }
 
         if (opts.checkReducedMotion && vp.name === "desktop-1200") {
@@ -1723,7 +2250,10 @@ async function run() {
           (!c.sidebarRowCheck || c.sidebarRowCheck.ok) &&
           (!c.sidebarV33Check || c.sidebarV33Check.ok) &&
           (!c.chatCheck || c.chatCheck.ok) &&
+          (!c.passwordsCheck || c.passwordsCheck.ok) &&
+          (!c.notificationsCheck || c.notificationsCheck.ok) &&
           (!c.allScreens || c.allScreens.ok) &&
+          (!c.hardeningCheck || c.hardeningCheck.ok) &&
           (!c.reducedMotionCheck || c.reducedMotionCheck.ok)
       ),
       checkV2Tokens: opts.checkV2Tokens,
@@ -1981,9 +2511,58 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   await clickSel(".nv2-row");
   await clickSel("#nv2-insert-toggle");
   await waitForSel(".nv2-insert-bar");
+  const checkNotesSidebarLayout = async (phase) => {
+    const info = await evalJs(`(() => {
+      const lib = document.querySelector(".nv2-library");
+      const main = document.querySelector(".nv2-main");
+      const createBar = lib?.querySelector(".nv2-create-bar");
+      const filterZone = lib?.querySelector(".nv2-filter-zone");
+      const searchInLib = lib?.querySelector("#nv2-cmd-input");
+      const searchInMain = main?.querySelector("#nv2-cmd-input");
+      const tagSelect = lib?.querySelector("#nv2-tag-select");
+      const dupTagStrip = document.querySelectorAll(".nv2-tags").length;
+      const dupTagScope = document.querySelectorAll('[data-nv2-scope="tag"]').length;
+      const createRect = createBar?.getBoundingClientRect();
+      const filterRect = filterZone?.getBoundingClientRect();
+      const selectRect = tagSelect?.getBoundingClientRect();
+      const searchRect = searchInLib?.getBoundingClientRect();
+      return {
+        hasSearchInLib: Boolean(searchInLib),
+        hasSearchInMain: Boolean(searchInMain),
+        tagOptions: tagSelect ? Array.from(tagSelect.options).map((o) => o.value) : [],
+        dupTagStrip,
+        dupTagScope,
+        createBottom: createRect ? Math.round(createRect.bottom) : 0,
+        filterTop: filterRect ? Math.round(filterRect.top) : 0,
+        searchBottom: searchRect ? Math.round(searchRect.bottom) : 0,
+        selectTop: selectRect ? Math.round(selectRect.top) : 0,
+        createH: createRect ? Math.round(createRect.height) : 0,
+        filterH: filterRect ? Math.round(filterRect.height) : 0,
+      };
+    })()`);
+    if (
+      !info.hasSearchInLib ||
+      info.hasSearchInMain ||
+      info.tagOptions.length < 3 ||
+      !info.tagOptions.includes("alpine") ||
+      !info.tagOptions.includes("roadmap") ||
+      info.dupTagStrip !== 0 ||
+      info.dupTagScope !== 0 ||
+      info.createH <= 0 ||
+      info.filterH <= 0 ||
+      info.createBottom > info.filterTop + 1 ||
+      info.searchBottom > info.selectTop + 1
+    ) {
+      throw new Error(`Notes sidebar layout check failed (${phase}): ${JSON.stringify(info)}`);
+    }
+  };
   screens.push(await auditScreen("08_notes", "Notes v2 Editor", ".nv2-sheet"));
+  if (vp.width >= 600) {
+    await checkNotesSidebarLayout("desktop");
+  }
   if (vp.width < 600) {
     await clickSel('[data-nv2-phone-pane="library"]');
+    await checkNotesSidebarLayout("mobile");
     screens.push(await auditScreen("08_notes_phone_lib", "Notes v2 Phone Library", ".nv2-library"));
     await clickSel('[data-nv2-phone-pane="editor"]');
   }
@@ -2040,6 +2619,7 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   await sleep(750);
 
   const preReloadErrors = await evalJs(`window.__probeErrors || []`);
+  const preReloadCsp = await evalJs(`window.__cspViolations || []`);
 
   // 11 Onboarding (clean empty-profiles session)
   await setMockConfig({ unlocked: false, profilesEmpty: true, slowUnlockMs: 650 });
@@ -2075,6 +2655,7 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
     screenCount: screens.length,
     failedScreens: screens.filter((s) => !s.ok),
     loggedErrors: { ...loggedErrors, errLogTexts },
+    preReloadCspViolations: preReloadCsp,
     screens,
   };
 }

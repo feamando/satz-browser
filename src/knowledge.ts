@@ -1,3 +1,4 @@
+import { apiSetNotificationSettings } from "./api";
 import { icon } from "./design-system/icons";
 import { renderDisclosureHtml } from "./design-system/disclosure";
 import { deviceAuthAvailable, deviceUnlockEnrolled, deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
@@ -21,9 +22,19 @@ import {
   renderMailAccountsSectionHtml,
 } from "./mail";
 import {
+  applySiteNotificationPermissionChange,
+  normalizeNotifSiteOriginFromUrl,
+  syncNotifBellBadgeDom,
+} from "./notifications";
+import {
   bindProfileUploadSectionEvents,
   renderProfileUploadSectionHtml,
 } from "./profile_prompt";
+import {
+  bindPasswordsLaneEvents,
+  renderPasswordsLaneHtml,
+  type PasswordsLaneActions,
+} from "./passwords_view";
 import {
   escapeHtml,
   formatRelativeTime,
@@ -32,6 +43,8 @@ import {
   getUiLayoutPref,
   getUiThemePref,
   IS_MAC,
+  isNotificationsV1Enabled,
+  isPasswordsV2Enabled,
   MOD_LABEL,
   setAutoUpdateCheckPref,
   setAutoUpdateDownloadPref,
@@ -98,6 +111,8 @@ export interface KnowledgeActions {
   onDeletePassword?: (service: string) => void;
   onRevealPassword?: (service: string, field: string, pin: string) => void;
   onAutofillActiveTab?: () => void;
+  onOpenPasswordsLane?: () => void;
+  passwordsActions?: PasswordsLaneActions;
   onSaveGoogleOAuthConfig?: (payload: {
     client_id?: string;
     client_secret?: string;
@@ -205,6 +220,7 @@ export interface KnowledgeActions {
   onOpenFeedbackModal?: () => void;
   onToggleEvalCapture?: (enabled: boolean) => Promise<void>;
   onClearEvalLogs?: () => Promise<void>;
+  onNotificationsChanged?: (msg?: string, variant?: "info" | "danger") => void;
   onCloseKnowledgeView: () => void;
 }
 
@@ -929,6 +945,15 @@ export function renderKnowledgeView(
     container.dataset.kbEmbedded = embedded ? "1" : "";
   }
   const activeLane: SettingsLane | null = laneFilter;
+  if (activeLane === "passwords") {
+    container.innerHTML = renderPasswordsLaneHtml();
+    if (actions.passwordsActions) {
+      bindPasswordsLaneEvents(container, actions.passwordsActions, () => {
+        renderKnowledgeView(container, actions, "passwords", isEmbedded);
+      });
+    }
+    return;
+  }
   const isLaneView = activeLane !== null;
   const kb = state.knowledge;
   const brainEntities = kb.brain?.entities ?? [];
@@ -954,6 +979,7 @@ export function renderKnowledgeView(
         mail: activeLane === "google_mail" ? true : state.settingsAccordionOpen.mail,
         indexing: activeLane === "sources" ? true : state.settingsAccordionOpen.indexing,
         translation: activeLane === "translation" ? true : state.settingsAccordionOpen.translation,
+        notifications: activeLane === "notifications" ? true : state.settingsAccordionOpen.notifications,
       }
     : state.settingsAccordionOpen;
   const modelCfg = state.modelConfig ?? state.sidecar.model_config ?? null;
@@ -1523,8 +1549,11 @@ export function renderKnowledgeView(
                         if (rule.escalated && rule.recommended_model) {
                           actionParts.push(t("settings.escalate_to", { model: rule.recommended_model }));
                         }
-                        if (rule.auto_web) actionParts.push(t("settings.auto_web"));
-                        if (rule.auto_mail) actionParts.push(t("settings.auto_mail"));
+                        if (rule.suggest_model) {
+                          actionParts.push(t("settings.suggest_model", { model: rule.suggest_model }));
+                        }
+                        if (rule.suggest_web || rule.auto_web) actionParts.push(t("settings.suggest_web"));
+                        if (rule.suggest_mail || rule.auto_mail) actionParts.push(t("settings.suggest_mail"));
                         const actTxt = actionParts.length > 0 ? actionParts.join(" · ") : t("settings.monitoring");
                         return `<tr><td>${escapeHtml(rule.query_type)}</td><td class="num">${rule.retries}</td><td class="num">${rule.planck_switches}</td><td class="num">${rule.flagged_citations}</td><td>${escapeHtml(actTxt)}</td></tr>`;
                       })
@@ -1550,6 +1579,9 @@ export function renderKnowledgeView(
   const showProviders = !isLaneView || activeLane === "providers";
   const showSources = !isLaneView || activeLane === "sources";
   const showTranslation = !isLaneView || activeLane === "translation";
+  const showNotifications =
+    isNotificationsV1Enabled() &&
+    (!isLaneView || activeLane === "notifications" || activeLane === "profiles");
   const showTelemetry = !isLaneView || activeLane === "profiles";
 
   const kbScope = isEmbedded ? "embedded" : isLaneView ? `lane:${activeLane}` : "manual";
@@ -1818,11 +1850,13 @@ export function renderKnowledgeView(
             ? ""
             : wrapSettingsAccCardHtml({
                 open: Boolean(acc.vault),
-                title: t("settings.vault_section"),
+                title: isPasswordsV2Enabled() ? t("pw.vault.section_title") : t("settings.vault_section"),
                 count: isUnlocked ? t("settings.services_n", { count: vaultServices.length }) : t("settings.locked_lower"),
+                subtitle: isPasswordsV2Enabled() ? t("pw.vault.section_sub") : undefined,
                 triggerAttrs: `data-settings-accordion="vault"`,
-                headerActionsHtml:
-                  isUnlocked && state.activeDetail?.tabs.some((tb) => tb.is_open)
+                headerActionsHtml: isPasswordsV2Enabled()
+                  ? `<button id="kb-open-passwords-lane-btn" type="button" class="btn">${escapeHtml(t("pw.vault.open_passwords_btn"))}</button>`
+                  : isUnlocked && state.activeDetail?.tabs.some((tb) => tb.is_open)
                     ? `<button id="kb-autofill-tab-btn" type="button" class="btn" title="${escapeHtml(t("settings.autofill_open_tab_title"))}">${escapeHtml(t("settings.autofill_open_tab"))}</button>`
                     : `<span class="muted">AES-256-GCM + Argon2id</span>`,
                 bodyInnerHtml: !isUnlocked
@@ -1987,6 +2021,7 @@ export function renderKnowledgeView(
                 discoveredCloudModels.map((m) => m.id)
               )
         }
+        ${!showNotifications ? "" : renderNotificationsSectionHtml(Boolean(acc.notifications))}
         ${!showTelemetry ? "" : renderTelemetrySectionHtml(Boolean(acc.telemetry))}
       </div>
     </div>
@@ -2117,14 +2152,14 @@ export function renderKnowledgeView(
   });
 
   container.querySelector("#kb-expand-all-btn")?.addEventListener("click", () => {
-    for (const k of ["models", "profiles", "vault", "providers", "mail", "drives", "indexing", "translation"]) {
+    for (const k of ["models", "profiles", "vault", "providers", "mail", "drives", "indexing", "translation", "notifications"]) {
       state.settingsAccordionOpen[k] = true;
     }
     renderKnowledgeView(container, actions);
   });
 
   container.querySelector("#kb-collapse-all-btn")?.addEventListener("click", () => {
-    for (const k of ["models", "profiles", "vault", "providers", "mail", "drives", "indexing", "translation"]) {
+    for (const k of ["models", "profiles", "vault", "providers", "mail", "drives", "indexing", "translation", "notifications"]) {
       state.settingsAccordionOpen[k] = false;
     }
     renderKnowledgeView(container, actions);
@@ -2404,6 +2439,100 @@ export function renderKnowledgeView(
     actions.onReplayTour?.();
   });
 
+  if (showNotifications) {
+    const getCurNotifSettings = () =>
+      state.notifSettings ?? {
+        master_enabled: true,
+        banners_enabled: true,
+        os_enabled: true,
+        badge_enabled: true,
+        dnd_enabled: false,
+        dnd_until: null,
+        dnd_schedule_enabled: false,
+        dnd_schedule_start: "22:00",
+        dnd_schedule_end: "08:00",
+        mail_enabled: true,
+        mail_include_subject: true,
+        system_enabled: true,
+        retention_days: 30,
+        os_permission_hint_dismissed: false,
+      };
+    const saveNotifPatch = (patch: Partial<import("./types").NotificationSettings>) => {
+      const next = { ...getCurNotifSettings(), ...patch };
+      state.notifSettings = next;
+      syncNotifBellBadgeDom();
+      void apiSetNotificationSettings(next).then((saved) => {
+        if (saved) state.notifSettings = saved;
+        syncNotifBellBadgeDom();
+        actions.onNotificationsChanged?.(t("notif.settings_saved"), "info");
+      });
+    };
+
+    const bindCheck = (id: string, cb: (checked: boolean) => void) => {
+      container.querySelector(id)?.addEventListener("change", (ev) => {
+        cb((ev.currentTarget as HTMLInputElement).checked);
+      });
+    };
+    bindCheck("#kb-notif-master", (v) => saveNotifPatch({ master_enabled: v }));
+    bindCheck("#kb-notif-banners", (v) => saveNotifPatch({ banners_enabled: v }));
+    bindCheck("#kb-notif-os", (v) => saveNotifPatch({ os_enabled: v }));
+    bindCheck("#kb-notif-badge", (v) => saveNotifPatch({ badge_enabled: v }));
+    bindCheck("#kb-notif-dnd", (v) =>
+      saveNotifPatch({ dnd_enabled: v, dnd_until: v ? getCurNotifSettings().dnd_until : null })
+    );
+    bindCheck("#kb-notif-dnd-sched", (v) => saveNotifPatch({ dnd_schedule_enabled: v }));
+    bindCheck("#kb-notif-mail", (v) => saveNotifPatch({ mail_enabled: v }));
+    bindCheck("#kb-notif-mail-subj", (v) => saveNotifPatch({ mail_include_subject: v }));
+    bindCheck("#kb-notif-system", (v) => saveNotifPatch({ system_enabled: v }));
+
+    container.querySelector("#kb-notif-dnd-start")?.addEventListener("change", (ev) => {
+      const val = (ev.currentTarget as HTMLInputElement).value.trim() || "22:00";
+      saveNotifPatch({ dnd_schedule_start: val });
+    });
+    container.querySelector("#kb-notif-dnd-end")?.addEventListener("change", (ev) => {
+      const val = (ev.currentTarget as HTMLInputElement).value.trim() || "08:00";
+      saveNotifPatch({ dnd_schedule_end: val });
+    });
+    container.querySelector("#kb-notif-retention")?.addEventListener("change", (ev) => {
+      const days = Number((ev.currentTarget as HTMLSelectElement).value) || 30;
+      saveNotifPatch({ retention_days: days === 7 || days === 90 ? days : 30 });
+    });
+
+    container.querySelector("#kb-notif-os-hint-dismiss")?.addEventListener("click", () => {
+      state.notifOsHintReason = null;
+      saveNotifPatch({ os_permission_hint_dismissed: true });
+      renderKnowledgeView(container, actions);
+    });
+
+    container.querySelectorAll<HTMLElement>("[data-notif-site-set]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const origin = btn.getAttribute("data-notif-site-origin") || "";
+        const st = btn.getAttribute("data-notif-site-set") as "allow" | "block" | "ask" | null;
+        if (!origin || !st) return;
+        void applySiteNotificationPermissionChange(origin, st).then(() => {
+          actions.onNotificationsChanged?.();
+          renderKnowledgeView(container, actions);
+        });
+      });
+    });
+
+    container.querySelector("#kb-notif-site-add-btn")?.addEventListener("click", () => {
+      const inp = container.querySelector("#kb-notif-site-origin") as HTMLInputElement | null;
+      const sel = container.querySelector("#kb-notif-site-state") as HTMLSelectElement | null;
+      const norm = normalizeNotifSiteOriginFromUrl(inp?.value ?? "");
+      if (!norm) {
+        actions.onNotificationsChanged?.(t("notif.settings_invalid_origin"), "danger");
+        return;
+      }
+      const st = sel?.value === "block" ? "block" : "allow";
+      if (inp) inp.value = "";
+      void applySiteNotificationPermissionChange(norm, st).then(() => {
+        actions.onNotificationsChanged?.(t("notif.settings_saved"), "info");
+        renderKnowledgeView(container, actions);
+      });
+    });
+  }
+
   container.querySelector("#kb-open-onboard-btn")?.addEventListener("click", () => {
     actions.onOpenOnboarding?.();
   });
@@ -2580,6 +2709,10 @@ export function renderKnowledgeView(
     }
   });
 
+  container.querySelector("#kb-open-passwords-lane-btn")?.addEventListener("click", () => {
+    actions.onOpenPasswordsLane?.();
+  });
+
   container.querySelectorAll("[data-delete-cred]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const srv = (btn as HTMLElement).getAttribute("data-delete-cred");
@@ -2695,6 +2828,112 @@ export function renderKnowledgeView(
       nextOverrideWrap.scrollTop = prevOverrideScrollTop;
     }
   }
+}
+
+function renderNotificationsSectionHtml(accOpen: boolean): string {
+  const s = state.notifSettings ?? {
+    master_enabled: true,
+    banners_enabled: true,
+    os_enabled: true,
+    badge_enabled: true,
+    dnd_enabled: false,
+    dnd_until: null,
+    dnd_schedule_enabled: false,
+    dnd_schedule_start: "22:00",
+    dnd_schedule_end: "08:00",
+    mail_enabled: true,
+    mail_include_subject: true,
+    system_enabled: true,
+    retention_days: 30,
+    os_permission_hint_dismissed: false,
+  };
+  const perms = state.notifSitePermissions ?? [];
+  const dndUntilText =
+    s.dnd_until && s.dnd_until.trim()
+      ? t("notif.settings_dnd_until", { time: formatRelativeTime(s.dnd_until) })
+      : "";
+
+  const osHintReason = !s.os_permission_hint_dismissed ? state.notifOsHintReason : null;
+  const osHintHtml = osHintReason
+    ? `<div class="form-row"><span class="badge soft">${escapeHtml(
+        osHintReason === "unbundled" || osHintReason === "unsigned_or_unbundled"
+          ? t("notif.os_hint_unbundled")
+          : t("notif.os_hint_denied")
+      )}</span><button id="kb-notif-os-hint-dismiss" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("notif.os_hint_dismiss"))}</button></div>`
+    : "";
+
+  const bodyHtml = `
+    <div id="settings-notifications-acc" class="section">
+      ${osHintHtml}
+      <div class="notif-settings-grid">
+        <label class="kb-tel-toggle"><input id="kb-notif-master" type="checkbox" ${s.master_enabled ? "checked" : ""} /><span>${escapeHtml(t("notif.settings_master"))}</span></label>
+        <label class="kb-tel-toggle"><input id="kb-notif-banners" type="checkbox" ${s.banners_enabled ? "checked" : ""} /><span>${escapeHtml(t("notif.settings_banners"))}</span></label>
+        <label class="kb-tel-toggle"><input id="kb-notif-os" type="checkbox" ${s.os_enabled ? "checked" : ""} /><span>${escapeHtml(t("notif.settings_os"))}</span></label>
+        <label class="kb-tel-toggle"><input id="kb-notif-badge" type="checkbox" ${s.badge_enabled ? "checked" : ""} /><span>${escapeHtml(t("notif.settings_badge"))}</span></label>
+        <label class="kb-tel-toggle"><input id="kb-notif-dnd" type="checkbox" ${s.dnd_enabled ? "checked" : ""} /><span>${escapeHtml(t("notif.settings_dnd"))}</span></label>
+        <label class="kb-tel-toggle"><input id="kb-notif-mail" type="checkbox" ${s.mail_enabled ? "checked" : ""} /><span>${escapeHtml(t("notif.settings_mail"))}</span></label>
+        <label class="kb-tel-toggle"><input id="kb-notif-mail-subj" type="checkbox" ${s.mail_include_subject ? "checked" : ""} /><span>${escapeHtml(t("notif.settings_mail_subject"))}</span></label>
+        <label class="kb-tel-toggle"><input id="kb-notif-system" type="checkbox" ${s.system_enabled ? "checked" : ""} /><span>${escapeHtml(t("notif.settings_system"))}</span></label>
+      </div>
+      ${dndUntilText ? `<div class="muted">${escapeHtml(dndUntilText)}</div>` : ""}
+      <div class="form-row">
+        <label class="kb-tel-toggle">
+          <input id="kb-notif-dnd-sched" type="checkbox" ${s.dnd_schedule_enabled ? "checked" : ""} />
+          <span>${escapeHtml(t("notif.settings_dnd_schedule"))}</span>
+        </label>
+        <span class="muted">${escapeHtml(t("notif.settings_dnd_start"))}</span>
+        <input id="kb-notif-dnd-start" class="input" type="time" value="${escapeHtml(s.dnd_schedule_start || "22:00")}" />
+        <span class="muted">${escapeHtml(t("notif.settings_dnd_end"))}</span>
+        <input id="kb-notif-dnd-end" class="input" type="time" value="${escapeHtml(s.dnd_schedule_end || "08:00")}" />
+        <span class="muted">${escapeHtml(t("notif.settings_retention"))}</span>
+        <select id="kb-notif-retention" class="select">
+          ${[7, 30, 90]
+            .map(
+              (d) =>
+                `<option value="${d}" ${s.retention_days === d ? "selected" : ""}>${escapeHtml(t("notif.settings_retention_days", { days: d }))}</option>`
+            )
+            .join("")}
+        </select>
+      </div>
+      <div class="label">${escapeHtml(t("notif.settings_sites_title"))}</div>
+      <div class="notif-settings-sites">
+        ${
+          perms.length === 0
+            ? `<div class="muted">${escapeHtml(t("notif.settings_sites_empty"))}</div>`
+            : perms
+                .map(
+                  (p) => `
+                    <div class="notif-site-row">
+                      <span class="notif-site-origin truncate">${escapeHtml(p.origin)}</span>
+                      <div class="seg" role="group">
+                        <button type="button" data-notif-site-origin="${escapeHtml(p.origin)}" data-notif-site-set="allow" aria-pressed="${p.state === "allow"}">${escapeHtml(t("notif.perm_allow"))}</button>
+                        <button type="button" data-notif-site-origin="${escapeHtml(p.origin)}" data-notif-site-set="block" aria-pressed="${p.state === "block"}">${escapeHtml(t("notif.perm_block"))}</button>
+                      </div>
+                      <button type="button" class="btn btn--ghost btn--s" data-notif-site-origin="${escapeHtml(p.origin)}" data-notif-site-set="ask">${escapeHtml(t("notif.settings_site_reset"))}</button>
+                    </div>
+                  `
+                )
+                .join("")
+        }
+        <div class="form-row">
+          <input id="kb-notif-site-origin" class="input" type="url" spellcheck="false" placeholder="${escapeHtml(t("notif.settings_site_ph"))}" />
+          <select id="kb-notif-site-state" class="select">
+            <option value="allow">${escapeHtml(t("notif.perm_allow"))}</option>
+            <option value="block">${escapeHtml(t("notif.perm_block"))}</option>
+          </select>
+          <button id="kb-notif-site-add-btn" type="button" class="btn">${escapeHtml(t("notif.settings_site_add"))}</button>
+        </div>
+      </div>
+    </div>
+  `;
+  return wrapSettingsAccCardHtml({
+    open: accOpen,
+    title: t("notif.settings_title"),
+    subtitle: t("notif.settings_sub"),
+    count: String(perms.length),
+    triggerAttrs: `data-settings-accordion="notifications"`,
+    bodyInnerHtml: bodyHtml,
+  });
 }
 
 function renderTelemetrySectionHtml(accOpen: boolean): string {

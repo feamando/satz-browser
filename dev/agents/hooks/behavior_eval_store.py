@@ -15,10 +15,16 @@ from pathlib import Path
 from typing import Any
 
 import security_audit
-from hook_common import ERROR_LOG, REPO_ROOT
+from hook_common import (
+    ERROR_LOG,
+    LOCAL_BEHAVIOR_DIR,
+    LOCAL_ERROR_LOG,
+    REPO_ROOT,
+    filter_tracked_repo_paths,
+)
 
-DEFAULT_RAW_DB_PATH = REPO_ROOT / "dev" / "agents" / "behavior" / "raw_events.sqlite"
-DEFAULT_WORKER_LOG_PATH = REPO_ROOT / "dev" / "agents" / "behavior" / "worker.log"
+DEFAULT_RAW_DB_PATH = LOCAL_BEHAVIOR_DIR / "raw_events.sqlite"
+DEFAULT_WORKER_LOG_PATH = LOCAL_BEHAVIOR_DIR / "worker.log"
 WORKER_SCRIPT = REPO_ROOT / "scripts" / "agent_background_worker.py"
 
 TRANSIENT_EDIT_RETRY_MARKERS = (
@@ -81,6 +87,29 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def infer_error_category(scope: str, text: str) -> str:
+    """Map hook/tool error scopes and messages to bounded structured categories."""
+    sc = (scope or "").lower()
+    low = (text or "").lower()
+    if any(k in low for k in ("resource_exhausted", "quota", "429", "loadcodeassist", "timed out")):
+        return "quota_or_network"
+    if any(k in low for k in ("em/en dash", "hex color", "i18n", "cargo test", "security/privacy", "blocked ")):
+        return "policy_or_guard"
+    if any(k in low for k in ("unresolved import", "rustc", "py_compile", "syntax")):
+        return "compile_or_syntax"
+    if any(k in low for k in ("no edits were applied", "target content", "file does not exist")):
+        return "edit_or_path_retry"
+    if "broken graph link" in low or "dev brain" in low:
+        return "dev_brain"
+    if "version mismatch" in low or "parity" in low:
+        return "manifest_parity"
+    if sc.startswith("agent:"):
+        return "agent_stop_error"
+    if sc.startswith("tool:"):
+        return "tool_execution_error"
+    return "runtime_error"
+
+
 def record_event(
     *,
     harness: str,
@@ -98,6 +127,7 @@ def record_event(
     """Append a normalized behavior/error telemetry event quickly and safely (scrubbed before persistence)."""
     clean_prompt = security_audit.redact_text(prompt_text) if prompt_text else ""
     clean_err = security_audit.redact_text(error_text) if error_text else ""
+    tracked_paths = filter_tracked_repo_paths(list(rel_paths or []))
     clean_transcript = security_audit.redact_text(transcript_path) if transcript_path else ""
     conn = _connect(db_path)
     try:
@@ -117,7 +147,7 @@ def record_event(
                     event_type[:48],
                     clean_prompt[:2000],
                     tool_name[:64],
-                    json.dumps((rel_paths or [])[:20], ensure_ascii=True),
+                    json.dumps(tracked_paths[:20], ensure_ascii=True),
                     1 if ok else 0,
                     clean_err[:1500],
                     termination_reason[:64],
@@ -228,40 +258,75 @@ def record_error_incident(
     root_cause: str,
     fix_ref: str = "",
     severity: str = "medium",
+    category: str = "",
     error_log_path: Path | None = None,
+    local_error_log_path: Path | None = None,
 ) -> bool:
-    """Append a deduplicated engineering/agent error entry to error_log.jsonl."""
+    """
+    Record redacted free-text details exclusively into gitignored `local/error_log.jsonl`
+    while appending structured metadata only (`id`, `scope`, `category`, `severity`, `count`)
+    into tracked `error_log.jsonl`.
+    """
     clean_summary = security_audit.redact_text(summary)
     clean_root = security_audit.redact_text(root_cause)
+    tracked_fix_refs = filter_tracked_repo_paths([fix_ref]) if fix_ref else []
+    safe_fix_ref = tracked_fix_refs[0] if tracked_fix_refs else ""
+    cat = (category or infer_error_category(scope, clean_summary)).strip()[:48]
+    sig = hashlib.sha256(f"{scope}|{cat}|{safe_fix_ref}".encode("utf-8", errors="ignore")).hexdigest()[:10]
+    err_id = f"err-auto-{sig}"
+    ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    local_override = os.environ.get("SATZ_LOCAL_ERROR_LOG_PATH", "").strip()
+    local_target = local_error_log_path or (Path(local_override) if local_override else LOCAL_ERROR_LOG)
+    try:
+        local_target.parent.mkdir(parents=True, exist_ok=True)
+        local_record = {
+            "ts": ts_iso,
+            "id": err_id,
+            "scope": scope[:64],
+            "category": cat,
+            "severity": severity,
+            "summary": clean_summary[:400],
+            "root_cause": clean_root[:500],
+            "fix_ref": safe_fix_ref,
+        }
+        with local_target.open("a", encoding="utf-8") as lfh:
+            lfh.write(json.dumps(local_record, ensure_ascii=True) + "\n")
+    except Exception:
+        pass
+
     env_override = os.environ.get("SATZ_ERROR_LOG_PATH", "").strip()
     target = error_log_path or (Path(env_override) if env_override else ERROR_LOG)
     target.parent.mkdir(parents=True, exist_ok=True)
-    sig = hashlib.sha256(f"{scope}|{clean_summary[:200]}".encode("utf-8", errors="ignore")).hexdigest()[:10]
-    err_id = f"err-auto-{sig}"
 
-    existing_ids: set[str] = set()
+    existing_rows: list[dict[str, Any]] = []
     if target.is_file():
         for raw in target.read_text(encoding="utf-8", errors="ignore").splitlines():
             if not raw.strip():
                 continue
             try:
-                item = json.loads(raw)
-                if item.get("id"):
-                    existing_ids.add(str(item["id"]))
+                existing_rows.append(json.loads(raw))
             except Exception:
                 continue
 
-    if err_id in existing_ids:
-        return False
+    for row in existing_rows:
+        if row.get("id") == err_id:
+            row["count"] = int(row.get("count") or 1) + 1
+            row["ts"] = ts_iso
+            target.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=True) for r in existing_rows) + "\n",
+                encoding="utf-8",
+            )
+            return False
 
     record = {
-        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ts": ts_iso,
         "id": err_id,
-        "scope": scope,
+        "scope": scope[:64],
+        "category": cat,
         "severity": severity,
-        "summary": clean_summary[:400],
-        "root_cause": clean_root[:500],
-        "fix_ref": fix_ref,
+        "count": 1,
+        "fix_ref": safe_fix_ref,
     }
     with target.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=True) + "\n")

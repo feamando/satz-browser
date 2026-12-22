@@ -452,9 +452,13 @@ export async function refreshNotesV2Workspace(preserveSelection = true): Promise
     state.notesKindFilter && state.notesKindFilter !== "all" && state.notesKindFilter !== "pinned"
       ? state.notesKindFilter
       : "";
+  const scopeArg =
+    state.notesTypeFilter !== "all" && state.notesTypeFilter !== "tag"
+      ? [state.notesTypeFilter]
+      : undefined;
   const res = await sidecarSearchNotesV2({
     query: state.notesSearchQuery,
-    types: state.notesTypeFilter !== "all" ? [state.notesTypeFilter] : undefined,
+    types: scopeArg,
     kind: kindArg,
     tag: state.notesTagFilter,
     pinned: state.notesKindFilter === "pinned" || state.notesFilterMode === "pinned",
@@ -541,23 +545,22 @@ export function renderNotesV2View(
   }
 
   const counts = state.notesCounts ?? { all: 0, meeting: 0, thought: 0, manual: 0, pinned: 0 };
-  const kindFilters: Array<{ id: "all" | NoteKind | "pinned"; label: string }> = [
+  const kindFilters: Array<{ id: "all" | NoteKind | "pinned"; label: string; title?: string }> = [
     { id: "all", label: t("notes.kind_all") },
     { id: "note", label: t("notes.kind_note") },
     { id: "meeting", label: t("notes.kind_meeting") },
     { id: "voice", label: t("notes.kind_voice") },
-    { id: "capture", label: t("notes.kind_capture") },
-    { id: "pinned", label: t("notes.kind_pinned") },
+    { id: "capture", label: t("notes.kind_capture"), title: t("notes.kind_capture_title") },
+    { id: "pinned", label: t("notes.kind_pinned"), title: t("notes.kind_pinned_title") },
   ];
 
-  const cmdScopes: Array<{ id: "all" | "note" | "link" | "capture" | "asset" | "transcript" | "tag" | "brain"; label: string }> = [
+  const cmdScopes: Array<{ id: "all" | "note" | "link" | "capture" | "asset" | "transcript" | "brain"; label: string }> = [
     { id: "all", label: t("notes.cmd_scope_all") },
     { id: "note", label: t("notes.cmd_scope_note") },
     { id: "link", label: t("notes.cmd_scope_link") },
     { id: "capture", label: t("notes.cmd_scope_capture") },
     { id: "asset", label: t("notes.cmd_scope_asset") },
     { id: "transcript", label: t("notes.cmd_scope_transcript") },
-    { id: "tag", label: t("notes.cmd_scope_tag") },
     { id: "brain", label: t("notes.cmd_scope_brain") },
   ];
 
@@ -868,6 +871,12 @@ export function renderNotesV2View(
   const phoneCls =
     state.notesPhonePane === "library" ? "is-phone-library" : "is-phone-editor";
 
+  const availTags = [...(state.notesAvailableTags ?? [])];
+  if (state.notesTagFilter && !availTags.some((x) => x.tag === state.notesTagFilter)) {
+    availTags.unshift({ tag: state.notesTagFilter, count: 0 });
+  }
+  const showCmdScopes = Boolean(state.notesSearchQuery.trim() || state.notesAskResult);
+
   container.innerHTML = `
     <div class="nv2-phone-toggle" role="tablist">
       <button type="button" class="chip ${state.notesPhonePane === "library" ? "is-on" : ""}" data-nv2-phone-pane="library">${escapeHtml(t("notes.phone_library"))}</button>
@@ -879,51 +888,86 @@ export function renderNotesV2View(
           <strong>${escapeHtml(t("common.notes"))}</strong>
           <span class="count">${counts.all}</span>
           <div class="nv2-rail-acts">
-            <div class="nv2-rec-wrap">
-              <button id="nv2-rec-menu-btn" type="button" class="nv2-rec-btn" aria-expanded="${state.notesRecMenuOpen ? "true" : "false"}" ${
-                state.audioRecording ? "disabled" : ""
-              }>
-                <i class="dot rec"></i>
-                <span>${escapeHtml(t("notes.rec_btn"))}</span>
-              </button>
-              <div class="menu ${state.notesRecMenuOpen ? "is-open" : ""}" role="menu">
-                <button type="button" class="menu-item" role="menuitem" data-nv2-start-rec="meeting">${escapeHtml(t("notes.rec_meeting_title"))}</button>
-                <button type="button" class="menu-item" role="menuitem" data-nv2-start-rec="thought">${escapeHtml(t("notes.rec_voice_title"))}</button>
-              </div>
-            </div>
-            <button id="notes-new-manual-btn" type="button" class="btn btn--primary btn--s">${escapeHtml(t("notes.new_btn"))}</button>
             <button id="nv2-bulk-toggle" type="button" class="btn btn--ghost btn--s">${escapeHtml(
               state.notesBulkMode ? t("notes.bulk_done") : t("notes.bulk_toggle")
             )}</button>
           </div>
         </div>
 
-        <div class="nv2-filters" role="group">
-          ${kindFilters
-            .map(
-              (f) => `
-            <button type="button" class="chip ${state.notesKindFilter === f.id ? "is-on" : ""}" data-nv2-kind="${f.id}" aria-pressed="${state.notesKindFilter === f.id ? "true" : "false"}">
-              <span>${escapeHtml(f.label)}</span>
+        <div class="nv2-create-bar">
+          <div class="nv2-rec-wrap">
+            <button id="nv2-rec-menu-btn" type="button" class="nv2-rec-btn" aria-expanded="${state.notesRecMenuOpen ? "true" : "false"}" ${
+              state.audioRecording ? "disabled" : ""
+            }>
+              <i class="dot rec"></i>
+              <span>${escapeHtml(t("notes.rec_btn"))}</span>
             </button>
-          `
-            )
-            .join("")}
+            <div class="menu ${state.notesRecMenuOpen ? "is-open" : ""}" role="menu">
+              <button type="button" class="menu-item" role="menuitem" data-nv2-start-rec="meeting">${escapeHtml(t("notes.rec_meeting_title"))}</button>
+              <button type="button" class="menu-item" role="menuitem" data-nv2-start-rec="thought">${escapeHtml(t("notes.rec_voice_title"))}</button>
+            </div>
+          </div>
+          <button id="notes-new-manual-btn" type="button" class="btn btn--primary btn--s">${escapeHtml(t("notes.new_btn"))}</button>
         </div>
 
-        ${
-          (state.notesAvailableTags?.length ?? 0) > 0
-            ? `<div class="nv2-tags">
-                ${state.notesAvailableTags
-                  .slice(0, 12)
-                  .map(
-                    (tg) => `
-                  <button type="button" class="nv2-tag-chip ${state.notesTagFilter === tg.tag ? "is-on" : ""}" data-nv2-tag="${escapeHtml(tg.tag)}">#${escapeHtml(tg.tag)}</button>
-                `
-                  )
-                  .join("")}
-              </div>`
-            : ""
-        }
+        <div class="nv2-filter-zone">
+          <section class="nv2-cmd" aria-label="${escapeHtml(t("common.search"))}">
+            <div class="nv2-cmd-row">
+              ${icon("search", "ico-sm")}
+              <input
+                id="nv2-cmd-input"
+                class="nv2-cmd-input"
+                type="search"
+                value="${escapeHtml(state.notesSearchQuery)}"
+                placeholder="${escapeHtml(t("notes.cmd_placeholder"))}"
+              />
+              <button id="nv2-ask-btn" type="button" class="btn btn--primary btn--s">${escapeHtml(t("notes.cmd_ask_btn"))}</button>
+            </div>
+            ${
+              showCmdScopes
+                ? `<div class="nv2-cmd-scopes" role="group">
+                    ${cmdScopes
+                      .map(
+                        (sc) => `
+                      <button type="button" class="chip ${state.notesTypeFilter === sc.id ? "is-on" : ""}" data-nv2-scope="${sc.id}" aria-pressed="${state.notesTypeFilter === sc.id ? "true" : "false"}">${escapeHtml(sc.label)}</button>
+                    `
+                      )
+                      .join("")}
+                  </div>`
+                : ""
+            }
+            ${renderCommandResultsHtml()}
+          </section>
+
+          <div class="nv2-tag-select-wrap">
+            <select
+              id="nv2-tag-select"
+              class="select nv2-tag-select"
+              aria-label="${escapeHtml(t("notes.tag_filter_aria"))}"
+            >
+              <option value="" ${!state.notesTagFilter ? "selected" : ""}>${escapeHtml(
+                availTags.length > 0 ? t("notes.tag_all") : t("notes.tag_none")
+              )}</option>
+              ${availTags
+                .map(
+                  (tg) => `<option value="${escapeHtml(tg.tag)}" ${state.notesTagFilter === tg.tag ? "selected" : ""}>#${escapeHtml(tg.tag)}${tg.count > 0 ? ` (${tg.count})` : ""}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+
+          <div class="nv2-filters" role="group">
+            ${kindFilters
+              .map(
+                (f) => `
+              <button type="button" class="chip ${state.notesKindFilter === f.id ? "is-on" : ""}" data-nv2-kind="${f.id}" aria-pressed="${state.notesKindFilter === f.id ? "true" : "false"}"${f.title ? ` title="${escapeHtml(f.title)}"` : ""}>
+                <span>${escapeHtml(f.label)}</span>
+              </button>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
 
         ${
           state.notesBulkMode && state.notesBulkSelectedIds.length > 0
@@ -941,32 +985,6 @@ export function renderNotesV2View(
       </aside>
 
       <main class="nv2-main">
-        <section class="glass nv2-cmd">
-          <div class="nv2-cmd-row">
-            ${icon("search", "ico-sm")}
-            <input
-              id="nv2-cmd-input"
-              class="nv2-cmd-input"
-              type="search"
-              value="${escapeHtml(state.notesSearchQuery)}"
-              placeholder="${escapeHtml(t("notes.cmd_placeholder"))}"
-            />
-            <span class="badge good">${escapeHtml(t("notes.cmd_local_badge"))}</span>
-            <button id="nv2-ask-btn" type="button" class="btn btn--primary btn--s">${escapeHtml(t("notes.cmd_ask_btn"))}</button>
-            <span class="kbd">${escapeHtml(`${MOD_LABEL}+K`)}</span>
-          </div>
-          <div class="nv2-cmd-scopes" role="group">
-            ${cmdScopes
-              .map(
-                (sc) => `
-              <button type="button" class="chip ${state.notesTypeFilter === sc.id ? "is-on" : ""}" data-nv2-scope="${sc.id}" aria-pressed="${state.notesTypeFilter === sc.id ? "true" : "false"}">${escapeHtml(sc.label)}</button>
-            `
-              )
-              .join("")}
-          </div>
-          ${renderCommandResultsHtml()}
-        </section>
-
         <article class="nv2-sheet" id="nv2-editor-sheet">
           ${editorHtml}
         </article>
@@ -1069,12 +1087,10 @@ function bindNotesV2Events(
     });
   });
 
-  container.querySelectorAll("[data-nv2-tag]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tg = (btn as HTMLElement).getAttribute("data-nv2-tag") ?? "";
-      state.notesTagFilter = state.notesTagFilter === tg ? "" : tg;
-      void actions.onRefreshNotes(true);
-    });
+  const tagSelect = container.querySelector("#nv2-tag-select") as HTMLSelectElement | null;
+  tagSelect?.addEventListener("change", () => {
+    state.notesTagFilter = tagSelect.value || "";
+    void actions.onRefreshNotes(true);
   });
 
   // Bulk select & actions

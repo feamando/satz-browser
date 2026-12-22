@@ -551,7 +551,22 @@ def _is_blocked_host(host: str) -> bool:
     h = (host or "").strip().lower().rstrip(".").strip("[]")
     if not h or h in _BLOCKED_HOSTS:
         return True
-    if h.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa")):
+    if any(c.isspace() or c in "@/\\" for c in h):
+        return True
+    if h.endswith((
+        ".localhost",
+        ".local",
+        ".internal",
+        ".lan",
+        ".home.arpa",
+        ".arpa",
+        ".nip.io",
+        ".sslip.io",
+        ".xip.io",
+        ".localtest.me",
+        ".lvh.me",
+        ".vcap.me",
+    )):
         return True
     try:
         ip = ipaddress.ip_address(h)
@@ -565,6 +580,13 @@ def _is_blocked_host(host: str) -> bool:
         return _is_blocked_ip(ip4)
     except OSError:
         pass
+    if h.isdigit():
+        try:
+            n = int(h, 10)
+            if 0 <= n <= 0xFFFFFFFF:
+                return _is_blocked_ip(ipaddress.IPv4Address(n))
+        except Exception:
+            return True
     return "." not in h
 
 

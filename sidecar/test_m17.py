@@ -121,7 +121,7 @@ class TestM17HonestSourcesAndUnlock(unittest.TestCase):
         created = self.rt.passwords.create_profile("Nikita", "123456")
         self.assertTrue(created["unlocked"])
         pid = created["active_profile_id"]
-        self.assertEqual(pid, "nikita")
+        self.assertRegex(pid, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
         self.rt.passwords.lock_profile()
         self.assertFalse(self.rt.passwords.unlocked)

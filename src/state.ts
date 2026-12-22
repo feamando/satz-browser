@@ -25,6 +25,10 @@ import type {
   NoteSearchHit,
   NoteSummary,
   NoteVersionItem,
+  NotificationItem,
+  NotificationSettings,
+  PendingNotificationPermRequest,
+  SitePermissionItem,
   BrainCitationItem,
   BrainProposalItem,
   BrainSearchResponse,
@@ -62,6 +66,7 @@ import type {
   I18nStatusResponse,
   KnowledgeSummary,
   LocalModelId,
+  LoginEntryMetadata,
   MailAccountItem,
   MailComposeDraft,
   MailContact,
@@ -75,14 +80,19 @@ import type {
   NewsSourceEntry,
   NewsStoryCluster,
   NewsTopicItem,
+  PasswordMatchResult,
+  PasswordImportPreview,
+  PendingLoginItem,
   ProviderRegistryState,
   RoutingDecisionInfo,
+  RoutingSuggestionItem,
   SettingsLane,
   SettingsUiCard,
   StagedSettingsFile,
   RoutingPolicySummary,
   SidecarErrorEntry,
   SidecarHealth,
+  SitePermissionState,
   SourceStatEntry,
   TabTranslationState,
   TelemetrySummaryResponse,
@@ -184,6 +194,96 @@ export function setNotesV2Enabled(enabled: boolean): void {
   } catch {
     // Ignore storage access errors
   }
+}
+
+const PASSWORDS_V2_FLAG_KEY = "passwords.v2";
+let passwordsV2FlagOverride: boolean | null = null;
+
+export function isPasswordsV2Enabled(): boolean {
+  if (passwordsV2FlagOverride !== null) return passwordsV2FlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(PASSWORDS_V2_FLAG_KEY);
+      if (raw === "true" || raw === "1") return true;
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function setPasswordsV2Enabled(enabled: boolean): void {
+  passwordsV2FlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(PASSWORDS_V2_FLAG_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+const NOTIFICATIONS_V1_FLAG_KEY = "notifications.v1";
+let notificationsV1FlagOverride: boolean | null = null;
+
+export function isNotificationsV1Enabled(): boolean {
+  if (notificationsV1FlagOverride !== null) return notificationsV1FlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(NOTIFICATIONS_V1_FLAG_KEY);
+      if (raw === "true" || raw === "1") return true;
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function setNotificationsV1Enabled(enabled: boolean): void {
+  notificationsV1FlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(NOTIFICATIONS_V1_FLAG_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function isNotifDndCurrentlyActive(settings?: NotificationSettings | null): boolean {
+  const s = settings ?? state.notifSettings;
+  if (!s) return false;
+  if (s.dnd_enabled) {
+    if (s.dnd_until) {
+      const untilMs = Date.parse(s.dnd_until);
+      if (Number.isFinite(untilMs) && Date.now() < untilMs) return true;
+    } else {
+      return true;
+    }
+  }
+  if (s.dnd_schedule_enabled) {
+    const parseHm = (raw: string): number | null => {
+      const parts = raw.trim().split(":");
+      if (parts.length !== 2) return null;
+      const hh = Number(parts[0]);
+      const mm = Number(parts[1]);
+      if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+        return null;
+      }
+      return hh * 60 + mm;
+    };
+    const start = parseHm(s.dnd_schedule_start);
+    const end = parseHm(s.dnd_schedule_end);
+    if (start !== null && end !== null) {
+      const now = new Date();
+      const mins = now.getHours() * 60 + now.getMinutes();
+      if (start < end) return mins >= start && mins < end;
+      if (start > end) return mins >= start || mins < end;
+    }
+  }
+  return false;
 }
 
 export type RailAccordionKey = "pinned" | "conversations" | "sources" | "archived";
@@ -546,6 +646,49 @@ export interface AppState {
   profileStatusMessage: string;
   tabHasPasswordField: Record<string, boolean>;
   tabCanFillLogin: Record<string, boolean>;
+  tabLoginMatches: Record<string, PasswordMatchResult>;
+  loginChooserOpen: boolean;
+  loginChooserTabId: string | null;
+  pendingPasswords: PendingLoginItem[];
+  pendingPasswordChoiceById: Record<string, string>;
+  passwordsList: LoginEntryMetadata[];
+  passwordsNeverSave: string[];
+  passwordsQuery: string;
+  passwordsSort: "recent" | "alpha" | "most_used";
+  passwordsSelectedId: string | null;
+  passwordsMode: "view" | "edit" | "add" | "import" | "export" | "never_save";
+  passwordsReauthUntilMs: number;
+  passwordsReauthPromptFor: null | {
+    action: "reveal" | "copy" | "export";
+    loginId?: string;
+    pinError?: string;
+  };
+  passwordsRevealedById: Record<
+    string,
+    { password: string; history: Array<{ password: string; changed_at: number }> }
+  >;
+  passwordsCopyCountdown: {
+    loginId: string;
+    field: "username" | "password";
+    remainingSecs: number;
+  } | null;
+  passwordsImportPreview: PasswordImportPreview | null;
+  passwordsImportConflictPolicy: "skip" | "overwrite" | "keep_both";
+  passwordsImportShred: boolean;
+  passwordsGenDraft: {
+    password: string;
+    mode: "random" | "passphrase";
+    length: number;
+    wordCount: number;
+    digits: boolean;
+    symbols: boolean;
+    avoidAmbiguous: boolean;
+    score: number;
+    label: string;
+    entropyBits: number;
+  } | null;
+  passwordsStatusMsg: string;
+  passwordsDeleteConfirmId: string | null;
   siteFavicons: Record<string, string>;
   failedFaviconSrcs: Record<string, true>;
   messageProposals: Record<string, BrainProposalItem[]>;
@@ -649,7 +792,23 @@ export interface AppState {
   expandedSummaryWhy: Record<string, boolean>;
   previewedAttachments: Record<
     string,
-    { filename: string; mime: string; data_url: string; size: number }
+    {
+      filename: string;
+      mime: string;
+      data_url: string;
+      text_preview?: string;
+      preview_allowed?: boolean;
+      size: number;
+    }
+  >;
+  mediaPermissionRequestsByTab: Record<
+    string,
+    {
+      request_id: string;
+      tab_id: string;
+      origin: string;
+      kind: "camera" | "microphone" | "camera_microphone" | "clipboard_read";
+    }
   >;
   settingsAccordionOpen: Record<string, boolean>;
   googleOAuthStatus: GoogleOAuthStatus | null;
@@ -759,6 +918,8 @@ export interface AppState {
   contentTranslationStatusMsg: string;
   tabTranslationState: Record<string, TabTranslationState>;
   messageAnswerMeta: Record<string, AnswerMeta>;
+  messageCloudDisclosures: Record<string, import("./types").CloudPrivateDisclosure>;
+  messageRoutingSuggestions: Record<string, RoutingSuggestionItem[]>;
   expandedExplainMessages: Record<string, boolean>;
   expandedInDepthMessages: Record<string, boolean>;
   routingPolicy: RoutingPolicySummary | null;
@@ -872,6 +1033,34 @@ export interface AppState {
     backlinks: Array<{ note_id: string; slug: string; title: string; anchor: string; kind: string }>;
     related: Array<{ note_id: string; slug: string; title: string; kind: string; score: number }>;
   } | null;
+  notifUnreadCount: number;
+  notifBanners: Array<{
+    item: NotificationItem;
+    remainingMs: number;
+    paused: boolean;
+    lastTickMs: number;
+    closedNotice?: boolean;
+  }>;
+  notifFeedOpen: boolean;
+  notifFeedItems: NotificationItem[];
+  notifFeedCursor: string | null;
+  notifFeedHasMore: boolean;
+  notifFeedLoading: boolean;
+  notifFeedFilter: "all" | "unread";
+  notifFeedMenuOpen: boolean;
+  notifUndoRemove: {
+    item: NotificationItem;
+    expiresAtMs: number;
+  } | null;
+  notifSettings: NotificationSettings | null;
+  notifSitePermissions: SitePermissionItem[];
+  notifBadgeConvIds: string[];
+  notifPermQueue: PendingNotificationPermRequest[];
+  notifSessionDismissedOrigins: Record<string, boolean>;
+  notifQuietBlockedByTab: Record<string, string>;
+  tabNotifPermByTab: Record<string, { origin: string; state: SitePermissionState }>;
+  siteNotifMenuOpenTabId: string | null;
+  notifOsHintReason: string | null;
 }
 
 export const state: AppState = {
@@ -969,6 +1158,27 @@ export const state: AppState = {
   unlockSteps: [],
   tabHasPasswordField: {},
   tabCanFillLogin: {},
+  tabLoginMatches: {},
+  loginChooserOpen: false,
+  loginChooserTabId: null,
+  pendingPasswords: [],
+  pendingPasswordChoiceById: {},
+  passwordsList: [],
+  passwordsNeverSave: [],
+  passwordsQuery: "",
+  passwordsSort: "recent",
+  passwordsSelectedId: null,
+  passwordsMode: "view",
+  passwordsReauthUntilMs: 0,
+  passwordsReauthPromptFor: null,
+  passwordsRevealedById: {},
+  passwordsCopyCountdown: null,
+  passwordsImportPreview: null,
+  passwordsImportConflictPolicy: "skip",
+  passwordsImportShred: false,
+  passwordsGenDraft: null,
+  passwordsStatusMsg: "",
+  passwordsDeleteConfirmId: null,
   messageProposals: {},
   messageFindings: {},
   messageBrainSources: {},
@@ -1049,6 +1259,7 @@ export const state: AppState = {
   expandedSummaryHiddenPromos: {},
   expandedSummaryWhy: {},
   previewedAttachments: {},
+  mediaPermissionRequestsByTab: {},
   settingsAccordionOpen: {
     models: true,
     profiles: false,
@@ -1058,6 +1269,7 @@ export const state: AppState = {
     drives: false,
     indexing: false,
     translation: false,
+    notifications: false,
     telemetry: false,
   },
   contentTranslationConfig: null,
@@ -1127,6 +1339,8 @@ export const state: AppState = {
   googleOAuthSessionId: null,
   googleOAuthMessage: "",
   messageAnswerMeta: {},
+  messageCloudDisclosures: {},
+  messageRoutingSuggestions: {},
   expandedExplainMessages: {},
   expandedInDepthMessages: {},
   savedEvalByMsgId: {},
@@ -1231,6 +1445,25 @@ export const state: AppState = {
   notesExternalEditBanner: "",
   notesPhonePane: "editor",
   notesBrainConnections: null,
+  notifUnreadCount: 0,
+  notifBanners: [],
+  notifFeedOpen: false,
+  notifFeedItems: [],
+  notifFeedCursor: null,
+  notifFeedHasMore: false,
+  notifFeedLoading: false,
+  notifFeedFilter: "all",
+  notifFeedMenuOpen: false,
+  notifUndoRemove: null,
+  notifSettings: null,
+  notifSitePermissions: [],
+  notifBadgeConvIds: [],
+  notifPermQueue: [],
+  notifSessionDismissedOrigins: {},
+  notifQuietBlockedByTab: {},
+  tabNotifPermByTab: {},
+  siteNotifMenuOpenTabId: null,
+  notifOsHintReason: null,
 };
 
 export function escapeHtml(str: string): string {
@@ -1625,34 +1858,70 @@ export function resolveLearnedRouteForPrompt(
   let escalated = false;
   let reason = "";
 
+  const suggestions: RoutingSuggestionItem[] = [];
   const isLocal =
     effModel === "gemma-4-e4b" ||
     effModel === "hertz (reader)" ||
     effModel === "planck (reader)";
+  const isCloudCandidate = (cand: string): boolean =>
+    cand.startsWith("gemini:") ||
+    cand.startsWith("anthropic:") ||
+    cand.startsWith("openai:") ||
+    cand.startsWith("mistral:");
 
   if (rule) {
     if (!userOverrodeModel && isLocal && rule.escalated && rule.recommended_model) {
       const available = getAvailableModelsForPicker();
       const cand = rule.recommended_model as LocalModelId;
+      // Never auto-switch web or cloud on; only allow purely local model adjustment
       if (
-        cand === "planck3 (web)" ||
+        cand !== effModel &&
+        cand !== "planck3 (web)" &&
+        !isCloudCandidate(cand) &&
         available.some((m) => m.id === cand)
       ) {
         effModel = cand;
         escalated = true;
       }
     }
-    if (rule.auto_web && !effWeb) {
-      effWeb = true;
-      escalated = true;
+    if (rule.suggest_web && !effWeb) {
+      suggestions.push({
+        kind: "enable_web",
+        query_type: queryType,
+        reason: rule.reason || t("cmd.learned_policy", { queryType }),
+      });
     }
-    if (rule.auto_mail && !effMail) {
-      effMail = true;
-      escalated = true;
+    if (rule.suggest_mail && !effMail) {
+      suggestions.push({
+        kind: "enable_mail",
+        query_type: queryType,
+        reason: rule.reason || t("cmd.learned_policy", { queryType }),
+      });
     }
-      if (escalated) {
-        reason = rule.reason || t("cmd.learned_policy", { queryType });
+    const sugMod = String(rule.suggest_model || "");
+    if (!userOverrodeModel && sugMod && sugMod !== effModel) {
+      const available = getAvailableModelsForPicker();
+      if (sugMod === "planck3 (web)") {
+        suggestions.push({
+          kind: "switch_model",
+          model: sugMod,
+          scope: "web",
+          query_type: queryType,
+          reason: rule.reason || t("cmd.learned_policy", { queryType }),
+        });
+      } else if (isCloudCandidate(sugMod) && available.some((m) => m.id === sugMod)) {
+        suggestions.push({
+          kind: "switch_model",
+          model: sugMod,
+          scope: "cloud",
+          query_type: queryType,
+          reason: rule.reason || t("cmd.learned_policy", { queryType }),
+        });
       }
+    }
+    if (escalated) {
+      reason = rule.reason || t("cmd.learned_policy", { queryType });
+    }
   }
 
   return {
@@ -1662,6 +1931,7 @@ export function resolveLearnedRouteForPrompt(
     mail_enabled: effMail,
     escalated,
     reason,
+    ...(suggestions.length > 0 ? { suggestions } : {}),
   };
 }
 
@@ -1769,6 +2039,9 @@ export function rankCommandBarRoutes(
       route.auto_mail = mailAutoEnabled;
       route.escalated = isEscalated;
       route.escalation_reason = escReason;
+    }
+    if (learned?.suggestions && learned.suggestions.length > 0) {
+      route.suggestions = learned.suggestions;
     }
     return route;
   };
@@ -2181,7 +2454,8 @@ export function cacheSiteFavicon(rawUrl: string, faviconUrl: string): boolean {
 
 export function getFaviconDisplaySrc(
   rawUrl: string,
-  explicitFaviconUrl?: string | null
+  explicitFaviconUrl?: string | null,
+  opts?: { cacheOnly?: boolean }
 ): string | null {
   const low = (rawUrl || "").trim().toLowerCase();
   if (
@@ -2194,6 +2468,23 @@ export function getFaviconDisplaySrc(
     return null;
   }
   const origin = getOriginFromUrl(rawUrl);
+  if (opts?.cacheOnly) {
+    const cachedOnly = [
+      state.siteFavicons[rawUrl],
+      origin ? state.siteFavicons[origin] : null,
+    ];
+    for (const cand of cachedOnly) {
+      if (
+        cand &&
+        cand.trim().startsWith("data:image/") &&
+        isSafeFaviconSrc(cand) &&
+        !state.failedFaviconSrcs[cand.trim()]
+      ) {
+        return cand.trim();
+      }
+    }
+    return null;
+  }
   const candidates = [
     explicitFaviconUrl,
     state.siteFavicons[rawUrl],

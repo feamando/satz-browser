@@ -1218,6 +1218,7 @@ class SkillRunner:
                 cited_web_sources=[],
                 source_stats_list=[],
                 conversation_id=cid,
+                allow_web_tools=True,
             )
             res = h.execute_web_search(q, max_results=int(args.get("max_results") or 4))
             return {"ok": bool(res.get("ok")), "count": len(res.get("results") or []), "summary": f"{len(res.get('results') or [])} web hit(s)", "results": res.get("results") or []}

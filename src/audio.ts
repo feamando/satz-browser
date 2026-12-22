@@ -4,6 +4,7 @@ import {
   apiAudioResumeCapture,
   apiAudioStartCapture,
   apiAudioStopCapture,
+  apiIngestInternalNotification,
   sidecarAudioPauseSession,
   sidecarAudioResumeSession,
   sidecarAudioStartSession,
@@ -15,7 +16,7 @@ import {
 import { icon } from "./design-system/icons";
 import { t } from "./i18n";
 import { appendLiveSegmentToNotesDom, refreshNotesWorkspace } from "./notes";
-import { escapeHtml, formatClockSecs, state } from "./state";
+import { escapeHtml, formatClockSecs, isNotificationsV1Enabled, state } from "./state";
 import type { AudioLevelEvent, AudioRecordingMode, NoteDetail } from "./types";
 
 export interface AudioUiCallbacks {
@@ -110,14 +111,40 @@ function stopWhisperDownloadPoll(): void {
 
 function ensureWhisperDownloadPoll(cb: AudioUiCallbacks): void {
   if (whisperPollTimer !== null) return;
+  let lastFailedDlId = "";
   whisperPollTimer = window.setInterval(() => {
     void (async () => {
       const st = await sidecarAudioStatus();
       if (!st) return;
       state.whisperStatus = st;
       renderWhisperSetupModal(cb);
+      const catalog = st.whisper_catalog ?? [];
+      const defaultItem = catalog.find((c) => c.repo_id === DEFAULT_WHISPER_REPO) ?? catalog[0];
+      const dl = defaultItem?.download;
+      if (dl && dl.state === "error" && dl.download_id !== lastFailedDlId) {
+        lastFailedDlId = dl.download_id;
+        stopWhisperDownloadPoll();
+        if (isNotificationsV1Enabled()) {
+          void apiIngestInternalNotification("system", {
+            source_id: "voice_download",
+            title: t("notif.sys_voice_err_title"),
+            body: dl.error || "",
+            tag: `voice:${dl.download_id}`,
+          });
+        }
+        return;
+      }
       if (st.model_ready) {
         stopWhisperDownloadPoll();
+        if (isNotificationsV1Enabled()) {
+          const repoName = defaultItem?.repo_id || DEFAULT_WHISPER_REPO;
+          void apiIngestInternalNotification("system", {
+            source_id: "voice_download",
+            title: t("notif.sys_voice_done_title", { repo: repoName }),
+            body: t("notif.sys_voice_done_body"),
+            tag: `voice:${repoName}`,
+          });
+        }
         const pending = whisperPendingStartFn;
         whisperPendingStartFn = null;
         state.whisperSetupModalOpenSafe = false;

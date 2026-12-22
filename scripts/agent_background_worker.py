@@ -27,7 +27,7 @@ for _p in (str(SCRIPTS_DIR), str(HOOK_DIR)):
 import behavior_eval_store  # noqa: E402
 import pre_commit_dev_sync  # noqa: E402
 import security_audit  # noqa: E402
-from hook_common import append_behavior_log  # noqa: E402
+from hook_common import append_behavior_log, filter_tracked_repo_paths  # noqa: E402
 
 STOP_WORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "please", "want",
@@ -127,8 +127,14 @@ def _mark_analyzed(db_path: Path, max_id: int) -> None:
         conn.close()
 
 
-def _cluster_prompts(events: list[dict[str, Any]], *, min_cluster: int = 3) -> list[dict[str, Any]]:
+def _cluster_prompts(
+    events: list[dict[str, Any]],
+    *,
+    min_cluster: int = 3,
+    repo_root: Path | None = None,
+) -> list[dict[str, Any]]:
     """Cluster recurring prompt tasks across distinct conversations along with observed touched paths."""
+    git_root = repo_root if (repo_root is not None and (repo_root / ".git").exists()) else REPO_ROOT
     prompts = [e for e in events if e.get("event_type") == "prompt" and len(str(e.get("prompt_text") or "")) >= 10]
     tools_by_conv: dict[str, list[dict[str, Any]]] = {}
     for ev in events:
@@ -166,8 +172,10 @@ def _cluster_prompts(events: list[dict[str, Any]], *, min_cluster: int = 3) -> l
             if tev.get("tool_name"):
                 matched["tools"].add(str(tev["tool_name"]))
             try:
-                for rp in json.loads(str(tev.get("rel_paths_json") or "[]")):
-                    matched["paths"].add(str(rp))
+                raw_rels = json.loads(str(tev.get("rel_paths_json") or "[]"))
+                if isinstance(raw_rels, list):
+                    for rp in filter_tracked_repo_paths([str(x) for x in raw_rels], repo_root=git_root):
+                        matched["paths"].add(rp)
             except Exception:
                 pass
 
@@ -178,7 +186,13 @@ def _cluster_prompts(events: list[dict[str, Any]], *, min_cluster: int = 3) -> l
     return qualified
 
 
-def _extract_rule_candidates(events: list[dict[str, Any]], out_path: Path) -> int:
+def _extract_rule_candidates(
+    events: list[dict[str, Any]],
+    out_path: Path,
+    *,
+    local_out_path: Path | None = None,
+) -> int:
+    local_path = local_out_path or (out_path.parent / "local" / "rule_candidates.json")
     existing: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
     if out_path.is_file():
@@ -187,6 +201,17 @@ def _extract_rule_candidates(events: list[dict[str, Any]], out_path: Path) -> in
             if isinstance(loaded, list):
                 existing = loaded
                 seen_hashes = {str(x.get("sig") or "") for x in existing}
+        except Exception:
+            pass
+
+    local_existing: list[dict[str, Any]] = []
+    local_seen: set[str] = set()
+    if local_path.is_file():
+        try:
+            loaded_l = json.loads(local_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_l, list):
+                local_existing = loaded_l
+                local_seen = {str(x.get("sig") or "") for x in local_existing}
         except Exception:
             pass
 
@@ -205,7 +230,19 @@ def _extract_rule_candidates(events: list[dict[str, Any]], out_path: Path) -> in
             source = "pre_tool_deny"
         if not candidate_rule:
             continue
-        sig = hashlib.sha256(candidate_rule.lower().encode("utf-8")).hexdigest()[:12]
+        category = behavior_eval_store.infer_error_category(source, candidate_rule)
+        sig = hashlib.sha256(f"{source}|{category}|{candidate_rule.lower()}".encode("utf-8")).hexdigest()[:12]
+        if sig not in local_seen:
+            local_seen.add(sig)
+            local_existing.append(
+                {
+                    "sig": sig,
+                    "ts": _utc_now(),
+                    "source": source,
+                    "category": category,
+                    "rule": candidate_rule,
+                }
+            )
         if sig in seen_hashes:
             continue
         seen_hashes.add(sig)
@@ -214,12 +251,15 @@ def _extract_rule_candidates(events: list[dict[str, Any]], out_path: Path) -> in
                 "sig": sig,
                 "ts": _utc_now(),
                 "source": source,
-                "rule": candidate_rule,
+                "category": category,
+                "count": 1,
             }
         )
         added += 1
 
     if added > 0:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_text(json.dumps(local_existing[-100:], indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(existing[-100:], indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
     return added
@@ -231,7 +271,9 @@ def _synthesize_skills(
     proposals_dir: Path,
     skills_dir: Path,
     auto_promote: bool = False,
+    repo_root: Path | None = None,
 ) -> list[str]:
+    git_root = repo_root if (repo_root is not None and (repo_root / ".git").exists()) else REPO_ROOT
     written: list[str] = []
     target_base = skills_dir if auto_promote else proposals_dir
     for cl in clusters:
@@ -242,15 +284,15 @@ def _synthesize_skills(
         if (skills_dir / slug / "SKILL.md").is_file() and not auto_promote:
             continue
         skill_dir.mkdir(parents=True, exist_ok=True)
-        paths_list = sorted(cl["paths"])[:8]
+        paths_list = filter_tracked_repo_paths(sorted(cl["paths"])[:8], repo_root=git_root)
         tools_list = sorted(cl["tools"])[:6]
-        prompts_list = cl["prompts"][:5]
+        kw_tokens = sorted(cl.get("tokens") or [])[:10]
 
         lines = [
             "---",
             f"name: {slug}",
             "description: >-",
-            f"  Workflow skill distilled from {len(cl['prompts'])} developer prompt(s) covering: {_sanitize_line(rep_prompt)[:120]}",
+            f"  Workflow skill synthesized from {len(cl['prompts'])} structured developer session(s) covering topic '{slug}'.",
             "---",
             "",
             f"# Synthesized Workflow: `{slug}`",
@@ -259,11 +301,10 @@ def _synthesize_skills(
             f"- **Evidence Count:** {len(cl['prompts'])} prompt(s) across {max(1, len(cl['conv_ids']))} session(s)",
             f"- **Status:** {'Active (Auto-Promoted)' if auto_promote else 'Proposal (Pending Review)'}",
             "",
-            "## Triggering Developer Requests",
+            "## Topic Keywords",
+            f"- Keywords: `{', '.join(kw_tokens) if kw_tokens else slug}`",
+            "",
         ]
-        for p in prompts_list:
-            lines.append(f"- {p}")
-        lines.append("")
         if paths_list:
             lines.append("## Frequently Touched Files / Scopes")
             for rp in paths_list:
@@ -292,9 +333,22 @@ def _run_background_evals(
     *,
     repo_root: Path,
     evals_dir: Path,
+    local_dir: Path | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Generate regression cases from actionable agent/tool errors and execute fast repository invariant evals."""
+    """Generate structured regression cases in tracked YAML and redacted details in gitignored local storage."""
+    local_base = local_dir or (repo_root / "dev" / "agents" / "behavior" / "local")
+    local_yaml = local_base / "auto_eval_cases.yaml"
+    local_cases: list[dict[str, Any]] = []
+    if local_yaml.is_file():
+        try:
+            loaded_l = yaml.safe_load(local_yaml.read_text(encoding="utf-8")) or {}
+            if isinstance(loaded_l, dict) and isinstance(loaded_l.get("cases"), list):
+                local_cases = list(loaded_l["cases"])
+        except Exception:
+            pass
+    local_seen = {str(c.get("id") or "") for c in local_cases}
+
     auto_yaml = evals_dir / "auto_eval_cases.yaml"
     existing_cases: list[dict[str, Any]] = []
     if auto_yaml.is_file():
@@ -312,26 +366,45 @@ def _run_background_evals(
         err_text = _sanitize_line(str(ev.get("error_text") or ""))
         if not err_text or behavior_eval_store.is_transient_edit_retry(err_text):
             continue
-        sig = hashlib.sha256(f"{ev.get('event_type')}|{err_text[:150]}".encode("utf-8")).hexdigest()[:8]
+        check_type = _classify_eval_check_type(err_text)
+        ev_source = str(ev.get("event_type") or "error")
+        category = behavior_eval_store.infer_error_category(ev_source, err_text)
+        sig = hashlib.sha256(f"{ev_source}|{check_type}|{category}|{err_text[:150]}".encode("utf-8")).hexdigest()[:8]
         cid = f"auto-err-{sig}"
+        if cid not in local_seen:
+            local_seen.add(cid)
+            local_cases.append(
+                {
+                    "id": cid,
+                    "captured_at": _utc_now(),
+                    "source_event": ev_source,
+                    "category": category,
+                    "description": err_text[:180],
+                    "check_type": check_type,
+                }
+            )
         if cid in seen_ids:
             continue
         seen_ids.add(cid)
-
-        check_type = _classify_eval_check_type(err_text)
 
         existing_cases.append(
             {
                 "id": cid,
                 "captured_at": _utc_now(),
-                "source_event": str(ev.get("event_type") or "error"),
-                "description": err_text[:180],
+                "source_event": ev_source,
+                "category": category,
                 "check_type": check_type,
+                "count": 1,
             }
         )
         new_eval_added += 1
 
     if new_eval_added > 0 or not auto_yaml.is_file():
+        local_base.mkdir(parents=True, exist_ok=True)
+        local_yaml.write_text(
+            yaml.safe_dump({"version": 1, "cases": local_cases[-50:]}, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
         auto_yaml.parent.mkdir(parents=True, exist_ok=True)
         payload = {"version": 1, "cases": existing_cases[-50:]}
         auto_yaml.write_text(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8")
@@ -391,19 +464,31 @@ def run_cycle(
     all_prompt_events = _load_events(raw_db, include_analyzed=True)
 
     behavior_dir = root / "dev" / "agents" / "behavior"
+    local_dir = behavior_dir / "local"
     proposals_dir = behavior_dir / "proposals"
     skills_dir = root / "dev" / "agents" / "skills"
     evals_dir = root / "dev" / "agents" / "evals"
 
-    clusters = _cluster_prompts(all_prompt_events, min_cluster=min_cluster)
+    clusters = _cluster_prompts(all_prompt_events, min_cluster=min_cluster, repo_root=root)
     synthesized = _synthesize_skills(
         clusters,
         proposals_dir=proposals_dir,
         skills_dir=skills_dir,
         auto_promote=auto_promote,
+        repo_root=root,
     )
-    rules_added = _extract_rule_candidates(events, behavior_dir / "rule_candidates.json")
-    eval_summary = _run_background_evals(events, repo_root=root, evals_dir=evals_dir, force=force)
+    rules_added = _extract_rule_candidates(
+        events,
+        behavior_dir / "rule_candidates.json",
+        local_out_path=local_dir / "rule_candidates.json",
+    )
+    eval_summary = _run_background_evals(
+        events,
+        repo_root=root,
+        evals_dir=evals_dir,
+        local_dir=local_dir,
+        force=force,
+    )
 
     max_id = max((int(e.get("id") or 0) for e in events), default=0)
     if max_id > 0:

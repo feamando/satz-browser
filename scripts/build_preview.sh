@@ -14,15 +14,21 @@ for arg in "$@"; do
   fi
 done
 
-echo "[satz-build] Staging sidecar & relocatable Python runtime..."
-python3 "${STAGE_ARGS[@]}"
-
 KEY_PATH="${HOME}/.tauri/satz.key"
-if [[ -f "$KEY_PATH" && -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+if [[ "$NO_UPDATER" -eq 0 && -f "$KEY_PATH" && -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
   export TAURI_SIGNING_PRIVATE_KEY
   TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY_PATH")"
-  export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
 fi
+
+if [[ "$NO_UPDATER" -eq 0 && -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+  if [[ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" && "${SATZ_ALLOW_UNPROTECTED_KEY:-}" != "1" ]]; then
+    echo "[satz-build] Refusing to sign updater artifacts with empty TAURI_SIGNING_PRIVATE_KEY_PASSWORD. Set TAURI_SIGNING_PRIVATE_KEY_PASSWORD (or SATZ_ALLOW_UNPROTECTED_KEY=1 for explicit opt-out)." >&2
+    exit 1
+  fi
+fi
+
+echo "[satz-build] Staging sidecar & relocatable Python runtime..."
+python3 "${STAGE_ARGS[@]}"
 
 TAURI_ARGS=(--config src-tauri/tauri.bundle.conf.json)
 if [[ "$NO_UPDATER" -eq 1 || -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then

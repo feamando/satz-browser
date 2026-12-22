@@ -74,6 +74,12 @@ import type {
   NotesListResponse,
   NoteSummary,
   NoteVersionItem,
+  NotificationActivateResult,
+  NotificationItem,
+  NotificationListResponse,
+  NotificationSettings,
+  SitePermissionItem,
+  SitePermissionState,
   PageTranslationBlock,
   ProfileStatusSummary,
   ProviderRegistryState,
@@ -99,20 +105,34 @@ let sidecarBaseUrl = "";
 let sidecarAuthToken = "";
 let sidecarConfigPromise: Promise<{ baseUrl: string; token: string }> | null = null;
 
-async function ensureSidecarConfig(): Promise<{ baseUrl: string; token: string }> {
-  if (sidecarBaseUrl && sidecarAuthToken) {
+async function ensureSidecarConfig(
+  forceRefresh = false
+): Promise<{ baseUrl: string; token: string }> {
+  if (!forceRefresh && sidecarBaseUrl && sidecarAuthToken) {
     return { baseUrl: sidecarBaseUrl, token: sidecarAuthToken };
+  }
+  if (forceRefresh) {
+    sidecarBaseUrl = "";
+    sidecarAuthToken = "";
+    sidecarConfigPromise = null;
   }
   if (!sidecarConfigPromise) {
     sidecarConfigPromise = (async () => {
       try {
-        const cfg = await invoke<{ base_url: string; token: string }>("get_sidecar_config");
-        sidecarBaseUrl = cfg.base_url;
-        sidecarAuthToken = cfg.token;
-      } catch {
-        if (!sidecarBaseUrl) {
-          sidecarBaseUrl = "http://127.0.0.1:8020";
+        const cfg = await invoke<{
+          base_url: string;
+          token: string;
+          verified?: boolean;
+        }>("get_sidecar_config");
+        if (cfg.verified && cfg.base_url && cfg.token) {
+          sidecarBaseUrl = cfg.base_url;
+          sidecarAuthToken = cfg.token;
         }
+      } catch {
+        // Leave sidecarBaseUrl/sidecarAuthToken empty if host verification fails
+      }
+      if (!sidecarBaseUrl || !sidecarAuthToken) {
+        sidecarConfigPromise = null;
       }
       return { baseUrl: sidecarBaseUrl, token: sidecarAuthToken };
     })();
@@ -126,10 +146,11 @@ async function sidecarFetch(
   timeoutMs?: number
 ): Promise<Response> {
   const { baseUrl, token } = await ensureSidecarConfig();
-  const headers = new Headers(init.headers ?? {});
-  if (token) {
-    headers.set("X-Satz-Token", token);
+  if (!baseUrl || !token) {
+    throw new Error("Sidecar is not verified or ready.");
   }
+  const headers = new Headers(init.headers ?? {});
+  headers.set("X-Satz-Token", token);
   let ctrl: AbortController | null = null;
   let timerId: number | null = null;
   if (timeoutMs && timeoutMs > 0 && !init.signal) {
@@ -137,11 +158,22 @@ async function sidecarFetch(
     timerId = window.setTimeout(() => ctrl?.abort(), timeoutMs);
   }
   try {
-    return await fetch(`${baseUrl}${path}`, {
+    const resp = await fetch(`${baseUrl}${path}`, {
       ...init,
       headers,
       signal: init.signal ?? ctrl?.signal,
     });
+    if (resp.status === 401) {
+      sidecarBaseUrl = "";
+      sidecarAuthToken = "";
+      sidecarConfigPromise = null;
+    }
+    return resp;
+  } catch (err) {
+    sidecarBaseUrl = "";
+    sidecarAuthToken = "";
+    sidecarConfigPromise = null;
+    throw err;
   } finally {
     if (timerId !== null) {
       window.clearTimeout(timerId);
@@ -305,6 +337,14 @@ function normalizeConversationDetail(
       result_shape: parsedExtras?.result_shape as ChatMessage["result_shape"],
       email_draft: parsedExtras?.email_draft as ChatMessage["email_draft"],
       answer_meta: parsedExtras?.answer_meta as ChatMessage["answer_meta"],
+      cloud_private_disclosure:
+        parsedExtras?.cloud_private_disclosure &&
+        typeof parsedExtras.cloud_private_disclosure === "object"
+          ? (parsedExtras.cloud_private_disclosure as ChatMessage["cloud_private_disclosure"])
+          : undefined,
+      routing_suggestions: Array.isArray(parsedExtras?.routing_suggestions)
+        ? (parsedExtras.routing_suggestions as ChatMessage["routing_suggestions"])
+        : undefined,
       tools_used: Array.isArray(parsedExtras?.tools_used)
         ? (parsedExtras.tools_used as string[])
         : undefined,
@@ -700,15 +740,57 @@ export async function apiCaptureOpenTabs(
 
 export async function apiAutofillTabCredentials(
   tabId: string,
-  autoSubmit = true
+  autoSubmit = false,
+  loginId?: string
 ): Promise<boolean> {
   try {
     return await invoke<boolean>("autofill_tab_credentials", {
       tabId,
       autoSubmit,
+      loginId: loginId ?? null,
     });
   } catch {
     return false;
+  }
+}
+
+export async function apiFillGeneratedPasswordInTab(
+  tabId: string
+): Promise<boolean> {
+  try {
+    return await invoke<boolean>("fill_generated_password_in_tab", { tabId });
+  } catch {
+    return false;
+  }
+}
+
+export async function apiCopySecretToClipboard(
+  text: string,
+  clearAfterSecs = 30
+): Promise<number | null> {
+  try {
+    return await invoke<number>("copy_secret_to_clipboard", {
+      text,
+      clearAfterSecs,
+    });
+  } catch {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return clearAfterSecs;
+      }
+    } catch {
+      // Ignore fallback error
+    }
+    return null;
+  }
+}
+
+export async function apiPickPasswordImportCsvFile(): Promise<string | null> {
+  try {
+    return await invoke<string | null>("pick_password_import_csv_file");
+  } catch {
+    return null;
   }
 }
 
@@ -1321,17 +1403,23 @@ async function postProfileAuthWithProgress(
 
 export async function sidecarExportProfile(
   profileId?: string,
-  pin?: string
+  opts?: string | { pin?: string; passphrase?: string; useRecoveryCode?: boolean }
 ): Promise<{
   ok: boolean;
+  reauth_required?: boolean;
   profile_id?: string;
   profile_uuid?: string;
   profile_name?: string;
   filename?: string;
   bytes_len?: number;
   bundle_b64?: string;
+  bundle_version?: number;
+  format?: string;
+  secret_kind?: "passphrase" | "recovery_code";
+  recovery_code?: string;
   error?: string;
 }> {
+  const optObj = typeof opts === "string" ? { pin: opts } : (opts ?? {});
   try {
     const res = await sidecarFetch(
       "/profile/export",
@@ -1340,22 +1428,33 @@ export async function sidecarExportProfile(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...(profileId ? { profile_id: profileId } : {}),
-          ...(pin ? { pin } : {}),
+          ...(optObj.pin ? { pin: optObj.pin } : {}),
+          ...(optObj.passphrase ? { passphrase: optObj.passphrase } : {}),
+          ...(optObj.useRecoveryCode ? { use_recovery_code: true } : {}),
         }),
       },
       60000
     );
     const data = (await res.json()) as {
       ok?: boolean;
+      reauth_required?: boolean;
       profile_id?: string;
       profile_uuid?: string;
       profile_name?: string;
       filename?: string;
       bytes_len?: number;
       bundle_b64?: string;
+      bundle_version?: number;
+      format?: string;
+      secret_kind?: "passphrase" | "recovery_code";
+      recovery_code?: string;
       error?: string;
     };
-    return { ...data, ok: Boolean(res.ok && data.ok) };
+    return {
+      ...data,
+      ok: Boolean(res.ok && data.ok),
+      reauth_required: Boolean(res.status === 403 || data.reauth_required),
+    };
   } catch (e) {
     return { ok: false, error: String(e) };
   }
@@ -1565,20 +1664,398 @@ export async function sidecarRevealPassword(
   }
 }
 
-export async function sidecarMatchPasswordForUrl(
+export async function sidecarMatchLogins(
   targetUrl: string
-): Promise<boolean> {
+): Promise<import("./types").PasswordMatchResult | null> {
   try {
     const res = await sidecarFetch("/passwords/match", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target: targetUrl }),
+      body: JSON.stringify({ url: targetUrl }),
     });
-    if (!res.ok) return false;
-    const data = (await res.json()) as { credentials?: Record<string, unknown> | null };
-    return Boolean(data.credentials);
+    if (!res.ok) return null;
+    const data = (await res.json()) as import("./types").PasswordMatchResult;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarMatchPasswordForUrl(
+  targetUrl: string
+): Promise<boolean> {
+  const data = await sidecarMatchLogins(targetUrl);
+  if (!data) return false;
+  return Boolean(
+    (data.primary && data.primary.length > 0) ||
+      (data.related && data.related.length > 0) ||
+      data.legacy_available
+  );
+}
+
+export async function sidecarGetPendingLogins(): Promise<{
+  ok: boolean;
+  unlocked: boolean;
+  pending: import("./types").PendingLoginItem[];
+  locked_slot?: import("./types").PendingLoginItem | null;
+}> {
+  try {
+    const res = await sidecarFetch("/passwords/pending");
+    if (!res.ok) {
+      return { ok: false, unlocked: false, pending: [] };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      unlocked?: boolean;
+      pending?: import("./types").PendingLoginItem[];
+      locked_slot?: import("./types").PendingLoginItem | null;
+    };
+    return {
+      ok: Boolean(data.ok),
+      unlocked: Boolean(data.unlocked),
+      pending: Array.isArray(data.pending) ? data.pending : [],
+      locked_slot: data.locked_slot ?? null,
+    };
+  } catch {
+    return { ok: false, unlocked: false, pending: [] };
+  }
+}
+
+export async function sidecarCommitPendingLogin(payload: {
+  pending_id: string;
+  username?: string;
+  title?: string;
+  create_new?: boolean;
+  login_id?: string;
+}): Promise<{ ok: boolean; action?: string; error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/pending/commit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as { ok?: boolean; action?: string; error?: string };
+    return { ok: Boolean(res.ok && data.ok), action: data.action, error: data.error };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarDismissPendingLogin(pending_id: string): Promise<boolean> {
+  try {
+    const res = await sidecarFetch("/passwords/pending/dismiss", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pending_id }),
+    });
+    return res.ok;
   } catch {
     return false;
+  }
+}
+
+export async function sidecarNeverSavePendingLogin(payload: {
+  pending_id?: string;
+  origin?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/pending/never_save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as { ok?: boolean; error?: string };
+    return { ok: Boolean(res.ok && data.ok), error: data.error };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarListLogins(opts?: {
+  query?: string;
+  origin?: string;
+  sort?: "recent" | "alpha" | "most_used";
+}): Promise<{
+  ok: boolean;
+  logins: import("./types").LoginEntryMetadata[];
+  never_save: string[];
+  reauth_grace_seconds: number;
+  error?: string;
+}> {
+  try {
+    const qs = new URLSearchParams();
+    if (opts?.query) qs.set("q", opts.query);
+    if (opts?.origin) qs.set("origin", opts.origin);
+    if (opts?.sort) qs.set("sort", opts.sort);
+    const tail = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await sidecarFetch(`/passwords/logins${tail}`);
+    const data = (await res.json()) as {
+      ok?: boolean;
+      logins?: import("./types").LoginEntryMetadata[];
+      never_save?: string[];
+      reauth_grace_seconds?: number;
+      error?: string;
+    };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      logins: Array.isArray(data.logins) ? data.logins : [],
+      never_save: Array.isArray(data.never_save) ? data.never_save : [],
+      reauth_grace_seconds: Number(data.reauth_grace_seconds ?? 0),
+      error: data.error,
+    };
+  } catch (e) {
+    return { ok: false, logins: [], never_save: [], reauth_grace_seconds: 0, error: String(e) };
+  }
+}
+
+export async function sidecarCreateLogin(payload: {
+  title: string;
+  origins: string[];
+  username: string;
+  password: string;
+  notes?: string;
+}): Promise<{ ok: boolean; login?: import("./types").LoginEntryMetadata; error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/logins", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as { ok?: boolean; login?: import("./types").LoginEntryMetadata; error?: string };
+    return { ok: Boolean(res.ok && data.ok), login: data.login, error: data.error };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarUpdateLogin(payload: {
+  id: string;
+  title?: string;
+  origins?: string[];
+  username?: string;
+  password?: string;
+  notes?: string;
+}): Promise<{ ok: boolean; login?: import("./types").LoginEntryMetadata; error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/logins/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as { ok?: boolean; login?: import("./types").LoginEntryMetadata; error?: string };
+    return { ok: Boolean(res.ok && data.ok), login: data.login, error: data.error };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarDeleteLogin(id: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/logins/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    const data = (await res.json()) as { ok?: boolean; error?: string };
+    return { ok: Boolean(res.ok && data.ok), error: data.error };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarReauthVault(pin: string): Promise<{ ok: boolean; reauth_grace_seconds?: number; error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/reauth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin }),
+    });
+    const data = (await res.json()) as { ok?: boolean; reauth_grace_seconds?: number; error?: string };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      reauth_grace_seconds: data.reauth_grace_seconds,
+      error: data.error,
+    };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarRevealLoginSecret(
+  id: string,
+  pin = ""
+): Promise<{
+  ok: boolean;
+  password?: string;
+  history?: Array<{ password: string; changed_at: number }>;
+  reauth_required?: boolean;
+  reauth_grace_seconds?: number;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/passwords/logins/reveal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, pin, include_history: true }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      password?: string;
+      history?: Array<{ password: string; changed_at: number }>;
+      reauth_grace_seconds?: number;
+      error?: string;
+    };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      password: data.password,
+      history: data.history,
+      reauth_required: res.status === 403,
+      reauth_grace_seconds: data.reauth_grace_seconds,
+      error: data.error,
+    };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarGeneratePassword(opts?: {
+  mode?: "random" | "passphrase";
+  length?: number;
+  word_count?: number;
+  digits?: boolean;
+  symbols?: boolean;
+  uppercase?: boolean;
+  lowercase?: boolean;
+  avoid_ambiguous?: boolean;
+}): Promise<import("./types").GeneratedPasswordResult | null> {
+  try {
+    const res = await sidecarFetch("/passwords/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(opts ?? {}),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as import("./types").GeneratedPasswordResult;
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarRemoveNeverSave(origin: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/never_save/remove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ origin }),
+    });
+    const data = (await res.json()) as { ok?: boolean; error?: string };
+    return { ok: Boolean(res.ok && data.ok), error: data.error };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarPreviewPasswordCsvImport(payload: {
+  path?: string;
+  csv_text?: string;
+}): Promise<import("./types").PasswordImportPreview & { error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/import/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as import("./types").PasswordImportPreview & { error?: string };
+    return data;
+  } catch (e) {
+    return {
+      ok: false,
+      preview_id: "",
+      format: "",
+      source_filename: "",
+      has_source_file: false,
+      counts: { total: 0, new: 0, conflicts: 0, duplicates: 0, skipped: 0 },
+      rows: [],
+      error: String(e),
+    };
+  }
+}
+
+export async function sidecarCommitPasswordCsvImport(payload: {
+  preview_id: string;
+  conflict_policy: "skip" | "overwrite" | "keep_both";
+  shred_source: boolean;
+}): Promise<{ ok: boolean; added?: number; updated?: number; skipped?: number; shredded?: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch("/passwords/import/commit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      added?: number;
+      updated?: number;
+      skipped?: number;
+      shredded?: boolean;
+      error?: string;
+    };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      added: data.added,
+      updated: data.updated,
+      skipped: data.skipped,
+      shredded: data.shredded,
+      error: data.error,
+    };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarDiscardPasswordCsvImport(previewId: string): Promise<void> {
+  try {
+    await sidecarFetch("/passwords/import/discard", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preview_id: previewId }),
+    });
+  } catch {
+    // Ignore discard errors
+  }
+}
+
+export async function sidecarExportPasswordsCsv(pin = ""): Promise<{
+  ok: boolean;
+  csv?: string;
+  filename?: string;
+  count?: number;
+  reauth_required?: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/passwords/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      csv?: string;
+      filename?: string;
+      count?: number;
+      error?: string;
+    };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      csv: data.csv,
+      filename: data.filename,
+      count: data.count,
+      reauth_required: res.status === 403,
+      error: data.error,
+    };
+  } catch (e) {
+    return { ok: false, error: String(e) };
   }
 }
 
@@ -1823,6 +2300,7 @@ export async function sidecarStreamChat(
   effective_web?: boolean;
   effective_mail?: boolean;
   routing_info?: RoutingDecisionInfo;
+  cloud_private_disclosure?: import("./types").CloudPrivateDisclosure;
   tools_used?: string[];
   tab_list_updated?: boolean;
   client_tab_commands?: ClientTabCommand[];
@@ -1873,6 +2351,7 @@ export async function sidecarStreamChat(
   let effectiveWeb: boolean | undefined;
   let effectiveMail: boolean | undefined;
   let routingInfo: RoutingDecisionInfo | undefined;
+  let cloudPrivateDisclosure: import("./types").CloudPrivateDisclosure | undefined;
   let toolsUsed: string[] | undefined;
   let tabListUpdated = false;
   let clientTabCommands: ClientTabCommand[] | undefined;
@@ -1903,6 +2382,7 @@ export async function sidecarStreamChat(
     effective_web?: boolean;
     effective_mail?: boolean;
     routing_info?: RoutingDecisionInfo;
+    cloud_private_disclosure?: import("./types").CloudPrivateDisclosure;
     tools_used?: string[];
     tab_list_updated?: boolean;
     client_tab_commands?: ClientTabCommand[];
@@ -1988,6 +2468,9 @@ export async function sidecarStreamChat(
         if (payload.routing_info) {
           routingInfo = payload.routing_info;
         }
+        if (payload.cloud_private_disclosure && typeof payload.cloud_private_disclosure === "object") {
+          cloudPrivateDisclosure = payload.cloud_private_disclosure;
+        }
         if (Array.isArray(payload.tools_used)) {
           toolsUsed = payload.tools_used.map((x) => String(x));
         }
@@ -2021,6 +2504,7 @@ export async function sidecarStreamChat(
     effective_web: effectiveWeb,
     effective_mail: effectiveMail,
     routing_info: routingInfo,
+    cloud_private_disclosure: cloudPrivateDisclosure,
     tools_used: toolsUsed,
     tab_list_updated: tabListUpdated,
     client_tab_commands: clientTabCommands,
@@ -2851,7 +3335,9 @@ export async function sidecarGetMailAttachmentData(
   filename?: string;
   mime?: string;
   size?: number;
+  preview_allowed?: boolean;
   data_url?: string;
+  text_preview?: string;
   saved_path?: string;
   error?: string;
 }> {
@@ -3046,7 +3532,16 @@ export async function sidecarPointLocalModel(payload: {
   path: string;
   label?: string;
   set_active?: boolean;
-}): Promise<ModelManagementConfig & { model_id?: string; message?: string }> {
+  trust_unverified?: boolean;
+}): Promise<
+  ModelManagementConfig & {
+    model_id?: string;
+    message?: string;
+    requires_trust_confirmation?: boolean;
+    sha256?: string;
+    path?: string;
+  }
+> {
   try {
     const res = await sidecarFetch("/models/local/add", {
       method: "POST",
@@ -4574,6 +5069,7 @@ export async function sidecarConfirmSettingsGate(payload: {
   error?: string;
   refresh_hints?: string[];
   google_oauth?: GoogleOAuthStatus;
+  client_tab_commands?: ClientTabCommand[];
 }> {
   try {
     const res = await sidecarFetch("/settings/confirm_gate", {
@@ -6332,6 +6828,239 @@ export async function sidecarFetchNoteConnections(
     return await res.json();
   } catch (e) {
     return { ok: false, backlinks: [], related: [], error: String(e) };
+  }
+}
+
+export async function apiListNotifications(
+  cursor?: string | null,
+  limit = 50,
+  filter: "all" | "unread" = "all"
+): Promise<NotificationListResponse> {
+  try {
+    return await invoke<NotificationListResponse>("notifications_list", {
+      cursor: cursor ?? null,
+      limit,
+      filter,
+    });
+  } catch {
+    return { items: [], next_cursor: null, has_more: false, unread_count: 0 };
+  }
+}
+
+export async function apiGetNotificationUnreadCount(): Promise<number> {
+  try {
+    return await invoke<number>("notifications_unread_count");
+  } catch {
+    return 0;
+  }
+}
+
+export async function apiMarkNotificationsRead(
+  opts: { ids?: string[]; all?: boolean }
+): Promise<number> {
+  try {
+    return await invoke<number>("notifications_mark_read", {
+      ids: opts.ids ?? null,
+      all: Boolean(opts.all),
+    });
+  } catch {
+    return 0;
+  }
+}
+
+export async function apiDismissNotification(id: string): Promise<number> {
+  try {
+    return await invoke<number>("notifications_dismiss", { id });
+  } catch {
+    return 0;
+  }
+}
+
+export async function apiRemoveNotification(id: string): Promise<number> {
+  try {
+    return await invoke<number>("notifications_remove", { id });
+  } catch {
+    return 0;
+  }
+}
+
+export async function apiRestoreNotification(
+  id: string
+): Promise<{ item: NotificationItem | null; unreadCount: number }> {
+  try {
+    const [item, unreadCount] = await invoke<[NotificationItem | null, number]>(
+      "notifications_restore",
+      { id }
+    );
+    return { item, unreadCount };
+  } catch {
+    return { item: null, unreadCount: 0 };
+  }
+}
+
+export async function apiClearAllNotifications(): Promise<number> {
+  try {
+    return await invoke<number>("notifications_clear_all");
+  } catch {
+    return 0;
+  }
+}
+
+export async function apiActivateNotification(
+  id: string
+): Promise<NotificationActivateResult | null> {
+  try {
+    return await invoke<NotificationActivateResult>("notifications_activate", { id });
+  } catch {
+    return null;
+  }
+}
+
+export async function apiSetNotificationsActiveProfile(
+  profileId: string | null
+): Promise<number> {
+  try {
+    return await invoke<number>("notifications_set_active_profile", {
+      profileId: profileId ?? null,
+    });
+  } catch {
+    return 0;
+  }
+}
+
+export async function apiPurgeProfileNotifications(
+  profileId: string
+): Promise<number> {
+  try {
+    return await invoke<number>("notifications_purge_profile", { profileId });
+  } catch {
+    return 0;
+  }
+}
+
+export async function apiIngestInternalNotification(
+  kind: "mail" | "system",
+  payload: {
+    source_id?: string;
+    conversation_id?: string | null;
+    tab_id?: string | null;
+    page_url?: string;
+    profile_id?: string | null;
+    title: string;
+    body?: string;
+    tag?: string;
+    require_interaction?: boolean;
+    silent?: boolean;
+  }
+): Promise<unknown> {
+  try {
+    return await invoke("notifications_ingest_internal", { kind, payload });
+  } catch {
+    return null;
+  }
+}
+
+export async function apiGetSiteNotificationPermission(
+  origin: string
+): Promise<SitePermissionState> {
+  try {
+    const res = await invoke<string>("site_permission_get", {
+      origin,
+      kind: "notifications",
+    });
+    return res === "allow" || res === "block" ? res : "ask";
+  } catch {
+    return "ask";
+  }
+}
+
+export async function apiSetSiteNotificationPermission(
+  origin: string,
+  stateVal: SitePermissionState
+): Promise<SitePermissionItem | null> {
+  try {
+    return await invoke<SitePermissionItem>("site_permission_set", {
+      origin,
+      kind: "notifications",
+      state: stateVal,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function apiRemoveSiteNotificationPermission(
+  origin: string
+): Promise<boolean> {
+  try {
+    return await invoke<boolean>("site_permission_remove", {
+      origin,
+      kind: "notifications",
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function apiListSiteNotificationPermissions(): Promise<SitePermissionItem[]> {
+  try {
+    return await invoke<SitePermissionItem[]>("site_permission_list", {
+      kind: "notifications",
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function apiGetNotificationSettings(): Promise<NotificationSettings | null> {
+  try {
+    return await invoke<NotificationSettings>("notifications_settings_get");
+  } catch {
+    return null;
+  }
+}
+
+export async function apiSetNotificationSettings(
+  settings: NotificationSettings
+): Promise<NotificationSettings | null> {
+  try {
+    return await invoke<NotificationSettings>("notifications_settings_set", { settings });
+  } catch {
+    return null;
+  }
+}
+
+export async function apiSetNotificationsFeatureEnabled(enabled: boolean): Promise<void> {
+  try {
+    await invoke("notifications_set_feature_enabled", { enabled });
+  } catch {
+    // Non-fatal in test/headless builds without Tauri IPC.
+  }
+}
+
+export async function apiResolveNotificationPermissionRequest(
+  requestId: string,
+  decision: "allow" | "block" | "not_now"
+): Promise<void> {
+  try {
+    await invoke("notifications_resolve_permission_request", {
+      requestId,
+      decision,
+    });
+  } catch {
+    // Non-fatal.
+  }
+}
+
+export async function apiRespondTabMediaPermission(
+  requestId: string,
+  decision: "allow" | "block"
+): Promise<boolean> {
+  try {
+    await invoke("respond_tab_media_permission", { requestId, decision });
+    return true;
+  } catch {
+    return false;
   }
 }
 

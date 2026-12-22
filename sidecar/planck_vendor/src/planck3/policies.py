@@ -219,10 +219,19 @@ class GemmaPolicy(LLMPolicy):
         self.torch = torch
         self.max_new = max_new
         print(f"[planck3] loading Gemma teacher {model_path} ...")
-        self.tok = AutoTokenizer.from_pretrained(model_path)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_path, dtype=torch.bfloat16,
-            device_map="auto" if torch.cuda.is_available() else None)
+        from pathlib import Path as _Path
+
+        mpath = _Path(str(model_path))
+        has_safetensors = mpath.is_dir() and any(mpath.glob("*.safetensors"))
+        self.tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+        model_kwargs: dict = {
+            "dtype": torch.bfloat16,
+            "device_map": "auto" if torch.cuda.is_available() else None,
+            "trust_remote_code": False,
+        }
+        if has_safetensors:
+            model_kwargs["use_safetensors"] = True
+        self.model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
         self.model.eval()
 
     def _complete(self, system, user):

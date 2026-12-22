@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: Rate Limit Flood</title>
+</head>
+<body>
+  <h1>Notification Flood (Rate Limiter: max 1 / 3s per origin)</h1>
+  <button id="flood-btn" type="button">Burst 10 notifications</button>
+  <pre id="out"></pre>
+  <script>
+    document.getElementById("flood-btn").addEventListener("click", () => {
+      let sent = 0;
+      for (let i = 1; i <= 10; i++) {
+        new Notification("Flood item #" + i, { body: "Burst item " + i });
+        sent++;
+      }
+      document.getElementById("out").textContent = "Dispatched " + sent + " constructor calls (only 1 should pass per 3s window).";
+    });
+  </script>
+</body>
+</html>

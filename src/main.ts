@@ -9,9 +9,28 @@ import {
 } from "./device_unlock";
 import { listen } from "@tauri-apps/api/event";
 import {
+  applySiteNotificationPermissionChange,
+  bootstrapNotificationsState,
+  closeNotifFeed,
+  handleNotificationActivatedEvent,
+  handleNotificationAddedEvent,
+  handleNotificationDismissedEvent,
+  handleNotificationPermissionCleared,
+  handleNotificationPermissionRequested,
+  refreshNotificationSettingsAndPerms,
+  registerNotificationCallbacks,
+  renderNotifBanners,
+  renderNotifPermBar,
+  syncTabNotificationPermission,
+} from "./notifications";
+import { syncChromeContainer } from "./tabs";
+import {
   type ClientTabCommand,
   apiAddBookmark,
   apiAddMessage,
+  apiIngestInternalNotification,
+  apiPurgeProfileNotifications,
+  apiSetNotificationsActiveProfile,
   apiArchiveConversation,
   apiApplyTabTranslationSegments,
   apiAutofillTabCredentials,
@@ -31,10 +50,15 @@ import {
   apiExecuteTabAction,
   apiExecuteTabUnsubscribeActor,
   apiExtractTabTranslationDom,
+  apiCopySecretToClipboard,
+  apiFillGeneratedPasswordInTab,
+  apiPickPasswordImportCsvFile,
   apiFocusWebview,
+  apiRespondTabMediaPermission,
   apiGetAudioState,
   apiGetConversation,
   apiListBookmarks,
+  apiSetNotificationsFeatureEnabled,
   apiListConversations,
   apiNavigateAndCaptureTab,
   apiNavigateTab,
@@ -101,8 +125,12 @@ import {
   sidecarGetMailAccounts,
   sidecarGetMailAttachmentData,
   sidecarGetMailCodes,
+  sidecarCommitPendingLogin,
+  sidecarDismissPendingLogin,
   sidecarGetMailStatus,
   sidecarGetModelConfig,
+  sidecarGetPendingLogins,
+  sidecarNeverSavePendingLogin,
   sidecarGetProviders,
   sidecarGetTranslationConfig,
   sidecarHideMailSender,
@@ -117,7 +145,20 @@ import {
   sidecarLockProfile,
   sidecarLogBehaviorEvent,
   sidecarLookupDomainRecipe,
+  sidecarCommitPasswordCsvImport,
+  sidecarCreateLogin,
+  sidecarDeleteLogin,
+  sidecarDiscardPasswordCsvImport,
+  sidecarExportPasswordsCsv,
+  sidecarGeneratePassword,
+  sidecarListLogins,
+  sidecarMatchLogins,
   sidecarMatchPasswordForUrl,
+  sidecarPreviewPasswordCsvImport,
+  sidecarReauthVault,
+  sidecarRemoveNeverSave,
+  sidecarRevealLoginSecret,
+  sidecarUpdateLogin,
   sidecarFetchNewsSettingsOnboard,
   sidecarManageNewsFeed,
   sidecarManageNewsTopic,
@@ -191,8 +232,8 @@ import {
   sidecarGetNoteDetailV2,
   sidecarSaveNoteV2,
 } from "./api";
-import {
-  closeWhisperSetupModal,
+import type { PasswordsLaneActions } from "./passwords_view";
+import { closeWhisperSetupModal,
   initAudioCaptureListeners,
   pauseOrResumeRecordingFlow,
   renderWhisperSetupModal,
@@ -237,7 +278,10 @@ import {
 import {
   bindMailIframeInteractions,
   buildMailIframeSrcdoc,
+  consumeRecentEmailLinkOpen,
+  findEmailIframeLinkLabel,
   normalizeEmailLinkUrl,
+  parseMailtoHref,
   refreshMailState,
   renderComposeTabView,
   renderEmailAgentRailCardsHtml,
@@ -310,6 +354,8 @@ import {
   isConvStreaming,
   isEffectiveWebEnabledForConv,
   isNotesV2Enabled,
+  isNotificationsV1Enabled,
+  isPasswordsV2Enabled,
   isPrivateChatOrigin,
   markTabOpening,
   MAX_AGENT_WIDTH_PX,
@@ -335,6 +381,7 @@ import {
 } from "./state";
 import { renderStatusLine, setErrorLogReportHandler } from "./status";
 import {
+  renderPasswordSaveBar,
   renderTabStrip,
   renderTopBar,
   scheduleWebviewLayoutSync,
@@ -473,6 +520,12 @@ async function refreshCompletedConversation(
           if (state.messageAnswerMeta[savedMsgId]) {
             msgObj.answer_meta = state.messageAnswerMeta[savedMsgId];
           }
+          if (state.messageCloudDisclosures[savedMsgId]) {
+            msgObj.cloud_private_disclosure = state.messageCloudDisclosures[savedMsgId];
+          }
+          if (state.messageRoutingSuggestions[savedMsgId]) {
+            msgObj.routing_suggestions = state.messageRoutingSuggestions[savedMsgId];
+          }
           seedUrlPreviewCacheFromDetail(state.activeDetail);
         }
       }
@@ -593,6 +646,7 @@ function getLastTurnTelemetryContext(
   model: string;
   sourceCount: number;
   charsCut: number;
+  hasUntrustedSources: boolean;
 } {
   const detail = state.activeDetail;
   const msgs = detail?.conversation.id === convId ? detail.messages : [];
@@ -602,6 +656,20 @@ function getLastTurnTelemetryContext(
     targetMsg?.model || fallbackAsst?.model || state.selectedModel || "planck3 (web)";
   let sourceCount = 0;
   let charsCut = 0;
+  let hasUntrustedSources = false;
+  const convOrigin = String(detail?.conversation.origin || "").toLowerCase();
+  if (
+    convOrigin === "mail" ||
+    convOrigin === "news" ||
+    convOrigin === "news_perspectives" ||
+    convOrigin === "drives"
+  ) {
+    hasUntrustedSources = true;
+  }
+  const citedList = targetMsg?.cited_sources ?? fallbackAsst?.cited_sources ?? [];
+  if (citedList.length > 0) {
+    hasUntrustedSources = true;
+  }
   const rawSids = targetMsg?.source_ids_json ?? fallbackAsst?.source_ids_json;
   if (rawSids) {
     try {
@@ -609,7 +677,18 @@ function getLastTurnTelemetryContext(
       if (Array.isArray(sids)) {
         sourceCount = sids.length;
         for (const sid of sids) {
-          const st = state.sourceStats[String(sid)];
+          const sidStr = String(sid);
+          if (/^(?:web|mail|mail_summary|drive|gdrive|onedrive|news|rss|bookmark|https?):/i.test(sidStr)) {
+            hasUntrustedSources = true;
+          }
+          const matchedSrc = detail?.sources?.find((s) => s.id === sidStr);
+          if (
+            matchedSrc?.url &&
+            /^(?:https?:|satzmail:|satzdrive:|gdrive:|onedrive:)/i.test(matchedSrc.url)
+          ) {
+            hasUntrustedSources = true;
+          }
+          const st = state.sourceStats[sidStr];
           if (st?.was_cut) {
             charsCut += Math.max(0, (st.chars_captured || 0) - (st.chars_sent || 0));
           }
@@ -620,7 +699,7 @@ function getLastTurnTelemetryContext(
     }
   }
   const prompt = state.lastPromptByConv[convId] ?? "";
-  return { prompt, model, sourceCount, charsCut };
+  return { prompt, model, sourceCount, charsCut, hasUntrustedSources };
 }
 
 function nextEffortTier(prev?: EffortLevel | string): EffortLevel {
@@ -647,6 +726,7 @@ function recordHarnessOutcomeSignal(
     mailEnabled?: boolean;
     targetModel?: string;
     effortLevel?: EffortLevel | string;
+    hasUntrustedSources?: boolean;
   }
 ): void {
   if (!state.sidecar.online) return;
@@ -673,6 +753,7 @@ function recordHarnessOutcomeSignal(
     mail_enabled: Boolean(opts.mailEnabled ?? state.mailContextEnabled),
     target_model: opts.targetModel ?? "",
     ...(eff ? { effort_level: eff } : {}),
+    ...(opts.hasUntrustedSources ? { has_untrusted_sources: true } : {}),
   }).then((res) => {
     if (res.ok && res.policy) {
       state.routingPolicy = res.policy;
@@ -1050,11 +1131,25 @@ function getOnboardingActions(): OnboardingActions {
     onLinkExistingLocalFolder: async () => {
       const res = await sidecarBrowseLocalModel("directory", t("settings.lm_point_title"));
       if (!res.ok || !res.path) return;
-      const linkRes = await sidecarPointLocalModel({
+      let linkRes = await sidecarPointLocalModel({
         role_slot: "chat_llm",
         path: res.path,
         set_active: true,
       });
+      if (!linkRes.ok && linkRes.requires_trust_confirmation && linkRes.sha256) {
+        const accepted = await openTrustCheckpointDialog(
+          linkRes.sha256,
+          linkRes.path || res.path
+        );
+        if (accepted) {
+          linkRes = await sidecarPointLocalModel({
+            role_slot: "chat_llm",
+            path: res.path,
+            set_active: true,
+            trust_unverified: true,
+          });
+        }
+      }
       if (linkRes.ok) {
         syncConfiguredChatModel(linkRes, true);
         state.modelConfigStatusMsg =
@@ -1498,36 +1593,352 @@ async function saveExportedFileToDisk(opts: {
   });
 }
 
+async function openTrustCheckpointDialog(
+  sha256Hex: string,
+  filePath: string
+): Promise<boolean> {
+  return await new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    const cleanup = (ok: boolean) => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      overlay.remove();
+      resolve(ok);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanup(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    overlay.innerHTML = `
+      <div class="card profile-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("settings.lm_trust_modal_title"))}">
+        <div class="card-h">
+          ${icon("lock", "ico-sm")}
+          <b>${escapeHtml(t("settings.lm_trust_modal_title"))}</b>
+          <button id="lm-trust-close-btn" type="button" class="btn btn--ghost btn--s end">${escapeHtml(t("common.cancel"))}</button>
+        </div>
+        <div class="section">
+          <div class="muted">${escapeHtml(t("settings.lm_trust_modal_body"))}</div>
+          <div class="muted"><code>${escapeHtml(filePath)}</code></div>
+          <input class="input" type="text" readonly value="${escapeHtml(sha256Hex)}" />
+          <div class="form-row">
+            <button id="lm-trust-confirm-btn" type="button" class="btn btn--danger">${escapeHtml(t("settings.lm_trust_confirm_btn"))}</button>
+            <button id="lm-trust-cancel-btn" type="button" class="btn btn--ghost">${escapeHtml(t("common.cancel"))}</button>
+          </div>
+        </div>
+      </div>
+    `;
+    overlay.querySelector("#lm-trust-close-btn")?.addEventListener("click", () => cleanup(false));
+    overlay.querySelector("#lm-trust-cancel-btn")?.addEventListener("click", () => cleanup(false));
+    overlay.querySelector("#lm-trust-confirm-btn")?.addEventListener("click", () => cleanup(true));
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) cleanup(false);
+    });
+    document.body.appendChild(overlay);
+  });
+}
+
+async function openProfileDeleteDialog(
+  profileId: string,
+  initialPin?: string
+): Promise<{ status: "confirmed"; pin: string } | { status: "cancelled" }> {
+  return await new Promise((resolve) => {
+    const profName =
+      state.knowledge?.profile?.profiles?.find((p) => p.id === profileId)?.name || profileId;
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    let busy = false;
+    let modalError = "";
+    let pinVal = "";
+    let pinInit = (initialPin ?? "").trim();
+
+    const cleanupAndResolve = (res: { status: "confirmed"; pin: string } | { status: "cancelled" }) => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      overlay.remove();
+      resolve(res);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanupAndResolve({ status: "cancelled" });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+
+    const renderModal = () => {
+      const dis = busy ? "disabled" : "";
+      const activePin = pinVal || pinInit;
+      overlay.innerHTML = `
+        <div id="profile-delete-modal" class="card profile-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("profile.delete_modal_title"))}">
+          <div class="card-h">
+            ${icon("trash", "ico-sm")}
+            <b>${escapeHtml(t("profile.delete_modal_title"))}</b>
+            <button id="prof-del-close-btn" type="button" class="btn btn--ghost btn--s end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
+          </div>
+          <div class="section">
+            <div class="muted">${escapeHtml(t("profile.delete_modal_body", { name: profName }))}</div>
+            <ul class="muted">
+              <li>${escapeHtml(t("profile.delete_item_vault"))}</li>
+              <li>${escapeHtml(t("profile.delete_item_brain"))}</li>
+              <li>${escapeHtml(t("profile.delete_item_mail"))}</li>
+              <li>${escapeHtml(t("profile.delete_item_notes"))}</li>
+            </ul>
+            <input id="prof-del-pin-input" class="input pin" type="password" inputmode="numeric" maxlength="6" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${escapeHtml(t("profile.delete_pin_ph"))}" value="${escapeHtml(activePin)}" ${dis} />
+            ${modalError ? `<div class="muted danger">${escapeHtml(modalError)}</div>` : ""}
+            <div class="form-row">
+              <button id="prof-del-confirm-btn" type="button" class="btn btn--danger" ${dis}>${escapeHtml(t("profile.delete_confirm_btn"))}</button>
+              <button id="prof-del-cancel-btn" type="button" class="btn btn--ghost" ${dis}>${escapeHtml(t("common.cancel"))}</button>
+            </div>
+          </div>
+        </div>
+      `;
+      const pinEl = overlay.querySelector("#prof-del-pin-input") as HTMLInputElement | null;
+      pinEl?.addEventListener("input", () => {
+        pinVal = pinEl.value.trim();
+        pinInit = "";
+        modalError = "";
+      });
+      overlay.querySelector("#prof-del-close-btn")?.addEventListener("click", () => {
+        if (!busy) cleanupAndResolve({ status: "cancelled" });
+      });
+      overlay.querySelector("#prof-del-cancel-btn")?.addEventListener("click", () => {
+        if (!busy) cleanupAndResolve({ status: "cancelled" });
+      });
+      overlay.querySelector("#prof-del-confirm-btn")?.addEventListener("click", () => {
+        if (busy) return;
+        const chosenPin = (pinEl?.value ?? activePin).trim();
+        if (!/^\d{6}$/.test(chosenPin)) {
+          modalError = t("profile.delete_pin_required");
+          renderModal();
+          return;
+        }
+        cleanupAndResolve({ status: "confirmed", pin: chosenPin });
+      });
+    };
+
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay && !busy) {
+        cleanupAndResolve({ status: "cancelled" });
+      }
+    });
+    document.body.appendChild(overlay);
+    renderModal();
+  });
+}
+
+async function openProfileExportDialog(
+  profileId: string,
+  initialPin?: string
+): Promise<
+  | { cancelled: true }
+  | {
+      cancelled: false;
+      bundleB64: string;
+      filename: string;
+      profileName: string;
+      bytes: Uint8Array;
+    }
+> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    let mode: "recovery" | "passphrase" = "recovery";
+    let pinVal = (initialPin ?? "").trim();
+    let passphraseVal = "";
+    let needsPin = !pinVal && Date.now() >= state.passwordsReauthUntilMs;
+    let busy = false;
+    let modalError = "";
+    let recoveryCode = "";
+    let pendingExport: {
+      bundleB64: string;
+      filename: string;
+      profileName: string;
+      bytes: Uint8Array;
+    } | null = null;
+
+    const cleanup = (res: Parameters<typeof resolve>[0]) => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      overlay.remove();
+      resolve(res);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanup({ cancelled: true });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+
+    const renderDialog = () => {
+      const dis = busy ? "disabled" : "";
+      if (pendingExport && recoveryCode) {
+        overlay.innerHTML = `
+          <div id="profile-export-modal" class="card profile-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("profile.export_modal_title"))}">
+            <div class="card-h">
+              ${icon("lock", "ico-sm")}
+              <b>${escapeHtml(t("profile.export_modal_title"))}</b>
+            </div>
+            <div class="section">
+              <div class="banner">${escapeHtml(t("profile.export_recovery_notice"))}</div>
+              <div class="form-row">
+                <input id="prof-exp-recovery-code" class="input" type="text" readonly value="${escapeHtml(recoveryCode)}" />
+                <button id="prof-exp-copy-rec-btn" type="button" class="btn">${escapeHtml(t("profile.export_recovery_copy_btn"))}</button>
+              </div>
+              <div class="form-row">
+                <button id="prof-exp-save-rec-btn" type="button" class="btn btn--primary">${escapeHtml(t("profile.export_continue_save_btn"))}</button>
+              </div>
+            </div>
+          </div>
+        `;
+        overlay.querySelector("#prof-exp-copy-rec-btn")?.addEventListener("click", async () => {
+          const copied = await apiCopySecretToClipboard(recoveryCode, 60);
+          if (copied !== null) {
+            showAppToast(t("profile.export_recovery_copied"), "info");
+          }
+        });
+        overlay.querySelector("#prof-exp-save-rec-btn")?.addEventListener("click", () => {
+          if (pendingExport) cleanup({ cancelled: false, ...pendingExport });
+        });
+        return;
+      }
+
+      overlay.innerHTML = `
+        <div id="profile-export-modal" class="card profile-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("profile.export_modal_title"))}">
+          <div class="card-h">
+            ${icon("lock", "ico-sm")}
+            <b>${escapeHtml(t("profile.export_modal_title"))}</b>
+            <button id="prof-exp-close-btn" type="button" class="btn btn--ghost btn--s end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
+          </div>
+          <div class="section">
+            <div class="muted">${escapeHtml(t("profile.export_modal_hint"))}</div>
+            <div class="form-row">
+              <button id="prof-exp-mode-rec" type="button" class="btn ${mode === "recovery" ? "btn--primary" : ""}" ${dis}>${escapeHtml(t("profile.export_mode_recovery"))}</button>
+              <button id="prof-exp-mode-pass" type="button" class="btn ${mode === "passphrase" ? "btn--primary" : ""}" ${dis}>${escapeHtml(t("profile.export_mode_passphrase"))}</button>
+            </div>
+            ${
+              mode === "passphrase"
+                ? `<div class="form-row"><input id="prof-exp-passphrase" class="input" type="password" maxlength="256" placeholder="${escapeHtml(t("profile.export_passphrase_ph"))}" value="${escapeHtml(passphraseVal)}" ${dis} /></div>`
+                : ""
+            }
+            ${
+              needsPin
+                ? `<div class="form-row"><input id="prof-exp-pin" class="input pin" type="password" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.export_pin_ph"))}" value="${escapeHtml(pinVal)}" ${dis} /></div>`
+                : ""
+            }
+            ${modalError ? `<div class="banner danger">${escapeHtml(modalError)}</div>` : ""}
+            <div class="form-row">
+              <button id="prof-exp-submit-btn" type="button" class="btn btn--primary" ${dis}>
+                ${busy ? `<span class="satz-spinner" aria-hidden="true"></span>` : ""}
+                <span>${escapeHtml(busy ? t("profile.exporting_short") : t("profile.export_start_btn"))}</span>
+              </button>
+              <button id="prof-exp-cancel-btn" type="button" class="btn btn--ghost btn--s end" ${dis}>${escapeHtml(t("common.cancel"))}</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      overlay.querySelector("#prof-exp-close-btn")?.addEventListener("click", () => {
+        if (!busy) cleanup({ cancelled: true });
+      });
+      overlay.querySelector("#prof-exp-cancel-btn")?.addEventListener("click", () => {
+        if (!busy) cleanup({ cancelled: true });
+      });
+      overlay.querySelector("#prof-exp-mode-rec")?.addEventListener("click", () => {
+        if (busy) return;
+        mode = "recovery";
+        modalError = "";
+        renderDialog();
+      });
+      overlay.querySelector("#prof-exp-mode-pass")?.addEventListener("click", () => {
+        if (busy) return;
+        mode = "passphrase";
+        modalError = "";
+        renderDialog();
+      });
+      const syncInputs = () => {
+        const pEl = overlay.querySelector("#prof-exp-passphrase") as HTMLInputElement | null;
+        if (pEl) passphraseVal = pEl.value;
+        const pinEl = overlay.querySelector("#prof-exp-pin") as HTMLInputElement | null;
+        if (pinEl) pinVal = pinEl.value.trim();
+      };
+      overlay.querySelector("#prof-exp-submit-btn")?.addEventListener("click", async () => {
+        if (busy) return;
+        syncInputs();
+        if (mode === "passphrase" && passphraseVal.trim().length < 12) {
+          modalError = t("profile.export_passphrase_min");
+          renderDialog();
+          return;
+        }
+        if (needsPin && !/^\d{6}$/.test(pinVal)) {
+          modalError = t("profile.export_pin_required");
+          renderDialog();
+          return;
+        }
+        busy = true;
+        modalError = "";
+        renderDialog();
+        const res = await sidecarExportProfile(profileId, {
+          ...(pinVal ? { pin: pinVal } : {}),
+          ...(mode === "passphrase"
+            ? { passphrase: passphraseVal.trim() }
+            : { useRecoveryCode: true }),
+        });
+        busy = false;
+        if (!res.ok || !res.bundle_b64) {
+          if (res.reauth_required) {
+            needsPin = true;
+          }
+          modalError = res.error || t("main.profile_err_export");
+          renderDialog();
+          return;
+        }
+        state.passwordsReauthUntilMs = Date.now() + 60000;
+        const filename = res.filename || `${profileId}.satzprofile`;
+        const bytes = decodeBase64ToBytes(res.bundle_b64);
+        const ready = {
+          bundleB64: res.bundle_b64,
+          filename,
+          profileName: res.profile_name || profileId,
+          bytes,
+        };
+        if (res.recovery_code) {
+          recoveryCode = res.recovery_code;
+          pendingExport = ready;
+          renderDialog();
+          return;
+        }
+        cleanup({ cancelled: false, ...ready });
+      });
+    };
+
+    document.body.appendChild(overlay);
+    renderDialog();
+  });
+}
+
 async function handleExportProfile(profileId: string, pin?: string): Promise<void> {
   if (state.profileExportBusyId || state.profileUnlocking) return;
   state.profileExportBusyId = profileId;
   renderViewportRegion();
   try {
-    const res = await sidecarExportProfile(profileId, pin);
-    if (!res.ok || !res.bundle_b64) {
-      const msg = `${t("common.error_prefix")} ${res.error ?? t("main.profile_err_export")}`;
-      state.profileStatusMessage = msg;
-      showAppToast(msg, "danger");
-      if (!pin) {
-        window.requestAnimationFrame(() => {
-          const pinInput = document.querySelector(
-            `[data-profile-pin-input="${profileId}"]`
-          ) as HTMLInputElement | null;
-          pinInput?.focus();
-        });
-      }
+    const prep = await openProfileExportDialog(profileId, pin);
+    if (prep.cancelled) {
       return;
     }
-
-    const filename = res.filename || `${profileId}.satzprofile`;
-    const bytes = decodeBase64ToBytes(res.bundle_b64);
     const saveOutcome = await saveExportedFileToDisk({
-      filename,
+      filename: prep.filename,
       filterName: "Satz Profile Backup",
       extension: "satzprofile",
       mimeType: "application/octet-stream",
-      contentB64: res.bundle_b64,
-      bytes,
+      contentB64: prep.bundleB64,
+      bytes: prep.bytes,
     });
 
     if (saveOutcome.status === "cancelled") {
@@ -1545,11 +1956,11 @@ async function handleExportProfile(profileId: string, pin?: string): Promise<voi
 
     const okMsg = saveOutcome.path
       ? t("main.profile_exported_path", {
-          name: res.profile_name || profileId,
+          name: prep.profileName,
           path: saveOutcome.path,
         })
       : t("main.profile_exported", {
-          name: res.profile_name || profileId,
+          name: prep.profileName,
           filename: saveOutcome.filename,
         });
     state.profileStatusMessage = okMsg;
@@ -1598,6 +2009,11 @@ function maybeAutoOfferDeviceUnlock(): void {
 }
 
 async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
+  const activeProfileId = unlocked ? (state.knowledge.profile?.active_profile?.id ?? null) : null;
+  void apiSetNotificationsActiveProfile(activeProfileId).then((unread) => {
+    state.notifUnreadCount = unread;
+    void bootstrapNotificationsState();
+  });
   if (unlocked) deviceAutoOfferedFor = "";
   void refreshDeviceAuthStatus();
   state.digestRevision = null;
@@ -1632,6 +2048,7 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
     state.pendingSettingsCardIds = {};
     state.pendingTaskIds = {};
     state.messageUiCards = {};
+    state.messageCloudDisclosures = {};
     state.messageProposals = {};
     state.drivesStatus = null;
     state.drivesItems = [];
@@ -1648,6 +2065,13 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
     state.newsPerspectivesStream = null;
     state.googleOAuthSessionId = null;
     state.googleOAuthMessage = "";
+    state.pendingPasswords = [];
+    state.pendingPasswordChoiceById = {};
+    state.tabLoginMatches = {};
+    state.loginChooserOpen = false;
+    state.loginChooserTabId = null;
+    clearPasswordManagerSensitiveState();
+    renderPasswordBarRegion();
     const [kb, mCfg, pol] = await Promise.all([
       sidecarFetchKnowledge(),
       sidecarGetModelConfig(),
@@ -1825,6 +2249,10 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
       if (healthRes.notes) {
         state.notesTotalCount = Number(healthRes.notes.total_notes ?? 0);
       }
+    }
+    if (isPasswordsV2Enabled()) {
+      void refreshPendingPasswords();
+      void refreshPasswordsManagerState();
     }
     if (acctsRes.unlocked && state.mailAccounts.length === 0) {
       state.mailAccounts = acctsRes.accounts ?? [];
@@ -2521,6 +2949,7 @@ function isSettingsSurfaceVisible(): boolean {
   return (
     state.showKnowledgeView ||
     state.activeTabId === "settings-manual" ||
+    state.activeTabId === "passwords-lane" ||
     state.activeTabId === "news-settings-manual" ||
     state.activeDetail?.conversation.origin === "settings"
   );
@@ -2622,6 +3051,21 @@ function applySettingsCardSideEffects(cards: import("./types").SettingsUiCard[])
         renderViewportRegion();
         renderStatusLine();
       });
+    } else if (c.kind === "settings_status_card" && Boolean(d.open_passwords_lane)) {
+      const targetMode = String(d.mode || "view");
+      if (
+        targetMode === "view" ||
+        targetMode === "add" ||
+        targetMode === "import" ||
+        targetMode === "export" ||
+        targetMode === "never_save"
+      ) {
+        state.passwordsMode = targetMode;
+      }
+      if (typeof d.query === "string") {
+        state.passwordsQuery = d.query;
+      }
+      void openSettingsConversation(isPasswordsV2Enabled() ? "passwords-lane" : "settings-manual");
     }
   }
 }
@@ -2672,6 +3116,7 @@ async function runBackgroundAppUpdateDownload(silent = true): Promise<void> {
       metrics: { version: ver, silent },
     });
     showAppToast(t("settings.app_update_ready_toast", { version: ver }));
+    emitUpdateReadyNotification(ver);
   } else {
     state.appUpdateStatus.downloadedVersion = null;
     if (!silent) {
@@ -2727,6 +3172,7 @@ async function runAppUpdateCheck(silent = false): Promise<void> {
       state.appUpdateStatus.message = t("settings.app_update_ready", {
         version: res.availableVersion,
       });
+      emitUpdateReadyNotification(res.availableVersion);
       if (!silent) {
         showAppToast(t("settings.app_update_ready_toast", { version: res.availableVersion }));
       }
@@ -2870,7 +3316,12 @@ async function initApp(): Promise<void> {
         state.activeDetail?.conversation.origin === "notes" &&
         !state.commandBarOpen
       ) {
-        const notesSearch = document.getElementById("nv2-cmd-input") as HTMLInputElement | null;
+        let notesSearch = document.getElementById("nv2-cmd-input") as HTMLInputElement | null;
+        if (notesSearch && !notesSearch.offsetParent && state.notesPhonePane !== "library") {
+          state.notesPhonePane = "library";
+          renderViewportRegion();
+          notesSearch = document.getElementById("nv2-cmd-input") as HTMLInputElement | null;
+        }
         if (notesSearch && document.activeElement !== notesSearch) {
           notesSearch.focus();
           notesSearch.select();
@@ -2914,9 +3365,7 @@ async function initApp(): Promise<void> {
       input?.select();
     },
     onFillLogin: () => {
-      if (state.activeTabId !== "chat") {
-        void apiAutofillTabCredentials(state.activeTabId, false);
-      }
+      void handleFillShortcutForActiveTab();
     },
     onToggleAgentRail: () => {
       toggleAgentRail();
@@ -2952,6 +3401,13 @@ async function initApp(): Promise<void> {
       }
       if (state.recPopoverOpen) {
         state.recPopoverOpen = false;
+        renderTopBarRegion();
+        scheduleWebviewLayoutSync();
+        return;
+      }
+      if (state.loginChooserOpen) {
+        state.loginChooserOpen = false;
+        state.loginChooserTabId = null;
         renderTopBarRegion();
         scheduleWebviewLayoutSync();
         return;
@@ -3014,15 +3470,18 @@ async function initApp(): Promise<void> {
         state.openMenuConvId !== null ||
         state.openMenuBookmarkId !== null ||
         state.openCodesPopoverTabId !== null ||
+        state.siteNotifMenuOpenTabId !== null ||
         state.renamingConvId !== null ||
         state.renamingBookmarkId !== null
       ) {
         state.openMenuConvId = null;
         state.openMenuBookmarkId = null;
         state.openCodesPopoverTabId = null;
+        state.siteNotifMenuOpenTabId = null;
         state.renamingConvId = null;
         state.renamingBookmarkId = null;
         renderAllRegions();
+        scheduleWebviewLayoutSync();
         return;
       }
       if (state.telemetryOpen || state.profileMenuOpen) {
@@ -3031,6 +3490,15 @@ async function initApp(): Promise<void> {
         state.profileMenuOpen = false;
         renderRailRegion();
         if (hadTelemetry) scheduleWebviewLayoutSync();
+        return;
+      }
+      if (state.notifFeedMenuOpen) {
+        state.notifFeedMenuOpen = false;
+        renderRailRegion();
+        return;
+      }
+      if (state.notifFeedOpen) {
+        closeNotifFeed();
         return;
       }
       if (state.composerModelMenuOpen) {
@@ -3116,6 +3584,14 @@ async function initApp(): Promise<void> {
       railChanged = true;
     }
     if (
+      state.notifFeedOpen &&
+      !target.closest("#notif-feed-popover") &&
+      !target.closest("#rail-notifications-btn") &&
+      !target.closest("#notif-banners-more-btn")
+    ) {
+      closeNotifFeed();
+    }
+    if (
       state.showErrorLog &&
       !target.closest("#region-error-log-overlay") &&
       !target.closest("#status-error-log-btn")
@@ -3133,10 +3609,28 @@ async function initApp(): Promise<void> {
       changed = true;
     }
     if (
+      state.siteNotifMenuOpenTabId !== null &&
+      !target.closest(".notif-site-anchor") &&
+      !target.closest("#top-notif-quiet-chip")
+    ) {
+      state.siteNotifMenuOpenTabId = null;
+      renderTopBarRegion();
+      scheduleWebviewLayoutSync();
+    }
+    if (
       state.recPopoverOpen &&
       !target.closest(".rec-anchor")
     ) {
       state.recPopoverOpen = false;
+      renderTopBarRegion();
+      scheduleWebviewLayoutSync();
+    }
+    if (
+      state.loginChooserOpen &&
+      !target.closest(".pw-chooser-anchor")
+    ) {
+      state.loginChooserOpen = false;
+      state.loginChooserTabId = null;
       renderTopBarRegion();
       scheduleWebviewLayoutSync();
     }
@@ -3286,6 +3780,9 @@ async function initApp(): Promise<void> {
   window.addEventListener("resize", () => {
     applyUiSidebarWidths();
     scheduleWebviewLayoutSync();
+    if (state.notifBanners.length > 0) {
+      renderNotifBanners();
+    }
     if (state.onboardingTourStep !== null) {
       renderOnboardingTour();
     }
@@ -3353,6 +3850,24 @@ async function initApp(): Promise<void> {
     void handleOpenUrlAsTab(payload.url, extractDomain(payload.url), activate);
   });
 
+  await listen<{ url?: string }>("satz-email-link-open", (event) => {
+    const rawUrl = String(event.payload?.url ?? "").trim();
+    const safeUrl = normalizeEmailLinkUrl(rawUrl);
+    if (!safeUrl || consumeRecentEmailLinkOpen(safeUrl)) return;
+    const title = findEmailIframeLinkLabel(safeUrl) || extractDomain(safeUrl);
+    if (state.activeDetail?.conversation.origin === "mail") {
+      void openUrlInMailClientTab(safeUrl, title, true);
+    } else {
+      void handleOpenUrlAsTab(safeUrl, title, true);
+    }
+  });
+
+  await listen<{ uri?: string }>("satz-email-mailto-open", (event) => {
+    const rawUri = String(event.payload?.uri ?? "").trim();
+    if (!/^mailto:/i.test(rawUri)) return;
+    void openComposeTab(parseMailtoHref(rawUri));
+  });
+
   await listen<string>("menu-shortcut", (event) => {
     handleMenuShortcut(event.payload);
   });
@@ -3364,6 +3879,38 @@ async function initApp(): Promise<void> {
     await refreshTabsAndActivateAdded(curCid);
   });
 
+  await listen<{
+    request_id: string;
+    tab_id: string;
+    origin: string;
+    kind: "camera" | "microphone" | "camera_microphone" | "clipboard_read";
+  }>("tab-media-permission-request", (event) => {
+    const pl = event.payload;
+    if (!pl || !pl.tab_id || !pl.request_id || !pl.origin) return;
+    state.mediaPermissionRequestsByTab[pl.tab_id] = pl;
+    if (state.activeTabId === pl.tab_id) {
+      renderViewportRegion();
+      scheduleWebviewLayoutSync();
+    }
+  });
+
+  await listen<{
+    request_id?: string;
+    tab_id: string;
+    origin?: string;
+  }>("tab-media-permission-resolved", (event) => {
+    const pl = event.payload;
+    if (!pl || !pl.tab_id) return;
+    const existing = state.mediaPermissionRequestsByTab[pl.tab_id];
+    if (existing && (!pl.request_id || existing.request_id === pl.request_id)) {
+      delete state.mediaPermissionRequestsByTab[pl.tab_id];
+      if (state.activeTabId === pl.tab_id) {
+        renderViewportRegion();
+        scheduleWebviewLayoutSync();
+      }
+    }
+  });
+
   await listen<{ code?: number | null }>("sidecar-crashed", (event) => {
     const exitCode = event.payload?.code ?? "unknown";
     pushClientUiError(
@@ -3373,9 +3920,144 @@ async function initApp(): Promise<void> {
     renderStatusLine();
   });
 
+  await listen<{
+    tab_id?: string;
+    locked?: boolean;
+    pending?: import("./types").PendingLoginItem;
+  }>("satz://password-pending", (event) => {
+    if (!isPasswordsV2Enabled()) return;
+    const p = event.payload?.pending;
+    if (p && p.pending_id) {
+      const mergedItem: import("./types").PendingLoginItem = {
+        ...p,
+        tab_id: event.payload?.tab_id,
+        locked: Boolean(event.payload?.locked ?? p.locked),
+      };
+      state.pendingPasswords = [
+        mergedItem,
+        ...state.pendingPasswords.filter((it) => it.pending_id !== mergedItem.pending_id),
+      ];
+      renderPasswordBarRegion();
+    } else {
+      void refreshPendingPasswords();
+    }
+  });
+
+  registerNotificationCallbacks({
+    onSelectConversation: async (conversationId, targetTabId) => {
+      await selectConversation(
+        conversationId,
+        targetTabId ? { targetTabId } : undefined
+      );
+    },
+    onRefreshActiveDetail: async (conversationId) => {
+      if (state.activeDetail?.conversation.id === conversationId) {
+        const detail = await apiGetConversation(conversationId);
+        if (detail) {
+          state.activeDetail = detail;
+          renderAllRegions();
+        }
+      }
+    },
+    onOpenSettings: async (section) => {
+      if (section === "models") {
+        state.settingsAccordionOpen.models = true;
+      } else if (section === "notifications") {
+        state.settingsAccordionOpen.notifications = true;
+      }
+      await openSettingsConversation("settings-manual");
+      if (section === "notifications") {
+        await refreshNotificationSettingsAndPerms();
+        renderAllRegions();
+        window.setTimeout(() => {
+          document.getElementById("settings-notifications-acc")?.scrollIntoView({ block: "nearest" });
+        }, 40);
+      }
+    },
+    onFocusTab: (tabId) => {
+      focusSiteTabSoon(tabId);
+    },
+    onRenderRail: () => {
+      renderRailRegion();
+    },
+    onToast: (msg, variant) => {
+      showAppToast(msg, variant ?? "info");
+    },
+  });
+
+  await listen<import("./types").NotificationAddedEvent>("notification-added", (event) => {
+    handleNotificationAddedEvent(event.payload);
+  });
+
+  await listen<import("./types").NotificationActivateResult>("notification-activated", (event) => {
+    void handleNotificationActivatedEvent(event.payload);
+  });
+
+  await listen<import("./types").PendingNotificationPermRequest>(
+    "notification-permission-requested",
+    (event) => {
+      handleNotificationPermissionRequested(event.payload, () => {
+        renderNotifPermBarRegion();
+        renderTopBarRegion();
+      });
+    }
+  );
+
+  await listen<{ tab_id?: string; origin?: string }>("notification-permission-quiet", (event) => {
+    if (!isNotificationsV1Enabled()) return;
+    const tid = String(event.payload?.tab_id || "").trim();
+    const orig = String(event.payload?.origin || "").trim();
+    if (!tid || !orig) return;
+    state.notifQuietBlockedByTab[tid] = orig;
+    if (state.activeTabId === tid) {
+      renderTopBarRegion();
+    }
+  });
+
+  await listen<{ tab_id?: string }>("notification-permission-cleared", (event) => {
+    const tid = String(event.payload?.tab_id || "").trim();
+    if (!tid) return;
+    handleNotificationPermissionCleared(tid, () => {
+      renderNotifPermBarRegion();
+      renderTopBarRegion();
+    });
+  });
+
+  await listen<{ id?: string; unread_count?: number }>("notification-dismissed", (event) => {
+    const nid = String(event.payload?.id || "").trim();
+    if (nid) {
+      handleNotificationDismissedEvent(nid, Number(event.payload?.unread_count ?? 0));
+    }
+  });
+
+  await listen<{ origin?: string; state?: string }>("notification-site-permission-updated", () => {
+    if (!isNotificationsV1Enabled()) return;
+    void refreshNotificationSettingsAndPerms().then(() => {
+      const curTab = state.activeDetail?.tabs.find((t) => t.id === state.activeTabId && t.kind === "site");
+      if (curTab?.url) {
+        void syncTabNotificationPermission(curTab.id, curTab.url).then(() => renderTopBarRegion());
+      } else {
+        renderTopBarRegion();
+      }
+      if (isSettingsSurfaceVisible()) {
+        renderViewportRegion();
+      }
+    });
+  });
+
+  await listen<{ reason?: string }>("notification-os-permission-hint", (event) => {
+    if (!isNotificationsV1Enabled() || state.notifSettings?.os_permission_hint_dismissed) return;
+    state.notifOsHintReason = String(event.payload?.reason || "os_denied");
+    if (isSettingsSurfaceVisible()) {
+      renderViewportRegion();
+    }
+  });
+
+  await apiSetNotificationsFeatureEnabled(isNotificationsV1Enabled());
   await ensureSystemConversationsAndRefreshLists();
   void initAudioCaptureListeners(getAudioUiCallbacks());
   renderAllRegions();
+  void bootstrapNotificationsState();
 
   void pollSidecarState();
 }
@@ -3465,9 +4147,7 @@ function handleMenuShortcut(cmd: string): void {
   } else if (cmd === "find_previous") {
     findStep("prev");
   } else if (cmd === "fill_login") {
-    if (state.activeTabId !== "chat") {
-      void apiAutofillTabCredentials(state.activeTabId, false);
-    }
+    void handleFillShortcutForActiveTab();
   }
 }
 
@@ -3696,6 +4376,7 @@ function isTabsAgentContext(): boolean {
     Boolean(tabId) &&
     tabId !== "chat" &&
     tabId !== "settings-manual" &&
+    tabId !== "passwords-lane" &&
     tabId !== "news-settings-manual" &&
     !tabId.startsWith("lane:") &&
     !tabId.startsWith("news-lane:") &&
@@ -3921,6 +4602,8 @@ function mountShellSkeleton(): void {
         <div id="region-chrome">
           <header class="top hidden" id="region-top"></header>
           <div class="tabs hidden" id="region-tab-strip"></div>
+          <div class="pw-save-bar hidden" id="region-pw-bar" role="region"></div>
+          <div class="notif-perm-bar hidden" id="region-notif-perm-bar" role="region"></div>
         </div>
         <div class="workspace-body stage" id="region-viewport"></div>
         <div id="region-toast" class="toast-host" aria-live="polite" aria-atomic="true"></div>
@@ -4184,18 +4867,39 @@ async function handleTabPageEvent(payload: TabPageEvent): Promise<void> {
   if (typeof payload.has_password_field === "boolean") {
     state.tabHasPasswordField[tab.id] = payload.has_password_field;
     const prevCanFill = Boolean(state.tabCanFillLogin[tab.id]);
-    if (payload.has_password_field && tab.url) {
+    if (isPasswordsV2Enabled() && tab.url) {
+      const m = await sidecarMatchLogins(tab.url);
+      if (m) state.tabLoginMatches[tab.id] = m;
+      state.tabCanFillLogin[tab.id] = Boolean(
+        m && ((m.primary?.length ?? 0) + (m.related?.length ?? 0) > 0 || m.legacy_available)
+      );
+    } else if (payload.has_password_field && tab.url) {
       const matched = await sidecarMatchPasswordForUrl(tab.url);
       state.tabCanFillLogin[tab.id] = matched;
     } else {
       state.tabCanFillLogin[tab.id] = false;
     }
-    if (prevCanFill !== Boolean(state.tabCanFillLogin[tab.id])) {
+    if (prevCanFill !== Boolean(state.tabCanFillLogin[tab.id]) || isPasswordsV2Enabled()) {
       renderTopBarRegion();
     }
   }
 
   if (payload.event_type === "load_finished") {
+    if (isNotificationsV1Enabled() && tab.url && tab.kind === "site") {
+      void syncTabNotificationPermission(tab.id, tab.url).then(() => {
+        if (state.activeTabId === tab.id) renderTopBarRegion();
+      });
+    }
+    if (isPasswordsV2Enabled() && tab.url && tab.kind === "site") {
+      void sidecarMatchLogins(tab.url).then((m) => {
+        if (!m) return;
+        state.tabLoginMatches[tab.id] = m;
+        state.tabCanFillLogin[tab.id] = Boolean(
+          (m.primary?.length ?? 0) + (m.related?.length ?? 0) > 0 || m.legacy_available
+        );
+        if (state.activeTabId === tab.id) renderTopBarRegion();
+      });
+    }
     const refreshed = await apiGetConversation(
       state.activeDetail.conversation.id
     );
@@ -4485,8 +5189,405 @@ function renderAllRegions(): void {
 function renderWorkspaceRegions(): void {
   renderTopBarRegion();
   renderTabStripRegion();
+  renderPasswordBarRegion();
   renderViewportRegion();
   renderStatusLine();
+}
+
+async function refreshPendingPasswords(): Promise<void> {
+  if (!isPasswordsV2Enabled()) {
+    state.pendingPasswords = [];
+    renderPasswordBarRegion();
+    return;
+  }
+  const res = await sidecarGetPendingLogins();
+  if (res.ok) {
+    if (!res.unlocked && res.locked_slot) {
+      state.pendingPasswords = [{ ...res.locked_slot, locked: true }];
+    } else {
+      state.pendingPasswords = res.pending ?? [];
+    }
+    renderPasswordBarRegion();
+  }
+}
+
+let passwordCopyIntervalId: number | null = null;
+
+function clearPasswordManagerSensitiveState(): void {
+  if (passwordCopyIntervalId !== null) {
+    window.clearInterval(passwordCopyIntervalId);
+    passwordCopyIntervalId = null;
+  }
+  state.passwordsList = [];
+  state.passwordsNeverSave = [];
+  state.passwordsSelectedId = null;
+  state.passwordsMode = "view";
+  state.passwordsReauthUntilMs = 0;
+  state.passwordsReauthPromptFor = null;
+  state.passwordsRevealedById = {};
+  state.passwordsCopyCountdown = null;
+  state.passwordsImportPreview = null;
+  state.passwordsGenDraft = null;
+  state.passwordsStatusMsg = "";
+  state.passwordsDeleteConfirmId = null;
+}
+
+function startPasswordCopyCountdown(loginId: string, field: "password"): void {
+  if (passwordCopyIntervalId !== null) {
+    window.clearInterval(passwordCopyIntervalId);
+    passwordCopyIntervalId = null;
+  }
+  state.passwordsCopyCountdown = { loginId, field, remainingSecs: 30 };
+  passwordCopyIntervalId = window.setInterval(() => {
+    const cur = state.passwordsCopyCountdown;
+    if (!cur || cur.remainingSecs <= 1) {
+      if (passwordCopyIntervalId !== null) {
+        window.clearInterval(passwordCopyIntervalId);
+        passwordCopyIntervalId = null;
+      }
+      state.passwordsCopyCountdown = null;
+    } else {
+      state.passwordsCopyCountdown = { ...cur, remainingSecs: cur.remainingSecs - 1 };
+    }
+    if (state.activeTabId === "passwords-lane") {
+      renderViewportRegion();
+    }
+  }, 1000);
+}
+
+async function refreshPasswordsManagerState(): Promise<void> {
+  if (!isPasswordsV2Enabled() || !state.knowledge.profile?.unlocked) {
+    clearPasswordManagerSensitiveState();
+    return;
+  }
+  const res = await sidecarListLogins({ sort: state.passwordsSort });
+  if (!res.ok) return;
+  state.passwordsList = res.logins;
+  state.passwordsNeverSave = res.never_save;
+  state.passwordsReauthUntilMs =
+    res.reauth_grace_seconds > 0 ? Date.now() + res.reauth_grace_seconds * 1000 : 0;
+  if (
+    state.passwordsSelectedId &&
+    !state.passwordsList.some((x) => x.id === state.passwordsSelectedId)
+  ) {
+    state.passwordsSelectedId = state.passwordsList[0]?.id ?? null;
+  } else if (!state.passwordsSelectedId && state.passwordsList.length > 0) {
+    state.passwordsSelectedId = state.passwordsList[0].id;
+  }
+  if (state.activeTabId === "passwords-lane") {
+    renderViewportRegion();
+  }
+}
+
+function getPasswordsLaneActions(): PasswordsLaneActions {
+  return {
+    onRefresh: async () => {
+      await refreshPasswordsManagerState();
+      renderViewportRegion();
+    },
+    onUnlockProfile: () => {
+      state.profilePromptOpen = true;
+      state.profilePromptDismissed = false;
+      renderAllRegions();
+    },
+    onOpenOriginUrl: (url, title) => {
+      void handleOpenUrlAsTab(url, title || extractDomain(url), true);
+    },
+    onCreateLogin: async (payload) => {
+      const res = await sidecarCreateLogin(payload);
+      if (res.ok) {
+        state.passwordsGenDraft = null;
+        state.passwordsMode = "view";
+        state.passwordsSelectedId = res.login?.id ?? null;
+        state.passwordsStatusMsg = "";
+        await refreshPasswordsManagerState();
+        showAppToast(t("pw.mgr.saved_toast"), "info");
+        renderViewportRegion();
+        return true;
+      }
+      state.passwordsStatusMsg = res.error || t("pw.mgr.save_failed");
+      showAppToast(state.passwordsStatusMsg, "danger");
+      renderViewportRegion();
+      return false;
+    },
+    onUpdateLogin: async (payload) => {
+      const res = await sidecarUpdateLogin(payload);
+      if (res.ok) {
+        state.passwordsGenDraft = null;
+        delete state.passwordsRevealedById[payload.id];
+        state.passwordsMode = "view";
+        state.passwordsStatusMsg = "";
+        await refreshPasswordsManagerState();
+        showAppToast(t("pw.mgr.updated_toast"), "info");
+        renderViewportRegion();
+        return true;
+      }
+      state.passwordsStatusMsg = res.error || t("pw.mgr.save_failed");
+      showAppToast(state.passwordsStatusMsg, "danger");
+      renderViewportRegion();
+      return false;
+    },
+    onDeleteLogin: async (id) => {
+      const res = await sidecarDeleteLogin(id);
+      if (res.ok) {
+        delete state.passwordsRevealedById[id];
+        if (state.passwordsSelectedId === id) {
+          state.passwordsSelectedId = null;
+        }
+        state.passwordsMode = "view";
+        state.passwordsStatusMsg = "";
+        await refreshPasswordsManagerState();
+        showAppToast(t("pw.mgr.deleted_toast"), "info");
+        renderViewportRegion();
+        return true;
+      }
+      state.passwordsStatusMsg = res.error || t("pw.mgr.save_failed");
+      showAppToast(state.passwordsStatusMsg, "danger");
+      renderViewportRegion();
+      return false;
+    },
+    onRevealLogin: async (id, pin) => {
+      const res = await sidecarRevealLoginSecret(id, pin ?? "");
+      if (res.ok && res.password !== undefined) {
+        state.passwordsRevealedById[id] = {
+          password: res.password,
+          history: res.history ?? [],
+        };
+        if (res.reauth_grace_seconds && res.reauth_grace_seconds > 0) {
+          state.passwordsReauthUntilMs = Date.now() + res.reauth_grace_seconds * 1000;
+        }
+        return { ok: true };
+      }
+      if (res.reauth_required) {
+        return { ok: false, reauthRequired: true };
+      }
+      return { ok: false, error: res.error || t("pw.mgr.reauth_failed") };
+    },
+    onReauthWithPin: async (pin) => {
+      const res = await sidecarReauthVault(pin);
+      if (res.ok) {
+        state.passwordsReauthUntilMs =
+          Date.now() + (res.reauth_grace_seconds ?? 300) * 1000;
+        return { ok: true };
+      }
+      return { ok: false, error: res.error || t("pw.mgr.reauth_failed") };
+    },
+    onCopyText: async (loginId, field, pin) => {
+      if (field === "username") {
+        const entry = state.passwordsList.find((x) => x.id === loginId);
+        if (!entry) return { ok: false, error: t("pw.mgr.save_failed") };
+        const copied = await apiCopySecretToClipboard(entry.username, 0);
+        if (copied !== null) {
+          showAppToast(t("pw.mgr.copied_user_toast"), "info");
+          return { ok: true };
+        }
+        return { ok: false, error: t("pw.mgr.copy_failed") };
+      }
+      let secret = state.passwordsRevealedById[loginId]?.password;
+      if (secret === undefined) {
+        const rev = await sidecarRevealLoginSecret(loginId, pin ?? "");
+        if (!rev.ok || rev.password === undefined) {
+          if (rev.reauth_required) return { ok: false, reauthRequired: true };
+          return { ok: false, error: rev.error || t("pw.mgr.reauth_failed") };
+        }
+        secret = rev.password;
+      }
+      const copied = await apiCopySecretToClipboard(secret, 30);
+      if (copied !== null) {
+        startPasswordCopyCountdown(loginId, "password");
+        showAppToast(t("pw.mgr.copied_pw_toast"), "info");
+        renderViewportRegion();
+        return { ok: true };
+      }
+      return { ok: false, error: t("pw.mgr.copy_failed") };
+    },
+    onGeneratePassword: async (opts) => {
+      const res = await sidecarGeneratePassword({
+        mode: opts.mode,
+        length: opts.length,
+        word_count: opts.wordCount,
+        digits: opts.digits,
+        symbols: opts.symbols,
+        avoid_ambiguous: opts.avoidAmbiguous,
+      });
+      if (res) {
+        state.passwordsGenDraft = {
+          mode: opts.mode,
+          length: opts.length,
+          wordCount: opts.wordCount,
+          digits: opts.digits,
+          symbols: opts.symbols,
+          avoidAmbiguous: opts.avoidAmbiguous,
+          password: res.password,
+          entropyBits: res.entropy_bits,
+          score: res.score,
+          label: res.label,
+        };
+        renderViewportRegion();
+      }
+    },
+    onPickAndPreviewCsv: async () => {
+      const path = await apiPickPasswordImportCsvFile();
+      if (!path) return;
+      const prev = await sidecarPreviewPasswordCsvImport({ path });
+      if (prev.ok) {
+        state.passwordsImportPreview = prev;
+        state.passwordsStatusMsg = "";
+      } else {
+        state.passwordsStatusMsg = prev.error || t("pw.mgr.import_failed");
+      }
+      renderViewportRegion();
+    },
+    onPreviewCsvText: async (csvText) => {
+      const prev = await sidecarPreviewPasswordCsvImport({ csv_text: csvText });
+      if (prev.ok) {
+        state.passwordsImportPreview = prev;
+        state.passwordsStatusMsg = "";
+      } else {
+        state.passwordsStatusMsg = prev.error || t("pw.mgr.import_failed");
+      }
+      renderViewportRegion();
+    },
+    onCommitCsvImport: async (previewId, policy, shred) => {
+      const res = await sidecarCommitPasswordCsvImport({
+        preview_id: previewId,
+        conflict_policy: policy,
+        shred_source: shred,
+      });
+      if (res.ok) {
+        state.passwordsImportPreview = null;
+        state.passwordsMode = "view";
+        state.passwordsStatusMsg = "";
+        await refreshPasswordsManagerState();
+        showAppToast(
+          t("pw.mgr.import_done_toast", {
+            added: res.added ?? 0,
+            updated: res.updated ?? 0,
+          }),
+          "info"
+        );
+        renderViewportRegion();
+      } else {
+        state.passwordsStatusMsg = res.error || t("pw.mgr.import_failed");
+        renderViewportRegion();
+      }
+    },
+    onDiscardCsvImport: async (previewId) => {
+      await sidecarDiscardPasswordCsvImport(previewId);
+      state.passwordsImportPreview = null;
+      renderViewportRegion();
+    },
+    onExportCsv: async (pin) => {
+      const res = await sidecarExportPasswordsCsv(pin ?? "");
+      if (res.ok && res.csv !== undefined) {
+        const fname = res.filename || "satz-passwords.csv";
+        const blob = new Blob([res.csv], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fname;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        state.passwordsMode = "view";
+        state.passwordsStatusMsg = "";
+        showAppToast(t("pw.mgr.exported_toast", { count: res.count ?? 0 }), "info");
+        renderViewportRegion();
+        return { ok: true };
+      }
+      if (res.reauth_required) {
+        return { ok: false, reauthRequired: true, error: res.error || t("pw.mgr.reauth_failed") };
+      }
+      state.passwordsStatusMsg = res.error || t("pw.mgr.reauth_failed");
+      showAppToast(state.passwordsStatusMsg, "danger");
+      renderViewportRegion();
+      return { ok: false, error: res.error };
+    },
+    onRemoveNeverSave: async (origin) => {
+      await sidecarRemoveNeverSave(origin);
+      await refreshPasswordsManagerState();
+      renderViewportRegion();
+    },
+  };
+}
+
+function renderPasswordBarRegion(): void {
+  renderPasswordSaveBar({
+    onCommit: (pendingId, opts) => {
+      const target = state.pendingPasswords.find((it) => it.pending_id === pendingId);
+      void (async () => {
+        const res = await sidecarCommitPendingLogin({
+          pending_id: pendingId,
+          username: opts.username,
+          create_new: opts.createNew,
+          login_id: opts.loginId,
+        });
+          if (res.ok) {
+            delete state.pendingPasswordChoiceById[pendingId];
+            state.pendingPasswords = state.pendingPasswords.filter((it) => it.pending_id !== pendingId);
+            renderPasswordBarRegion();
+            void refreshPasswordsManagerState();
+          const host = target?.host || target?.origin || "";
+          showAppToast(
+            res.action === "updated" ? t("pw.bar.updated_toast", { host }) : t("pw.bar.saved_toast", { host }),
+            "info"
+          );
+          if (state.activeDetail) {
+            const activeTab = state.activeDetail.tabs.find((tb) => tb.id === state.activeTabId);
+            if (activeTab?.url) {
+              const matched = await sidecarMatchPasswordForUrl(activeTab.url);
+              state.tabCanFillLogin[activeTab.id] = matched;
+              renderTopBarRegion();
+            }
+          }
+        } else if (res.error) {
+          showAppToast(res.error, "danger");
+        }
+      })();
+    },
+    onDismiss: (pendingId) => {
+      delete state.pendingPasswordChoiceById[pendingId];
+      state.pendingPasswords = state.pendingPasswords.filter((it) => it.pending_id !== pendingId);
+      renderPasswordBarRegion();
+      void sidecarDismissPendingLogin(pendingId);
+    },
+    onNeverSave: (pendingId, origin) => {
+      const target = state.pendingPasswords.find((it) => it.pending_id === pendingId);
+      delete state.pendingPasswordChoiceById[pendingId];
+      state.pendingPasswords = state.pendingPasswords.filter((it) => it.pending_id !== pendingId);
+      renderPasswordBarRegion();
+      void (async () => {
+        const res = await sidecarNeverSavePendingLogin({ pending_id: pendingId, origin });
+        if (res.ok) {
+          showAppToast(
+            t("pw.bar.never_saved_toast", { host: target?.host || origin }),
+            "info"
+          );
+        }
+      })();
+    },
+    onUnlock: () => {
+      state.profilePromptOpen = true;
+      state.profilePromptDismissed = false;
+      renderAllRegions();
+    },
+  });
+  renderNotifPermBarRegion();
+}
+
+function renderNotifPermBarRegion(): void {
+  renderNotifPermBar({
+    onSyncChrome: () => {
+      syncChromeContainer();
+    },
+    onAfterResolve: () => {
+      renderTopBarRegion();
+      if (isSettingsSurfaceVisible()) {
+        renderViewportRegion();
+      }
+    },
+  });
 }
 
 async function handleToggleBrainView(): Promise<void> {
@@ -4637,6 +5738,7 @@ function renderRailRegion(): void {
     },
     onLockProfile: async () => {
       state.revealedPasswords = {};
+      clearPasswordManagerSensitiveState();
       lastManualLockAt = Date.now();
       await sidecarLockProfile();
       state.profileStatusMessage = t("main.profile_locked");
@@ -4974,6 +6076,34 @@ function getNotesViewActions() {
   };
 }
 
+async function handleFillShortcutForActiveTab(): Promise<void> {
+  if (!state.activeDetail || state.activeTabId === "chat") return;
+  const tab = state.activeDetail.tabs.find((tb) => tb.id === state.activeTabId && tb.is_open);
+  if (!tab || tab.kind !== "site" || !tab.url) return;
+
+  if (!isPasswordsV2Enabled()) {
+    await apiAutofillTabCredentials(tab.id, false);
+    return;
+  }
+  if (!state.knowledge.profile?.unlocked) {
+    state.profilePromptOpen = true;
+    state.profilePromptDismissed = false;
+    renderAllRegions();
+    return;
+  }
+  const match = await sidecarMatchLogins(tab.url);
+  if (match) state.tabLoginMatches[tab.id] = match;
+  if (match && match.primary.length === 1 && match.related.length === 0) {
+    const filled = await apiAutofillTabCredentials(tab.id, false, match.primary[0].id);
+    if (filled) showAppToast(t("pw.fill.filled_toast"), "info");
+    return;
+  }
+  state.loginChooserOpen = true;
+  state.loginChooserTabId = tab.id;
+  renderTopBarRegion();
+  scheduleWebviewLayoutSync();
+}
+
 function renderTopBarRegion(): void {
   renderTopBar({
     onNavTab: (tabId, action) => {
@@ -5017,8 +6147,63 @@ function renderTopBarRegion(): void {
     onClipTabToNote: (tabId) => {
       void handleClipTabToNote(tabId);
     },
-    onAutofillTab: (tabId) => {
-      void apiAutofillTabCredentials(tabId, false);
+    onAutofillTab: (tabId, loginId) => {
+      state.loginChooserOpen = false;
+      state.loginChooserTabId = null;
+      renderTopBarRegion();
+      scheduleWebviewLayoutSync();
+      void apiAutofillTabCredentials(tabId, false, loginId).then((filled) => {
+        if (filled && isPasswordsV2Enabled()) {
+          showAppToast(t("pw.fill.filled_toast"), "info");
+        }
+      });
+    },
+    onToggleFillChooser: (tabId) => {
+      const opening = !(state.loginChooserOpen && state.loginChooserTabId === tabId);
+      state.loginChooserOpen = opening;
+      state.loginChooserTabId = opening ? tabId : null;
+      state.recPopoverOpen = false;
+      state.openCodesPopoverTabId = null;
+      renderTopBarRegion();
+      scheduleWebviewLayoutSync();
+      if (opening) {
+        const tab = state.activeDetail?.tabs.find((tb) => tb.id === tabId);
+        if (tab?.url) {
+          void sidecarMatchLogins(tab.url).then((m) => {
+            if (!m) return;
+            state.tabLoginMatches[tabId] = m;
+            if (state.loginChooserOpen && state.loginChooserTabId === tabId) {
+              renderTopBarRegion();
+            }
+          });
+        }
+      }
+    },
+    onGeneratePasswordTab: (tabId) => {
+      state.loginChooserOpen = false;
+      state.loginChooserTabId = null;
+      renderTopBarRegion();
+      scheduleWebviewLayoutSync();
+      void apiFillGeneratedPasswordInTab(tabId).then((ok) => {
+        if (ok) {
+          showAppToast(t("pw.fill.generated_toast"), "info");
+          void refreshPendingPasswords();
+        }
+      });
+    },
+    onOpenPasswordsLane: () => {
+      state.loginChooserOpen = false;
+      state.loginChooserTabId = null;
+      renderTopBarRegion();
+      scheduleWebviewLayoutSync();
+      void openSettingsConversation(isPasswordsV2Enabled() ? "passwords-lane" : "settings-manual");
+    },
+    onUnlockForPasswords: () => {
+      state.loginChooserOpen = false;
+      state.loginChooserTabId = null;
+      state.profilePromptOpen = true;
+      state.profilePromptDismissed = false;
+      renderAllRegions();
     },
     onToggleCodesPopover: (tabId) => {
       const opening = state.openCodesPopoverTabId !== tabId;
@@ -5034,6 +6219,37 @@ function renderTopBarRegion(): void {
         }
       }
       renderTopBarRegion();
+    },
+    onToggleSiteNotifMenu: (tabId) => {
+      const opening = state.siteNotifMenuOpenTabId !== tabId;
+      state.siteNotifMenuOpenTabId = opening ? tabId : null;
+      state.loginChooserOpen = false;
+      state.recPopoverOpen = false;
+      state.openCodesPopoverTabId = null;
+      renderTopBarRegion();
+      scheduleWebviewLayoutSync();
+      if (opening) {
+        const tab = state.activeDetail?.tabs.find((tb) => tb.id === tabId);
+        if (tab?.url) {
+          void syncTabNotificationPermission(tab.id, tab.url).then(() => {
+            if (state.siteNotifMenuOpenTabId === tabId) renderTopBarRegion();
+          });
+        }
+      }
+    },
+    onSetSiteNotifPerm: (tabId, origin, perm) => {
+      state.siteNotifMenuOpenTabId = null;
+      void applySiteNotificationPermissionChange(origin, perm).then(() => {
+        state.tabNotifPermByTab[tabId] = { origin, state: perm };
+        if (perm === "block") {
+          showAppToast(t("notif.muted_site_toast", { site: extractDomain(origin) }), "info");
+        }
+        renderTopBarRegion();
+        scheduleWebviewLayoutSync();
+        if (isSettingsSurfaceVisible()) {
+          renderViewportRegion();
+        }
+      });
     },
     onRunComparer: () => {
       void handleRunComparer("compare these");
@@ -5165,7 +6381,11 @@ async function loadSettingsPanelData(forceModelSync = false): Promise<void> {
     if (provReg) state.providerRegistry = provReg;
     if (trCfg && trCfg.ok) state.contentTranslationConfig = trCfg;
   }
-  await Promise.all([refreshMailState(), syncAppI18nState(true, true)]);
+  await Promise.all([
+    refreshMailState(),
+    syncAppI18nState(true, true),
+    refreshNotificationSettingsAndPerms(),
+  ]);
   if (state.knowledge.profile?.unlocked) {
     try {
       await refreshNewsState("settings");
@@ -5194,6 +6414,8 @@ async function openSettingsConversation(
     renderAllRegions();
     if (targetTab === "settings-manual") {
       void loadSettingsPanelData().then(() => renderAllRegions());
+    } else if (targetTab === "passwords-lane") {
+      void refreshPasswordsManagerState().then(() => renderAllRegions());
     } else if (targetTab === "news-settings-manual") {
       void refreshNewsState("settings")
         .catch(() => {})
@@ -5213,6 +6435,8 @@ async function openSettingsConversation(
     renderAllRegions();
     if (targetTab === "settings-manual") {
       await loadSettingsPanelData();
+    } else if (targetTab === "passwords-lane") {
+      await refreshPasswordsManagerState();
     } else if (targetTab === "news-settings-manual") {
       try {
         await refreshNewsState("settings");
@@ -5490,6 +6714,19 @@ async function handleSendPerspectivesTopic(
 
 let hfDownloadPollTimer: number | null = null;
 const hfNotifiedDownloads = new Set<string>();
+const updateNotifiedVersions = new Set<string>();
+
+function emitUpdateReadyNotification(ver: string): void {
+  const clean = (ver || "").trim();
+  if (!clean || !isNotificationsV1Enabled() || updateNotifiedVersions.has(clean)) return;
+  updateNotifiedVersions.add(clean);
+  void apiIngestInternalNotification("system", {
+    source_id: "update",
+    title: t("notif.sys_update_ready_title", { version: clean }),
+    body: t("notif.sys_update_ready_body"),
+    tag: `update:${clean}`,
+  });
+}
 
 function ensureHfDownloadPolling(): void {
   const hasRunning = state.hfDownloads.some(
@@ -5515,6 +6752,17 @@ function ensureHfDownloadPolling(): void {
           finishedNow = true;
           state.modelConfigStatusMsg = t("main.lm_dl_done", { repo: dl.repo_id });
           showAppToast(state.modelConfigStatusMsg);
+          if (isNotificationsV1Enabled()) {
+            const isVoice = /whisper/i.test(dl.repo_id);
+            void apiIngestInternalNotification("system", {
+              source_id: isVoice ? "voice_download" : "model_download",
+              title: isVoice
+                ? t("notif.sys_voice_done_title", { repo: dl.repo_id })
+                : t("notif.sys_model_done_title", { repo: dl.repo_id }),
+              body: isVoice ? t("notif.sys_voice_done_body") : t("notif.sys_model_done_body"),
+              tag: `dl:${dl.download_id}`,
+            });
+          }
         } else if (dl.state === "error" && !hfNotifiedDownloads.has(dl.download_id)) {
           hfNotifiedDownloads.add(dl.download_id);
           finishedNow = true;
@@ -5523,6 +6771,17 @@ function ensureHfDownloadPolling(): void {
             error: dl.error || "error",
           });
           showAppToast(state.modelConfigStatusMsg, "danger");
+          if (isNotificationsV1Enabled()) {
+            const isVoice = /whisper/i.test(dl.repo_id);
+            void apiIngestInternalNotification("system", {
+              source_id: isVoice ? "voice_download" : "model_download",
+              title: isVoice
+                ? t("notif.sys_voice_err_title")
+                : t("notif.sys_model_err_title", { repo: dl.repo_id }),
+              body: dl.error || "",
+              tag: `dl:${dl.download_id}`,
+            });
+          }
         }
       }
       const stillRunning = res.downloads.some(
@@ -5586,6 +6845,18 @@ function renderTabStripRegion(): void {
         });
         return;
       }
+      if (tabId === "passwords-lane") {
+        renderWorkspaceRegions();
+        void refreshPasswordsManagerState().then(() => {
+          if (
+            state.activeDetail?.conversation.origin === "settings" &&
+            state.activeTabId === "passwords-lane"
+          ) {
+            renderWorkspaceRegions();
+          }
+        });
+        return;
+      }
       if (tabId === "news-settings-manual") {
         renderWorkspaceRegions();
         void refreshNewsState("settings").then(() => {
@@ -5632,6 +6903,12 @@ function renderTabStripRegion(): void {
       }
       renderWorkspaceRegions();
       if (tabId !== "chat") {
+        const tab = state.activeDetail?.tabs.find((tb) => tb.id === tabId && tb.kind === "site");
+        if (tab?.url && isNotificationsV1Enabled()) {
+          void syncTabNotificationPermission(tab.id, tab.url).then(() => {
+            if (state.activeTabId === tab.id) renderTopBarRegion();
+          });
+        }
         focusSiteTabSoon(tabId);
       }
     },
@@ -5972,6 +7249,7 @@ function getKnowledgeActions(): KnowledgeActions {
       onLockProfile: async () => {
         state.revealedPasswords = {};
         state.profileImportDraft = null;
+        clearPasswordManagerSensitiveState();
         lastManualLockAt = Date.now();
       await sidecarLockProfile();
         state.profileStatusMessage = t("main.profile_locked");
@@ -6007,10 +7285,13 @@ function getKnowledgeActions(): KnowledgeActions {
         showAppToast(t("device.disabled_toast", { method }));
       },
       onDeleteProfile: async (profileId, pin) => {
+        const confirmRes = await openProfileDeleteDialog(profileId, pin);
+        if (confirmRes.status !== "confirmed") return;
         state.revealedPasswords = {};
-        const res = await sidecarDeleteProfile(profileId, pin);
+        const res = await sidecarDeleteProfile(profileId, confirmRes.pin);
         if (res.ok) {
           await deviceAuthRemove(profileId);
+          void apiPurgeProfileNotifications(profileId);
           void refreshDeviceAuthStatus();
         }
         state.profileStatusMessage = res.ok
@@ -6097,6 +7378,10 @@ function getKnowledgeActions(): KnowledgeActions {
           renderViewportRegion();
         }
       },
+      onOpenPasswordsLane: () => {
+        void openSettingsConversation(isPasswordsV2Enabled() ? "passwords-lane" : "settings-manual");
+      },
+      passwordsActions: getPasswordsLaneActions(),
       onSaveGoogleOAuthConfig: async (payload) => {
         const st = await sidecarSaveGoogleOAuthConfig(payload);
         state.googleOAuthStatus = st;
@@ -6234,7 +7519,19 @@ function getKnowledgeActions(): KnowledgeActions {
         renderViewportRegion();
       },
       onPointLocalModel: async (payload) => {
-        const res = await sidecarPointLocalModel(payload);
+        let res = await sidecarPointLocalModel(payload);
+        if (!res.ok && res.requires_trust_confirmation && res.sha256) {
+          const accepted = await openTrustCheckpointDialog(
+            res.sha256,
+            res.path || payload.path
+          );
+          if (accepted) {
+            res = await sidecarPointLocalModel({
+              ...payload,
+              trust_unverified: true,
+            });
+          }
+        }
         if (res.ok) {
           syncConfiguredChatModel(res, Boolean(payload.set_active));
           state.localModelPathDraft = "";
@@ -6720,6 +8017,10 @@ function getKnowledgeActions(): KnowledgeActions {
         }
         renderAllRegions();
       },
+      onNotificationsChanged: (msg, variant) => {
+        if (msg) showAppToast(msg, variant ?? "info");
+        renderTopBarRegion();
+      },
   };
 }
 
@@ -6767,6 +8068,13 @@ function renderViewportRegionInner(): void {
   if (state.activeTabId === "settings-manual") {
     clearAgentPanel();
     renderKnowledgeView(viewport, getKnowledgeActions(), null, false);
+    scheduleWebviewLayoutSync();
+    return;
+  }
+
+  if (state.activeTabId === "passwords-lane" && isPasswordsV2Enabled()) {
+    clearAgentPanel();
+    renderKnowledgeView(viewport, getKnowledgeActions(), "passwords", false);
     scheduleWebviewLayoutSync();
     return;
   }
@@ -7172,9 +8480,44 @@ function renderSiteTabViewport(viewport: HTMLElement): void {
     })();
   }
 
+  const mediaPermReq = state.mediaPermissionRequestsByTab[tab.id];
+  const curTabOrigin = (() => {
+    try {
+      return new URL(tab.url).origin;
+    } catch {
+      return "";
+    }
+  })();
+  const mediaKindLabel =
+    mediaPermReq?.kind === "camera"
+      ? t("media.perm_camera")
+      : mediaPermReq?.kind === "microphone"
+        ? t("media.perm_microphone")
+        : mediaPermReq?.kind === "clipboard_read"
+          ? t("media.perm_clipboard_read")
+          : t("media.perm_camera_microphone");
+  const mediaPromptText =
+    mediaPermReq?.kind === "clipboard_read"
+      ? t("media.perm_prompt_clipboard", { origin: mediaPermReq.origin })
+      : t("media.perm_prompt", { origin: mediaPermReq?.origin || "", kind: mediaKindLabel });
+  const mediaPermHtml =
+    mediaPermReq && (!curTabOrigin || curTabOrigin === mediaPermReq.origin)
+      ? `
+        <div class="media-perm-bar" role="region" aria-label="${escapeHtml(t("media.perm_bar_aria"))}">
+          ${icon(mediaPermReq.kind === "clipboard_read" ? "lock" : "mic", "ico-sm")}
+          <span class="media-perm-msg">${escapeHtml(mediaPromptText)}</span>
+          <div class="media-perm-actions">
+            <button type="button" class="btn btn--primary btn--s" data-media-perm-decide="allow" data-media-perm-req="${escapeHtml(mediaPermReq.request_id)}" data-media-perm-tab="${escapeHtml(tab.id)}">${escapeHtml(t("media.perm_allow"))}</button>
+            <button type="button" class="btn btn--secondary btn--s" data-media-perm-decide="block" data-media-perm-req="${escapeHtml(mediaPermReq.request_id)}" data-media-perm-tab="${escapeHtml(tab.id)}">${escapeHtml(t("media.perm_block"))}</button>
+          </div>
+        </div>
+      `
+      : "";
+
   viewport.innerHTML = `
     <div class="chat-view">
       <div class="viewport-primary">
+        ${mediaPermHtml}
         <div id="webview-slot-${escapeHtml(tab.id)}" class="webview-slot">
           ${
             tab.url === "about:blank"
@@ -7288,11 +8631,19 @@ function bindToolbarEvents(viewport: HTMLElement): void {
       toggleAgentRail();
     });
 
-  viewport.querySelectorAll("[data-autofill-tab]").forEach((btn) => {
+  viewport.querySelectorAll("[data-media-perm-decide]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const tabId = (btn as HTMLElement).getAttribute("data-autofill-tab");
-      if (tabId) {
-        void apiAutofillTabCredentials(tabId, false);
+      const el = btn as HTMLElement;
+      const decision = el.getAttribute("data-media-perm-decide");
+      const reqId = el.getAttribute("data-media-perm-req");
+      const tabId = el.getAttribute("data-media-perm-tab");
+      if ((decision === "allow" || decision === "block") && reqId) {
+        if (tabId) {
+          delete state.mediaPermissionRequestsByTab[tabId];
+        }
+        renderViewportRegion();
+        scheduleWebviewLayoutSync();
+        void apiRespondTabMediaPermission(reqId, decision);
       }
     });
   });
@@ -7417,6 +8768,7 @@ function getChatActions() {
         sourceCount: ctx.sourceCount,
         charsCut: ctx.charsCut,
         effortLevel: prevEffort,
+        hasUntrustedSources: ctx.hasUntrustedSources,
       });
       void handleSendChatMessage(text, images, { minEffort: nextEffort });
     },
@@ -7458,12 +8810,93 @@ function getChatActions() {
         sourceCount: ctx.sourceCount,
         charsCut: ctx.charsCut,
         targetModel: nextPlanckModel,
+        hasUntrustedSources: ctx.hasUntrustedSources,
       });
       state.userOverrodeModelInSession = true;
       state.selectedModel = nextPlanckModel;
       renderViewportRegion();
       renderStatusLine();
       void handleSendChatMessage(text, [], { forceCurrentModel: true });
+    },
+    onApplyRoutingSuggestion: (
+      kind: "enable_web" | "enable_mail" | "switch_model",
+      model: string,
+      prompt: string,
+      msgId?: string
+    ) => {
+      const conv = state.activeDetail?.conversation;
+      const convId = conv?.id ?? "";
+      if (msgId) {
+        delete state.messageRoutingSuggestions[msgId];
+        const msgObj = state.activeDetail?.messages.find((m) => m.id === msgId);
+        if (msgObj) {
+          msgObj.routing_suggestions = undefined;
+        }
+      }
+      if (kind === "enable_web") {
+        if (convId && isPrivateChatOrigin(conv?.origin)) {
+          state.privateOriginWebEnabled[convId] = true;
+        } else {
+          state.webSearchEnabled = true;
+        }
+        recordHarnessOutcomeSignal("manual_context_override", {
+          prompt,
+          webEnabled: true,
+        });
+        renderViewportRegion();
+        renderStatusLine();
+        void handleSendChatMessage(prompt, [], {
+          routeOverride: {
+            kind: "ask_model",
+            label: prompt,
+            destination: "chat",
+            privacy: "web",
+            leaves_machine: true,
+            auto_web: true,
+          },
+        });
+      } else if (kind === "enable_mail") {
+        state.mailContextEnabled = true;
+        recordHarnessOutcomeSignal("manual_context_override", {
+          prompt,
+          mailEnabled: true,
+        });
+        renderViewportRegion();
+        renderStatusLine();
+        void handleSendChatMessage(prompt, [], {
+          routeOverride: {
+            kind: "ask_model",
+            label: prompt,
+            destination: "chat",
+            privacy: "local only",
+            leaves_machine: false,
+            auto_mail: true,
+          },
+        });
+      } else if (kind === "switch_model" && model) {
+        const prevModel = state.selectedModel;
+        const nextModel = model as LocalModelId;
+        recordHarnessOutcomeSignal("manual_model_override", {
+          prompt,
+          modelId: prevModel,
+          targetModel: nextModel,
+        });
+        state.userOverrodeModelInSession = true;
+        state.selectedModel = nextModel;
+        renderViewportRegion();
+        renderStatusLine();
+        void handleSendChatMessage(prompt, [], {
+          forceCurrentModel: true,
+          routeOverride: {
+            kind: "ask_model",
+            label: prompt,
+            destination: `chat (${nextModel})`,
+            privacy: nextModel === "planck3 (web)" ? "web" : "cloud",
+            leaves_machine: true,
+            model: nextModel,
+          },
+        });
+      }
     },
     onOpenModelsSettings: () => {
       void openModelsSettings();
@@ -7476,6 +8909,7 @@ function getChatActions() {
         modelId: ctx.model,
         sourceCount: ctx.sourceCount,
         charsCut: ctx.charsCut,
+        hasUntrustedSources: ctx.hasUntrustedSources,
       });
     },
     onToggleWeb: () => {
@@ -7594,6 +9028,12 @@ function getChatActions() {
       state.activeTabId = tabId;
       renderWorkspaceRegions();
       if (tabId !== "chat") {
+        const tab = state.activeDetail?.tabs.find((tb) => tb.id === tabId && tb.kind === "site");
+        if (tab?.url && isNotificationsV1Enabled()) {
+          void syncTabNotificationPermission(tab.id, tab.url).then(() => {
+            if (state.activeTabId === tab.id) renderTopBarRegion();
+          });
+        }
         focusSiteTabSoon(tabId);
       }
     },
@@ -8141,13 +9581,23 @@ function getChatActions() {
         );
       });
     },
-    onSettingsCardConfirmGate: async (msgId: string, cardId: string, confirmToken: string, pin?: string) => {
+    onSettingsCardConfirmGate: async (msgId: string, cardId: string, confirmToken: string, pin?: string, alwaysAllow?: boolean) => {
       await withPendingSettingsCard(cardId, async () => {
+        const actionPayload: Record<string, unknown> = {};
+        if (pin) actionPayload.pin = pin;
+        if (alwaysAllow) actionPayload.always_allow = true;
         const res = await sidecarConfirmSettingsGate({
           confirm_token: confirmToken,
-          action_payload: pin ? { pin } : undefined,
+          action_payload: Object.keys(actionPayload).length > 0 ? actionPayload : undefined,
         });
         if (res.ok) {
+          if (res.client_tab_commands && res.client_tab_commands.length > 0 && state.activeDetail?.conversation.id) {
+            await executeClientTabCommands(
+              state.activeDetail.conversation.id,
+              res.client_tab_commands,
+              new Set<number>()
+            );
+          }
           if (res.google_oauth) state.googleOAuthStatus = res.google_oauth;
           if (res.refresh_hints?.includes("profile")) {
             await syncAfterProfileAuthChange(Boolean(state.knowledge.profile?.unlocked));
@@ -8158,6 +9608,16 @@ function getChatActions() {
           }
           if (res.refresh_hints?.some((h) => h.startsWith("news_"))) {
             await refreshNewsState("settings");
+          }
+          if (res.refresh_hints?.includes("passwords")) {
+            await refreshPasswordsManagerState();
+          }
+          if (res.refresh_hints?.includes("notifications")) {
+            await refreshNotificationSettingsAndPerms();
+            const curTab = state.activeDetail?.tabs.find((tb) => tb.id === state.activeTabId && tb.kind === "site");
+            if (curTab?.url) {
+              await syncTabNotificationPermission(curTab.id, curTab.url);
+            }
           }
         }
         updateSettingsCardState(msgId, cardId, (c) => ({
@@ -8524,11 +9984,13 @@ async function handleToggleAttachmentPreview(
     return;
   }
   const res = await sidecarGetMailAttachmentData(messageId, partId);
-  if (res.ok && res.data_url) {
+  if (res.ok) {
     state.previewedAttachments[key] = {
       filename: res.filename || "attachment",
-      mime: res.mime || "application/pdf",
-      data_url: res.data_url,
+      mime: res.mime || "application/octet-stream",
+      data_url: res.data_url || "",
+      text_preview: res.text_preview || "",
+      preview_allowed: res.preview_allowed !== false && Boolean(res.data_url || res.mime === "text/plain"),
       size: res.size || 0,
     };
     renderViewportRegion();
@@ -8832,6 +10294,12 @@ async function hydrateConversationPreviews(
     if (m.answer_meta && !state.messageAnswerMeta[m.id]) {
       state.messageAnswerMeta[m.id] = m.answer_meta;
     }
+    if (m.cloud_private_disclosure && !state.messageCloudDisclosures[m.id]) {
+      state.messageCloudDisclosures[m.id] = m.cloud_private_disclosure;
+    }
+    if (m.routing_suggestions && m.routing_suggestions.length > 0 && !state.messageRoutingSuggestions[m.id]) {
+      state.messageRoutingSuggestions[m.id] = m.routing_suggestions;
+    }
     if (m.result_shape && !state.messageResultShape[m.id]) {
       state.messageResultShape[m.id] = m.result_shape;
     }
@@ -8979,6 +10447,11 @@ async function selectConversation(
     }
     void sidecarAckWatchBadge(conversationId);
   }
+  if (state.notifBadgeConvIds.includes(conversationId)) {
+    state.notifBadgeConvIds = state.notifBadgeConvIds.filter(
+      (id) => id !== conversationId
+    );
+  }
 
   const detail = await apiGetConversation(conversationId);
   if (state.activeDetail && state.activeDetail.conversation.id === conversationId && isConvStreaming(conversationId)) {
@@ -8995,6 +10468,9 @@ async function selectConversation(
       if (m.answer_meta && !state.messageAnswerMeta[m.id]) {
         state.messageAnswerMeta[m.id] = m.answer_meta;
       }
+      if (m.cloud_private_disclosure && !state.messageCloudDisclosures[m.id]) {
+        state.messageCloudDisclosures[m.id] = m.cloud_private_disclosure;
+      }
       if (m.ui_cards && !state.messageUiCards[m.id]) {
         state.messageUiCards[m.id] = m.ui_cards;
       }
@@ -9004,6 +10480,12 @@ async function selectConversation(
     }
     const openTabs = detail.tabs.filter((t) => t.is_open);
     if (opts?.targetTabId) {
+      if (detail.conversation.origin === "mail" && opts.targetTabId.startsWith("lane:")) {
+        const lane = opts.targetTabId.slice(5);
+        if (lane === "inbox" || lane === "pings" || lane === "orders" || lane === "promos") {
+          state.mailActiveLane = lane;
+        }
+      }
       state.activeTabId = opts.targetTabId;
       syncDefaultAgentRailForActiveView();
     } else if (detail.conversation.origin === "mail") {
@@ -9391,6 +10873,7 @@ async function handleExecuteCommandRoute(
   state.showKnowledgeView = false;
   state.activeTabId = "chat";
   syncDefaultAgentRailForActiveView();
+  await apiSetNotificationsFeatureEnabled(isNotificationsV1Enabled());
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
   await handleSendChatMessage(question, [], { routeOverride: route });
@@ -9427,6 +10910,7 @@ async function handleStartSubmission(raw: string): Promise<void> {
   state.activeDetail = await apiGetConversation(conv.id);
   state.activeTabId = "chat";
   syncDefaultAgentRailForActiveView();
+  await apiSetNotificationsFeatureEnabled(isNotificationsV1Enabled());
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
   await handleSendChatMessage(question);
@@ -9448,6 +10932,7 @@ async function startDirectBrowsing(rawUrl: string, tabTitle?: string): Promise<v
   state.compareMode = false;
   state.activeTabId = tab.id;
   syncDefaultAgentRailForActiveView();
+  await apiSetNotificationsFeatureEnabled(isNotificationsV1Enabled());
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
 }
@@ -9477,6 +10962,7 @@ async function openUrlInMailClientTab(
     state.activeTabId = tab.id;
     syncDefaultAgentRailForActiveView();
   }
+  await apiSetNotificationsFeatureEnabled(isNotificationsV1Enabled());
   await ensureSystemConversationsAndRefreshLists();
   if (activate) {
     renderAllRegions();
@@ -9521,6 +11007,7 @@ async function handleCreateNewTab(): Promise<void> {
   state.compareMode = false;
   state.activeTabId = tab.id;
   syncDefaultAgentRailForActiveView();
+  await apiSetNotificationsFeatureEnabled(isNotificationsV1Enabled());
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
   void apiFocusWebview(null);
@@ -9558,6 +11045,7 @@ async function handleCloseTab(tabId: string): Promise<void> {
     state.activeTabId = remaining.length > 0 ? remaining[0].id : "chat";
     syncDefaultAgentRailForActiveView();
   }
+  await apiSetNotificationsFeatureEnabled(isNotificationsV1Enabled());
   await ensureSystemConversationsAndRefreshLists();
   renderAllRegions();
 }
@@ -10854,6 +12342,13 @@ async function handleSendChatMessage(
     if (streamRes.chat_artifacts && streamRes.chat_artifacts.length > 0) {
       extrasPayload.chat_artifacts = streamRes.chat_artifacts;
     }
+    if (streamRes.cloud_private_disclosure) {
+      extrasPayload.cloud_private_disclosure = streamRes.cloud_private_disclosure;
+    }
+    const routingSugs = streamRes.routing_info?.suggestions;
+    if (routingSugs && routingSugs.length > 0) {
+      extrasPayload.routing_suggestions = routingSugs;
+    }
     const extrasJson =
       Object.keys(extrasPayload).length > 0
         ? JSON.stringify(extrasPayload)
@@ -10897,6 +12392,12 @@ async function handleSendChatMessage(
     if (streamRes.chat_artifacts && streamRes.chat_artifacts.length > 0) {
       state.messageArtifacts[savedMsg.id] = streamRes.chat_artifacts;
     }
+    if (streamRes.cloud_private_disclosure) {
+      state.messageCloudDisclosures[savedMsg.id] = streamRes.cloud_private_disclosure;
+    }
+    if (routingSugs && routingSugs.length > 0) {
+      state.messageRoutingSuggestions[savedMsg.id] = routingSugs;
+    }
     const roleMutated = Boolean(
       streamRes.tools_used?.some(
         (t) =>
@@ -10925,6 +12426,7 @@ async function handleSendChatMessage(
         if (
           state.showKnowledgeView ||
           state.activeTabId === "settings-manual" ||
+          state.activeTabId === "passwords-lane" ||
           state.activeTabId === "news-settings-manual"
         ) {
           renderViewportRegion();
@@ -10936,6 +12438,7 @@ async function handleSendChatMessage(
           if (
             state.showKnowledgeView ||
             state.activeTabId === "settings-manual" ||
+            state.activeTabId === "passwords-lane" ||
             state.activeTabId === "news-settings-manual"
           ) {
             renderViewportRegion();
@@ -11047,6 +12550,12 @@ async function openEmailMessageTab(
   for (const m of baseDetail.messages) {
     if (m.answer_meta && !state.messageAnswerMeta[m.id]) {
       state.messageAnswerMeta[m.id] = m.answer_meta;
+    }
+    if (m.cloud_private_disclosure && !state.messageCloudDisclosures[m.id]) {
+      state.messageCloudDisclosures[m.id] = m.cloud_private_disclosure;
+    }
+    if (m.routing_suggestions && m.routing_suggestions.length > 0 && !state.messageRoutingSuggestions[m.id]) {
+      state.messageRoutingSuggestions[m.id] = m.routing_suggestions;
     }
     if (m.ui_cards && !state.messageUiCards[m.id]) {
       state.messageUiCards[m.id] = m.ui_cards;

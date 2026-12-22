@@ -493,6 +493,96 @@ class TestSatzCloudDrives(unittest.TestCase):
         self.assertTrue(sum_unlocked["google_drive_ready"])
         self.assertFalse(sum_unlocked["needs_drive_scope"])
 
+    def test_oauth_loopback_csrf_redirect_default_and_bearer_strip(self) -> None:
+        from unittest import mock
+        import urllib.error
+
+        # 1. Google Drive connect no longer defaults to a hardcoded hd parameter
+        self.rt.passwords.upsert_service_credential(
+            "GOOGLE_OAUTH",
+            username="",
+            password="",
+            extra={
+                "GOOGLE_OAUTH_CLIENT_ID": "test-client-id.apps.googleusercontent.com",
+                "GOOGLE_OAUTH_CLIENT_SECRET": "test-client-secret",
+            },
+        )
+        g_default = self.rt.drives.start_google_drive_connect()
+        try:
+            self.assertTrue(g_default["ok"])
+            self.assertNotIn("hd=", g_default["auth_url"])
+        finally:
+            self.rt.google_auth.stop_pending_servers()
+
+        # 2. OneDrive defaults redirect_host to 127.0.0.1 and preserves listener on CSRF state mismatch
+        od_start = self.rt.drives.onedrive_auth.start_login(client_id="od-test-client-id")
+        try:
+            self.assertTrue(od_start["ok"])
+            self.assertTrue(od_start["redirect_uri"].startswith("http://127.0.0.1:"))
+            od_qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(od_start["auth_url"]).query))
+
+            self.rt.drives.onedrive_auth._token_requester = lambda _u, _f: {
+                "access_token": "EwB.od-access",
+                "refresh_token": "M.od-refresh",
+                "expires_in": 3600,
+                "scope": "offline_access User.Read Files.Read.All",
+            }
+            self.rt.drives.onedrive_auth._userinfo_requester = lambda _t: {
+                "mail": "user@example.com",
+                "displayName": "Test User",
+            }
+
+            bad_od_cb = f"{od_qs['redirect_uri']}?code=bad&state=wrong-state"
+            try:
+                urllib.request.urlopen(bad_od_cb, timeout=5.0)
+                self.fail("Expected HTTP 400 on OneDrive OAuth state mismatch")
+            except urllib.error.HTTPError as he:
+                self.assertEqual(he.code, 400)
+
+            self.assertEqual(
+                self.rt.drives.onedrive_auth.get_status(session_id=od_start["session_id"])["session"]["status"],
+                "pending",
+            )
+            good_od_cb = f"{od_qs['redirect_uri']}?{urllib.parse.urlencode({'code': 'ok-code', 'state': od_qs['state']})}"
+            with urllib.request.urlopen(good_od_cb, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+            self.assertEqual(
+                self.rt.drives.onedrive_auth.get_status(session_id=od_start["session_id"])["session"]["status"],
+                "authorized",
+            )
+        finally:
+            self.rt.drives.onedrive_auth.stop_pending_servers()
+
+        # 3. Cross-origin redirects during Drive downloads strip Bearer Authorization headers
+        import satz_safe_fetch
+
+        seen_headers: list[dict[str, str]] = []
+        sample_bearer = "drive-bearer-sample-001"
+
+        def fake_single_hop(url, *, headers=None, **_kwargs):
+            seen_headers.append(dict(headers or {}))
+            if url.startswith("https://drive.example/"):
+                return (302, "Found", {"Location": "https://cdn.other.example/file.txt"}, b"", "93.184.216.34", False)
+            return (200, "OK", {}, b"hello-drive", "93.184.216.35", False)
+
+        with mock.patch.object(
+            satz_safe_fetch, "validate_public_http_url", side_effect=lambda u, **_kw: (u, ["93.184.216.34"])
+        ), mock.patch.object(satz_safe_fetch, "_single_hop_pinned", side_effect=fake_single_hop):
+            raw_dl = self.rt.drives._http_get_bytes_in_memory("https://drive.example/download", sample_bearer)
+        self.assertEqual(raw_dl, b"hello-drive")
+        self.assertEqual(seen_headers[0].get("Authorization"), f"Bearer {sample_bearer}")
+        self.assertNotIn("Authorization", seen_headers[1])
+
+        # 4. Highly-compressed zip bomb in DOCX is stopped cleanly by decompressed member/budget limits
+        from satz_drives import extract_docx_text_in_memory
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            big_xml = "<w:document><w:body><w:p><w:r><w:t>" + ("A" * (9 * 1024 * 1024)) + "</w:t></w:r></w:p></w:body></w:document>"
+            zf.writestr("word/document.xml", big_xml.encode("utf-8"))
+        with self.assertRaises(ValueError):
+            extract_docx_text_in_memory(buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

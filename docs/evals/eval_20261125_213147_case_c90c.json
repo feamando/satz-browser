@@ -22,5 +22,24 @@
     "must_contain": [],
     "forbidden_substrings": [],
     "min_answer_chars": 15
+  },
+  "last_run": {
+    "ran_at": "2026-12-21T14:02:33Z",
+    "mode": "deterministic",
+    "passed": true,
+    "local_gemma": {
+      "passed": true,
+      "skipped": false,
+      "summary": "local_gemma: PASS",
+      "failures": [],
+      "tools_used": []
+    },
+    "cloud": {
+      "passed": true,
+      "skipped": false,
+      "summary": "cloud: PASS",
+      "failures": [],
+      "tools_used": []
+    }
   }
 }

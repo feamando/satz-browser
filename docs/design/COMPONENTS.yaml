@@ -424,6 +424,9 @@ components:
   layer: molecule
   classes:
   - .asst-head
+  - .cloud-disclosure-chip
+  - .routing-suggestion-row
+  - .routing-suggestion-chip
   - .msg-actions
   - .act
   - .act-icon
@@ -774,6 +777,7 @@ components:
   - .msg-meta
   - .msg-text
   - .inline-page-link
+  - .link-host
   - .mail-body
   - .msg-sources
   - .stream
@@ -785,8 +789,11 @@ components:
   - .video-grid
   - .attach-img
   - .attach-embed
+  - .attach-text
+  - .attach-notice
   - .attach-email
   - .draft
+  - .draft-msg-preview
   - .gate
   - .acts
   - .ag-h
@@ -809,6 +816,14 @@ components:
   - .chat-video-thumb
   - .chat-video-play
   - .chat-inline-email
+  - .chat-email-reply
+  - .chat-email-head
+  - .chat-email-subj
+  - .chat-email-meta
+  - .chat-email-k
+  - .chat-email-v
+  - .chat-email-body
+  - .chat-email-sec
   - .msg-you-text
   - .msg-you-images
   - .msg-you-img-btn
@@ -851,6 +866,7 @@ components:
   - .settings-card-note
   - .settings-card-keys
   - .settings-card-actions
+  - .sc-gate-always
   - .settings-card-file-btn
   - .kb-app-lang-block
   - .kb-app-lang-meta
@@ -886,6 +902,9 @@ components:
   - .compare-tile
   - .tile-h
   - .webview-slot
+  - .media-perm-bar
+  - .media-perm-msg
+  - .media-perm-actions
   - .compare-view
   - .tile-addr
   prototype: docs/design/v2/organisms-v1.html#stage-h
@@ -1345,11 +1364,13 @@ components:
   - .nv2-library
   - .nv2-rail-head
   - .nv2-rail-acts
+  - .nv2-create-bar
+  - .nv2-filter-zone
+  - .nv2-tag-select-wrap
+  - .nv2-tag-select
   - .nv2-rec-wrap
   - .nv2-rec-btn
   - .nv2-filters
-  - .nv2-tags
-  - .nv2-tag-chip
   - .nv2-bulk-bar
   - .nv2-list
   - .nv2-row
@@ -1430,3 +1451,207 @@ components:
   states:
   - name: default
     label: Notes v2 library, glass command/ask bar, solid single-page editor, blocks and disclosures
+
+- id: organism.pw_save_bar
+  layer: molecule
+  classes:
+  - .pw-save-bar
+  - .pw-save-bar-lead
+  - .pw-save-bar-title
+  - .pw-save-bar-user
+  - .pw-save-bar-select
+  - .pw-save-bar-acts
+  prototype: src/tabs.ts#renderPasswordSaveBar
+  owner: passwords
+  status: v2-done
+  states:
+  - name: hidden
+    label: Hidden when no pending credential capture is staged
+  - name: save
+    label: Prompting to save a newly submitted login for the current origin
+  - name: update
+    label: Prompting to update an existing login password for a site
+  - name: locked
+    label: Vault locked notice prompting to unlock before saving
+
+- id: organism.pw_chooser_popover
+  layer: molecule
+  classes:
+  - .pw-chooser-anchor
+  - .pw-chooser-pop
+  - .pw-chooser-section
+  - .pw-chooser-item
+  - .pw-chooser-item-row
+  - .pw-chooser-sub
+  - .pw-chooser-empty
+  - .pw-chooser-sep
+  prototype: src/tabs.ts#renderTopBar
+  owner: passwords
+  status: v2-done
+  states:
+  - name: closed
+    label: Toolbar trigger pill showing saved login count or Unlock to fill
+  - name: open
+    label: Open chooser with primary/related groups, password generator, and Manage link
+
+- id: organism.pw_manager
+  layer: organism
+  classes:
+  - .pw-page
+  - .pw-shell
+  - .pw-toolbar
+  - .pw-toolbar-left
+  - .pw-sort-select
+  - .pw-toolbar-acts
+  - .pw-status-banner
+  - .pw-warn-banner
+  - .pw-err-banner
+  - .pw-split
+  - .pw-list
+  - .pw-list-empty
+  - .pw-list-item
+  - .pw-avatar
+  - .pw-list-meta
+  - .pw-list-title
+  - .pw-list-sub
+  - .pw-detail-pane
+  - .pw-detail-card
+  - .pw-empty-card
+  - .pw-empty-icon
+  - .pw-detail-head
+  - .pw-detail-title-wrap
+  - .pw-detail-acts
+  - .pw-detail-fields
+  - .pw-detail-row
+  - .pw-detail-lbl
+  - .pw-origin-chips
+  - .pw-secret-line
+  - .pw-notes-text
+  - .pw-hist-list
+  - .pw-hist-item
+  - .pw-form
+  - .pw-field
+  - .pw-form-acts
+  - .pw-check
+  - .pw-mt-3
+  - .pw-gen-box
+  - .pw-gen-row
+  - .pw-gen-controls
+  - .pw-gen-len
+  - .pw-gen-preview
+  - .pw-section-label
+  - .pw-import-summary
+  - .pw-import-badges
+  - .pw-import-policy
+  - .pw-never-list
+  - .pw-never-row
+  - .pw-reauth-card
+  - .pw-reauth-head
+  - .pw-mono
+  - .pw-muted
+  - .is-weak
+  - .is-good
+  - .is-strong
+  prototype: src/passwords_view.ts#renderPasswordsLaneHtml
+  owner: passwords
+  status: v2-done
+  states:
+  - name: locked
+    label: Empty state prompting profile unlock before viewing or managing logins
+  - name: master-detail
+    label: Searchable and sortable login list with detail reveal, clipboard countdown, and history
+  - name: form-generator
+    label: Add or edit login form with random/passphrase generator and entropy meter
+  - name: import-export
+    label: CSV import preview with conflict policy and verified plaintext export warning
+- id: molecule.notif_bell
+  layer: molecule
+  classes:
+  - .notif-bell
+  - .notif-badge-count
+  - .notif-conv-dot
+  prototype: docs/design/v2/notifications-v1.html#notif-bell
+  owner: notifications
+  status: v2-done
+  states:
+  - name: default
+    label: Bell button after Brain with unread count pill (1-9, 9+)
+  - name: dnd
+    label: Bell-off icon while Do Not Disturb is active
+- id: molecule.notif_banners
+  layer: molecule
+  classes:
+  - .notif-stack
+  - .notif-banner
+  - .is-closed-notice
+  - .notif-more-btn
+  - .notif-avatar
+  - .notif-avatar-img
+  - .notif-main
+  - .notif-meta-row
+  - .notif-source
+  - .notif-conv
+  - .notif-time
+  - .notif-title
+  - .notif-body
+  - .notif-badges
+  - .notif-pin-tag
+  - .notif-close
+  prototype: docs/design/v2/notifications-v1.html#notif-banners
+  owner: notifications
+  status: v2-done
+  states:
+  - name: stack
+    label: Bottom-left rail banner stack (up to 3 visible + overflow trigger)
+  - name: closed-notice
+    label: Fallback state when originating conversation is gone
+- id: organism.notif_feed
+  layer: organism
+  classes:
+  - .notif-feed-host
+  - .notif-feed
+  - .notif-feed-head
+  - .notif-feed-filters
+  - .notif-menu-pop
+  - .notif-undo-row
+  - .notif-feed-list
+  - .notif-group-hdr
+  - .notif-row
+  - .is-unread
+  - .notif-row-acts
+  - .notif-empty
+  prototype: docs/design/v2/notifications-v1.html#notif-feed
+  owner: notifications
+  status: v2-done
+  states:
+  - name: empty
+    label: Empty state with one-line explanation
+  - name: grouped-list
+    label: Today / Yesterday / Earlier paginated list with undo bar and Mute {site}
+- id: molecule.notif_perm_bar
+  layer: molecule
+  classes:
+  - .notif-perm-bar
+  - .notif-perm-lead
+  - .notif-perm-title
+  - .notif-perm-acts
+  - .notif-site-anchor
+  - .notif-site-btn
+  - .notif-quiet-chip
+  - .notif-site-menu
+  - .notif-site-menu-head
+  - .notif-site-seg
+  - .notif-settings-grid
+  - .notif-settings-sites
+  - .notif-site-row
+  - .notif-site-origin
+  prototype: docs/design/v2/notifications-v1.html#notif-perm-bar
+  owner: notifications
+  status: v2-done
+  states:
+  - name: prompt-bar
+    label: Gesture-triggered site notification permission bar queued below toolbar
+  - name: quiet-chip
+    label: Address bar bell-off quiet indicator and Allow / Block / Ask menu
+  - name: settings
+    label: Notification preferences grid and allowed/blocked sites management list

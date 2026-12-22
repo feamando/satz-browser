@@ -33,27 +33,31 @@ if str(SIDECAR_DIR) not in sys.path:
 
 from satz_brain import ADDRESS_LINE_RE, BOOKING_OR_TRACKING_RE, EMAIL_RE  # noqa: E402
 from satz_evals import (  # noqa: E402
-    _API_SECRET_RE,
-    _IBAN_RE,
     _PERSONAL_MAIL_DOMAINS,
-    _POSIX_USER_PATH_RE,
-    _URL_SECRET_PARAM_RE,
-    _WIN_USER_PATH_RE,
     sanitize_text_for_eval,
 )
-
-PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----"
+from satz_scrubber import (  # noqa: E402
+    API_SECRET_RE as _API_SECRET_RE,
+    IBAN_RE as _IBAN_RE,
+    PRIVATE_KEY_RE,
+    PROSE_SECRET_RE,
+    POSIX_USER_PATH_RE as _POSIX_USER_PATH_RE,
+    URL_SECRET_PARAM_RE as _URL_SECRET_PARAM_RE,
+    WIN_USER_PATH_RE as _WIN_USER_PATH_RE,
+    find_luhn_card_numbers,
+    scrub_prose_credentials,
 )
+
+VAULT_V2_FORMAT_RE = re.compile(r'"format"\s*:\s*"satz-vault/2"')
+VAULT_V2_PW_FIELD_RE = re.compile(r'"password"\s*:\s*"(?!\.\.\.|<)[^"]{3,}"')
 EXTRA_SECRET_RE = re.compile(
-    r"(?:github_pat_[0-9A-Za-z_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|"
-    r"sk_live_[0-9A-Za-z]{16,}|rk_live_[0-9A-Za-z]{16,}|"
-    r"TAURI_SIGNING_PRIVATE_KEY\s*[:=]\s*['\"]?[A-Za-z0-9+/=]{16,})"
+    r"TAURI_SIGNING_PRIVATE_KEY\s*[:=]\s*['\"]?[A-Za-z0-9+/=]{16,}"
 )
 
 BLOCKED_FILENAMES = {
     ".env",
     "vault.enc",
+    "vault.v1.bak.enc",
     "planck_store.sqlite",
     "mail.sqlite",
     "drives.sqlite",
@@ -70,7 +74,8 @@ TEXT_SCAN_EXTS = {
 }
 
 SYNTHETIC_TEST_MARKERS = re.compile(
-    r"(?:test|fake|mock|dummy|example|sample|placeholder|neverechoed|should_be_stripped|redacted|1234567890|abc123|0000)",
+    r"(?:test|fake|mock|dummy|example|sample|placeholder|neverechoed|should_be_stripped|redacted|"
+    r"initial-token|refreshed-token|hf-drive-token|1234567890|abc123|0000)",
     re.I,
 )
 SAFE_USERNAMES = {
@@ -93,7 +98,11 @@ SAFE_EMAIL_LITERALS = {
     "notifications@github.com",
     "noreply@github.com",
 }
-SAFE_EMAIL_DOMAIN_SUFFIXES = (".example", ".test", ".local", ".invalid", "@users.noreply.github.com")
+SAFE_EMAIL_DOMAIN_SUFFIXES = (
+    ".example", ".example.com", ".example.org", ".example.net",
+    "@example.com", "@example.org", "@example.net",
+    ".test", ".local", ".invalid", "@users.noreply.github.com",
+)
 RESTRICTED_DOMAINS = ("hellofresh.com", "hellofresh.de")
 EVAL_ANONYMIZED_EMAIL_RE = re.compile(r"^(?:sender|user)-\d+@")
 PROSE_BEARER_WORDS = {"token", "tokens", "header", "headers", "auth"}
@@ -168,14 +177,38 @@ def scan_text_content(
     )
     os_users = _active_usernames()
 
+    if (
+        not is_test_file
+        and low_rel not in ("scripts/security_audit.py", "sidecar/satz_passwords.py", "sidecar/satz_profile_bundle.py")
+        and VAULT_V2_FORMAT_RE.search(text)
+        and VAULT_V2_PW_FIELD_RE.search(text)
+    ):
+        findings.append(
+            {
+                "severity": "high",
+                "category": "vault_v2_plaintext",
+                "path": rel_posix,
+                "line": 1,
+                "snippet": '"format": "satz-vault/2" with plaintext password field',
+            }
+        )
+
     for line_no, line in enumerate(text.splitlines(), start=1):
         if "security-audit: allow" in line:
             continue
 
         # 1. Private key blocks & hard secret assignments (never permitted in repo files)
         if PRIVATE_KEY_RE.search(line) or EXTRA_SECRET_RE.search(line):
-            # Allow documentation regex examples describing the rule inside security_audit / pre_tool_guard / satz_evals
-            if not (low_rel in ("scripts/security_audit.py", "dev/agents/hooks/pre_tool_guard.py", "sidecar/satz_evals.py")):
+            # Allow documentation regex examples describing the rule inside security_audit / pre_tool_guard / satz_evals / satz_scrubber
+            if not (
+                low_rel
+                in (
+                    "scripts/security_audit.py",
+                    "dev/agents/hooks/pre_tool_guard.py",
+                    "sidecar/satz_evals.py",
+                    "sidecar/satz_scrubber.py",
+                )
+            ):
                 findings.append(
                     {
                         "severity": "high",
@@ -186,7 +219,7 @@ def scan_text_content(
                     }
                 )
 
-        # 2. Cloud/HF/API tokens
+        # 2. Cloud/HF/API/OAuth/JWT/Slack/AWS tokens
         for m in _API_SECRET_RE.finditer(line):
             tok = m.group(0)
             if tok.lower().startswith("bearer "):
@@ -197,7 +230,7 @@ def scan_text_content(
                     continue
             if is_test_file and SYNTHETIC_TEST_MARKERS.search(tok):
                 continue
-            if "security_audit.py" in low_rel or "pre_tool_guard.py" in low_rel:
+            if low_rel in ("scripts/security_audit.py", "dev/agents/hooks/pre_tool_guard.py", "sidecar/satz_scrubber.py"):
                 continue
             if "..." in tok or "<" in tok:
                 continue
@@ -210,6 +243,30 @@ def scan_text_content(
                     "snippet": f"{tok[:10]}...[redacted]",
                 }
             )
+
+        # 2b. Luhn-checked card numbers & credential prose outside test placeholders/docs
+        if low_rel not in ("scripts/security_audit.py", "dev/agents/hooks/pre_tool_guard.py", "sidecar/satz_scrubber.py"):
+            if not is_test_file:
+                for card_hit in find_luhn_card_numbers(line):
+                    findings.append(
+                        {
+                            "severity": "high",
+                            "category": "payment_card_number",
+                            "path": rel_posix,
+                            "line": line_no,
+                            "snippet": f"{card_hit[:4]}...[redacted-card]",
+                        }
+                    )
+            if not is_test_file and scrub_prose_credentials(line) != line:
+                findings.append(
+                    {
+                        "severity": "high",
+                        "category": "credential_prose",
+                        "path": rel_posix,
+                        "line": line_no,
+                        "snippet": scrub_prose_credentials(line).strip()[:100],
+                    }
+                )
 
         # 3. Secret URL params
         for m in _URL_SECRET_PARAM_RE.finditer(line):

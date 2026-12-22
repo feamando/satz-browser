@@ -27,6 +27,9 @@ on:
       - "package-lock.json"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     strategy:
@@ -37,10 +40,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: "npm"
@@ -55,10 +58,10 @@ jobs:
           node scripts/chat_results_check.mjs
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "./src-tauri -> target"
           cache-on-failure: true
@@ -67,7 +70,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Setup uv and Python 3.12 sidecar dependencies
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
@@ -76,11 +79,9 @@ jobs:
         run: |
           uv venv .venv --python 3.12
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
-            uv pip install --python .venv/Scripts/python.exe --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.0"
-            grep -vE '^\s*(#|$|torch)' sidecar/requirements-runtime.txt > .venv/ci-reqs.txt
-            uv pip install --python .venv/Scripts/python.exe --no-upgrade -r .venv/ci-reqs.txt
+            uv pip install --python .venv/Scripts/python.exe --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r sidecar/requirements-runtime-win-cpu.lock
           else
-            uv pip install --python .venv/bin/python -r sidecar/requirements-runtime.txt
+            uv pip install --python .venv/bin/python --require-hashes -r sidecar/requirements-runtime.lock
           fi
 
       - name: Verify cross-platform Python sidecar tests, parity & security audit
@@ -96,8 +97,9 @@ jobs:
             PY_BIN=".venv/bin/python"
           fi
           "$PY_BIN" scripts/release_version.py status
+          "$PY_BIN" scripts/prepare_sidecar_bundle.py --check-locks
           "$PY_BIN" scripts/security_audit.py scan --mode all
           "$PY_BIN" scripts/design_lint.py
           "$PY_BIN" scripts/validate_components_registry.py
           "$PY_BIN" dev/agents/hooks/pre_commit_dev_sync.py --check-only
-          "$PY_BIN" -m unittest sidecar.test_local_models sidecar.test_i18n sidecar.test_m16 sidecar.test_m18 sidecar.test_satz_models sidecar.test_settings_tools sidecar.test_web_harness sidecar.test_satz_news sidecar.test_telemetry sidecar.test_translation sidecar.test_profile_transfer sidecar.test_speedups_and_skills sidecar.test_harness_learning sidecar.test_unsubscribe_actor sidecar.test_whisper_notes sidecar.test_notes_v2_model sidecar.test_notes_v2_links sidecar.test_notes_v2_assets sidecar.test_notes_v2_capture sidecar.test_notes_v2_search sidecar.test_notes_v2_assist sidecar.test_notes_v2_brain sidecar.test_mail_summary sidecar.test_mail_news_search sidecar.test_contacts sidecar.test_news_orchestration sidecar.test_topic_suggestions sidecar.test_device_unlock sidecar.test_providers sidecar.test_shop_m0_spike sidecar.test_chat_intent sidecar.test_artifacts sidecar.test_answer_artifacts sidecar.test_compare_artifacts sidecar.test_shop_capture sidecar.test_shop_merge sidecar.test_shop_agnostic sidecar.test_locate_places sidecar.test_shop_m8_safety_telemetry sidecar.test_evals_and_redteam sidecar.test_dev_brain -v
+          "$PY_BIN" -m unittest sidecar.test_local_models sidecar.test_i18n sidecar.test_m16 sidecar.test_m18 sidecar.test_satz_models sidecar.test_settings_tools sidecar.test_web_harness sidecar.test_satz_news sidecar.test_telemetry sidecar.test_translation sidecar.test_profile_transfer sidecar.test_speedups_and_skills sidecar.test_harness_learning sidecar.test_unsubscribe_actor sidecar.test_whisper_notes sidecar.test_notes_v2_model sidecar.test_notes_v2_links sidecar.test_notes_v2_assets sidecar.test_notes_v2_capture sidecar.test_notes_v2_search sidecar.test_notes_v2_assist sidecar.test_notes_v2_brain sidecar.test_mail_summary sidecar.test_mail_news_search sidecar.test_contacts sidecar.test_news_orchestration sidecar.test_topic_suggestions sidecar.test_device_unlock sidecar.test_providers sidecar.test_password_vault sidecar.test_safe_fetch sidecar.test_shop_m0_spike sidecar.test_chat_intent sidecar.test_artifacts sidecar.test_answer_artifacts sidecar.test_compare_artifacts sidecar.test_shop_capture sidecar.test_shop_merge sidecar.test_shop_agnostic sidecar.test_locate_places sidecar.test_shop_m8_safety_telemetry sidecar.test_evals_and_redteam sidecar.test_dev_brain -v

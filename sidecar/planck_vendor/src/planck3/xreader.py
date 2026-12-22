@@ -91,10 +91,10 @@ def right_beyond_cut(p: dict) -> bool:
 
 # ── model ────────────────────────────────────────────────────────────────
 def load_backbone(checkpoint: str, use_checkpoint: bool = False):
-    import torch
     from scripts.generate import infer_arch
     from src.sgs_lm import SGSLanguageModel, migrate_state_dict
-    ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    from .ckpt_io import safe_torch_load
+    ck = safe_torch_load(checkpoint, map_location="cpu")
     state = migrate_state_dict(ck["model"] if "model" in ck else ck)
     arch = infer_arch(state)
     lm = SGSLanguageModel(**arch, return_hidden=True, use_checkpoint=use_checkpoint)
@@ -355,7 +355,8 @@ def train(points: list[Path], base_ckpt: str, tokenizer: str, out_dir: Path, nam
         raise SystemExit(f"tokenizer vocab {sp.get_piece_size()} != checkpoint vocab {arch['vocab_size']} ({tokenizer})")
     head = make_head(arch["d_f"])
     if init:
-        w0 = torch.load(init, map_location="cpu", weights_only=False)
+        from .ckpt_io import safe_torch_load
+        w0 = safe_torch_load(init, map_location="cpu")
         lm.load_state_dict(w0["lm"])
         head.load_state_dict(w0["head"])
         print(f"[xreader:{name}] starting from {init}", flush=True)
@@ -419,7 +420,8 @@ def train(points: list[Path], base_ckpt: str, tokenizer: str, out_dir: Path, nam
             if early_stop and since >= early_stop:
                 print(f"  [xreader:{name}] early stop: no better validation in {since} epoch(s)", flush=True)
                 break
-    w = torch.load(out_dir / "weights.pt", map_location=device)
+    from .ckpt_io import safe_torch_load
+    w = safe_torch_load(out_dir / "weights.pt", map_location=device)
     lm.load_state_dict(w["lm"])
     head.load_state_dict(w["head"])
     sv = _scores(lm, head, val, device, pad, cands_per_step)
@@ -455,7 +457,7 @@ class CrossReader:
     kind = "local"
 
     def __init__(self, checkpoint: str, device: str | None = None, prefix_cache: bool | None = None,
-                 quant: str | None = None, max_cands: int = 0):
+                 quant: str | None = None, max_cands: int = 0, is_hash_trusted=None):
         """quant='int8': dynamic int8 weights for every Linear layer (CPU only; the phone proxy).
         max_cands: read only the top k candidates (default MAX_CANDS), the rest score 0. Round 11: up to
         MAX_READ, beyond what the reader was trained on (the view check; reported as untrained at that k)."""
@@ -464,7 +466,7 @@ class CrossReader:
         from src.sgs_lm import SGSLanguageModel
         from .ckpt_io import load_sharded_or_pt, resolve_tokenizer_path
         self.torch = torch
-        ck = load_sharded_or_pt(checkpoint)
+        ck = load_sharded_or_pt(checkpoint, is_hash_trusted=is_hash_trusted)
         self.lm = SGSLanguageModel(**ck["arch"], return_hidden=True)
         incompat = self.lm.load_state_dict(ck["lm"], strict=False)
         missing = [k for k in incompat.missing_keys if not k.startswith("lm_head.")]

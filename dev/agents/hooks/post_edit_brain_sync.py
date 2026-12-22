@@ -14,6 +14,7 @@ from hook_common import (
     emit_noop,
     extract_candidate_paths,
     extract_tool_info,
+    filter_tracked_repo_paths,
     get_conversation_id,
     is_claude_payload,
     read_payload,
@@ -59,7 +60,11 @@ WRITE_TOOL_NAMES = {
 def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
     tool_name, args = extract_tool_info(payload)
     raw_paths = extract_candidate_paths(payload)
-    rel_paths = [to_repo_relative(p) for p in raw_paths]
+    # Only paths inside this git checkout (excluding security-private/) may be recorded or indexed.
+    raw_rels = [to_repo_relative(p) for p in raw_paths]
+    if raw_paths and all(r == "security-private" or r.startswith("security-private/") for r in raw_rels):
+        return {"action": "noop", "reason": "private_security_path"}
+    rel_paths = filter_tracked_repo_paths(raw_paths)
     err_text = str(payload.get("error") or payload.get("tool_error") or "").strip()
 
     # Fast local telemetry + error capture across all matched tool calls.

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Sign in - Acme Portal</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 32px; max-width: 420px; margin: 0 auto; }
+    .field { margin-bottom: 12px; display: flex; flex-direction: column; gap: 4px; }
+    input, button { padding: 8px 10px; font-size: 14px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+  </style>
+</head>
+<body>
+  <h1>Sign in to Acme Portal</h1>
+  <form id="login-form" action="#submitted" method="post">
+    <div class="field">
+      <label for="user-email">Email or username</label>
+      <input id="user-email" name="email" type="email" autocomplete="username" required />
+    </div>
+    <div class="field">
+      <label for="user-pass">Password</label>
+      <div class="row">
+        <input id="user-pass" name="password" type="password" autocomplete="current-password" required />
+        <button id="toggle-pw-btn" type="button">Show</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="search-distract">Site search (must never be treated as username)</label>
+      <input id="search-distract" name="search_query" type="search" />
+    </div>
+    <div class="field">
+      <button id="submit-btn" type="submit">Sign in</button>
+    </div>
+  </form>
+  <p id="status"></p>
+  <script>
+    document.getElementById("toggle-pw-btn").addEventListener("click", () => {
+      const p = document.getElementById("user-pass");
+      p.type = p.type === "password" ? "text" : "password";
+    });
+    document.getElementById("login-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      document.getElementById("status").textContent = "Submitted for " + document.getElementById("user-email").value;
+    });
+  </script>
+</body>
+</html>

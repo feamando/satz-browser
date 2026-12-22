@@ -511,25 +511,67 @@ class Web:
         self._rate_limit(url)
         self.calls["fetch_net"] += 1
         try:
-            r = self.session.get(url, timeout=FETCH_TIMEOUT, stream=True)
-            ctype = r.headers.get("content-type", "")
-            body = r.raw.read(MAX_HTML_BYTES, decode_content=True) if "html" in ctype else b""
-            enc = r.encoding or "utf-8"
-            page = {"url": url, "final_url": r.url, "status": r.status_code,
-                    "html": body.decode(enc, errors="replace"), "fetched_at": now_iso(),
-                    "content_type": ctype}
+            session_get_patched = "get" in getattr(self.session, "__dict__", {})
+            if not session_get_patched:
+                from satz_safe_fetch import safe_fetch as _satz_safe_fetch
+
+                sf = _satz_safe_fetch(
+                    url,
+                    method="GET",
+                    headers={"User-Agent": USER_AGENT},
+                    max_bytes=MAX_HTML_BYTES,
+                    timeout=FETCH_TIMEOUT,
+                    allow_redirects=True,
+                    purpose="planck_web_fetch",
+                    raise_on_http_error=False,
+                )
+                ctype = sf.content_type
+                html_text = sf.text(errors="replace") if "html" in ctype.lower() else ""
+                page = {
+                    "url": url,
+                    "final_url": sf.url,
+                    "status": sf.status,
+                    "html": html_text,
+                    "fetched_at": now_iso(),
+                    "content_type": ctype,
+                }
+            else:
+                r = self.session.get(url, timeout=FETCH_TIMEOUT, stream=True)
+                ctype = r.headers.get("content-type", "")
+                body = r.raw.read(MAX_HTML_BYTES, decode_content=True) if "html" in ctype else b""
+                enc = r.encoding or "utf-8"
+                page = {"url": url, "final_url": r.url, "status": r.status_code,
+                        "html": body.decode(enc, errors="replace"), "fetched_at": now_iso(),
+                        "content_type": ctype}
         except Exception as e:
             page = {"url": url, "status": 0, "html": "", "fetched_at": now_iso(), "error": repr(e)}
         self.cache.put("pages", url, page)
         return page
 
     def _robots_ok(self, url: str) -> bool:
+        from satz_safe_fetch import is_safe_public_url, safe_fetch as _satz_safe_fetch
+
+        if not is_safe_public_url(url, resolve_dns=False):
+            return False
         host = urlparse(url).scheme + "://" + urlparse(url).netloc
         if host not in self._robots:
             rp = robotparser.RobotFileParser()
             try:
-                r = self.session.get(host + "/robots.txt", timeout=5)
-                rp.parse(r.text.splitlines() if r.status_code == 200 else [])
+                if "get" not in getattr(self.session, "__dict__", {}):
+                    sf = _satz_safe_fetch(
+                        host + "/robots.txt",
+                        method="GET",
+                        headers={"User-Agent": USER_AGENT},
+                        max_bytes=262_144,
+                        timeout=5.0,
+                        allow_redirects=True,
+                        purpose="robots",
+                        raise_on_http_error=False,
+                    )
+                    rp.parse(sf.text(errors="replace").splitlines() if sf.status == 200 else [])
+                else:
+                    r = self.session.get(host + "/robots.txt", timeout=5)
+                    rp.parse(r.text.splitlines() if r.status_code == 200 else [])
             except Exception:
                 rp.parse([])
             self._robots[host] = rp

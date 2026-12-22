@@ -33,3 +33,10 @@ __pycache__/
 .pytest_cache/
 .venv/
 
+# Private security work (red-team audits, exploit notes, unpatched findings). Never commit.
+# Kept outside dev/ and docs/ so Dev Brain never indexes it into the tracked brain_index.sqlite.
+security-private/
+
+# Local gitignored agent telemetry (free-text error/transcript captures never belong in tracked files).
+dev/agents/behavior/local/
+

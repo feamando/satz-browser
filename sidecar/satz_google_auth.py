@@ -462,12 +462,13 @@ class GoogleOAuthManager:
                 self.end_headers()
                 self.wfile.write(body)
 
-                # Close loopback listener asynchronously right after writing response
-                def _shutdown_later() -> None:
-                    time.sleep(0.35)
-                    mgr._close_server(session_id)
+                # Close loopback listener asynchronously after final outcome; keep alive on CSRF state mismatch.
+                if not res.get("state_mismatch"):
+                    def _shutdown_later() -> None:
+                        time.sleep(0.35)
+                        mgr._close_server(session_id)
 
-                threading.Thread(target=_shutdown_later, daemon=True).start()
+                    threading.Thread(target=_shutdown_later, daemon=True).start()
 
         server = ThreadingHTTPServer(("127.0.0.1", bind_port), _CallbackHandler)
         actual_port = server.server_address[1]
@@ -551,9 +552,7 @@ class GoogleOAuthManager:
                 return {"ok": False, "error": sess["error"]}
             expected_state = str(sess.get("state") or "")
             if not state or not hmac.compare_digest(state.encode("utf-8"), expected_state.encode("utf-8")):
-                sess["status"] = "error"
-                sess["error"] = "Invalid OAuth CSRF state parameter."
-                return {"ok": False, "error": sess["error"]}
+                return {"ok": False, "error": "Invalid OAuth CSRF state parameter.", "state_mismatch": True}
             if error:
                 sess["status"] = "error"
                 sess["error"] = error

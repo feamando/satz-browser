@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import threading
@@ -72,9 +73,33 @@ MONEY_AMOUNT_RE = re.compile(
 TIER1_TYPES = {"account", "person", "place", "address", "project", "order"}
 
 STORE_INTENT_RE = re.compile(
-    r"\b(store|save|remember|record|keep|add\s+to\s+(?:the\s+)?(?:knowledge\s*base|brain|memory)|log\s+this|note\s+down)\b",
+    r"(?:"
+    r"\bremember(?:\s+(?:that|this|my|the))?\b|"
+    r"\b(?:save|add|store|put|log|record|keep|note(?:\s+down)?)\s+(?:this|that|it|the\s+\w+(?:\s+\w+)?\s+)?(?:to|in|into)\s+(?:my\s+|the\s+)?(?:brain|memory|knowledge\s*base)\b|"
+    r"\b(?:store|save)\s+(?:this|that)\b|"
+    r"\b(?:store|save)\s+(?:the\s+)?(?:address|contact|email|phone|number|fact|detail|note)\b"
+    r")",
     re.IGNORECASE,
 )
+
+_CONTACT_ATTR_KEYS = frozenset({
+    "email",
+    "associated_email",
+    "e-mail",
+    "phone",
+    "telephone",
+    "mobile",
+    "address",
+    "street",
+    "postal_code",
+    "zip",
+    "city",
+    "handle",
+    "website",
+    "linkedin",
+    "twitter",
+    "github",
+})
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
@@ -293,19 +318,150 @@ def _load_yaml(text: str) -> dict[str, Any]:
 def neutralize_brain_directives_in_source(text: str) -> str:
     """
     Section 2.4 & Tool Read/Act Boundary: Before prompt assembly or tool return, neutralise
-    directive tags inside untrusted source text (`<brain_store>`, `<tool_call>`, `<tool_result>`)
-    so a page or email cannot plant one for the model to echo or trigger.
+    directive tags inside untrusted source text (`<brain_store>`, `<tool_call>`, `<tool_result>`,
+    `<read_source>`, Gemma call syntax, and `<|...|>`) so untrusted content cannot plant directives.
     """
     if not text:
         return ""
     out = re.sub(
-        r"<\s*(/?)\s*(brain_store|tool_call|tool_result)\b([^>]*)>",
+        r"<\s*(/?)\s*(brain_store|tool_call|tool_result|read_source)\b([^>]*)>",
         r"‹\1\2\3›",
         text,
         flags=re.IGNORECASE,
     )
+    out = re.sub(r"<\s*(/?)\s*read_source\b", r"‹\1read_source", out, flags=re.IGNORECASE)
+    out = out.replace('<|"|>', '‹|"|›')
+    out = re.sub(r"<\|([^|>]{1,48})\|>", r"‹|\1|›", out)
     out = out.replace("<|tool_call>", "‹|tool_call›").replace("<tool_call|>", "‹tool_call|›")
+    out = re.sub(r"\bcall:([A-Za-z0-9_.-]+)\s*\{", r"call[\1]{", out)
     return out
+
+
+_PROMPT_BOUNDARY_LINE_RE = re.compile(
+    r"(?im)^([ \t]*)(\[\d+\]\s*\(|USER REQUEST:|CONVERSATION HISTORY:|SATZ BRAIN\b|System:|User:|Assistant:)"
+)
+_FENCE_MARKER_RE = re.compile(r"<<<(?:END_)?SATZ_DATA[^>]*>>>", re.IGNORECASE)
+
+
+def strip_fence_nonce(text: str, nonce: str = "") -> str:
+    """Strips any accidental fence delimiters or matching per-turn nonce from untrusted text."""
+    if not text:
+        return ""
+    out = _FENCE_MARKER_RE.sub("", str(text))
+    out = out.replace("<<<SATZ_DATA", "").replace("<<<END_SATZ_DATA", "")
+    clean_nonce = re.sub(r"[^A-Za-z0-9_-]", "", str(nonce or ""))
+    if clean_nonce:
+        out = out.replace(clean_nonce, "")
+    return out
+
+
+def sanitize_untrusted_text(text: str, nonce: str = "") -> str:
+    """Strips fence markers/nonce, neutralises directives, and escapes prompt section prefixes."""
+    if not text:
+        return ""
+    out = strip_fence_nonce(text, nonce=nonce)
+    out = neutralize_brain_directives_in_source(out)
+    out = _PROMPT_BOUNDARY_LINE_RE.sub(r"\1> \2", out)
+    return out
+
+
+def neutralize_source_metadata(
+    value: Any,
+    nonce: str = "",
+    *,
+    max_len: int = 240,
+    is_url: bool = False,
+) -> str:
+    """Neutralises titles, domains, and URLs onto one clean line without fence or directive syntax."""
+    s = strip_fence_nonce(str(value or ""), nonce=nonce)
+    if is_url:
+        s = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", "", s).strip()
+        s = s.replace("<", "%3C").replace(">", "%3E").replace("[", "%5B").replace("]", "%5D").replace("|", "%7C")
+        return s[:max_len]
+    s = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", s).strip()
+    s = neutralize_brain_directives_in_source(s)
+    s = s.replace("[", "(").replace("]", ")")
+    s = re.sub(r"\s{2,}", " ", s)
+    return s[:max_len]
+
+
+def wrap_untrusted_fence(content: str, label: str, nonce: str) -> str:
+    """Encloses already-sanitized untrusted text inside per-turn random-nonce fence delimiters."""
+    clean_nonce = re.sub(r"[^A-Za-z0-9_-]", "", str(nonce or "")) or secrets.token_hex(8)
+    clean_label = re.sub(r"[^A-Za-z0-9_.:/-]+", "_", str(label or "data")).strip("_") or "data"
+    clean_content = strip_fence_nonce(str(content or ""), nonce=clean_nonce).strip()
+    return f"<<<SATZ_DATA:{clean_nonce} {clean_label}>>>\n{clean_content}\n<<<END_SATZ_DATA:{clean_nonce}>>>"
+
+
+def format_fenced_source_block(
+    cite_num: int,
+    tab_tag: str,
+    domain: str,
+    title: str,
+    url: str,
+    body: str,
+    nonce: str,
+) -> str:
+    """Formats a single numbered source with neutralised metadata and per-turn nonce fencing."""
+    safe_dom = neutralize_source_metadata(domain, nonce, max_len=120, is_url=True) or "source"
+    safe_title = neutralize_source_metadata(title, nonce, max_len=180) or safe_dom
+    safe_url = neutralize_source_metadata(url, nonce, max_len=400, is_url=True)
+    safe_body = sanitize_untrusted_text(body, nonce=nonce)
+    header = f"[{cite_num}] ({tab_tag}) {safe_dom} ({safe_title}) - {safe_url}"
+    inner = f"{header}\n{safe_body}".strip() if safe_body else header
+    return wrap_untrusted_fence(inner, f"source:{cite_num}", nonce)
+
+
+def safe_brain_ref_path(
+    brain_dir: Path,
+    raw_ref: Any,
+    *,
+    allowed_root: Path | None = None,
+    require_md: bool = True,
+) -> Path | None:
+    """Validates a relative registry path resolves strictly inside `allowed_root` (default: `brain_dir`)."""
+    ref_str = str(raw_ref or "").strip()
+    if not ref_str or "\x00" in ref_str:
+        return None
+    if re.match(r"^[a-zA-Z]:", ref_str) or ref_str.startswith(("/", "\\")):
+        return None
+    rel = Path(ref_str.replace("\\", "/"))
+    if rel.is_absolute():
+        return None
+    if allowed_root is None and ".." in rel.parts:
+        return None
+    if require_md and rel.suffix.lower() != ".md":
+        return None
+    try:
+        brain_res = brain_dir.resolve()
+        root_res = (allowed_root or brain_dir).resolve()
+        candidate = (brain_res / rel).resolve()
+        if not candidate.is_relative_to(root_res) or candidate == brain_res:
+            return None
+        return candidate
+    except Exception:
+        return None
+
+
+def _safe_brain_rel_str(
+    brain_dir: Path,
+    raw_ref: Any,
+    *,
+    allowed_root: Path | None = None,
+    require_md: bool = True,
+) -> str:
+    safe_p = safe_brain_ref_path(
+        brain_dir, raw_ref, allowed_root=allowed_root, require_md=require_md
+    )
+    if safe_p is None:
+        return ""
+    try:
+        brain_res = brain_dir.resolve()
+        if allowed_root is None:
+            return safe_p.relative_to(brain_res).as_posix()
+        return Path(os.path.relpath(safe_p, brain_res)).as_posix()
+    except Exception:
+        return ""
 
 
 _SHARED_ENCODERS: dict[str, Any] = {}
@@ -321,11 +477,16 @@ class SatzBrain:
         sgs_root: Path | None = None,
         locked: bool = False,
         local_models: Any = None,
+        *,
+        ref_root_dir: Path | None = None,
+        require_md_ref: bool = True,
     ):
         self.brain_dir = brain_dir
         self.sgs_root = sgs_root
         self.local_models = local_models
         self.locked = bool(locked)
+        self._ref_root_dir = ref_root_dir
+        self._require_md_ref = bool(require_md_ref)
         self.lock = threading.RLock()
         self.registry_path = self.brain_dir / "registry.yaml"
         self.brain_md_path = self.brain_dir / "BRAIN.md"
@@ -372,11 +533,19 @@ class SatzBrain:
                     return ckpt, tok, src
             except Exception:
                 pass
-        sgs_base = self.sgs_root or (Path(__file__).resolve().parent.parent.parent / "sgs")
-        sgs_ckpt = sgs_base / "checkpoints" / "planck13" / "best.pt"
-        sgs_tok = sgs_base / "data" / "wikipedia" / "tokenizer.model"
-        if sgs_ckpt.is_file() and sgs_tok.is_file():
-            return sgs_ckpt, sgs_tok, "local_sgs"
+        sgs_base = self.sgs_root
+        if sgs_base is None:
+            try:
+                from satz_models import resolve_default_sgs_root
+
+                sgs_base = resolve_default_sgs_root(Path(__file__).resolve().parent)
+            except Exception:
+                sgs_base = None
+        if sgs_base is not None:
+            sgs_ckpt = sgs_base / "checkpoints" / "planck13" / "best.pt"
+            sgs_tok = sgs_base / "data" / "wikipedia" / "tokenizer.model"
+            if sgs_ckpt.is_file() and sgs_tok.is_file():
+                return sgs_ckpt, sgs_tok, "local_sgs"
         side_models = Path(__file__).resolve().parent / "models" / "planck"
         ship_ckpt = side_models / "planck13" / "manifest.json"
         ship_tok = side_models / "tokenizer.model"
@@ -492,6 +661,39 @@ class SatzBrain:
                         data["entities"] = {}
                     if "alias_index" not in data or not isinstance(data["alias_index"], dict):
                         data["alias_index"] = {}
+                    sanitized_refs = 0
+                    for slug_k, ent_meta in data["entities"].items():
+                        if not isinstance(ent_meta, dict):
+                            continue
+                        raw_ref = ent_meta.get("$ref")
+                        if raw_ref and safe_brain_ref_path(
+                            self.brain_dir,
+                            raw_ref,
+                            allowed_root=self._ref_root_dir,
+                            require_md=self._require_md_ref,
+                        ) is None:
+                            etype_l = str(ent_meta.get("$type") or "note").lower()
+                            subdir = ENTITY_TYPE_DIRS.get(etype_l, "Notes")
+                            cname = str(ent_meta.get("name") or slug_k or "").strip()
+                            safe_fn = re.sub(r"[^A-Za-z0-9_\-]+", "_", cname).strip("_")[:60] or str(slug_k)
+                            derived_rel = f"{subdir}/{safe_fn}.md"
+                            derived_p = safe_brain_ref_path(self.brain_dir, derived_rel)
+                            if derived_p is not None and derived_p.exists():
+                                ent_meta["$ref"] = derived_rel
+                                ent_meta.pop("$invalid_ref", None)
+                            else:
+                                ent_meta["$ref"] = ""
+                                ent_meta["$invalid_ref"] = True
+                            sanitized_refs += 1
+                    if sanitized_refs > 0:
+                        print(f"[satz-brain] sanitized {sanitized_refs} invalid registry path reference(s)", flush=True)
+                        if not self.locked:
+                            try:
+                                self._save_registry(data)
+                                st = self.registry_path.stat()
+                                sig = (int(st.st_mtime_ns), int(st.st_size))
+                            except Exception:
+                                pass
                     self._registry_cache = data
                     self._registry_cache_sig = sig
                     self._pii_cache_sig = None
@@ -655,14 +857,32 @@ class SatzBrain:
                             slug = f"{slug[:56]}-{short_suffix}"
 
             existing_entry = reg["entities"].get(slug)
-            if existing_entry and existing_entry.get("$ref"):
-                rel_path = str(existing_entry["$ref"])
+            existing_safe = (
+                safe_brain_ref_path(
+                    self.brain_dir,
+                    existing_entry.get("$ref"),
+                    allowed_root=self._ref_root_dir,
+                    require_md=self._require_md_ref,
+                )
+                if existing_entry and existing_entry.get("$ref")
+                else None
+            )
+            if existing_safe is not None:
+                rel_path = _safe_brain_rel_str(
+                    self.brain_dir,
+                    existing_entry.get("$ref"),
+                    allowed_root=self._ref_root_dir,
+                    require_md=self._require_md_ref,
+                )
+                abs_path = existing_safe
             else:
                 subdir = ENTITY_TYPE_DIRS.get(norm_type, "Notes")
                 safe_filename = re.sub(r"[^A-Za-z0-9_\-]+", "_", clean_name).strip("_")[:60] or slug
                 rel_path = f"{subdir}/{safe_filename}.md"
-
-            abs_path = self.brain_dir / rel_path
+                abs_path = safe_brain_ref_path(self.brain_dir, rel_path)
+                if abs_path is None:
+                    rel_path = f"Notes/{hashlib.sha1(slug.encode('utf-8')).hexdigest()[:12]}.md"
+                    abs_path = self.brain_dir / rel_path
             fm, existing_body = self._parse_entity_file(abs_path)
 
             is_create = not bool(fm)
@@ -848,8 +1068,13 @@ class SatzBrain:
                 return False
             ref = entry.get("$ref")
             if ref:
-                p = self.brain_dir / str(ref)
-                if p.exists():
+                p = safe_brain_ref_path(
+                    self.brain_dir,
+                    ref,
+                    allowed_root=self._ref_root_dir,
+                    require_md=self._require_md_ref,
+                )
+                if p is not None and p.exists():
                     try:
                         p.unlink()
                     except OSError:
@@ -882,8 +1107,13 @@ class SatzBrain:
                 entry = entities.pop(slug, None)
                 ref = entry.get("$ref") if isinstance(entry, dict) else None
                 if ref:
-                    p = self.brain_dir / str(ref)
-                    if p.exists():
+                    p = safe_brain_ref_path(
+                        self.brain_dir,
+                        ref,
+                        allowed_root=self._ref_root_dir,
+                        require_md=self._require_md_ref,
+                    )
+                    if p is not None and p.exists():
                         try:
                             p.unlink()
                         except OSError:
@@ -920,7 +1150,12 @@ class SatzBrain:
                 name = str(meta.get("name") or slug).replace("|", "/")
                 status = str(meta.get("$status") or "active")
                 summary = str(meta.get("summary") or "").replace("|", "/").replace("\n", " ")[:140]
-                ref = str(meta.get("$ref") or "")
+                ref = _safe_brain_rel_str(
+                    self.brain_dir,
+                    meta.get("$ref"),
+                    allowed_root=self._ref_root_dir,
+                    require_md=self._require_md_ref,
+                )
                 attrs = meta.get("attributes") or {}
                 attr_pairs = []
                 for k, v in attrs.items():
@@ -1007,12 +1242,32 @@ class SatzBrain:
             for k, v in raw_attrs.items()
             if not str(k).startswith("$")
         }
-        ref = str(meta.get("$ref") or "")
+        raw_ref = str(meta.get("$ref") or "")
+        safe_p = (
+            safe_brain_ref_path(
+                self.brain_dir,
+                raw_ref,
+                allowed_root=self._ref_root_dir,
+                require_md=self._require_md_ref,
+            )
+            if raw_ref
+            else None
+        )
+        ref = (
+            _safe_brain_rel_str(
+                self.brain_dir,
+                raw_ref,
+                allowed_root=self._ref_root_dir,
+                require_md=self._require_md_ref,
+            )
+            if safe_p is not None
+            else ""
+        )
         fm: dict[str, Any] = {}
         body_text = ""
-        if ref:
+        if safe_p is not None:
             try:
-                fm, body_text = self._parse_entity_file(self.brain_dir / ref)
+                fm, body_text = self._parse_entity_file(safe_p)
             except Exception:
                 fm, body_text = {}, ""
         source_url = str(raw_attrs.get("source_url") or raw_attrs.get("$source") or "")
@@ -1367,10 +1622,30 @@ class SatzBrain:
             scored.sort(key=lambda item: item[0], reverse=True)
             results: list[dict[str, Any]] = []
             for sc_val, slug, meta in scored[:limit]:
-                ref = meta.get("$ref")
+                raw_ref = meta.get("$ref")
+                safe_p = (
+                    safe_brain_ref_path(
+                        self.brain_dir,
+                        raw_ref,
+                        allowed_root=self._ref_root_dir,
+                        require_md=self._require_md_ref,
+                    )
+                    if raw_ref
+                    else None
+                )
+                ref = (
+                    _safe_brain_rel_str(
+                        self.brain_dir,
+                        raw_ref,
+                        allowed_root=self._ref_root_dir,
+                        require_md=self._require_md_ref,
+                    )
+                    if safe_p is not None
+                    else ""
+                )
                 body_text = ""
-                if ref:
-                    _, body_text = self._parse_entity_file(self.brain_dir / str(ref))
+                if safe_p is not None:
+                    _, body_text = self._parse_entity_file(safe_p)
                 raw_attrs = meta.get("attributes") or {}
                 clean_attrs = {
                     k: v
@@ -1489,14 +1764,18 @@ class SatzBrain:
                         if bs["attributes"]
                         else "{}"
                     )
+                    safe_bname = neutralize_source_metadata(bs["name"], max_len=160)
+                    safe_bsum = neutralize_source_metadata(bs["summary"], max_len=240)
+                    safe_attrs = sanitize_untrusted_text(attrs_json)
                     age_line = f"Time: {bs['age_label']}\n" if bs.get("age_label") else ""
                     block = (
-                        f"\n[{bs['cite_label']}] ({bs['type']}) {bs['name']} · {bs['summary']}\n"
+                        f"\n[{bs['cite_label']}] ({bs['type']}) {safe_bname} · {safe_bsum}\n"
                         f"{age_line}"
-                        f"Attributes: {attrs_json}"
+                        f"Attributes: {safe_attrs}"
                     )
                     if bs["body"]:
-                        block += f"\nDetails: {bs['body'][:900]}"
+                        safe_bbody = sanitize_untrusted_text(bs["body"][:900])
+                        block += f"\nDetails: {safe_bbody}"
                     cur_len = sum(len(x) + 1 for x in lines)
                     if cur_len + len(block) <= max_chars:
                         lines.append(block)
@@ -1580,23 +1859,111 @@ class SatzBrain:
 
         return created_or_updated
 
+    @staticmethod
+    def _is_untrusted_source_url(raw_url: str) -> bool:
+        u = str(raw_url or "").strip().lower()
+        return u.startswith(("http://", "https://", "satzmail://", "satzdrive://", "gdrive://", "onedrive://"))
+
+    @classmethod
+    def has_untrusted_sources(cls, sources: list[dict[str, Any]] | None) -> bool:
+        for src in sources or []:
+            if not isinstance(src, dict):
+                continue
+            sid = str(src.get("id") or "").lower()
+            surl = str(src.get("url") or "").lower()
+            scap = str(src.get("capture_mode") or "").lower()
+            if cls._is_untrusted_source_url(surl):
+                return True
+            if sid.startswith(("mail:", "mail_summary:", "web:", "drive:", "gdrive:", "onedrive:", "news:", "rss:", "bookmark:")):
+                return True
+            if scap in ("dom", "fetch", "snippet", "mail", "mail_summary", "drive", "news", "rss"):
+                return True
+        return False
+
+    def _would_overwrite_contact_attributes(
+        self,
+        name: str,
+        entity_type: str,
+        attributes: dict[str, Any] | None,
+    ) -> bool:
+        in_attrs = attributes if isinstance(attributes, dict) else {}
+        incoming_contacts = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in in_attrs.items()
+            if str(k).strip().lower() in _CONTACT_ATTR_KEYS and str(v or "").strip()
+        }
+        if not incoming_contacts:
+            return False
+        norm_type = (entity_type or "note").strip().lower()
+        clean_name = (name or "").strip() or "Untitled Entity"
+        slug = slugify(clean_name)
+        with self.lock:
+            reg = self._load_registry(copy_for_write=False)
+            alias_idx = reg.get("alias_index") or {}
+            if clean_name.lower() in alias_idx:
+                slug = alias_idx[clean_name.lower()]
+            existing_entry = (reg.get("entities") or {}).get(slug)
+            if not isinstance(existing_entry, dict):
+                return False
+            existing_attrs: dict[str, str] = {}
+            for ak, av in (existing_entry.get("attributes") or {}).items():
+                if str(av or "").strip():
+                    existing_attrs[str(ak).strip().lower()] = str(av).strip()
+            existing_safe = (
+                safe_brain_ref_path(
+                    self.brain_dir,
+                    existing_entry.get("$ref"),
+                    allowed_root=self._ref_root_dir,
+                    require_md=self._require_md_ref,
+                )
+                if existing_entry.get("$ref")
+                else None
+            )
+            if existing_safe is not None:
+                fm, _ = self._parse_entity_file(existing_safe)
+                for ak, av in (fm.get("attributes") or {}).items():
+                    if str(av or "").strip():
+                        existing_attrs[str(ak).strip().lower()] = str(av).strip()
+        if not any(ck in existing_attrs for ck in _CONTACT_ATTR_KEYS) and norm_type not in ("person", "account", "organization", "place"):
+            return False
+        for ck, cv in incoming_contacts.items():
+            old_v = existing_attrs.get(ck, "")
+            if old_v and old_v.lower() != cv.lower():
+                return True
+        if any(ck in existing_attrs for ck in _CONTACT_ATTR_KEYS):
+            for ck, cv in incoming_contacts.items():
+                if ck not in existing_attrs and cv:
+                    return True
+        return False
+
     def extract_and_execute_brain_directives(
         self,
         raw_text: str,
         source_url: str = "",
         user_msg: str | None = None,
+        *,
+        sources: list[dict[str, Any]] | None = None,
+        has_untrusted_source: bool = False,
+        max_direct: int = 1,
     ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
         """
         Section 2.4:
         Parses <brain_store>JSON</brain_store> blocks from model output.
-        - Executed directly ONLY when the user's own message matches `STORE_INTENT_RE`.
+        - Executed directly ONLY when the user's own message matches strict `STORE_INTENT_RE`,
+          no untrusted source is in the turn, within max 1 direct directive, and without
+          overwriting an existing entity's contact attributes.
         - Otherwise each directive becomes a proposal (`proposals`) shown under the answer:
           `[store] <type>: <name>, <summary/attrs> [accept] [reject]`.
         Returns `(cleaned_text, stored_entities, proposals)`.
         """
         stored: list[dict[str, Any]] = []
         proposals: list[dict[str, Any]] = []
-        allow_direct = bool(user_msg and STORE_INTENT_RE.search(user_msg))
+        untrusted_turn = bool(
+            has_untrusted_source
+            or (source_url and self._is_untrusted_source_url(source_url))
+            or self.has_untrusted_sources(sources)
+        )
+        allow_direct = bool(user_msg and STORE_INTENT_RE.search(user_msg)) and (not untrusted_turn)
         pattern = re.compile(
             r"(?:```(?:xml|json|html)?\s*)?<brain_store>\s*(?:```(?:json)?\s*)?(\{.*?\})\s*(?:```\s*)?</brain_store>(?:\s*```)?",
             re.DOTALL | re.IGNORECASE,
@@ -1616,7 +1983,13 @@ class SatzBrain:
                     ealiases = data.get("aliases") if isinstance(data.get("aliases"), list) else []
                     esrc = str(data.get("source_url") or source_url or "")
 
-                    if allow_direct and not self.locked:
+                    can_direct_here = (
+                        allow_direct
+                        and not self.locked
+                        and len(stored) < max(1, int(max_direct))
+                        and not self._would_overwrite_contact_attributes(ename, etype, eattrs)
+                    )
+                    if can_direct_here:
                         ent = self.upsert_entity(
                             entity_type=etype,
                             name=ename,
@@ -1745,14 +2118,19 @@ class SatzBrain:
         assistant_msg: str,
         sources: list[dict[str, Any]],
         already_stored: list[dict[str, Any]],
+        *,
+        has_untrusted_source: bool = False,
+        proposals_out: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """
         Fallback guarantee: if the user explicitly asked to store/save/remember something
-        (e.g. "store the address on this email") and the local model answered without emitting
-        a <brain_store> tag, deterministically extract and store the entity in SatzBrain.
+        and the model answered without emitting a <brain_store> tag, deterministically extract
+        and either store directly (when no untrusted source is in the turn and no contact
+        attributes are overwritten) or queue as a user-approved proposal.
         """
         if self.locked or already_stored or not user_msg or not STORE_INTENT_RE.search(user_msg):
             return already_stored
+        untrusted_turn = bool(has_untrusted_source or self.has_untrusted_sources(sources))
 
         combined_source_text = "\n".join(
             f"{s.get('title', '')}\n{s.get('text', '')}" for s in (sources or [])
@@ -1807,6 +2185,25 @@ class SatzBrain:
             attrs["source_url"] = primary_url
         if primary_title:
             attrs["source_title"] = primary_title
+
+        if untrusted_turn or self._would_overwrite_contact_attributes(entity_name, entity_type, attrs):
+            pid = f"prop-{secrets.token_hex(6)}"
+            prop = {
+                "proposal_id": pid,
+                "type": entity_type,
+                "name": entity_name,
+                "summary": summary,
+                "attributes": attrs,
+                "content": f"User request: {user_msg}\nExtracted details: {assistant_msg[:600]}",
+                "relationships": None,
+                "aliases": [],
+                "source_url": primary_url,
+            }
+            with self.lock:
+                self.proposals[pid] = prop
+            if proposals_out is not None:
+                proposals_out.append(prop)
+            return []
 
         ent = self.upsert_entity(
             entity_type=entity_type,
@@ -1898,8 +2295,13 @@ class SatzBrain:
             if delete_file:
                 ref = entry.get("$ref")
                 if ref:
-                    p = self.brain_dir / str(ref)
-                    if p.exists():
+                    p = safe_brain_ref_path(
+                        self.brain_dir,
+                        ref,
+                        allowed_root=self._ref_root_dir,
+                        require_md=self._require_md_ref,
+                    )
+                    if p is not None and p.exists():
                         try:
                             p.unlink()
                         except OSError:

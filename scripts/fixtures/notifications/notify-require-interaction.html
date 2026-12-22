@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: requireInteraction</title>
+</head>
+<body>
+  <h1>Persistent Banner (requireInteraction: true)</h1>
+  <button id="pin-btn" type="button">Send requireInteraction notification</button>
+  <script>
+    document.getElementById("pin-btn").addEventListener("click", () => {
+      new Notification("Action required", {
+        body: "This banner must remain visible past 6 seconds until clicked or dismissed.",
+        requireInteraction: true,
+        tag: "pin-demo",
+      });
+    });
+  </script>
+</body>
+</html>

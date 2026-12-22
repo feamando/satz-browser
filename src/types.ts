@@ -13,11 +13,92 @@ export type TabKind = "site" | "mail" | "compose";
 export type NewsLane = "stories" | "tracked" | "perspectives";
 export type SettingsLane =
   | "profiles"
+  | "passwords"
+  | "notifications"
   | "models"
   | "google_mail"
   | "providers"
   | "translation"
   | "sources";
+
+export interface LoginEntryMetadata {
+  id: string;
+  title: string;
+  origins: string[];
+  username: string;
+  notes: string;
+  created_at: number;
+  updated_at: number;
+  last_used_at: number;
+  times_used: number;
+  has_password: boolean;
+  history_count: number;
+  history_timestamps: number[];
+  needs_review?: boolean;
+  match_tier?: "primary" | "related";
+}
+
+export interface PendingLoginItem {
+  pending_id: string;
+  tab_id?: string;
+  origin: string;
+  host: string;
+  title: string;
+  username: string;
+  mode: "save" | "update" | "update_or_save";
+  source: "capture" | "generated";
+  matching_login_id: string;
+  existing_candidates: LoginEntryMetadata[];
+  created_at: number;
+  expires_at: number;
+  locked: boolean;
+}
+
+export interface PasswordMatchResult {
+  ok: boolean;
+  unlocked: boolean;
+  url: string;
+  origin: string;
+  host: string;
+  etld_plus_1: string | null;
+  never_saved: boolean;
+  primary: LoginEntryMetadata[];
+  related: LoginEntryMetadata[];
+  legacy_available?: boolean;
+}
+
+export interface GeneratedPasswordResult {
+  ok: boolean;
+  password: string;
+  mode: "random" | "passphrase";
+  length: number;
+  score: number;
+  label: "weak" | "fair" | "good" | "strong" | "excellent";
+  entropy_bits: number;
+  word_count?: number;
+}
+
+export interface PasswordImportPreview {
+  ok: boolean;
+  preview_id: string;
+  format: string;
+  source_filename: string;
+  has_source_file: boolean;
+  counts: {
+    total: number;
+    new: number;
+    conflicts: number;
+    duplicates: number;
+    skipped: number;
+  };
+  rows: Array<{
+    index: number;
+    title: string;
+    origins: string[];
+    username: string;
+    status: "new" | "conflict" | "duplicate";
+  }>;
+}
 
 export interface Conversation {
   id: string;
@@ -304,6 +385,20 @@ export interface CitedSourcePreview {
   trust?: number | null;
 }
 
+export interface CloudPrivateDisclosure {
+  provider: string;
+  host: string;
+  source_kinds: string[];
+}
+
+export interface RoutingSuggestionItem {
+  kind: "enable_web" | "enable_mail" | "switch_model";
+  query_type?: string;
+  model?: string;
+  scope?: "cloud" | "web";
+  reason?: string;
+}
+
 export interface ChatMessage {
   id: string;
   conversation_id: string;
@@ -325,6 +420,8 @@ export interface ChatMessage {
   result_shape?: ChatResultShape;
   email_draft?: MailComposeDraft;
   answer_meta?: AnswerMeta;
+  cloud_private_disclosure?: CloudPrivateDisclosure;
+  routing_suggestions?: RoutingSuggestionItem[];
   tools_used?: string[];
   images?: ChatImageAttachment[];
   staged_files?: StagedSettingsFile[];
@@ -1233,6 +1330,7 @@ export interface CommandBarRoute {
   auto_mail?: boolean;
   escalated?: boolean;
   escalation_reason?: string;
+  suggestions?: RoutingSuggestionItem[];
 }
 
 export type EffortLevel = "minimal" | "low" | "medium" | "high";
@@ -1244,12 +1342,14 @@ export interface RoutingDecisionInfo {
   mail_enabled: boolean;
   escalated: boolean;
   reason?: string;
+  suggestions?: RoutingSuggestionItem[];
   effort_level?: EffortLevel;
   effort_reason?: string;
   effort_factors?: string[];
   ttft_ms?: number;
   llm_rounds?: number;
   t_presearch_ms?: number;
+  cloud_private_disclosure?: CloudPrivateDisclosure;
 }
 
 export interface RoutingPolicyRule {
@@ -1264,6 +1364,11 @@ export interface RoutingPolicyRule {
   escalated: boolean;
   auto_web: boolean;
   auto_mail: boolean;
+  suggest_web?: boolean;
+  suggest_mail?: boolean;
+  suggest_model?: string;
+  suggest_cloud?: boolean;
+  suggest_planck_web?: boolean;
   reason: string;
 }
 
@@ -1295,6 +1400,7 @@ export interface HarnessSignalPayload {
   mail_enabled?: boolean;
   target_model?: string;
   effort_level?: EffortLevel;
+  has_untrusted_sources?: boolean;
 }
 
 export interface TaskStep {
@@ -2206,5 +2312,89 @@ export interface AudioLevelEvent {
   channel: "mic" | "system";
   rms: number;
   paused: boolean;
+}
+
+export type NotificationSourceKind = "web" | "mail" | "system";
+export type SitePermissionState = "allow" | "block" | "ask";
+
+export interface NotificationItem {
+  id: string;
+  created_at: string;
+  source_kind: NotificationSourceKind;
+  source_id: string;
+  origin: string;
+  profile_id: string | null;
+  conversation_id: string | null;
+  tab_id: string | null;
+  page_url: string;
+  title: string;
+  body: string;
+  tag: string;
+  require_interaction: boolean;
+  silent: boolean;
+  read_at: string | null;
+  dismissed_at: string | null;
+  clicked_at: string | null;
+  removed_at: string | null;
+}
+
+export interface SitePermissionItem {
+  origin: string;
+  kind: string;
+  state: SitePermissionState;
+  updated_at: string;
+}
+
+export interface NotificationSettings {
+  master_enabled: boolean;
+  banners_enabled: boolean;
+  os_enabled: boolean;
+  badge_enabled: boolean;
+  dnd_enabled: boolean;
+  dnd_until: string | null;
+  dnd_schedule_enabled: boolean;
+  dnd_schedule_start: string;
+  dnd_schedule_end: string;
+  mail_enabled: boolean;
+  mail_include_subject: boolean;
+  system_enabled: boolean;
+  retention_days: number;
+  os_permission_hint_dismissed: boolean;
+}
+
+export interface NotificationListResponse {
+  items: NotificationItem[];
+  next_cursor: string | null;
+  has_more: boolean;
+  unread_count: number;
+}
+
+export interface NotificationAddedEvent {
+  item: NotificationItem;
+  unread_count: number;
+  show_banner: boolean;
+  is_replacement: boolean;
+}
+
+export interface NotificationActivateResult {
+  ok: boolean;
+  item: NotificationItem | null;
+  conversation_id: string | null;
+  tab_id: string | null;
+  reopened_tab: BrowserTab | null;
+  conversation_missing: boolean;
+  page_url: string;
+  source_kind: string;
+  source_id: string;
+  unread_count: number;
+}
+
+export interface PendingNotificationPermRequest {
+  request_id: string;
+  tab_id: string;
+  origin: string;
+  host: string;
+  user_initiated: boolean;
+  source_platform: "macos" | "windows";
 }
 

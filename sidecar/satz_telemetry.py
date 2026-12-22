@@ -20,6 +20,7 @@ import re
 import sqlite3
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,20 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_FEEDBACK_EMAIL = "ngorshkov@proton.me"
+
+
+def _validate_hosted_endpoint_url(endpoint: str) -> str:
+    ep = str(endpoint or "").strip()
+    if not ep:
+        return ""
+    parsed = urllib.parse.urlsplit(ep)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and bool(host):
+        return ep
+    if scheme == "http" and host in ("localhost", "127.0.0.1", "::1"):
+        return ep
+    raise ValueError("Hosted telemetry endpoint must use https:// (or localhost/127.0.0.1 for testing).")
 
 
 def get_feedback_email() -> str:
@@ -49,21 +64,18 @@ SENSITIVE_KEYS = {
     "body",
     "raw_html",
 }
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
+from satz_scrubber import (  # noqa: E402
+    API_SECRET_RE,
+    EMAIL_RE,
+    IBAN_RE,
+    POSIX_USER_PATH_RE,
+    URL_SECRET_PARAM_RE,
+    WIN_USER_PATH_RE,
+    scrub_secrets,
+)
+
 PATH_USER_RE = re.compile(r"(?:[A-Za-z]:\\Users\\|/Users/|/home/)[^\\/\s]+", re.I)
-API_SECRET_RE = re.compile(
-    r"(?:AIza[0-9A-Za-z\-_]{20,}|sk-(?:ant-|proj-)?[0-9A-Za-z\-_]{16,}|"
-    r"hf_[0-9A-Za-z]{10,}|gh[pousr]_[0-9A-Za-z]{16,}|"
-    r"Bearer\s+[0-9A-Za-z\-._~+/]+=*)",
-    re.I,
-)
-URL_SECRET_PARAM_RE = re.compile(
-    r"([?&](?:token|tok|auth|secret|api_key|apikey|password|passwd|pwd|session|sid|sig|signature|key|code|u)=)"
-    r"([^&#\s\"'<>]+)",
-    re.I,
-)
-IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b")
+URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
 
 
 def _utc_iso() -> str:
@@ -100,10 +112,18 @@ def _scrub_value(key: str, value: Any) -> Any:
     if isinstance(value, list):
         return [_scrub_value(key, v) for v in value[:20]]
     if isinstance(value, str):
-        cleaned = API_SECRET_RE.sub("[redacted-token]", value)
-        cleaned = URL_SECRET_PARAM_RE.sub(r"\1[redacted]", cleaned)
-        cleaned = IBAN_RE.sub("[redacted-iban]", cleaned)
-        cleaned = EMAIL_RE.sub("[email]", cleaned)
+        cleaned = scrub_secrets(
+            value,
+            secret_repl="[redacted-token]",
+            url_param_repl=r"\1[redacted]",
+            kv_repl=r"\1[redacted]",
+            card_repl="[redacted-card]",
+            prose_repl="[redacted]",
+            scrub_iban=True,
+            iban_repl="[redacted-iban]",
+            scrub_email=True,
+            email_repl="[email]",
+        )
         cleaned = URL_RE.sub(lambda m: m.group(0).split("/", 3)[:3][-1] if len(m.group(0).split("/")) >= 3 else "[url]", cleaned)
         cleaned = PATH_USER_RE.sub("<user_home>", cleaned)
         return cleaned[:240]
@@ -496,8 +516,8 @@ class SatzTelemetryManager:
         ep = endpoint.strip()
         if enabled and not ep:
             raise ValueError("Hosted telemetry endpoint URL is required when hosted sync is enabled.")
-        if ep and not (ep.startswith("https://") or ep.startswith("http://127.0.0.1") or ep.startswith("http://localhost")):
-            raise ValueError("Hosted telemetry endpoint must use https:// (or localhost for testing).")
+        if ep:
+            _validate_hosted_endpoint_url(ep)
         with self._lock:
             meta = self.get_instance_meta()
             meta["hosted_sync_enabled"] = bool(enabled)
@@ -520,11 +540,13 @@ class SatzTelemetryManager:
                 "error": "Hosted telemetry sync is disabled or endpoint is not configured.",
                 "instance": meta,
             }
-        if not (ep.startswith("https://") or ep.startswith("http://127.0.0.1") or ep.startswith("http://localhost")):
+        try:
+            _validate_hosted_endpoint_url(ep)
+        except ValueError as ve:
             return {
                 "ok": False,
                 "uploaded": 0,
-                "error": "Hosted telemetry endpoint must use https:// (or localhost for testing).",
+                "error": str(ve),
                 "instance": meta,
             }
 

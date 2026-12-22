@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: Tag Replacement</title>
+</head>
+<body>
+  <h1>Notification Tag Replacement</h1>
+  <button id="first-btn" type="button">Send tag=deploy-1 (first)</button>
+  <button id="second-btn" type="button">Replace tag=deploy-1 (second)</button>
+  <script>
+    document.getElementById("first-btn").addEventListener("click", () => {
+      new Notification("Deploy step 1", { body: "Building assets...", tag: "deploy-1" });
+    });
+    document.getElementById("second-btn").addEventListener("click", () => {
+      new Notification("Deploy complete", { body: "Live on staging.", tag: "deploy-1" });
+    });
+  </script>
+</body>
+</html>

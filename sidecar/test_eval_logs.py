@@ -36,6 +36,7 @@ class _FakePasswords:
         self.active_profile_id = ""
         self.lock = threading.RLock()
         self._unlocked_env_cache: dict[str, str] = {}
+        self._unlocked_logins_cache: list[dict[str, Any]] = []
 
     def _check_autolock(self) -> None:
         return
@@ -80,9 +81,17 @@ class TestEvalExchangeStore(unittest.TestCase):
             pw.unlocked = True
             pw.active_profile_id = "prof-alpha"
             pw._unlocked_env_cache = {"GEMINI_API_KEY": "my-super-live-vault-secret"}
+            pw._unlocked_logins_cache = [
+                {
+                    "id": "login-1",
+                    "title": "Portal",
+                    "password": "CurrentVaultLoginPass!99",
+                    "history": [{"password": "PreviousVaultLoginPass!77", "changed_at": 1700000000.0}],
+                }
+            ]
             prof_rec = store.record_exchange(
-                user_request="Set PIN 482910 with key my-super-live-vault-secret",
-                model_response="Prepared settings card.",
+                user_request="Set PIN 482910 with key my-super-live-vault-secret and CurrentVaultLoginPass!99",
+                model_response="Rotated from PreviousVaultLoginPass!77.",
                 model_id="gemini:gemini-2.5-flash",
                 origin="settings",
             )
@@ -92,9 +101,11 @@ class TestEvalExchangeStore(unittest.TestCase):
 
             conn_p = sqlite3.connect(str(prof_db))
             try:
-                p_row = conn_p.execute("SELECT user_request FROM eval_exchanges").fetchone()
+                p_row = conn_p.execute("SELECT user_request, model_response FROM eval_exchanges").fetchone()
                 self.assertNotIn("482910", p_row[0])
                 self.assertNotIn("my-super-live-vault-secret", p_row[0])
+                self.assertNotIn("CurrentVaultLoginPass!99", p_row[0])
+                self.assertNotIn("PreviousVaultLoginPass!77", p_row[1])
             finally:
                 conn_p.close()
 

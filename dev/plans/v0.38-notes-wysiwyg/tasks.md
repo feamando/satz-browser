@@ -1,0 +1,37 @@
+# v0.38 WYSIWYG Notes Body Editor Tasks
+
+- [x] **M0a - Plan & spec:** `dev/plans/v0.38-notes-wysiwyg/v1.md` and `tasks.md`; Dev Brain reindex/monitor/eval.
+- [ ] **M0b - Prototype:** `docs/design/v2/notes-wysiwyg-v1.html` (format bar, selection toolbar, slash menu, wikilink/tag chips, inline table, Markdown block chip, remote-image placeholder, Rich/Markdown toggle; light/dark; 390 px + 1200 px; RTL).
+- [ ] **M1 - Markdown core (`src/notes_editor/markdown.ts`, `src/notes_editor/schema.ts`):**
+  - [ ] Pin and add Tiptap/ProseMirror + `prosemirror-markdown` + `markdown-it` (exact versions, lazy chunk, gzip budget of 180 KB or less recorded).
+  - [ ] Schema incl. `wikilink`, `tag`, `md_block`, `md_inline`, GFM table and task-list nodes.
+  - [ ] Parser (CommonMark + GFM, `html: false`) with Satz inline recognition before the inline pass.
+  - [ ] Style memory attributes and minimal context-aware escaping (never `#tag` / `[[...]]`).
+  - [ ] Block source preservation (source maps + structural hash, original separators and line endings).
+  - [ ] `scripts/notes_editor_check.mjs` with at least 80 fixtures: byte-exact round-trip, single-block edit locality, tag/wikilink parity with Python, pasted-HTML sanitisation.
+- [ ] **M2 - Integration behind `notes.wysiwyg` (`src/notes_editor/editor.ts`, `src/notes_v2.ts`, `src/state.ts`):**
+  - [ ] `isNotesWysiwygEnabled()`; `#nv2-body-slot` + persistent editor root re-attached after each render; destroy on note switch, delete or leave.
+  - [ ] Lazy `import()`; read-only textarea while loading; "Basic editor" fallback on load failure.
+  - [ ] Save on `docChanged` only, through the existing `triggerSave` / `scheduleV2Save` path; auto-title kept.
+  - [ ] `notesEditorApi` (insert at cursor, append, replace all, focus end), with "Link note", history restore and external-edit Reload moved onto it, and string fallbacks kept.
+  - [ ] Rich/Markdown toggle (`localStorage` with try/catch), Markdown-block hint.
+- [ ] **M3 - Formatting UX:**
+  - [ ] Input rules and keyboard shortcuts; `src/keys.ts` conflict audit recorded (`Mod+K` handled in-editor).
+  - [ ] Selection toolbar and fixed format bar (phone "Aa" sheet).
+  - [ ] Slash menu replacing the textarea `/` hack, merged with the Insert button (body items + existing insert handlers).
+  - [ ] Inline GFM tables (insert, row/column controls, alignment, Tab navigation) and dividers; insert bar Table/Divider target the body.
+  - [ ] Link popover with scheme allowlist; click opens in a tab; no hover fetch.
+  - [ ] Wikilink and tag chips with pickers; click jumps to the note or filters by tag; unknown wikilink offers to create.
+- [ ] **M4 - Paste, drop, copy:**
+  - [ ] Bare URL becomes a link card (unchanged); URL over a selection becomes a link; Markdown-looking text is parsed; HTML is reduced to the schema; files go through the existing asset flow.
+  - [ ] Remote `img` placeholder with click-to-load; copy writes Markdown + schema HTML.
+  - [ ] CSP: zero violations under the main-UI policy.
+- [ ] **M5 - Accessibility, i18n, layout, performance:**
+  - [ ] Roles and labels, roving tabindex, `dir="auto"` per block, RTL mirroring, reduced motion.
+  - [ ] Components registered (`components.css`, `docs/design/COMPONENTS.yaml`); `notes.editor.*` strings; lint baseline not grown.
+  - [ ] A 20k-word note opens in under 150 ms; typing p95 under 16 ms.
+- [ ] **M6 - Verification & rollout:**
+  - [ ] Python tests in `sidecar/test_notes_v2_model.py` for editor-shaped Markdown (body, tags, wikilinks, byte-exact save/reload).
+  - [ ] `design_probe.mjs --check-notes-editor` (incl. no-save-on-open, re-render survival, external Reload, 390/1200, light/dark, RTL, CSP).
+  - [ ] All notes suites, build, i18n check, design lint, registry, all probes, release gate, Dev Brain.
+  - [ ] `notes.wysiwyg` on by default; `dev/versions/NOTES_v0.38.md`; owner manual checks (section 4.3).

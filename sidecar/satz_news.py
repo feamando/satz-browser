@@ -939,36 +939,10 @@ def _looks_like_feed_url(url: str) -> bool:
 
 
 def _is_safe_http_url(url: str) -> bool:
-    """
-    Public http(s) URLs only. Blocks localhost / `.local` / `.internal` / cloud metadata hostnames and any literal
-    private, loopback, link-local (169.254.x incl. metadata), CGNAT, reserved, multicast, or unspecified IP.
-    (DNS-resolution checks for dynamic discovery live in `_host_resolves_public`.)
-    """
-    try:
-        p = urllib.parse.urlsplit(str(url or "").strip())
-        if p.scheme not in ("http", "https") or not p.netloc:
-            return False
-        if p.username or p.password:
-            return False
-        host = (p.hostname or "").lower().rstrip(".")
-        if not host:
-            return False
-        if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host in _BLOCKED_HOSTNAMES:
-            return False
-        if host.endswith((".local", ".localhost", ".internal", ".lan", ".home.arpa")):
-            return False
-        import ipaddress
+    """Public http(s) URLs only, blocking private, loopback, link-local, metadata, and alternate IP forms."""
+    from satz_safe_fetch import is_safe_public_url
 
-        try:
-            ipaddress.ip_address(host)
-            is_literal_ip = True
-        except ValueError:
-            is_literal_ip = bool(re.fullmatch(r"[0-9.]+|0x[0-9a-f.x]+", host))  # odd numeric forms (e.g. 2130706433)
-        if is_literal_ip and not _ip_is_public(host):
-            return False
-        return True
-    except Exception:
-        return False
+    return is_safe_public_url(url, resolve_dns=False)
 
 
 def parse_feed_xml(xml_text: str, domain: str, base_url: str = "") -> list[dict[str, Any]]:
@@ -1850,26 +1824,28 @@ class SatzNewsEngine:
     # ── v0.22 N2: Live RSS/Atom Autodiscovery & Dynamic Topic-to-Source Discovery ──
     def _discovery_fetch(self, url: str, *, timeout: float, max_bytes: int, accept: str = "") -> dict[str, Any]:
         """Single SSRF-safe GET used by source discovery: public http(s) only, public DNS, safe redirects, byte + time caps."""
-        if not _is_safe_http_url(url):
-            raise ValueError(f"Blocked non-public URL: {url}")
-        host = urllib.parse.urlsplit(url).hostname or ""
-        if not _host_resolves_public(host):
-            raise ValueError(f"Blocked host without public DNS: {host}")
+        from satz_safe_fetch import safe_fetch
+
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SatzBrowser/0.6",
             "Accept": accept or "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,text/html;q=0.8,*/*;q=0.5",
         }
-        opener = urllib.request.build_opener(_SafeRedirectHandler())
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        with opener.open(req, timeout=max(0.2, min(DISCOVERY_PROBE_TIMEOUT, float(timeout)))) as resp:
-            body = resp.read(max_bytes)
-            charset = resp.headers.get_content_charset() or "utf-8"
-            return {
-                "status": int(getattr(resp, "status", 200) or 200),
-                "final_url": str(resp.geturl() or url),
-                "content_type": str(resp.headers.get("Content-Type") or "").lower(),
-                "text": body.decode(charset, errors="replace"),
-            }
+        resp = safe_fetch(
+            url,
+            method="GET",
+            headers=headers,
+            max_bytes=max_bytes,
+            timeout=max(0.2, min(DISCOVERY_PROBE_TIMEOUT, float(timeout))),
+            allow_redirects=True,
+            max_redirects=4,
+            purpose="news_discovery",
+        )
+        return {
+            "status": int(resp.status or 200),
+            "final_url": resp.url or url,
+            "content_type": resp.content_type.lower(),
+            "text": resp.text(errors="replace"),
+        }
 
     def _describe_discovered_feed(self, feed_url: str, xml_text: str, items: list[dict[str, Any]], *, title_hint: str = "", lang_hint: str = "") -> dict[str, Any]:
         from src.planck3.web import domain_of
@@ -2173,8 +2149,8 @@ class SatzNewsEngine:
 
     # ── M26/M28: Conditional Feed Ingestion & Article Capture ───────────────
     def _fetch_feed_http(self, url: str, etag: str | None = None, last_modified: str | None = None) -> dict[str, Any]:
-        if not _is_safe_http_url(url):
-            raise ValueError(f"Blocked non-public URL: {url}")
+        from satz_safe_fetch import safe_fetch
+
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SatzBrowser/0.6",
             "Accept": "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8",
@@ -2183,18 +2159,23 @@ class SatzNewsEngine:
             headers["If-None-Match"] = etag
         if last_modified:
             headers["If-Modified-Since"] = last_modified
-        req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=DEFAULT_FETCH_TIMEOUT) as resp:
-                body = resp.read(2_500_000)
-                charset = resp.headers.get_content_charset() or "utf-8"
-                return {
-                    "status": int(getattr(resp, "status", 200) or 200),
-                    "not_modified": False,
-                    "etag": resp.headers.get("ETag") or etag,
-                    "last_modified": resp.headers.get("Last-Modified") or last_modified,
-                    "text": body.decode(charset, errors="replace"),
-                }
+            resp = safe_fetch(
+                url,
+                method="GET",
+                headers=headers,
+                max_bytes=2_500_000,
+                timeout=DEFAULT_FETCH_TIMEOUT,
+                allow_redirects=True,
+                purpose="news_feed",
+            )
+            return {
+                "status": int(resp.status or 200),
+                "not_modified": False,
+                "etag": resp.header("etag") or etag,
+                "last_modified": resp.header("last-modified") or last_modified,
+                "text": resp.text(errors="replace"),
+            }
         except urllib.error.HTTPError as he:
             if he.code == 304:
                 return {"status": 304, "not_modified": True, "etag": etag, "last_modified": last_modified, "text": ""}

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: Same-Origin Iframe</title>
+</head>
+<body>
+  <h1>Notification from Same-Origin Iframe (Allowed)</h1>
+  <p>Wait or click inside the same-origin frame below.</p>
+  <iframe id="same-frame" style="width:420px;height:140px;border:1px solid #999;"></iframe>
+  <script>
+    const doc = document.getElementById("same-frame").contentDocument;
+    if (doc) {
+      doc.open();
+      doc.write(`<!doctype html><body>
+        <button id="go" type="button">Notify from same-origin iframe</button>
+        <script>
+          document.getElementById("go").addEventListener("click", async () => {
+            if (Notification.permission !== "granted") await Notification.requestPermission();
+            new Notification("Same-origin iframe alert", { body: "Attributed to top origin." });
+          });
+        <\/script></body>`);
+      doc.close();
+    }
+  </script>
+</body>
+</html>

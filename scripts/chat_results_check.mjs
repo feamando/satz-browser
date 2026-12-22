@@ -13,12 +13,19 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-chat-results-check-")
 
 try {
   const entryCode = `
-    export { buildMailIframeSrcdoc, renderEmailAccordionHtml } from ${JSON.stringify(path.join(ROOT, "src/mail.ts"))};
+    export {
+      bindMailIframeInteractions,
+      buildMailIframeSrcdoc,
+      consumeRecentEmailLinkOpen,
+      normalizeEmailLinkUrl,
+      renderEmailAccordionHtml,
+    } from ${JSON.stringify(path.join(ROOT, "src/mail.ts"))};
     export { renderNewsStoryCardHtml } from ${JSON.stringify(path.join(ROOT, "src/news.ts"))};
-    export { bindChatThreadEvents, formatCitationsInText, renderMessageBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
+    export { bindChatThreadEvents, buildHoverPopoverPayload, formatCitationsInText, renderMessageBlock, renderTaskCardBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
     export { isNewTabModClick, shouldActivateOnClick } from ${JSON.stringify(path.join(ROOT, "src/keys.ts"))};
     export { renderBigBarHtml } from ${JSON.stringify(path.join(ROOT, "src/start.ts"))};
-    export { isEffectiveWebEnabledForConv, state } from ${JSON.stringify(path.join(ROOT, "src/state.ts"))};
+    export { renderSiteFaviconHtml } from ${JSON.stringify(path.join(ROOT, "src/favicon.ts"))};
+    export { getFaviconDisplaySrc, isEffectiveWebEnabledForConv, resolveLearnedRouteForPrompt, setChatArtifactsEnabled, state } from ${JSON.stringify(path.join(ROOT, "src/state.ts"))};
     export { EN_CATALOG } from ${JSON.stringify(path.join(ROOT, "src/i18n/catalog.ts"))};
   `;
   const bundleOut = path.join(tmpDir, "bundle.mjs");
@@ -37,16 +44,25 @@ try {
 
   const mod = await import(pathToFileURL(bundleOut).href);
   const {
+    bindMailIframeInteractions,
     buildMailIframeSrcdoc,
+    consumeRecentEmailLinkOpen,
+    normalizeEmailLinkUrl,
     renderEmailAccordionHtml,
     renderNewsStoryCardHtml,
     bindChatThreadEvents,
+    buildHoverPopoverPayload,
     formatCitationsInText,
     renderMessageBlock,
+    renderTaskCardBlock,
     isNewTabModClick,
     shouldActivateOnClick,
     renderBigBarHtml,
+    getFaviconDisplaySrc,
     isEffectiveWebEnabledForConv,
+    renderSiteFaviconHtml,
+    resolveLearnedRouteForPrompt,
+    setChatArtifactsEnabled,
     state,
     EN_CATALOG,
   } = mod;
@@ -770,7 +786,369 @@ try {
     globalThis.window = prevWin;
   }
 
-  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards collapsed+cap=6, inline bold+italic links, escaping, tokens/dashes, default web toggle, collapsed refs, cmd/ctrl+click new tab)");
+  // 10. Email response template in chat: CSS pre-wrap inside .asst-body + structured head/body separation + XSS guard
+  assert.ok(
+    /\.msg-bot\s+\.msg-text\s*\{[^}]*white-space:\s*pre-wrap/.test(componentsCss),
+    ".msg-bot .msg-text must match nested .asst-body > .msg-text and keep white-space: pre-wrap"
+  );
+  assert.ok(
+    /\.chat-email-head\s*\{[^}]*border-bottom:\s*1px\s+solid\s+var\(--line\)/.test(componentsCss),
+    ".chat-email-head must separate email metadata from body with var(--line)"
+  );
+
+  const multiLineEmailMd = [
+    "Here is the email from Alex Meyer [1]:",
+    "",
+    "---",
+    "**From:** Alex Meyer <alex.meyer@example.org>",
+    "**To:** Samira Lind <samira.lind@example.org>",
+    "**Date:** 2026-12-15 15:00 UTC",
+    "**Subject:** Quarterly plan and values ahead of Friday's call",
+    "",
+    "**Key Points:**",
+    "- **Focus:** Active retention targets [1]",
+    "- **Prep:** Read the [Quarterly paper](https://example.org/paper)",
+    "---",
+    "",
+    "Let me know if you want to reply.",
+  ].join("\n");
+  const emailMsgHtml = renderMessageBlock(
+    "msg-email-tpl",
+    "assistant",
+    multiLineEmailMd,
+    "mistral:mistral-medium-latest (cloud)",
+    JSON.stringify(["mail:m-1"])
+  );
+  assert.ok(emailMsgHtml.includes('<div class="chat-email-reply">'), "Assistant email reply must render .chat-email-reply");
+  assert.ok(emailMsgHtml.includes('<div class="chat-email-head">'), "Assistant email reply must render .chat-email-head");
+  assert.ok(emailMsgHtml.includes('<div class="chat-email-subj">Quarterly plan and values ahead of Friday&#39;s call</div>') || emailMsgHtml.includes('<div class="chat-email-subj">Quarterly plan and values ahead of Friday\'s call</div>'), "Subject must render in .chat-email-subj");
+  assert.ok(emailMsgHtml.includes('<span class="chat-email-k">From</span>') && emailMsgHtml.includes('Alex Meyer &lt;<span class="muted">alex.meyer@example.org</span>&gt;'), "From metadata must render in .chat-email-meta");
+  assert.ok(emailMsgHtml.includes('<span class="chat-email-k">To</span>') && emailMsgHtml.includes('Samira Lind &lt;<span class="muted">samira.lind@example.org</span>&gt;'), "To metadata must render in .chat-email-meta");
+  assert.ok(emailMsgHtml.includes('<span class="chat-email-k">Date</span>') && emailMsgHtml.includes("2026-12-15 15:00 UTC"), "Date metadata must render in .chat-email-meta");
+  assert.ok(emailMsgHtml.includes('<div class="chat-email-body">'), "Body must render in separated .chat-email-body");
+  assert.ok(emailMsgHtml.includes('<div class="chat-email-sec">Key Points:</div>'), "Section heading must render cleanly inside email body");
+  assert.ok(emailMsgHtml.includes("<ul><li><strong>Focus:</strong> Active retention targets "), "Bullet items must render inside <ul> in email body");
+  assert.ok(emailMsgHtml.includes('data-citation-idx="1"'), "Inline citation button inside email body must stay interactive");
+  assert.ok(emailMsgHtml.includes('data-open-tab-url="https://example.org/paper"'), "Inline paper link inside email body must stay interactive");
+  assert.ok(!emailMsgHtml.includes(">---<") && !emailMsgHtml.includes("\n---\n"), "Fence delimiters around email block must be stripped");
+  assert.ok(emailMsgHtml.includes("Here is the email from Alex Meyer") && emailMsgHtml.includes("Let me know if you want to reply."), "Intro and closing commentary must remain outside the email card");
+
+  const collapsedEmailMd = `Intro [1]: --- **From:** Alex Meyer ${xssRaw} <alex.meyer@example.org> **Subject:** Quarterly Plan ${xssRaw} **Key Points:** - **First:** Item 1 ${xssRaw} - **Second:** Item 2 ---`;
+  const collapsedEmailHtml = formatCitationsInText(collapsedEmailMd, ["mail:m-1"]);
+  assert.ok(collapsedEmailHtml.includes('<div class="chat-email-reply">'), "Flattened inline email block must still parse into .chat-email-reply");
+  assert.ok(collapsedEmailHtml.includes('<div class="chat-email-head">') && collapsedEmailHtml.includes('<div class="chat-email-body">'), "Flattened email block must separate header from body");
+  assert.ok(!collapsedEmailHtml.toLowerCase().includes("<script"), "Email reply template must escape <script> payloads");
+  assert.ok(!collapsedEmailHtml.includes('onfocus="alert(1)"'), "Email reply template must escape event handlers");
+
+  const userEmailMsgHtml = renderMessageBlock(
+    "msg-user-email-raw",
+    "user",
+    "From: Alex Meyer <alex.meyer@example.org>\nSubject: Test\n\nBody"
+  );
+  assert.ok(!userEmailMsgHtml.includes("chat-email-reply"), "User message bubbles must not rewrite user text into assistant email cards");
+
+  const plainProseHtml = formatCitationsInText("From the meeting today, here are the notes:\n- Action 1\n- Action 2", []);
+  assert.ok(!plainProseHtml.includes("chat-email-reply"), "Non-email prose must not trigger .chat-email-reply");
+
+  // 11. Email card iframe link interception: target= strip, embedded whitespace URLs, pre-load about:blank guard, and dedupe
+  const strippedSrcdoc = buildMailIframeSrcdoc(
+    `<p><a href="https://docs.example.org/paper" target="_blank">Paper</a></p>`,
+    "Paper",
+    "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:"
+  );
+  assert.ok(!/\btarget\s*=\s*["']?_blank/i.test(strippedSrcdoc), "buildMailIframeSrcdoc must strip target=_blank from email anchors");
+  assert.ok(strippedSrcdoc.includes('href="https://docs.example.org/paper"'), "buildMailIframeSrcdoc must keep sanitized link href");
+  assert.equal(
+    normalizeEmailLinkUrl("https://docs.example.org/\npath\t?a=1"),
+    "https://docs.example.org/path?a=1",
+    "normalizeEmailLinkUrl must strip embedded MIME newlines/tabs"
+  );
+
+  // Verify bindMailIframeInteractions does not mark pre-load about:blank Document before srcdoc load
+  const iframeListeners = {};
+  const loadedDocListeners = {};
+  let removedTargetAttr = false;
+  const fakeAnchor = {
+    attrs: new Map([
+      ["href", "https://docs.example.org/dna"],
+      ["target", "_blank"],
+    ]),
+    style: {},
+    textContent: "DNA values paper",
+    hasAttribute(k) { return this.attrs.has(k); },
+    removeAttribute(k) {
+      if (k === "target") removedTargetAttr = true;
+      this.attrs.delete(k);
+    },
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    querySelector() { return null; },
+    closest(sel) { return sel.includes("a[href]") ? fakeAnchor : null; },
+  };
+  const sharedDoc = {
+    URL: "about:blank",
+    baseURI: "about:blank",
+    readyState: "complete",
+    documentElement: {},
+    body: { childNodes: [] },
+    querySelectorAll(sel) { return this.URL === "about:srcdoc" && sel.includes("a[href]") ? [fakeAnchor] : []; },
+    addEventListener(type, fn) {
+      if (!loadedDocListeners[type]) loadedDocListeners[type] = [];
+      loadedDocListeners[type].push(fn);
+    },
+  };
+  const fakeIframe = {
+    contentDocument: sharedDoc,
+    hasAttribute(k) { return k === "srcdoc"; },
+    addEventListener(type, fn) {
+      if (!iframeListeners[type]) iframeListeners[type] = [];
+      iframeListeners[type].push(fn);
+    },
+  };
+  const hostEl = {
+    querySelectorAll(sel) { return sel === "iframe.email-frame" ? [fakeIframe] : []; },
+  };
+  const openedIframeLinks = [];
+  bindMailIframeInteractions(hostEl, {
+    onOpenUrl: (url, title, activate) => openedIframeLinks.push({ url, title, activate }),
+  });
+  assert.equal((loadedDocListeners.click || []).length, 0, "Pre-load about:blank srcdoc document must not be bound prematurely");
+
+  // Simulate WKWebView/Blink reusing document wrapper when srcdoc commits and fires load
+  sharedDoc.URL = "about:srcdoc";
+  sharedDoc.baseURI = "about:srcdoc";
+  sharedDoc.body = { childNodes: [fakeAnchor] };
+  for (const fn of iframeListeners.load || []) fn();
+  assert.equal(removedTargetAttr, true, "annotateAnchors on loaded srcdoc must remove target=_blank");
+  assert.equal((loadedDocListeners.click || []).length, 1, "Loaded srcdoc document must bind click listener even when Document identity matches pre-load doc");
+
+  let prevented = false;
+  for (const fn of loadedDocListeners.click || []) {
+    fn({
+      type: "click",
+      button: 0,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      target: { nodeType: 3, parentElement: fakeAnchor }, // Also verifies Text-node ev.target fallback
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    });
+  }
+  assert.equal(prevented, true, "Click on anchor inside email-frame must preventDefault");
+  assert.deepEqual(openedIframeLinks, [
+    { url: "https://docs.example.org/dna", title: "DNA values paper", activate: true },
+  ]);
+  assert.equal(consumeRecentEmailLinkOpen("https://docs.example.org/dna"), true, "Recent click must dedupe fallback native navigation event");
+  assert.equal(consumeRecentEmailLinkOpen("https://docs.example.org/dna"), false, "Consumed dedupe entry must clear");
+
+  // 12. Grounded-only previews & cache-only non-grounded favicons (P1.5)
+  state.activeDetail = {
+    conversation: { id: "conv-grounded", title: "Chat", origin: "chat", model: "planck3 (web)", web_enabled: true, mail_enabled: false, created_at: "0", updated_at: "0" },
+    messages: [
+      {
+        id: "msg-g1",
+        conversation_id: "conv-grounded",
+        role: "assistant",
+        content: "Grounded [Docs](https://docs.grounded.example/ref) [1] and ungrounded [Special Offer](https://ungrounded.example/offer?k=1) https://www.youtube.com/watch?v=99999999999",
+        model: "planck3 (web)",
+        source_ids_json: JSON.stringify(["src-g1"]),
+        cited_sources: [{ url: "https://docs.grounded.example/ref", title: "Grounded Docs", domain: "docs.grounded.example", snippet: "Official ref" }],
+        created_at: "0",
+      },
+    ],
+    tabs: [],
+    sources: [{ id: "src-g1", conversation_id: "conv-grounded", url: "https://docs.grounded.example/ref", title: "Grounded Docs", domain: "docs.grounded.example", in_context: true, added_at: "0", captured_at: "0", text_chars: 120 }],
+  };
+  const groundedHtml = renderMessageBlock(
+    "msg-g1",
+    "assistant",
+    state.activeDetail.messages[0].content,
+    "planck3 (web)",
+    state.activeDetail.messages[0].source_ids_json,
+    state.activeDetail.messages[0].cited_sources
+  );
+  assert.ok(groundedHtml.includes('(ungrounded.example)'), "Ungrounded markdown link must show destination host inline");
+  assert.ok(groundedHtml.includes("https://docs.grounded.example/ref"), "Grounded link preview card must stay rendered");
+  assert.ok(!groundedHtml.includes('data-open-tab-url="https://ungrounded.example/offer?k=1" class="card') && !groundedHtml.includes('<div class="preview-card-url" title="https://ungrounded.example'), "Ungrounded links must not emit preview cards");
+  assert.ok(!groundedHtml.includes("i.ytimg.com/vi/99999999999"), "Ungrounded YouTube URLs must not emit pre-click thumbnail img requests");
+
+  const makeHoverEl = (url) => ({
+    hasAttribute(k) { return k === "data-open-tab-url"; },
+    getAttribute(k) { return k === "data-open-tab-url" ? url : k === "data-open-tab-title" ? "Link" : null; },
+    closest(sel) {
+      if (sel === "[data-msg-id]") {
+        return { getAttribute: (k) => (k === "data-msg-id" ? "msg-g1" : null) };
+      }
+      return null;
+    },
+  });
+  const ungroundedHover = buildHoverPopoverPayload(makeHoverEl("https://ungrounded.example/offer?k=1"));
+  assert.equal(ungroundedHover?.grounded, false);
+  assert.equal(ungroundedHover?.loading, false);
+  assert.equal(ungroundedHover?.snippet, "");
+  assert.equal(ungroundedHover?.image_url, "");
+  assert.equal(ungroundedHover?.domain, "ungrounded.example");
+
+  const groundedHover = buildHoverPopoverPayload(makeHoverEl("https://docs.grounded.example/ref"));
+  assert.equal(groundedHover?.grounded, true);
+  assert.equal(groundedHover?.snippet, "Official ref");
+
+  assert.equal(
+    getFaviconDisplaySrc("https://uncached.example/p", "https://uncached.example/fav.png", { cacheOnly: true }),
+    null,
+    "cacheOnly favicon lookup must return null when no cached data icon exists"
+  );
+  state.siteFavicons["https://cached.example"] = "data:image/png;base64,AAAA";
+  assert.equal(
+    getFaviconDisplaySrc("https://cached.example/p", undefined, { cacheOnly: true }),
+    "data:image/png;base64,AAAA",
+    "cacheOnly favicon lookup must return locally cached data:image icon"
+  );
+
+  // 13. Privacy-preserving learned routing suggestions (P1.7)
+  state.routingPolicy = {
+    ok: true,
+    total_signals: 4,
+    ready_cloud_model: "openai:gpt-5.4 (cloud)",
+    rules: [],
+    by_query_type: {
+      comparison_research: {
+        query_type: "comparison_research",
+        signal_count: 4,
+        retries: 3,
+        planck_switches: 1,
+        flagged_citations: 0,
+        errors: 0,
+        successes: 0,
+        recommended_model: "",
+        escalated: false,
+        auto_web: false,
+        auto_mail: false,
+        suggest_web: true,
+        suggest_mail: false,
+        suggest_model: "planck3 (web)",
+        reason: "3x Retry, suggest Web context",
+      },
+    },
+  };
+  const learnedDec = resolveLearnedRouteForPrompt(
+    "compare lithium vs sodium batteries",
+    "gemma-4-e4b",
+    false,
+    false
+  );
+  assert.equal(learnedDec.model, "gemma-4-e4b");
+  assert.equal(learnedDec.web_enabled, false);
+  assert.equal(learnedDec.mail_enabled, false);
+  assert.ok(
+    (learnedDec.suggestions || []).some((s) => s.kind === "enable_web"),
+    "Learned policy must suggest web rather than auto-enabling it"
+  );
+  state.lastPromptByConv["conv-grounded"] = "compare lithium vs sodium batteries";
+  const suggestHtml = renderMessageBlock(
+    "msg-g1",
+    "assistant",
+    "Here is a local comparison.",
+    "gemma-4-e4b",
+    null,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    learnedDec.suggestions
+  );
+  assert.ok(suggestHtml.includes("routing-suggestion-chip"), "Suggestion chip must render");
+  assert.ok(suggestHtml.includes("Turn on web for questions like this?"), "Suggestion copy must match");
+
+  // 14. Mailto unsubscribe confirm card renders full message (P1.9)
+  const mailtoTaskHtml = renderTaskCardBlock({
+    id: "task-unsub-mt",
+    conversation_id: "conv-grounded",
+    agent: "mail",
+    goal: "Unsubscribe from Vendor",
+    status: "waiting_confirm",
+    started_at: 1700000000,
+    stop_token: "stop-1",
+    steps: [
+      {
+        id: "step-1",
+        text: "Unsubscribe",
+        kind: "send_gate",
+        status: "waiting_confirm",
+        ts: 1700000000,
+        confirm_token: "tok-1",
+        action_summary: "Send unsubscribe email",
+        action_payload: {
+          action_type: "mail_unsubscribe",
+          preferred_method: "mailto",
+          message_id: "msg-u1",
+          mailto_from: "user@example.com",
+          mailto_to: "leave@vendor.example",
+          mailto_subject: "unsubscribe",
+          mailto_body: "unsubscribe",
+        },
+      },
+    ],
+  });
+  assert.ok(mailtoTaskHtml.includes("draft-msg-preview"), "Mailto unsubscribe confirm card must show message preview");
+  assert.ok(mailtoTaskHtml.includes("leave@vendor.example"), "Mailto preview must show recipient");
+  assert.ok(mailtoTaskHtml.includes("user@example.com"), "Mailto preview must show sender");
+  assert.ok(mailtoTaskHtml.includes("unsubscribe"), "Mailto preview must show fixed subject and body");
+
+  // 15. Markdown links execute before citation passes and remote images keep referrerpolicy="no-referrer"
+  const trickyCiteLink = formatCitationsInText(
+    "Read [Source doc](https://example.org/doc?ref=[1]) or [1](https://example.org/direct) and [1].",
+    ["https://example.org/src1"]
+  );
+  assert.ok(!trickyCiteLink.includes('data-open-tab-url="https://example.org/doc?ref=<button'), "Citation markup must never be injected inside markdown link URLs");
+  assert.ok(trickyCiteLink.includes('data-open-tab-url="https://example.org/doc?ref=[1]"'), "URL containing bracketed index must remain intact inside markdown link");
+  assert.ok(trickyCiteLink.includes('data-open-tab-url="https://example.org/direct"') && trickyCiteLink.includes('>1 <span class="link-host">'), "Numeric markdown link labels must stay links rather than breaking into citations");
+  assert.ok(trickyCiteLink.includes('data-citation-idx="1"'), "Standalone citation after markdown links still renders");
+
+  setChatArtifactsEnabled(false);
+  const findingMsgHtml = renderMessageBlock(
+    "msg-finding-ref",
+    "assistant",
+    "Result [1]",
+    "planck3 (web)",
+    JSON.stringify(["https://shop.example/item"]),
+    [],
+    [],
+    [],
+    1,
+    0,
+    [
+      { title: "Bottle", price: "EUR 12", image_url: "https://cdn.shop.example/pic.jpg", page_url: "https://shop.example/item" },
+      { title: "Clip", price: "", image_url: "", page_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" },
+    ]
+  );
+  setChatArtifactsEnabled(true);
+  assert.ok(
+    findingMsgHtml.includes('src="https://cdn.shop.example/pic.jpg"') && findingMsgHtml.includes('referrerpolicy="no-referrer"'),
+    "Finding card images must enforce referrerpolicy=no-referrer"
+  );
+  assert.ok(
+    findingMsgHtml.includes("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"),
+    "YouTube thumbnail card must render alongside no-referrer policy"
+  );
+  const favHtml = renderSiteFaviconHtml("https://example.org", "https://example.org/icon.png", "globe");
+  assert.ok(favHtml.includes('referrerpolicy="no-referrer"'), "Favicon img must enforce referrerpolicy=no-referrer");
+
+  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards collapsed+cap=6, inline bold+italic links, escaping, tokens/dashes, default web toggle, collapsed refs, cmd/ctrl+click new tab, email chat template, email iframe links, grounded previews, routing suggestions, mailto confirm card, link/citation order)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

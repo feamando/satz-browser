@@ -268,6 +268,8 @@ class DevBrain:
             self.brain_dir,
             sgs_root=self.repo_root.parent / "sgs",
             locked=False,
+            ref_root_dir=self.repo_root,
+            require_md_ref=False,
         )
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:
@@ -295,6 +297,7 @@ class DevBrain:
                 roots.append(extra)
 
         brain_resolved = self.brain_dir.resolve()
+        local_behavior_resolved = (self.repo_root / "dev" / "agents" / "behavior" / "local").resolve()
         for root in roots:
             if not root.is_dir():
                 continue
@@ -305,6 +308,8 @@ class DevBrain:
                     continue
                 pr = p.resolve()
                 if pr == brain_resolved or brain_resolved in pr.parents:
+                    continue
+                if pr == local_behavior_resolved or local_behavior_resolved in pr.parents:
                     continue
                 if p.suffix.lower() not in _TEXT_EXTS:
                     continue

@@ -267,47 +267,72 @@ class TestMilestoneM22(unittest.TestCase):
         fixture_thread.start()
 
         try:
-            test_url = f"http://127.0.0.1:{fixture_port}/product/trail-jacket"
+            from unittest import mock
+            import urllib.parse
+            import satz_safe_fetch
+
+            def _fixture_safe_fetch(url: str, **kwargs):
+                parsed = urllib.parse.urlsplit(str(url))
+                if parsed.hostname != "shop.example":
+                    raise satz_safe_fetch.SafeFetchBlockedError(f"Blocked test host: {parsed.hostname}")
+                local_url = urllib.parse.urlunsplit(
+                    ("http", f"127.0.0.1:{fixture_port}", parsed.path, parsed.query, "")
+                )
+                req = urllib.request.Request(
+                    local_url,
+                    headers=dict(kwargs.get("headers") or {}),
+                    method=str(kwargs.get("method") or "GET"),
+                )
+                with urllib.request.urlopen(req, timeout=float(kwargs.get("timeout") or 10.0)) as resp:
+                    return satz_safe_fetch.SafeFetchResponse(
+                        url=str(url),
+                        status=int(resp.status),
+                        headers=dict(resp.headers.items()),
+                        content=resp.read(),
+                    )
+
+            test_url = "https://shop.example/product/trail-jacket"
             conv_id = "conv-watch-price"
 
-            # 1. Add watch on the local page
-            code, add_res = self._req(
-                "POST",
-                "/watch/add",
-                {
-                    "conversation_id": conv_id,
-                    "query_or_url": test_url,
-                    "cadence_seconds": 60,
-                    "condition": "price_change",
-                    "title": "Trail Jacket",
-                },
-            )
-            self.assertEqual(code, 200)
-            self.assertTrue(add_res["ok"])
-            self.assertEqual(add_res["watch"]["last_value"], "EUR 129.00")
-            self.assertFalse(add_res["watch"]["badge_unread"])
+            with mock.patch("satz_safe_fetch.safe_fetch", side_effect=_fixture_safe_fetch):
+                # 1. Add watch on the page
+                code, add_res = self._req(
+                    "POST",
+                    "/watch/add",
+                    {
+                        "conversation_id": conv_id,
+                        "query_or_url": test_url,
+                        "cadence_seconds": 60,
+                        "condition": "price_change",
+                        "title": "Trail Jacket",
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(add_res["ok"])
+                self.assertEqual(add_res["watch"]["last_value"], "EUR 129.00")
+                self.assertFalse(add_res["watch"]["badge_unread"])
 
-            # 2. Change the price on the local server and run one watch pass
-            state_holder["price"] = "EUR 99.00"
-            code, check_res = self._req("POST", "/watch/check", {"force": True})
-            self.assertEqual(code, 200)
-            self.assertEqual(check_res["triggered"], 1)
-            self.assertIn(conv_id, check_res["watch_badges"])
+                # 2. Change the price on the fixture server and run one watch pass
+                state_holder["price"] = "EUR 99.00"
+                code, check_res = self._req("POST", "/watch/check", {"force": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(check_res["triggered"], 1)
+                self.assertIn(conv_id, check_res["watch_badges"])
 
-            # 3. Verify `For you` (/digest) contains one watch_triggered item for the price change
-            code, digest_res = self._req("GET", "/digest")
-            self.assertEqual(code, 200)
-            watch_items = [
-                it for it in digest_res["items"] if it.get("kind") == "watch_triggered"
-            ]
-            self.assertEqual(len(watch_items), 1)
-            self.assertIn("EUR 129.00 -> EUR 99.00", watch_items[0]["title"])
-            self.assertEqual(watch_items[0]["url"], test_url)
+                # 3. Verify `For you` (/digest) contains one watch_triggered item for the price change
+                code, digest_res = self._req("GET", "/digest")
+                self.assertEqual(code, 200)
+                watch_items = [
+                    it for it in digest_res["items"] if it.get("kind") == "watch_triggered"
+                ]
+                self.assertEqual(len(watch_items), 1)
+                self.assertIn("EUR 129.00 -> EUR 99.00", watch_items[0]["title"])
+                self.assertEqual(watch_items[0]["url"], test_url)
 
-            # 4. Acknowledge the conversation watch badge
-            code, ack_res = self._req("POST", "/watch/ack", {"conversation_id": conv_id})
-            self.assertEqual(code, 200)
-            self.assertNotIn(conv_id, ack_res["watch_badges"])
+                # 4. Acknowledge the conversation watch badge
+                code, ack_res = self._req("POST", "/watch/ack", {"conversation_id": conv_id})
+                self.assertEqual(code, 200)
+                self.assertNotIn(conv_id, ack_res["watch_badges"])
         finally:
             fixture_srv.shutdown()
             fixture_srv.server_close()

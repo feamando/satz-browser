@@ -1,6 +1,13 @@
 import { drawWordmark, fontsReady } from "./design-system/brand";
 import { icon } from "./design-system/icons";
 import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
+import {
+  formatNotifBadgeCount,
+  renderNotifBanners,
+  renderNotifFeed,
+  syncNotifBellBadgeDom,
+  toggleNotifFeed,
+} from "./notifications";
 import { t } from "./i18n";
 import {
   escapeHtml,
@@ -8,6 +15,8 @@ import {
   formatRelativeTime,
   getResolvedTheme,
   isConvStreaming,
+  isNotifDndCurrentlyActive,
+  isNotificationsV1Enabled,
   MOD_LABEL,
   normalizePreviewUrlKey,
   setRailAccordionPref,
@@ -534,6 +543,12 @@ export function renderRail(actions: RailActions): void {
       }
 
       <div class="side-foot">
+        ${
+          isNotificationsV1Enabled()
+            ? `<div id="region-notif-banners" class="notif-stack hidden" aria-live="polite"></div>
+               <div id="region-notif-feed-host" class="notif-feed-host hidden"></div>`
+            : ""
+        }
         <div class="foot-actions">
           <button
             id="rail-open-brain-btn"
@@ -543,6 +558,28 @@ export function renderRail(actions: RailActions): void {
           >
             ${icon("brain")}
           </button>
+          ${
+            isNotificationsV1Enabled()
+              ? (() => {
+                  const notifUnread = Math.max(0, state.notifUnreadCount || 0);
+                  const notifBadge = formatNotifBadgeCount(notifUnread);
+                  const dndOn = isNotifDndCurrentlyActive();
+                  return `
+                    <button
+                      id="rail-notifications-btn"
+                      class="ibtn ibtn--s notif-bell ${state.notifFeedOpen ?"active on" : ""}"
+                      type="button"
+                      aria-label="${escapeHtml(t("notif.bell_aria", { count: notifUnread }))}"
+                      aria-expanded="${state.notifFeedOpen ? "true" : "false"}"
+                      title="${escapeHtml(t("notif.bell_title"))}"
+                    >
+                      ${icon(dndOn ? "bell-off" : "bell")}
+                      ${notifBadge ? `<span class="notif-badge-count">${escapeHtml(notifBadge)}</span>` : ""}
+                    </button>
+                  `;
+                })()
+              : ""
+          }
           <button
             id="rail-open-knowledge-btn"
             data-onboard-anchor="settings"
@@ -601,6 +638,9 @@ export function renderRail(actions: RailActions): void {
   paintWordmark();
   bindRailEvents(container, actions);
   renderStatusLine();
+  renderNotifBanners();
+  renderNotifFeed();
+  syncNotifBellBadgeDom();
 }
 
 function renderConversationRow(c: Conversation, isActive: boolean): string {
@@ -670,6 +710,8 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
   const hasWatchBadge =
     state.watchBadgeConvIds.includes(c.id) ||
     Boolean(state.sidecar.watch_badges?.includes(c.id));
+  const hasNotifBadge =
+    isNotificationsV1Enabled() && state.notifBadgeConvIds.includes(c.id);
 
   const isCommonMailActive =
     isMail &&
@@ -760,6 +802,7 @@ function renderConversationRow(c: Conversation, isActive: boolean): string {
         ${isNotes && isNotesRecording ? `<i class="dot rec" title="${escapeHtml(t("rail.notes_recording"))}"></i>` : ""}
         ${convRunning ? `<i class="dot live" title="${escapeHtml(t("rail.generating"))}"></i>` : ""}
         ${hasWatchBadge ? `<i class="dot warn" title="${escapeHtml(t("rail.watched_changed"))}"></i>` : ""}
+        ${hasNotifBadge ? `<i class="dot dot--accent notif-conv-dot" title="${escapeHtml(t("notif.conv_dot_title"))}"></i>` : ""}
         ${isSettings && !settingsUnlocked ? `<i class="dot warn" title="${escapeHtml(t("rail.locked"))}"></i>` : ""}
         ${titleHtml}
         ${isAudible ? `<span class="conv-audio-ico" title="${escapeHtml(t("rail.playing_audio"))}">${icon("sound", "ico-sm")}</span>` : ""}
@@ -849,6 +892,15 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     });
 
   container
+    .querySelector("#rail-notifications-btn")
+    ?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.profileMenuOpen = false;
+      state.telemetryOpen = false;
+      void toggleNotifFeed();
+    });
+
+  container
     .querySelector("#rail-open-knowledge-btn")
     ?.addEventListener("click", () => {
       actions.onOpenKnowledgeView();
@@ -859,6 +911,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
     ?.addEventListener("click", (e) => {
       e.stopPropagation();
       state.profileMenuOpen = false;
+      state.notifFeedOpen = false;
+      state.notifFeedMenuOpen = false;
       state.telemetryOpen = !state.telemetryOpen;
       renderRail(actions);
       scheduleWebviewLayoutSync();
@@ -870,6 +924,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       e.stopPropagation();
       state.profileMenuOpen = false;
       state.telemetryOpen = false;
+      state.notifFeedOpen = false;
+      state.notifFeedMenuOpen = false;
       actions.onOpenFeedbackModal?.();
       scheduleWebviewLayoutSync();
     });
@@ -880,6 +936,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       e.stopPropagation();
       const hadTelemetry = state.telemetryOpen;
       state.telemetryOpen = false;
+      state.notifFeedOpen = false;
+      state.notifFeedMenuOpen = false;
       state.profileMenuOpen = !state.profileMenuOpen;
       renderRail(actions);
       if (hadTelemetry) scheduleWebviewLayoutSync();

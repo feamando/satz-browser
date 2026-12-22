@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Two-Step SPA Login</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 32px; max-width: 420px; margin: 0 auto; }
+    .field { margin-bottom: 12px; display: flex; flex-direction: column; gap: 4px; }
+    input, button { padding: 8px 10px; font-size: 14px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Cloud Account Sign In</h1>
+  <div id="step-1">
+    <div class="field">
+      <label for="spa-user">Username or work email</label>
+      <input id="spa-user" name="identifier" type="text" autocomplete="username" />
+    </div>
+    <button id="spa-next" type="button">Continue</button>
+  </div>
+  <div id="step-2" class="hidden">
+    <p>Enter password for <strong id="shown-user"></strong></p>
+    <div class="field">
+      <label for="spa-pass">Password</label>
+      <input id="spa-pass" name="passwd" type="password" autocomplete="current-password" />
+    </div>
+    <div class="field">
+      <label for="spa-otp">Optional 2FA code (must be ignored by capture)</label>
+      <input id="spa-otp" name="otp" type="text" autocomplete="one-time-code" />
+    </div>
+    <button id="spa-finish" type="button">Sign in</button>
+  </div>
+  <p id="spa-done"></p>
+  <script>
+    document.getElementById("spa-next").addEventListener("click", () => {
+      const u = document.getElementById("spa-user").value;
+      document.getElementById("shown-user").textContent = u;
+      document.getElementById("step-1").classList.add("hidden");
+      document.getElementById("step-2").classList.remove("hidden");
+    });
+    document.getElementById("spa-finish").addEventListener("click", () => {
+      document.getElementById("step-2").innerHTML = "";
+      document.getElementById("spa-done").textContent = "Signed in as " + document.getElementById("shown-user").textContent;
+    });
+  </script>
+</body>
+</html>

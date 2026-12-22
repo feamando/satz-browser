@@ -21,6 +21,12 @@ from typing import Any
 MAX_ASSET_BYTES = 25 * 1024 * 1024
 MAX_PROFILE_ASSETS_BYTES = 500 * 1024 * 1024
 THUMB_MAX_DIM = (480, 360)
+_SAFE_NOTE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def is_safe_note_id(raw_id: Any) -> bool:
+    cid = str(raw_id or "").strip()
+    return bool(cid and cid not in (".", "..") and ".." not in cid and _SAFE_NOTE_ID_RE.fullmatch(cid))
 
 ALLOWED_ASSET_MIMES = frozenset(
     {
@@ -330,6 +336,8 @@ class NotesAssetsManager:
 
     def read_asset_bytes(self, note_id: str, asset_id: str, *, thumb: bool = False) -> tuple[str, bytes]:
         brain_dir = self.notes._require_unlocked()
+        if not is_safe_note_id(note_id) or not is_safe_note_id(asset_id):
+            raise ValueError("Invalid note or asset identifier.")
         with self.runtime.store_lock:
             self.notes.ensure_tables(self.runtime.store.db)
             row = self.runtime.store.db.execute(
@@ -340,6 +348,9 @@ class NotesAssetsManager:
             raise KeyError(f"Asset not found: {asset_id}")
         rel = str(row["thumb_rel_path"] if (thumb and row["thumb_rel_path"]) else row["rel_path"])
         abs_path = self.notes._resolve_note_path(brain_dir, rel)
+        assets_root = (brain_dir / "Notes" / "assets").resolve()
+        if abs_path == assets_root or not abs_path.is_relative_to(assets_root):
+            raise ValueError("Invalid asset file path.")
         if not abs_path.is_file():
             raise FileNotFoundError(f"Asset file missing: {rel}")
         mime = str(row["mime"] or "application/octet-stream")
@@ -433,15 +444,11 @@ class NotesAssetsManager:
     def delete_note_asset_files(self, brain_dir: Path, note_id: str) -> None:
         """Removes `<profile>/brain/Notes/assets/<note-id>/` when a note is permanently deleted."""
         clean_id = str(note_id or "").strip()
-        if not clean_id or clean_id in (".", "..") or "/" in clean_id or "\\" in clean_id:
+        if not is_safe_note_id(clean_id):
             return
         notes_assets_root = (brain_dir / "Notes" / "assets").resolve()
         assets_dir = (notes_assets_root / clean_id).resolve()
-        if assets_dir == notes_assets_root:
-            return
-        try:
-            assets_dir.relative_to(notes_assets_root)
-        except ValueError:
+        if assets_dir == notes_assets_root or not assets_dir.is_relative_to(notes_assets_root):
             return
         if assets_dir.exists() and assets_dir.is_dir():
             shutil.rmtree(assets_dir, ignore_errors=True)

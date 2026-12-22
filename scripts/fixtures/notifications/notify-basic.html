@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: Basic Notification</title>
+</head>
+<body>
+  <h1>Basic Notification (Constructor &amp; ServiceWorkerRegistration fallback)</h1>
+  <button id="send-btn" type="button">Send basic notification</button>
+  <pre id="log"></pre>
+  <script>
+    const log = (msg) => {
+      document.getElementById("log").textContent += msg + "\n";
+    };
+    document.getElementById("send-btn").addEventListener("click", () => {
+      const n = new Notification("Build finished", {
+        body: "All tests completed on localhost fixture.",
+      });
+      n.onshow = () => log("onshow fired");
+      n.onclose = () => log("onclose fired");
+      n.onclick = () => log("onclick fired");
+      n.onerror = () => log("onerror fired");
+    });
+  </script>
+</body>
+</html>

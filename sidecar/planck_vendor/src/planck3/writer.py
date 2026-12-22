@@ -214,8 +214,9 @@ class SGSWriter(TemplateWriter):
         import torch
         from scripts.generate import infer_arch
         from src.sgs_lm import SGSLanguageModel, migrate_state_dict
+        from .ckpt_io import safe_torch_load
         self.torch = torch
-        ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        ck = safe_torch_load(checkpoint, map_location="cpu")
         tok = tokenizer or ck.get("tokenizer")
         self.sp = spm.SentencePieceProcessor(model_file=str(tok))
         state = migrate_state_dict(ck["model"] if "model" in ck else ck)
@@ -387,7 +388,8 @@ def train_writer(data: Path, base_ckpt: str, tokenizer: str, out_dir: Path, name
     rng = random.Random(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     sp = spm.SentencePieceProcessor(model_file=str(tokenizer))
-    ck = torch.load(base_ckpt, map_location="cpu", weights_only=False)
+    from .ckpt_io import safe_torch_load
+    ck = safe_torch_load(base_ckpt, map_location="cpu")
     state = migrate_state_dict(ck["model"] if "model" in ck else ck)
     arch = infer_arch(state)
     if arch["vocab_size"] != sp.get_piece_size():

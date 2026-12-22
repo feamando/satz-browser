@@ -347,12 +347,17 @@ class WhisperRuntime:
                 "mps" if hasattr(torch.backends, "mps") and torch.backends.mps.is_available() else "cpu"
             )
             dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
-            processor = AutoProcessor.from_pretrained(str(model_dir), local_files_only=True)
+            from satz_local_models import build_safe_from_pretrained_kwargs
+
+            processor = AutoProcessor.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=False)
             hf_model = AutoModelForSpeechSeq2Seq.from_pretrained(
                 str(model_dir),
-                torch_dtype=dtype,
-                low_cpu_mem_usage=True,
-                local_files_only=True,
+                **build_safe_from_pretrained_kwargs(
+                    model_dir,
+                    torch_dtype=dtype,
+                    low_cpu_mem_usage=True,
+                    local_files_only=True,
+                ),
             ).to(device)
             bundle = {"processor": processor, "model": hf_model, "device": device, "dtype": dtype}
             self._loaded_model_obj = bundle

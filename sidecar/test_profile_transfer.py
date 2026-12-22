@@ -129,10 +129,17 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                     )
                     dc.commit()
 
-                exported = export_profile_bundle(rt_a, profile_id=pid_a)
+                exported = export_profile_bundle(
+                    rt_a,
+                    profile_id=pid_a,
+                    pin="123456",
+                    passphrase="Correct-Horse-Battery-2026!",
+                )
                 bundle_bytes = base64.b64decode(exported["bundle_b64"])
                 envelope = json.loads(bundle_bytes.decode("utf-8"))
-                self.assertEqual(envelope["format"], "satz-profile-v1")
+                self.assertEqual(envelope["format"], "satz-profile-v2")
+                self.assertEqual(envelope["v"], 2)
+                self.assertEqual(envelope["kdf"], {"t": 3, "m": 262144, "p": 4})
                 raw_text = bundle_bytes.decode("utf-8")
                 self.assertNotIn("Alice Primary", raw_text)
                 self.assertNotIn(uuid_a, raw_text)
@@ -145,13 +152,13 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
         with mock.patch.object(satz_passwords, "keyring", self.kr_b):
             rt_b = self._new_runtime(self.temp_b, self.kr_b)
             try:
-                # Wrong PIN must fail cleanly with zero profile installed
+                # Wrong passphrase must fail cleanly with zero profile installed
                 with self.assertRaises(ValueError):
-                    import_profile_bundle(rt_b, bundle_bytes, "000000")
+                    import_profile_bundle(rt_b, bundle_bytes, "Wrong-Passphrase-2026!", local_pin="123456")
                 self.assertEqual(rt_b.passwords.list_profiles()["profiles"], [])
 
-                # Correct PIN installs and unlocks on Device B cleanly
-                res = import_profile_bundle(rt_b, bundle_bytes, "123456")
+                # Correct passphrase and local PIN install and unlock on Device B cleanly
+                res = import_profile_bundle(rt_b, bundle_bytes, "Correct-Horse-Battery-2026!", local_pin="123456")
                 self.assertEqual(res["import_action"], "create")
                 self.assertTrue(res["unlocked"])
                 self.assertEqual(res["active_profile"]["uuid"], uuid_a)
@@ -207,7 +214,7 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
             try:
                 rt_a.passwords.create_profile("Work", "111111")
                 rt_a.passwords.upsert_service_credential(service="GITHUB", api_key="ghp_from_a")
-                exp_a = export_profile_bundle(rt_a)
+                exp_a = export_profile_bundle(rt_a, pin="111111", passphrase="Correct-Horse-Battery-2026!")
                 bundle_a = base64.b64decode(exp_a["bundle_b64"])
             finally:
                 rt_a.close()
@@ -216,17 +223,22 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
             rt_b = self._new_runtime(self.temp_b, self.kr_b)
             try:
                 created_b = rt_b.passwords.create_profile("Work", "222222")
+                pid_b = created_b["active_profile"]["id"]
                 rt_b.passwords.upsert_service_credential(service="GITHUB", api_key="ghp_from_b")
                 uuid_b = created_b["active_profile"]["uuid"]
 
-                res = import_profile_bundle(rt_b, bundle_a, "111111")
+                res = import_profile_bundle(rt_b, bundle_a, "Correct-Horse-Battery-2026!", local_pin="111111")
                 self.assertEqual(res["import_action"], "create")
-                self.assertEqual(res["imported_profile_id"], "work-2")
+                self.assertRegex(
+                    res["imported_profile_id"],
+                    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                )
+                self.assertNotEqual(res["imported_profile_id"], pid_b)
                 self.assertNotEqual(res["imported_profile_uuid"], uuid_b)
                 self.assertEqual(len(res["profiles"]), 2)
                 self.assertEqual(rt_b.passwords.get_provider_secret("GITHUB", "api_key"), "ghp_from_a")
 
-                rt_b.passwords.unlock_profile("work", "222222")
+                rt_b.passwords.unlock_profile(pid_b, "222222")
                 self.assertEqual(rt_b.passwords.get_provider_secret("GITHUB", "api_key"), "ghp_from_b")
             finally:
                 rt_b.close()
@@ -260,13 +272,15 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                         "INSERT OR REPLACE INTO satz_meta (key, value) VALUES ('reader_model', 'reader_t0')"
                     )
                     rt_a.store.db.commit()
-                bundle_t0 = base64.b64decode(export_profile_bundle(rt_a)["bundle_b64"])
+                bundle_t0 = base64.b64decode(
+                    export_profile_bundle(rt_a, pin="555555", passphrase="Correct-Horse-Battery-2026!")["bundle_b64"]
+                )
             finally:
                 pass
 
         with mock.patch.object(satz_passwords, "keyring", self.kr_b):
             rt_b = self._new_runtime(self.temp_b, self.kr_b)
-            import_profile_bundle(rt_b, bundle_t0, "555555")
+            import_profile_bundle(rt_b, bundle_t0, "Correct-Horse-Battery-2026!", local_pin="555555")
 
         # 2. At T1 (~+0.05s or explicit newer epoch), Device A updates ANTHROPIC & deletes BRAVE? No, let's split edits!
         # Wait briefly so SQLite julianday('now') and time.time() strictly advance between T1 and T2.
@@ -287,7 +301,9 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                     "INSERT OR REPLACE INTO satz_meta (key, value) VALUES ('planner_model', 'model_t1_from_a')"
                 )
                 rt_a.store.db.commit()
-            bundle_a_t1 = base64.b64decode(export_profile_bundle(rt_a)["bundle_b64"])
+            bundle_a_t1 = base64.b64decode(
+                export_profile_bundle(rt_a, pin="555555", passphrase="Correct-Horse-Battery-2026!")["bundle_b64"]
+            )
 
         # T2 on Device B (> T1): updates reader_model, BRAVE key EVEN NEWER, updates Project Helios, updates trust EVEN NEWER
         time.sleep(1.1)  # YAML frontmatter & ISO strings use 1-second resolution
@@ -313,7 +329,7 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
             # - APPLY A's T1 tombstone deleting ANTHROPIC (newer than B's T0)
             # - KEEP B's T2 Project Helios & trust=9.8
             # - GAIN A's T1 Note From A
-            merged_b = import_profile_bundle(rt_b, bundle_a_t1, "555555")
+            merged_b = import_profile_bundle(rt_b, bundle_a_t1, "Correct-Horse-Battery-2026!", local_pin="555555")
             self.assertEqual(merged_b["import_action"], "merge")
             self.assertEqual(rt_b.passwords.get_provider_secret("BRAVE", "api_key"), "brave_t2_from_b")
             self.assertEqual(rt_b.passwords.get_provider_secret("ANTHROPIC", "api_key"), "")
@@ -327,13 +343,15 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                 self.assertEqual(pm["value"], "model_t1_from_a")
                 self.assertEqual(rm["value"], "reader_t2_from_b")
 
-            bundle_b_merged = base64.b64decode(export_profile_bundle(rt_b)["bundle_b64"])
+            bundle_b_merged = base64.b64decode(
+                export_profile_bundle(rt_b, pin="555555", passphrase="Correct-Horse-Battery-2026!")["bundle_b64"]
+            )
             rt_b.close()
 
         # Import merged B@T2 INTO older Device A@T1 -> Device A catches up cleanly!
         with mock.patch.object(satz_passwords, "keyring", self.kr_a):
             try:
-                merged_a = import_profile_bundle(rt_a, bundle_b_merged, "555555")
+                merged_a = import_profile_bundle(rt_a, bundle_b_merged, "Correct-Horse-Battery-2026!", local_pin="555555")
                 self.assertEqual(merged_a["import_action"], "merge")
                 self.assertEqual(rt_a.passwords.get_provider_secret("BRAVE", "api_key"), "brave_t2_from_b")
                 self.assertEqual(rt_a.passwords.get_provider_secret("ANTHROPIC", "api_key"), "")
@@ -359,7 +377,7 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
 
                 req_exp = urllib.request.Request(
                     f"http://127.0.0.1:{port_a}/profile/export",
-                    data=json.dumps({}).encode("utf-8"),
+                    data=json.dumps({"pin": "777777", "passphrase": "Correct-Horse-Battery-2026!"}).encode("utf-8"),
                     headers={"Content-Type": "application/json", "X-Satz-Token": "tok-a"},
                     method="POST",
                 )
@@ -381,7 +399,14 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                 port_b = srv_b.server_address[1]
                 req_imp = urllib.request.Request(
                     f"http://127.0.0.1:{port_b}/profile/import",
-                    data=json.dumps({"bundle_b64": bundle_b64, "pin": "777777", "stream": True}).encode("utf-8"),
+                    data=json.dumps(
+                        {
+                            "bundle_b64": bundle_b64,
+                            "pin": "Correct-Horse-Battery-2026!",
+                            "local_pin": "777777",
+                            "stream": True,
+                        }
+                    ).encode("utf-8"),
                     headers={"Content-Type": "application/json", "X-Satz-Token": "tok-b"},
                     method="POST",
                 )
@@ -413,19 +438,23 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                         "SELECT topic_id FROM satz_news_topics WHERE name = 'Temp Topic'"
                     ).fetchone()["topic_id"]
                 )
-                bundle_t0 = base64.b64decode(export_profile_bundle(rt_a)["bundle_b64"])
+                bundle_t0 = base64.b64decode(
+                    export_profile_bundle(rt_a, pin="112233", passphrase="Correct-Horse-Battery-2026!")["bundle_b64"]
+                )
 
                 time.sleep(0.08)
                 rt_a.news.manage_topic({"action": "delete", "topic_id": tid})
                 rt_a.passwords.upsert_service_credential(service="GROQ", api_key="gsk_newer_from_a")
-                bundle_t1 = base64.b64decode(export_profile_bundle(rt_a)["bundle_b64"])
+                bundle_t1 = base64.b64decode(
+                    export_profile_bundle(rt_a, pin="112233", passphrase="Correct-Horse-Battery-2026!")["bundle_b64"]
+                )
             finally:
                 rt_a.close()
 
         with mock.patch.object(satz_passwords, "keyring", self.kr_b):
             rt_b = self._new_runtime(self.temp_b, self.kr_b)
             try:
-                res0 = import_profile_bundle(rt_b, bundle_t0, "112233")
+                res0 = import_profile_bundle(rt_b, bundle_t0, "Correct-Horse-Battery-2026!", local_pin="112233")
                 pid_b = res0["imported_profile_id"]
                 self.assertEqual(
                     rt_b.store.db.execute("SELECT COUNT(*) FROM satz_news_topics WHERE topic_id = ?", (tid,)).fetchone()[0],
@@ -441,11 +470,11 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
 
                 # Attempting to merge T1 (PIN 112233) without local_pin asks clearly for local PIN
                 with self.assertRaises(ValueError) as ctx:
-                    import_profile_bundle(rt_b, bundle_t1, "112233")
+                    import_profile_bundle(rt_b, bundle_t1, "Correct-Horse-Battery-2026!")
                 self.assertIn("local PIN", str(ctx.exception))
 
                 # Providing local_pin="998877" decrypts both, merges tombstones + newer key, and unlocks
-                res1 = import_profile_bundle(rt_b, bundle_t1, "112233", local_pin="998877")
+                res1 = import_profile_bundle(rt_b, bundle_t1, "Correct-Horse-Battery-2026!", local_pin="998877")
                 self.assertEqual(res1["import_action"], "merge")
                 self.assertEqual(res1["imported_profile_id"], pid_b)
                 self.assertEqual(rt_b.passwords.get_provider_secret("GROQ", "api_key"), "gsk_newer_from_a")
@@ -466,7 +495,7 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                 rt_a.passwords.create_profile("DlUser", "445566")
                 req_exp = urllib.request.Request(
                     f"http://127.0.0.1:{port_a}/profile/export",
-                    data=json.dumps({}).encode("utf-8"),
+                    data=json.dumps({"pin": "445566", "passphrase": "Correct-Horse-Battery-2026!"}).encode("utf-8"),
                     headers={"Content-Type": "application/json", "X-Satz-Token": "tok-dl"},
                     method="POST",
                 )
@@ -568,13 +597,15 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                     "emails": [{"email": "deleteme@temp.org", "label": "other", "is_primary": True}],
                 }
             )["contact"]
-            bundle_a_t1 = base64.b64decode(export_profile_bundle(rt_a)["bundle_b64"])
+            bundle_a_t1 = base64.b64decode(
+                export_profile_bundle(rt_a, pin="999999", passphrase="Correct-Horse-Battery-2026!")["bundle_b64"]
+            )
             rt_a.close()
 
         # Device B imports fresh bundle
         with mock.patch.object(satz_passwords, "keyring", self.kr_b):
             rt_b = self._new_runtime(self.temp_b, self.kr_b)
-            res_b = import_profile_bundle(rt_b, bundle_a_t1, "999999")
+            res_b = import_profile_bundle(rt_b, bundle_a_t1, "Correct-Horse-Battery-2026!", local_pin="999999")
             self.assertEqual(res_b["import_action"], "create")
             got_alice = rt_b.mail.contacts.get_contact_by_email("alice@syncco.de")
             assert got_alice is not None
@@ -595,7 +626,9 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                     "role": "CTO",
                 }
             )
-            bundle_b_t2 = base64.b64decode(export_profile_bundle(rt_b)["bundle_b64"])
+            bundle_b_t2 = base64.b64decode(
+                export_profile_bundle(rt_b, pin="999999", passphrase="Correct-Horse-Battery-2026!")["bundle_b64"]
+            )
             rt_b.close()
 
         # Device A merges Device B's T2 bundle back: tombstone removes `ct_del`, newer edit wins `Shared Newer Name`
@@ -605,7 +638,7 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                 rt_a2.passwords.unlock_profile(pid_a, "999999")
                 rt_a2.mail.rebind_profile(defer_sync_start=True)
                 # Also create an extra local-only contact with same email as another contact? Tested below via merge_action
-                merge_res = import_profile_bundle(rt_a2, bundle_b_t2, "999999")
+                merge_res = import_profile_bundle(rt_a2, bundle_b_t2, "Correct-Horse-Battery-2026!", local_pin="999999")
                 self.assertEqual(merge_res["import_action"], "merge")
                 self.assertIsNone(rt_a2.mail.contacts.get_contact_by_email("deleteme@temp.org"))
                 shared_a = rt_a2.mail.contacts.get_contact_by_email("shared@partner.org")
@@ -616,6 +649,244 @@ class TestProfileTransferAndUuidMerge(unittest.TestCase):
                 self.assertEqual(rt_a2.mail.contacts.suggest("Ali")[0]["email"], "alice@syncco.de")
             finally:
                 rt_a2.close()
+
+    def test_import_merge_preserves_local_pin_counts_failures_and_clamps_timestamps(self) -> None:
+        future_iso = "2099-01-01T00:00:00Z"
+        future_epoch = 4070908800.0
+        with mock.patch.object(satz_passwords, "keyring", self.kr_a):
+            rt_a = self._new_runtime(self.temp_a, self.kr_a)
+            try:
+                rt_a.passwords.create_profile("LocalOwner", "654321")
+                rt_a.passwords.upsert_service_credential(service="GITHUB", api_key="ghp_local_keep")
+                prof = rt_a.passwords.list_profiles()["profiles"][0]
+                prof_uuid = prof["uuid"]
+                pid = prof["id"]
+                rt_a.passwords.lock_profile()
+
+                # Wrong local PIN during merge must increment failed_attempts and trigger lockout
+                inc_manifest = {
+                    "uuid": prof_uuid,
+                    "id": pid,
+                    "name": "LocalOwnerFuture",
+                    "created_at": "2025-01-01T00:00:00Z",
+                    "updated_at": future_iso,
+                }
+                for _ in range(5):
+                    with self.assertRaises(ValueError):
+                        rt_a.passwords.prepare_profile_import(
+                            inc_manifest,
+                            {"GITHUB_API_KEY": "ghp_future_override"},
+                            {"k": {"GITHUB_API_KEY": future_epoch}, "d": {}},
+                            "111111",
+                        )
+                with self.assertRaises(ValueError) as lock_ctx:
+                    rt_a.passwords.prepare_profile_import(
+                        inc_manifest,
+                        {},
+                        {"k": {}, "d": {}},
+                        "654321",
+                    )
+                self.assertIn("locked", str(lock_ctx.exception).lower())
+
+                # Unsigned lockout clearing in registry must fail closed under lockout HMAC verification
+                reg = rt_a.passwords._load_registry()
+                reg["profiles"][0]["lockout_until"] = 0.0
+                rt_a.passwords._save_registry(reg)
+                with self.assertRaises(ValueError) as tamper_ctx:
+                    rt_a.passwords.prepare_profile_import(inc_manifest, {}, {"k": {}, "d": {}}, "654321")
+                self.assertIn("locked", str(tamper_ctx.exception).lower())
+
+                # Reset lockout state via authenticated helper to verify valid merge behavior cleanly
+                reg = rt_a.passwords._load_registry()
+                rt_a.passwords._sync_lockout_state(reg["profiles"][0], pid, 0, 0.0)
+                rt_a.passwords._save_registry(reg)
+
+                # Providing matching local_pin succeeds, never replaces local PIN with incoming PIN, and clamps timestamps <= now
+                now_before = time.time()
+                prep = rt_a.passwords.prepare_profile_import(
+                    inc_manifest,
+                    {"GITHUB_API_KEY": "ghp_future_override"},
+                    {"k": {"GITHUB_API_KEY": future_epoch}, "d": {}},
+                    "222222",
+                    local_pin="654321",
+                )
+                now_after = time.time()
+                self.assertEqual(prep["seal_pin"], "654321")
+                self.assertLessEqual(
+                    float(prep["merged_meta_ts"]["k"].get("GITHUB_API_KEY") or 0.0),
+                    now_after + 1.0,
+                )
+                self.assertLess(prep["updated_at"], "2030-01-01T00:00:00Z")
+                rt_a.passwords.finalize_profile_import(prep, activate=True)
+                rt_a.passwords.lock_profile()
+                with self.assertRaises(ValueError):
+                    rt_a.passwords.unlock_profile(pid, "222222")
+                rt_a.passwords.unlock_profile(pid, "654321")
+                self.assertTrue(rt_a.passwords.unlocked)
+                self.assertGreater(now_before, 0.0)
+            finally:
+                rt_a.close()
+
+    def test_export_v2_recovery_code_passphrase_bounds_and_legacy_v1_import(self) -> None:
+        with mock.patch.object(satz_passwords, "keyring", self.kr_a):
+            rt_a = self._new_runtime(self.temp_a, self.kr_a)
+            try:
+                created = rt_a.passwords.create_profile("RecoveryOwner", "135790")
+                pid = created["active_profile"]["id"]
+                rt_a.passwords.upsert_service_credential(service="OPENAI", api_key="sk-rec-v2-test")
+
+                # Reject short passphrase or 6-digit PIN on v2 export
+                for weak in ("short", "135790", "000000"):
+                    with self.assertRaises(ValueError):
+                        export_profile_bundle(rt_a, profile_id=pid, pin="135790", passphrase=weak)
+                    with self.assertRaises(ValueError):
+                        satz_passwords.encrypt_portable_bundle(b'{"v":2}', weak)
+
+                # Export using generated one-time recovery code
+                exported = export_profile_bundle(rt_a, profile_id=pid, pin="135790", use_recovery_code=True)
+                self.assertEqual(exported["bundle_version"], 2)
+                self.assertEqual(exported["format"], "satz-profile-v2")
+                self.assertEqual(exported["secret_kind"], "recovery_code")
+                rec_code = str(exported.get("recovery_code") or "")
+                self.assertGreaterEqual(len(rec_code.replace("-", "")), 20)
+                bundle_bytes = base64.b64decode(exported["bundle_b64"])
+
+                # Reject weakened or excessive KDF parameters in forged envelopes
+                env = json.loads(bundle_bytes.decode("utf-8"))
+                for bad_kdf in (
+                    {"t": 2, "m": 262144, "p": 4},
+                    {"t": 3, "m": 65536, "p": 4},
+                    {"t": 3, "m": 1048576, "p": 4},
+                ):
+                    bad_env = dict(env)
+                    bad_env["kdf"] = bad_kdf
+                    with self.assertRaises(ValueError):
+                        satz_passwords.decrypt_portable_bundle(json.dumps(bad_env).encode("utf-8"), rec_code)
+
+                # Enforce streaming decompression output cap
+                padded_payload = json.dumps({"v": 2, "pad": "A" * (128 * 1024)}).encode("utf-8")
+                v2_big = satz_passwords.encrypt_portable_bundle(padded_payload, "Long-Passphrase-Cap-Test-2026!")
+                with self.assertRaises(ValueError):
+                    satz_passwords.decrypt_portable_bundle(
+                        v2_big,
+                        "Long-Passphrase-Cap-Test-2026!",
+                        max_decompress_bytes=64 * 1024,
+                    )
+
+                # Legacy v1 bundle still imports cleanly when created on offline source
+                raw_payload = satz_passwords.decrypt_portable_bundle(bundle_bytes, rec_code)
+                v1_bundle = satz_passwords.encrypt_portable_bundle_v1(raw_payload, "135790")
+            finally:
+                rt_a.close()
+
+        # Import v2 recovery-code bundle using stripped lowercase secret + new local PIN
+        with mock.patch.object(satz_passwords, "keyring", self.kr_b):
+            rt_b = self._new_runtime(self.temp_b, self.kr_b)
+            try:
+                stripped_code = rec_code.replace("-", "").lower()
+                res_v2 = import_profile_bundle(rt_b, bundle_bytes, stripped_code, local_pin="246810")
+                self.assertEqual(res_v2["import_action"], "create")
+                rt_b.passwords.unlock_profile(res_v2["active_profile_id"], "246810")
+                self.assertTrue(rt_b.passwords.unlocked)
+                self.assertEqual(rt_b.passwords.get_provider_secret("OPENAI", "api_key"), "sk-rec-v2-test")
+            finally:
+                rt_b.close()
+
+        # Verify legacy v1 bundle remains importable into a clean device runtime
+        temp_c = Path(tempfile.mkdtemp(prefix="satz_v1_import_"))
+        self.addCleanup(shutil.rmtree, str(temp_c), True)
+        kr_c = MemoryKeyring()
+        with mock.patch.object(satz_passwords, "keyring", kr_c):
+            rt_c = self._new_runtime(temp_c, kr_c)
+            try:
+                res_v1 = import_profile_bundle(rt_c, v1_bundle, "135790")
+                self.assertEqual(res_v1["import_action"], "create")
+                self.assertEqual(rt_c.passwords.get_provider_secret("OPENAI", "api_key"), "sk-rec-v2-test")
+            finally:
+                rt_c.close()
+
+    def test_export_reauth_grace_and_lockout_hmac_persistence(self) -> None:
+        import urllib.error
+
+        with mock.patch.object(satz_passwords, "keyring", self.kr_a):
+            rt_a = self._new_runtime(self.temp_a, self.kr_a)
+            srv = make_sidecar_server(rt_a, host="127.0.0.1", port=0, auth_token="tok-reauth")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                port = srv.server_address[1]
+                created = rt_a.passwords.create_profile("ReauthUser", "314159")
+                pid = created["active_profile"]["id"]
+
+                # Simulate expired 60s reauth window: export without PIN returns 403 reauth_required
+                rt_a.passwords._reauth_valid_until = 0.0
+                req_no_pin = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/profile/export",
+                    data=json.dumps({"passphrase": "Reauth-Passphrase-Valid-2026!"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Satz-Token": "tok-reauth"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as http_ctx:
+                    urllib.request.urlopen(req_no_pin, timeout=10)
+                self.assertEqual(http_ctx.exception.code, 403)
+                err_body = json.loads(http_ctx.exception.read().decode("utf-8"))
+                self.assertTrue(err_body.get("reauth_required"))
+
+                # Calling /passwords/reauth opens the 60s grace window so export succeeds without repeating PIN
+                req_reauth = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/passwords/reauth",
+                    data=json.dumps({"pin": "314159"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Satz-Token": "tok-reauth"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_reauth, timeout=10) as r_reauth:
+                    self.assertTrue(json.loads(r_reauth.read().decode("utf-8"))["ok"])
+
+                req_with_grace = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/profile/export",
+                    data=json.dumps({"passphrase": "Reauth-Passphrase-Valid-2026!"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Satz-Token": "tok-reauth"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_with_grace, timeout=30) as r_exp:
+                    self.assertTrue(json.loads(r_exp.read().decode("utf-8"))["ok"])
+
+                # Locking profile clears reauth grace window
+                rt_a.passwords.lock_profile()
+                self.assertFalse(rt_a.passwords.has_valid_reauth())
+
+                # Trigger lockout on unlock and verify deleting HMAC or resetting counters still locks across restarts
+                for _ in range(5):
+                    with self.assertRaises(ValueError):
+                        rt_a.passwords.unlock_profile(pid, "000000")
+                reg = rt_a.passwords._load_registry()
+                reg["profiles"][0]["failed_attempts"] = 0
+                reg["profiles"][0]["lockout_until"] = 0.0
+                reg["profiles"][0].pop("lockout_hmac", None)
+                rt_a.passwords._save_registry(reg)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                rt_a.close()
+
+            rt_a2 = self._new_runtime(self.temp_a, self.kr_a)
+            try:
+                with self.assertRaises(ValueError) as lock_after_restart:
+                    rt_a2.passwords.unlock_profile(pid, "314159")
+                self.assertIn("locked", str(lock_after_restart.exception).lower())
+            finally:
+                rt_a2.close()
+
+    def test_bundle_rel_dest_and_save_export_edge_cases(self) -> None:
+        from satz_profile_bundle import _safe_bundle_rel_dest
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for bad in ("", "D:foo.md", "C:/Windows/win.ini", "note.md:ads", "../escape.md", "/abs.md", "a\x00b.md"):
+                self.assertIsNone(_safe_bundle_rel_dest(root, bad), bad)
+            ok = _safe_bundle_rel_dest(root, "Notes/valid.md")
+            self.assertIsNotNone(ok)
+            assert ok is not None
+            self.assertEqual(ok[0], "Notes/valid.md")
 
 
 if __name__ == "__main__":

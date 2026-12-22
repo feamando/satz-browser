@@ -4,13 +4,14 @@ import { escapeHtml, getFaviconDisplaySrc, state } from "./state";
 export function renderSiteFaviconHtml(
   rawUrl: string,
   explicitFaviconUrl?: string | null,
-  fallbackIcon: "globe" | "mail" | "compose" = "globe"
+  fallbackIcon: "globe" | "mail" | "compose" = "globe",
+  opts?: { cacheOnly?: boolean }
 ): string {
-  const src = getFaviconDisplaySrc(rawUrl, explicitFaviconUrl);
+  const src = getFaviconDisplaySrc(rawUrl, explicitFaviconUrl, opts);
   if (!src) {
     return icon(fallbackIcon, "ico-sm");
   }
-  return `<img class="favicon" src="${escapeHtml(src)}" alt="" /><span class="favicon-fallback hidden">${icon(fallbackIcon, "ico-sm")}</span>`;
+  return `<img class="favicon" src="${escapeHtml(src)}" alt="" referrerpolicy="no-referrer" /><span class="favicon-fallback hidden">${icon(fallbackIcon, "ico-sm")}</span>`;
 }
 
 export function bindFaviconFallbacks(container: HTMLElement): void {

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: Cross-Origin Iframe</title>
+</head>
+<body>
+  <h1>Notification from Cross-Origin / Sandboxed Iframe (Must Deny Silently)</h1>
+  <iframe
+    id="x-frame"
+    sandbox="allow-scripts"
+    style="width:460px;height:140px;border:1px solid #999;"
+    srcdoc='<!doctype html><body><button id="xbtn" type="button">Attempt from sandboxed null origin</button><pre id="xout"></pre><script>
+      document.getElementById("xbtn").addEventListener("click", async () => {
+        const out = document.getElementById("xout");
+        try {
+          const p = Notification ? await Notification.requestPermission() : "denied";
+          if (Notification) new Notification("Spoof attempt", { body: "Should never appear" });
+          out.textContent = "perm=" + p;
+        } catch (e) {
+          out.textContent = "blocked:" + e;
+        }
+      });
+    </script></body>'
+  ></iframe>
+</body>
+</html>

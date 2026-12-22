@@ -1,11 +1,16 @@
 use crate::db::DbState;
+use crate::notifications::{
+    compute_permission_decision, normalize_notification_origin, IngestOutcome, NotificationHub,
+    NotificationIngestInput, NotificationPermissionDecision, PendingPermissionRequest,
+    TauriNotificationActivator, TauriNotificationSink,
+};
 use crate::SidecarState;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{
     webview::{PageLoadEvent, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, WebviewUrl,
@@ -242,11 +247,283 @@ pub struct TabFullscreenPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasswordPendingEventPayload {
+    pub tab_id: String,
+    pub locked: bool,
+    pub pending: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabCaptureCacheEntry {
     pub tab_id: String,
     pub url: String,
     pub captured_at: u64,
     pub text_hash: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaCaptureKind {
+    Camera,
+    Microphone,
+    CameraMicrophone,
+    ClipboardRead,
+}
+
+impl MediaCaptureKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::Microphone => "microphone",
+            Self::CameraMicrophone => "camera_microphone",
+            Self::ClipboardRead => "clipboard_read",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "camera" => Some(Self::Camera),
+            "microphone" => Some(Self::Microphone),
+            "camera_microphone" => Some(Self::CameraMicrophone),
+            "clipboard_read" => Some(Self::ClipboardRead),
+            _ => None,
+        }
+    }
+
+    pub fn can_combine_with(self, other: Self) -> bool {
+        (self == Self::ClipboardRead) == (other == Self::ClipboardRead)
+    }
+
+    pub fn combine(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else if !self.can_combine_with(other) {
+            other
+        } else {
+            Self::CameraMicrophone
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPermissionOutcome {
+    Grant,
+    Deny,
+    Prompt,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaPermissionRequestPayload {
+    pub request_id: String,
+    pub tab_id: String,
+    pub origin: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingMediaPromptGroup {
+    pub request_id: String,
+    pub tab_id: String,
+    pub origin: String,
+    pub kind: MediaCaptureKind,
+    pub waiting_request_ids: Vec<String>,
+}
+
+pub fn canonicalize_media_origin(scheme: &str, host: &str, port: i64) -> Option<String> {
+    let s = scheme.trim().to_ascii_lowercase();
+    if s != "http" && s != "https" {
+        return None;
+    }
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return None;
+    }
+    let formatted_host = if h.contains(':') && !h.starts_with('[') {
+        format!("[{}]", h)
+    } else {
+        h
+    };
+    let port_suffix = match (s.as_str(), port) {
+        ("https", p) if p > 0 && p != 443 && p <= 65535 => format!(":{}", p),
+        ("http", p) if p > 0 && p != 80 && p <= 65535 => format!(":{}", p),
+        _ => String::new(),
+    };
+    let raw = format!("{}://{}{}", s, formatted_host, port_suffix);
+    let parsed = Url::parse(&raw).ok()?;
+    if parsed.host_str().is_none() {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+pub fn canonicalize_origin_from_url(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let s = parsed.scheme().to_ascii_lowercase();
+    if s != "http" && s != "https" {
+        return None;
+    }
+    parsed.host_str()?;
+    Some(parsed.origin().ascii_serialization())
+}
+
+pub fn resolve_remembered_media_state(db: &DbState, origin: &str, kind: MediaCaptureKind) -> String {
+    let cam = db.get_site_permission(origin, "camera").unwrap_or_else(|_| "ask".to_string());
+    let mic = db.get_site_permission(origin, "microphone").unwrap_or_else(|_| "ask".to_string());
+    let both = db
+        .get_site_permission(origin, "camera_microphone")
+        .unwrap_or_else(|_| "ask".to_string());
+
+    match kind {
+        MediaCaptureKind::Camera => {
+            if cam == "block" || both == "block" {
+                "block".to_string()
+            } else if cam == "allow" || both == "allow" {
+                "allow".to_string()
+            } else {
+                "ask".to_string()
+            }
+        }
+        MediaCaptureKind::Microphone => {
+            if mic == "block" || both == "block" {
+                "block".to_string()
+            } else if mic == "allow" || both == "allow" {
+                "allow".to_string()
+            } else {
+                "ask".to_string()
+            }
+        }
+        MediaCaptureKind::CameraMicrophone => {
+            if both == "block" || cam == "block" || mic == "block" {
+                "block".to_string()
+            } else if both == "allow" || (cam == "allow" && mic == "allow") {
+                "allow".to_string()
+            } else {
+                "ask".to_string()
+            }
+        }
+        MediaCaptureKind::ClipboardRead => db
+            .get_site_permission(origin, "clipboard_read")
+            .unwrap_or_else(|_| "ask".to_string()),
+    }
+}
+
+pub fn decide_media_permission(
+    top_origin: Option<&str>,
+    frame_origin: Option<&str>,
+    requested_origin: Option<&str>,
+    is_main_frame: bool,
+    remembered_state: &str,
+) -> MediaPermissionOutcome {
+    let Some(top) = top_origin.and_then(canonicalize_origin_from_url) else {
+        return MediaPermissionOutcome::Deny;
+    };
+    let Some(frame) = frame_origin.and_then(canonicalize_origin_from_url) else {
+        return MediaPermissionOutcome::Deny;
+    };
+    let Some(req) = requested_origin.and_then(canonicalize_origin_from_url) else {
+        return MediaPermissionOutcome::Deny;
+    };
+    if frame != top || req != top {
+        return MediaPermissionOutcome::Deny;
+    }
+    let _ = is_main_frame;
+    match remembered_state.trim().to_ascii_lowercase().as_str() {
+        "allow" => MediaPermissionOutcome::Grant,
+        "block" => MediaPermissionOutcome::Deny,
+        _ => MediaPermissionOutcome::Prompt,
+    }
+}
+
+pub fn decide_clipboard_read_permission(
+    top_origin: Option<&str>,
+    frame_origin: Option<&str>,
+    requested_origin: Option<&str>,
+    user_initiated: bool,
+    remembered_state: &str,
+) -> MediaPermissionOutcome {
+    let base = decide_media_permission(
+        top_origin,
+        frame_origin,
+        requested_origin,
+        true,
+        remembered_state,
+    );
+    match base {
+        MediaPermissionOutcome::Grant | MediaPermissionOutcome::Prompt => {
+            if user_initiated {
+                base
+            } else {
+                MediaPermissionOutcome::Deny
+            }
+        }
+        MediaPermissionOutcome::Deny => MediaPermissionOutcome::Deny,
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn enqueue_tab_permission_prompt_group(
+    app: &AppHandle,
+    tab_id: &str,
+    origin: &str,
+    kind: MediaCaptureKind,
+    handler_id: String,
+) -> bool {
+    let Some(wv_state) = app.try_state::<WebviewManagerState>() else {
+        return false;
+    };
+    let payload = {
+        let mut prompts = wv_state.pending_media_prompts.lock().unwrap();
+        let existing_key = prompts
+            .iter()
+            .find(|(_, g)| g.tab_id == tab_id && g.origin == origin && g.kind.can_combine_with(kind))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = existing_key {
+            let group = prompts.get_mut(&k).unwrap();
+            group.kind = group.kind.combine(kind);
+            group.waiting_request_ids.push(handler_id);
+            MediaPermissionRequestPayload {
+                request_id: group.request_id.clone(),
+                tab_id: group.tab_id.clone(),
+                origin: group.origin.clone(),
+                kind: group.kind.as_str().to_string(),
+            }
+        } else {
+            let group = PendingMediaPromptGroup {
+                request_id: handler_id.clone(),
+                tab_id: tab_id.to_string(),
+                origin: origin.to_string(),
+                kind,
+                waiting_request_ids: vec![handler_id],
+            };
+            let pl = MediaPermissionRequestPayload {
+                request_id: group.request_id.clone(),
+                tab_id: group.tab_id.clone(),
+                origin: group.origin.clone(),
+                kind: group.kind.as_str().to_string(),
+            };
+            prompts.insert(group.request_id.clone(), group);
+            pl
+        }
+    };
+    let _ = app.emit("tab-media-permission-request", payload);
+    true
+}
+
+pub const MAX_TAB_FRAMES: usize = 64;
+pub const MAX_GLOBAL_LIVE_FRAMES: usize = 256;
+pub const USER_GESTURE_WINDOW_MS: u64 = 1500;
+
+pub fn can_insert_tab_scoped_entry(
+    current_for_tab: usize,
+    total_entries: usize,
+    already_exists: bool,
+    max_per_tab: usize,
+    max_global: usize,
+) -> bool {
+    if already_exists {
+        return true;
+    }
+    current_for_tab < max_per_tab && total_entries < max_global
 }
 
 pub struct WebviewManagerState {
@@ -258,11 +535,15 @@ pub struct WebviewManagerState {
     pub navigator_tabs: Mutex<HashMap<String, String>>,
     pub last_captures: Mutex<HashMap<String, serde_json::Value>>,
     pub recent_bg_open_ms: Mutex<HashMap<String, Instant>>,
+    pub recent_user_gestures: Mutex<HashMap<String, Instant>>,
     pub recent_new_window: Mutex<HashMap<String, (String, Instant)>>,
     pub fullscreen_tab: Mutex<Option<(String, bool)>>,
     pub tab_conversations: Mutex<HashMap<String, String>>,
     pub audible_tabs: Mutex<HashMap<String, String>>,
     pub closing_tabs: Mutex<HashSet<String>>,
+    pub pending_media_prompts: Mutex<HashMap<String, PendingMediaPromptGroup>>,
+    pub cred_rate_limiter: Mutex<HashMap<String, Vec<Instant>>>,
+    pub recent_username_hints: Mutex<HashMap<(String, String), (String, Instant)>>,
     #[cfg(target_os = "macos")]
     pub audible_frames: Mutex<HashMap<String, HashSet<String>>>,
 }
@@ -278,11 +559,15 @@ impl Default for WebviewManagerState {
             navigator_tabs: Mutex::new(HashMap::new()),
             last_captures: Mutex::new(HashMap::new()),
             recent_bg_open_ms: Mutex::new(HashMap::new()),
+            recent_user_gestures: Mutex::new(HashMap::new()),
             recent_new_window: Mutex::new(HashMap::new()),
             fullscreen_tab: Mutex::new(None),
             tab_conversations: Mutex::new(HashMap::new()),
             audible_tabs: Mutex::new(HashMap::new()),
             closing_tabs: Mutex::new(HashSet::new()),
+            pending_media_prompts: Mutex::new(HashMap::new()),
+            cred_rate_limiter: Mutex::new(HashMap::new()),
+            recent_username_hints: Mutex::new(HashMap::new()),
             #[cfg(target_os = "macos")]
             audible_frames: Mutex::new(HashMap::new()),
         }
@@ -290,11 +575,76 @@ impl Default for WebviewManagerState {
 }
 
 impl WebviewManagerState {
-    pub fn record_bg_open_gesture(&self, tab_id: &str) {
-        self.recent_bg_open_ms
+    pub fn allow_cred_capture_event(&self, tab_id: &str) -> bool {
+        let now = Instant::now();
+        let window = Duration::from_secs(10);
+        let mut guard = self.cred_rate_limiter.lock().unwrap();
+        let list = guard.entry(tab_id.to_string()).or_default();
+        list.retain(|ts| now.duration_since(*ts) <= window);
+        if list.len() >= 5 {
+            return false;
+        }
+        list.push(now);
+        true
+    }
+
+    pub fn record_username_hint(&self, tab_id: &str, host: &str, username: &str) {
+        let clean_u = username.trim();
+        if clean_u.is_empty() || host.trim().is_empty() {
+            return;
+        }
+        let mut guard = self.recent_username_hints.lock().unwrap();
+        guard.insert(
+            (tab_id.to_string(), host.trim().to_ascii_lowercase()),
+            (clean_u.to_string(), Instant::now()),
+        );
+    }
+
+    pub fn take_username_hint(&self, tab_id: &str, host: &str) -> Option<String> {
+        let now = Instant::now();
+        let mut guard = self.recent_username_hints.lock().unwrap();
+        guard.retain(|_, (_, ts)| now.duration_since(*ts) <= Duration::from_secs(120));
+        guard
+            .remove(&(tab_id.to_string(), host.trim().to_ascii_lowercase()))
+            .map(|(u, _)| u)
+    }
+    pub fn record_user_gesture(&self, tab_id: &str) {
+        self.recent_user_gestures
             .lock()
             .unwrap()
             .insert(tab_id.to_string(), Instant::now());
+    }
+
+    pub fn has_recent_user_gesture(&self, tab_id: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.recent_user_gestures.lock().unwrap();
+        if let Some(ts) = guard.get(tab_id).copied() {
+            if now.duration_since(ts) <= Duration::from_millis(USER_GESTURE_WINDOW_MS) {
+                return true;
+            }
+            guard.remove(tab_id);
+        }
+        false
+    }
+
+    pub fn consume_recent_user_gesture(&self, tab_id: &str) -> bool {
+        let now = Instant::now();
+        if let Some(ts) = self.recent_user_gestures.lock().unwrap().remove(tab_id) {
+            return now.duration_since(ts) <= Duration::from_millis(USER_GESTURE_WINDOW_MS);
+        }
+        false
+    }
+
+    pub fn record_bg_open_gesture(&self, tab_id: &str) {
+        let now = Instant::now();
+        self.recent_bg_open_ms
+            .lock()
+            .unwrap()
+            .insert(tab_id.to_string(), now);
+        self.recent_user_gestures
+            .lock()
+            .unwrap()
+            .insert(tab_id.to_string(), now);
     }
 
     pub fn consume_bg_open_if_recent(&self, tab_id: &str, url: &str) -> bool {
@@ -394,16 +744,26 @@ impl WebviewManagerState {
 
     #[cfg(target_os = "macos")]
     pub fn update_macos_audio_frame(&self, tab_id: &str, frame_id: &str, playing: bool) -> bool {
+        let clean_fid = frame_id.trim();
+        if clean_fid.is_empty() || clean_fid.len() > 128 {
+            return false;
+        }
         let mut guard = self.audible_frames.lock().unwrap();
         if playing {
-            guard
-                .entry(tab_id.to_string())
-                .or_default()
-                .insert(frame_id.to_string());
-            true
+            let frames = guard.entry(tab_id.to_string()).or_default();
+            if can_insert_tab_scoped_entry(
+                frames.len(),
+                frames.len(),
+                frames.contains(clean_fid),
+                MAX_TAB_FRAMES,
+                MAX_TAB_FRAMES,
+            ) {
+                frames.insert(clean_fid.to_string());
+            }
+            !frames.is_empty()
         } else {
             if let Some(frames) = guard.get_mut(tab_id) {
-                frames.remove(frame_id);
+                frames.remove(clean_fid);
                 if frames.is_empty() {
                     guard.remove(tab_id);
                     return false;
@@ -550,6 +910,153 @@ pub fn normalize_url(raw: &str) -> Result<Url, String> {
         let encoded = trimmed.replace(' ', "+");
         Url::parse(&format!("https://duckduckgo.com/?q={}", encoded)).map_err(|e| e.to_string())
     }
+}
+
+pub fn is_blocked_bridge_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+            let is_doc = (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113);
+            let is_ietf_reserved = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || oct[0] == 0
+                || oct[0] >= 240
+                || is_cgnat
+                || is_benchmark
+                || is_doc
+                || is_ietf_reserved
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_bridge_ip(&std::net::IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_site_local
+                || is_doc
+        }
+    }
+}
+
+pub fn is_blocked_bridge_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if h.is_empty()
+        || h.chars().any(|c| c.is_whitespace() || c == '@' || c == '/' || c == '\\')
+        || matches!(
+            h.as_str(),
+            "localhost"
+                | "localhost.localdomain"
+                | "metadata"
+                | "metadata.google.internal"
+                | "instance-data"
+                | "0.0.0.0"
+                | "127.0.0.1"
+                | "::1"
+        )
+    {
+        return true;
+    }
+    const BLOCKED_SUFFIXES: &[&str] = &[
+        ".localhost",
+        ".local",
+        ".internal",
+        ".lan",
+        ".home.arpa",
+        ".arpa",
+        ".nip.io",
+        ".sslip.io",
+        ".xip.io",
+        ".localtest.me",
+        ".lvh.me",
+        ".vcap.me",
+    ];
+    if BLOCKED_SUFFIXES.iter().any(|suf| h.ends_with(suf)) {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return is_blocked_bridge_ip(&ip);
+    }
+    if let Ok(raw_int) = h.parse::<u32>() {
+        return is_blocked_bridge_ip(&std::net::IpAddr::V4(std::net::Ipv4Addr::from(raw_int)));
+    }
+    !h.contains('.')
+}
+
+pub fn validate_bridge_public_http_url_with_ips(raw_url: &str, resolve_ips: bool) -> Result<String, String> {
+    use std::net::ToSocketAddrs;
+
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| "Invalid target URL.".to_string())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("Only http:// and https:// URLs are allowed.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded credentials in URL are not allowed.".to_string());
+    }
+    let host_owned = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if is_blocked_bridge_ip(&std::net::IpAddr::V4(v4)) {
+                return Err(format!("Blocked non-public IP: {}", v4));
+            }
+            v4.to_string()
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if is_blocked_bridge_ip(&std::net::IpAddr::V6(v6)) {
+                return Err(format!("Blocked non-public IP: {}", v6));
+            }
+            v6.to_string()
+        }
+        Some(url::Host::Domain(dom)) => {
+            if is_blocked_bridge_host(dom) {
+                return Err(format!("Blocked target host: {}", dom));
+            }
+            dom.to_string()
+        }
+        None => return Err("Missing host in URL.".to_string()),
+    };
+    if resolve_ips {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let addrs: Vec<_> = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("Could not resolve target host: {}", e))?
+            .collect();
+        if addrs.is_empty() {
+            return Err("Target host resolved to no addresses.".to_string());
+        }
+        for sa in &addrs {
+            if is_blocked_bridge_ip(&sa.ip()) {
+                return Err(format!("Target host resolved to blocked IP: {}", sa.ip()));
+            }
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+pub fn validate_bridge_public_http_url(raw_url: &str) -> Result<String, String> {
+    validate_bridge_public_http_url_with_ips(raw_url, true)
 }
 
 pub fn tab_webview_label(tab_id: &str) -> String {
@@ -714,6 +1221,25 @@ fn teardown_tab_webview_native(wv: &tauri::Webview) {
             let ucc = wk.configuration().userContentController();
             ucc.removeScriptMessageHandlerForName(&NSString::from_str("satzAudio"));
             ucc.removeScriptMessageHandlerForName(&NSString::from_str("satzBg"));
+            ucc.removeScriptMessageHandlerForName(&NSString::from_str("satzNotify"));
+            if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                let bg_world = objc2_web_kit::WKContentWorld::worldWithName(
+                    &NSString::from_str("satz-bg"),
+                    mtm,
+                );
+                let cred_world = objc2_web_kit::WKContentWorld::worldWithName(
+                    &NSString::from_str("satz-cred"),
+                    mtm,
+                );
+                ucc.removeScriptMessageHandlerForName_contentWorld(
+                    &NSString::from_str("satzBg"),
+                    &bg_world,
+                );
+                ucc.removeScriptMessageHandlerForName_contentWorld(
+                    &NSString::from_str("satzCred"),
+                    &cred_world,
+                );
+            }
             wk.loadHTMLString_baseURL(&NSString::from_str(""), None);
         }
         #[cfg(windows)]
@@ -766,14 +1292,49 @@ fn cleanup_tab_webview_runtime(
     if let Some(snapshot) = state.update_audible_tab(tab_id, None, false) {
         let _ = app.emit("tab-audio-changed", snapshot);
     }
+    if let Some(hub) = app.try_state::<crate::notifications::NotificationHub>() {
+        hub.drop_tab_handles(tab_id);
+    }
+    drop_native_tab_notification_handles(app, tab_id);
     state.tab_conversations.lock().unwrap().remove(tab_id);
     state.tab_urls.lock().unwrap().remove(tab_id);
     state.last_shown.lock().unwrap().remove(tab_id);
     if remove_visible {
+        let mut drained_req_ids: Vec<String> = Vec::new();
+        {
+            let mut prompts = state.pending_media_prompts.lock().unwrap();
+            let matching_keys: Vec<String> = prompts
+                .iter()
+                .filter(|(_, g)| g.tab_id == tab_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in matching_keys {
+                if let Some(group) = prompts.remove(&k) {
+                    drained_req_ids.extend(group.waiting_request_ids);
+                    let _ = app.emit(
+                        "tab-media-permission-resolved",
+                        serde_json::json!({
+                            "request_id": group.request_id,
+                            "tab_id": group.tab_id,
+                            "origin": group.origin,
+                            "state": "block"
+                        }),
+                    );
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        cleanup_macos_media_tab_state(app, tab_id, drained_req_ids);
+        #[cfg(windows)]
+        resolve_windows_tab_permissions_on_main(app, drained_req_ids, false);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = drained_req_ids;
+
         state.visible_tabs.lock().unwrap().remove(tab_id);
         state.capture_cache.lock().unwrap().remove(tab_id);
         state.last_captures.lock().unwrap().remove(tab_id);
         state.recent_bg_open_ms.lock().unwrap().remove(tab_id);
+        state.recent_user_gestures.lock().unwrap().remove(tab_id);
         state.recent_new_window.lock().unwrap().remove(tab_id);
         state
             .navigator_tabs
@@ -975,6 +1536,8 @@ pub fn sync_tab_webviews_impl(
 
             #[cfg(windows)]
             attach_child_webview_accelerators(app.clone(), &child_wv, spec.tab_id.clone());
+            #[cfg(target_os = "macos")]
+            attach_macos_media_ui_delegate(app, &child_wv, &spec.tab_id);
 
             let _ = child_wv.show();
         }
@@ -983,35 +1546,247 @@ pub fn sync_tab_webviews_impl(
     Ok(())
 }
 
-fn handle_webview_bg_message(app: &AppHandle, tab_id: &str, msg: &str) {
-    if msg == "__satz_bg_open__" {
-        if let Some(wv_state) = app.try_state::<WebviewManagerState>() {
-            wv_state.record_bg_open_gesture(tab_id);
+fn canonical_origin_from_parts(scheme: &str, host: &str, port: Option<u16>) -> Option<String> {
+    let proto = scheme.trim().to_ascii_lowercase();
+    if proto != "http" && proto != "https" {
+        return None;
+    }
+    let clean_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean_host.is_empty() || clean_host.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let formatted_host = if clean_host.contains(':') && !clean_host.starts_with('[') {
+        format!("[{}]", clean_host)
+    } else {
+        clean_host
+    };
+    let effective_port = match (proto.as_str(), port) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, Some(0)) => None,
+        (_, other) => other,
+    };
+    Some(match effective_port {
+        Some(p) => format!("{}://{}:{}", proto, formatted_host, p),
+        None => format!("{}://{}", proto, formatted_host),
+    })
+}
+
+fn normalize_http_origin(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    canonical_origin_from_parts(parsed.scheme(), host, parsed.port())
+}
+
+fn handle_webview_cred_message(app: &AppHandle, tab_id: &str, native_origin: &str, raw_json: &str) {
+    if raw_json.len() > 16384 {
+        return;
+    }
+    let Some(origin_norm) = normalize_http_origin(native_origin) else {
+        return;
+    };
+    if let Some(st) = app.try_state::<WebviewManagerState>() {
+        if st.is_tab_closing(tab_id) || !st.allow_cred_capture_event(tab_id) {
+            return;
+        }
+    }
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return;
+    };
+    let kind = parsed.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let origin_host = Url::parse(&origin_norm)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_default();
+
+    if kind == "username_hint" {
+        let username = parsed.get("username").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !username.is_empty() {
+            if let Some(st) = app.try_state::<WebviewManagerState>() {
+                st.record_username_hint(tab_id, &origin_host, username);
+            }
         }
         return;
     }
-    let (raw_url, background) = if let Some(u) = msg.strip_prefix("__satz_bg_fallback__:") {
+
+    if kind != "login_capture" {
+        return;
+    }
+    let password = parsed.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if password.is_empty() {
+        return;
+    }
+    let mut username = parsed
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if username.is_empty() {
+        if let Some(st) = app.try_state::<WebviewManagerState>() {
+            if let Some(hint) = st.take_username_hint(tab_id, &origin_host) {
+                username = hint;
+            }
+        }
+    } else if let Some(st) = app.try_state::<WebviewManagerState>() {
+        let _ = st.take_username_hint(tab_id, &origin_host);
+    }
+
+    let title = parsed
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect::<String>();
+    let (port, native_token) = sidecar_port_and_native_token(app);
+    if native_token.is_empty() {
+        return;
+    }
+    let app_clone = app.clone();
+    let tid_clone = tab_id.to_string();
+    let pw_owned = password.to_string();
+
+    std::thread::spawn(move || {
+        let req_body = serde_json::json!({
+            "origin": origin_norm,
+            "title": title,
+            "username": username,
+            "password": pw_owned,
+            "source": "capture",
+        })
+        .to_string();
+        let addr_str = format!("127.0.0.1:{}", port);
+        let Ok(sock_addr) = addr_str.parse() else {
+            return;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(600)) else {
+            return;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+        let req = format!(
+            "POST /passwords/pending/stage HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Satz-Native-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            port,
+            native_token,
+            req_body.len(),
+            req_body
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            return;
+        }
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        let resp_str = String::from_utf8_lossy(&resp);
+        let Some(body_idx) = resp_str.find("\r\n\r\n") else {
+            return;
+        };
+        let Ok(mut resp_json) = serde_json::from_str::<serde_json::Value>(&resp_str[body_idx + 4..]) else {
+            return;
+        };
+        if !resp_json.get("staged").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return;
+        }
+        let locked = resp_json.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(pending_obj) = resp_json.get_mut("pending") {
+            if let Some(map) = pending_obj.as_object_mut() {
+                map.remove("password");
+            }
+            let _ = app_clone.emit(
+                "satz://password-pending",
+                PasswordPendingEventPayload {
+                    tab_id: tid_clone,
+                    locked,
+                    pending: pending_obj.clone(),
+                },
+            );
+        }
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SatzBgCommand {
+    UserGesture,
+    BgOpenGesture,
+    OpenFallback { url: String, background: bool },
+}
+
+pub fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn is_fresh_js_gesture_timestamp(ts_ms: u64, now_epoch_ms: u64) -> bool {
+    ts_ms > 0 && ts_ms.saturating_add(2500) >= now_epoch_ms && ts_ms <= now_epoch_ms.saturating_add(5000)
+}
+
+pub fn parse_satz_bg_message(msg: &str, now_epoch_ms: u64) -> Option<SatzBgCommand> {
+    if let Some(rest) = msg.strip_prefix("__satz_user_gesture__:") {
+        let ts = rest.trim().parse::<u64>().ok()?;
+        return is_fresh_js_gesture_timestamp(ts, now_epoch_ms).then_some(SatzBgCommand::UserGesture);
+    }
+    if let Some(rest) = msg.strip_prefix("__satz_bg_open__:") {
+        let ts = rest.trim().parse::<u64>().ok()?;
+        return is_fresh_js_gesture_timestamp(ts, now_epoch_ms)
+            .then_some(SatzBgCommand::BgOpenGesture);
+    }
+    let (rest, background) = if let Some(u) = msg.strip_prefix("__satz_bg_fallback__:") {
         (u, true)
     } else if let Some(u) = msg.strip_prefix("__satz_fg_fallback__:") {
         (u, false)
     } else {
+        return None;
+    };
+    let (ts_raw, raw_url) = rest.split_once(':')?;
+    let ts = ts_raw.trim().parse::<u64>().ok()?;
+    if !is_fresh_js_gesture_timestamp(ts, now_epoch_ms) {
+        return None;
+    }
+    let trimmed = raw_url.trim();
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://")) && trimmed.len() <= 8192
+    {
+        return Some(SatzBgCommand::OpenFallback {
+            url: trimmed.to_string(),
+            background,
+        });
+    }
+    None
+}
+
+fn handle_webview_bg_message(app: &AppHandle, tab_id: &str, msg: &str) {
+    let Some(cmd) = parse_satz_bg_message(msg, current_epoch_ms()) else {
         return;
     };
-    let trimmed = raw_url.trim();
-    if (trimmed.starts_with("http://") || trimmed.starts_with("https://")) && trimmed.len() <= 8192 {
-        let should_emit = app
-            .try_state::<WebviewManagerState>()
-            .map(|st| st.should_emit_aux_fallback(tab_id, trimmed))
-            .unwrap_or(false);
-        if should_emit {
-            let _ = app.emit(
-                "tab-new-window-requested",
-                TabNewWindowPayload {
-                    source_tab_id: tab_id.to_string(),
-                    url: trimmed.to_string(),
-                    background,
-                },
-            );
+    match cmd {
+        SatzBgCommand::UserGesture => {
+            if let Some(wv_state) = app.try_state::<WebviewManagerState>() {
+                wv_state.record_user_gesture(tab_id);
+            }
+        }
+        SatzBgCommand::BgOpenGesture => {
+            if let Some(wv_state) = app.try_state::<WebviewManagerState>() {
+                wv_state.record_bg_open_gesture(tab_id);
+            }
+        }
+        SatzBgCommand::OpenFallback { url, background } => {
+            let should_emit = app
+                .try_state::<WebviewManagerState>()
+                .map(|st| {
+                    st.record_user_gesture(tab_id);
+                    st.should_emit_aux_fallback(tab_id, &url)
+                })
+                .unwrap_or(false);
+            if should_emit {
+                let _ = app.emit(
+                    "tab-new-window-requested",
+                    TabNewWindowPayload {
+                        source_tab_id: tab_id.to_string(),
+                        url,
+                        background,
+                    },
+                );
+            }
         }
     }
 }
@@ -1020,6 +1795,7 @@ macro_rules! child_tab_link_open_js {
     ($post_expr:expr) => {
         concat!(
             r#"(() => {
+  if (window.top !== window) return;
   if (window.__satzMidInit) return;
   window.__satzMidInit = true;
   const postBg = (m) => {
@@ -1061,18 +1837,36 @@ macro_rules! child_tab_link_open_js {
   };
   const isWebUrl = (u) => u.startsWith('http://') || u.startsWith('https://');
   const isModLeftClick = (e) => Boolean(e && !e.altKey && (e.ctrlKey || e.metaKey) && e.button === 0);
+  let lastUserGestureAt = 0;
+  const recordUserGesture = (e) => {
+    try {
+      if (!e || e.isTrusted !== true) return;
+      if (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
+      const now = Date.now();
+      if (now - lastUserGestureAt < 120) return;
+      lastUserGestureAt = now;
+      postBg('__satz_user_gesture__:' + String(now));
+    } catch (_) {}
+  };
   const notifyBgGesture = (e) => {
     try {
-      if (!e) return;
+      if (!e || e.isTrusted !== true) return;
       if (e.button !== 1 && !isModLeftClick(e)) return;
       const anchor = findAnchor(e);
       if (!anchor || !isWebUrl(readHref(anchor))) return;
-      postBg('__satz_bg_open__');
+      postBg('__satz_bg_open__:' + String(Date.now()));
     } catch (_) {}
   };
-  window.addEventListener('mousedown', notifyBgGesture, true);
+  window.addEventListener('pointerdown', recordUserGesture, true);
+  window.addEventListener('mousedown', (e) => {
+    recordUserGesture(e);
+    notifyBgGesture(e);
+  }, true);
+  window.addEventListener('keydown', recordUserGesture, true);
   window.addEventListener('click', (e) => {
     try {
+      if (!e || e.isTrusted !== true) return;
+      recordUserGesture(e);
       if (!isModLeftClick(e)) return;
       const anchor = findAnchor(e);
       const href = readHref(anchor);
@@ -1080,23 +1874,29 @@ macro_rules! child_tab_link_open_js {
       e.preventDefault();
       e.stopPropagation();
       if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
-      const msg = (e.shiftKey ? '__satz_fg_fallback__:' : '__satz_bg_fallback__:') + href;
+      const now = Date.now();
+      postBg('__satz_bg_open__:' + String(now));
+      const msg = (e.shiftKey ? '__satz_fg_fallback__:' : '__satz_bg_fallback__:') + String(now) + ':' + href;
       if (!postBg(msg)) {
         window.open(href, '_blank', 'noopener');
       }
     } catch (_) {}
   }, true);
   window.addEventListener('auxclick', (e) => {
+    if (!e || e.isTrusted !== true) return;
+    recordUserGesture(e);
     notifyBgGesture(e);
     try {
-      if (!e || e.button !== 1) return;
+      if (e.button !== 1) return;
       const anchor = findAnchor(e);
       const href = readHref(anchor);
       if (!isWebUrl(href)) return;
       e.preventDefault();
       e.stopPropagation();
       if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
-      if (!postBg('__satz_bg_fallback__:' + href)) {
+      const now = Date.now();
+      postBg('__satz_bg_open__:' + String(now));
+      if (!postBg('__satz_bg_fallback__:' + String(now) + ':' + href)) {
         window.open(href, '_blank', 'noopener');
       }
     } catch (_) {}
@@ -1105,14 +1905,567 @@ macro_rules! child_tab_link_open_js {
     };
 }
 
-fn child_tab_bg_open_script() -> &'static str {
+macro_rules! child_tab_credential_capture_js_body {
+    ($post_cred_expr:expr) => {
+        concat!(
+            r#"(() => {
+  if (window.__satzCredCapInit) return;
+  window.__satzCredCapInit = true;
+  const postCred = (obj) => {
+    try {
+      const payload = JSON.stringify(obj);
+      "#,
+            $post_cred_expr,
+            r#"
+    } catch (_) {}
+  };
+  const EXCLUDE_RE = /(?:cc-number|cc-exp|cc-csc|cc-name|cvv|cvc|card-number|security-code|one-time-code|otp|totp|2fa|mfa|search|query)/i;
+  const SUBMIT_LABEL_RE = /(?:sign.?in|log.?in|continue|next|submit|create.?account|register|update.?password)/i;
+  const pwTracked = new WeakSet();
+  let lastUser = '';
+  let lastPw = '';
+  let lastSentSig = '';
+  let lastSentAt = 0;
+
+  const isExcluded = (el) => {
+    if (!el || el.tagName !== 'INPUT') return true;
+    const t = String(el.type || 'text').toLowerCase();
+    if (['hidden', 'checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image', 'search'].includes(t)) return true;
+    const sig = [el.getAttribute('autocomplete') || '', el.name || '', el.id || '', el.placeholder || ''].join(' ');
+    return EXCLUDE_RE.test(sig);
+  };
+  const isPasswordEl = (el) => {
+    if (!el || el.tagName !== 'INPUT' || isExcluded(el)) return false;
+    const t = String(el.type || '').toLowerCase();
+    const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+    if (t === 'password' || ac === 'current-password' || ac === 'new-password') {
+      pwTracked.add(el);
+      return true;
+    }
+    return pwTracked.has(el);
+  };
+  const scanPasswordInputs = () => {
+    try {
+      document.querySelectorAll('input[type="password"], input[autocomplete="current-password"], input[autocomplete="new-password"]').forEach((el) => {
+        if (!isExcluded(el)) pwTracked.add(el);
+      });
+    } catch (_) {}
+  };
+  const isVisible = (el) => {
+    if (!el || el.disabled) return false;
+    if (el.getAttribute && (el.getAttribute('aria-hidden') === 'true' || el.getAttribute('aria-disabled') === 'true')) return false;
+    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+    return (r.width > 0 && r.height > 0) || el.offsetParent !== null;
+  };
+  const pickUsernameForScope = (scope) => {
+    const inputs = Array.from((scope || document).querySelectorAll('input')).filter((el) => !isExcluded(el) && !isPasswordEl(el) && isVisible(el));
+    const scored = [];
+    for (const el of inputs) {
+      const val = String(el.value || '').trim();
+      if (!val) continue;
+      const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+      const t = String(el.type || 'text').toLowerCase();
+      const nm = (String(el.name || '') + ' ' + String(el.id || '') + ' ' + String(el.placeholder || '')).toLowerCase();
+      let rank = 1;
+      if (ac === 'username' || ac === 'email') rank = 4;
+      else if (t === 'email') rank = 3;
+      else if (/(?:user|email|login|acct|account|identifier|handle)/.test(nm)) rank = 2;
+      else if (!['text', 'tel'].includes(t)) continue;
+      scored.push({ rank, val });
+    }
+    scored.sort((a, b) => b.rank - a.rank);
+    return scored.length > 0 ? scored[0].val : lastUser;
+  };
+  const extractFromScope = (scope) => {
+    scanPasswordInputs();
+    const allInputs = Array.from((scope || document).querySelectorAll('input'));
+    const pws = allInputs.filter((el) => isPasswordEl(el) && !el.disabled);
+    if (pws.length === 0) {
+      const uHint = pickUsernameForScope(scope);
+      if (uHint && uHint !== lastUser) {
+        lastUser = uHint;
+        postCred({ kind: 'username_hint', username: uHint });
+      }
+      return false;
+    }
+    let chosenPw = '';
+    const newPwEl = pws.find((el) => String(el.getAttribute('autocomplete') || '').toLowerCase() === 'new-password' && el.value);
+    if (newPwEl) {
+      chosenPw = String(newPwEl.value);
+    } else {
+      for (let i = pws.length - 1; i >= 0; i--) {
+        if (pws[i].value) { chosenPw = String(pws[i].value); break; }
+      }
+    }
+    if (!chosenPw) chosenPw = lastPw;
+    if (!chosenPw) return false;
+    const formKind = pws.some((el) => String(el.getAttribute('autocomplete') || '').toLowerCase() === 'new-password') || pws.length >= 2 ? 'change_or_signup' : 'login';
+    const userVal = pickUsernameForScope(scope);
+    const sig = userVal + '\n' + chosenPw;
+    const now = Date.now();
+    if (sig === lastSentSig && (now - lastSentAt) < 3000) return true;
+    lastSentSig = sig;
+    lastSentAt = now;
+    postCred({
+      kind: 'login_capture',
+      title: String(document.title || '').slice(0, 120),
+      username: userVal,
+      password: chosenPw,
+      form_kind: formKind
+    });
+    return true;
+  };
+
+  document.addEventListener('input', (ev) => {
+    const el = ev.target;
+    if (!el || el.tagName !== 'INPUT' || isExcluded(el)) return;
+    if (isPasswordEl(el)) {
+      if (el.value) lastPw = String(el.value);
+    } else {
+      const t = String(el.type || 'text').toLowerCase();
+      if (['text', 'email', 'tel'].includes(t) && String(el.value || '').trim()) {
+        lastUser = String(el.value).trim();
+      }
+    }
+  }, true);
+
+  document.addEventListener('submit', (ev) => {
+    const form = ev.target && ev.target.tagName === 'FORM' ? ev.target : document;
+    extractFromScope(form);
+  }, true);
+
+  document.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('button, input[type="submit"], [role="button"]') : null;
+    if (!btn) return;
+    const form = btn.closest('form');
+    const txt = String(btn.innerText || btn.value || btn.getAttribute('aria-label') || '');
+    const isSubmitType = String(btn.type || '').toLowerCase() === 'submit';
+    if (form || isSubmitType || SUBMIT_LABEL_RE.test(txt)) {
+      window.setTimeout(() => extractFromScope(form || document), 0);
+    }
+  }, true);
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter') return;
+    const el = ev.target;
+    if (!el || el.tagName !== 'INPUT') return;
+    const form = el.closest ? el.closest('form') : null;
+    window.setTimeout(() => extractFromScope(form || document), 0);
+  }, true);
+
+  window.addEventListener('pagehide', () => {
+    if (lastPw) extractFromScope(document);
+  }, true);
+
+  const mo = new MutationObserver(() => {
+    scanPasswordInputs();
+  });
+  if (document.documentElement) {
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+  }
+})();"#
+        )
+    };
+}
+
+pub fn child_tab_credential_capture_js() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        concat!(
-            child_tab_link_open_js!(
-                r#"const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.satzBg; if (h && typeof h.postMessage === 'function') { h.postMessage(m); return true; }"#
-            ),
-            r#"
+        child_tab_credential_capture_js_body!(
+            r#"const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.satzCred; if (h && typeof h.postMessage === 'function') { h.postMessage(payload); }"#
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        child_tab_credential_capture_js_body!(
+            r#"if (window.chrome && window.chrome.webview) { window.chrome.webview.postMessage('satz-cred|' + payload); }"#
+        )
+    }
+}
+
+/// Page-world Web Notification + ServiceWorkerRegistration.showNotification + Permissions API shim
+/// injected at document start for WKWebView child tabs when notifications.v1 is enabled.
+/// Security origin is NEVER accepted from page JS; Rust reads WKFrameInfo.securityOrigin natively.
+pub fn child_tab_notification_shim_js() -> &'static str {
+    r#"(() => {
+  if (window.__satzNotifyShimInstalled) return;
+  const wkHandler =
+    window.webkit &&
+    window.webkit.messageHandlers &&
+    window.webkit.messageHandlers.satzNotify;
+  if (!wkHandler || typeof wkHandler.postMessage !== 'function') return;
+
+  window.__satzNotifyShimInstalled = true;
+
+  const postRaw = wkHandler.postMessage.bind(wkHandler);
+  const PromiseCtor = window.Promise;
+  const EventCtor = window.Event;
+  const EventTargetCtor = window.EventTarget;
+  const DOMExceptionCtor = window.DOMException;
+  const MapCtor = window.Map;
+  const SetCtor = window.Set;
+  const defineProp = Object.defineProperty;
+  const nowFn = Date.now;
+  const dispatchNative =
+    EventTargetCtor && EventTargetCtor.prototype && EventTargetCtor.prototype.dispatchEvent;
+
+  const genId = () => {
+    try {
+      const buf = new Uint8Array(12);
+      crypto.getRandomValues(buf);
+      let out = '';
+      for (let i = 0; i < buf.length; i++) {
+        out += buf[i].toString(16).padStart(2, '0');
+      }
+      return out;
+    } catch (_) {
+      return (
+        Math.random().toString(36).slice(2) +
+        Math.random().toString(36).slice(2) +
+        nowFn().toString(36)
+      );
+    }
+  };
+
+  const frameToken = genId();
+  let permState = 'default';
+  let lastTrustedGestureTs = 0;
+  const pendingPerms = new MapCtor();
+  const pendingShows = new MapCtor();
+  const instances = new MapCtor();
+  const permStatuses = new SetCtor();
+
+  const postMsg = (obj) => {
+    try {
+      postRaw(JSON.stringify(obj));
+    } catch (_) {}
+  };
+
+  const onGestureEvent = (ev) => {
+    try {
+      if (ev && ev.isTrusted === true) {
+        lastTrustedGestureTs = nowFn();
+      }
+    } catch (_) {}
+  };
+  for (const evtName of ['pointerdown', 'pointerup', 'click', 'keydown', 'touchend']) {
+    try {
+      window.addEventListener(evtName, onGestureEvent, { capture: true, passive: true });
+    } catch (_) {}
+  }
+
+  const hasUserActivation = () => {
+    try {
+      if (navigator.userActivation && navigator.userActivation.isActive) return true;
+    } catch (_) {}
+    return nowFn() - lastTrustedGestureTs <= 5000;
+  };
+
+  const toPermissionsApiState = (p) => (p === 'granted' ? 'granted' : p === 'denied' ? 'denied' : 'prompt');
+
+  const updatePermState = (next) => {
+    const clean = next === 'granted' || next === 'denied' ? next : 'default';
+    if (clean === permState) return;
+    permState = clean;
+    const apiState = toPermissionsApiState(clean);
+    permStatuses.forEach((st) => {
+      try {
+        st._state = apiState;
+        const ev = new EventCtor('change');
+        if (typeof st.onchange === 'function') st.onchange(ev);
+        if (dispatchNative) dispatchNative.call(st, ev);
+      } catch (_) {}
+    });
+  };
+
+  const createNotAllowedError = (msg) => {
+    try {
+      if (typeof DOMExceptionCtor === 'function') {
+        return new DOMExceptionCtor(msg, 'NotAllowedError');
+      }
+    } catch (_) {}
+    return new Error(msg);
+  };
+
+  class SatzNotification extends EventTargetCtor {
+    constructor(title, options) {
+      if (arguments.length === 0) {
+        throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.");
+      }
+      super();
+      const opts = options && typeof options === 'object' ? options : {};
+      const nid = genId();
+      this._id = nid;
+      this._closed = false;
+      this._on = { show: null, click: null, close: null, error: null };
+      this.title = String(title);
+      this.body = opts.body !== undefined && opts.body !== null ? String(opts.body) : '';
+      this.tag = opts.tag !== undefined && opts.tag !== null ? String(opts.tag) : '';
+      this.icon = opts.icon !== undefined && opts.icon !== null ? String(opts.icon) : '';
+      this.dir = opts.dir === 'ltr' || opts.dir === 'rtl' ? opts.dir : 'auto';
+      this.lang = opts.lang !== undefined && opts.lang !== null ? String(opts.lang) : '';
+      this.requireInteraction = Boolean(opts.requireInteraction);
+      this.silent = Boolean(opts.silent);
+      this.data = opts.data !== undefined ? opts.data : null;
+
+      instances.set(nid, this);
+      postMsg({
+        op: 'notify',
+        frameToken,
+        notifId: nid,
+        title: this.title,
+        body: this.body,
+        tag: this.tag,
+        requireInteraction: this.requireInteraction,
+        silent: this.silent,
+      });
+    }
+
+    _emit(type) {
+      try {
+        const ev = new EventCtor(type);
+        const fn = this._on[type];
+        if (typeof fn === 'function') {
+          try {
+            fn.call(this, ev);
+          } catch (_) {}
+        }
+        if (dispatchNative) {
+          dispatchNative.call(this, ev);
+        }
+      } catch (_) {}
+    }
+
+    close() {
+      if (this._closed) return;
+      this._closed = true;
+      instances.delete(this._id);
+      postMsg({
+        op: 'close',
+        frameToken,
+        notifId: this._id,
+      });
+      this._emit('close');
+    }
+
+    static get permission() {
+      return permState;
+    }
+
+    static get maxActions() {
+      return 0;
+    }
+
+    static requestPermission(deprecatedCallback) {
+      const reqId = genId();
+      const userInitiated = hasUserActivation();
+      const p = new PromiseCtor((resolve) => {
+        pendingPerms.set(reqId, (resPerm) => {
+          const clean =
+            resPerm === 'granted' || resPerm === 'denied' ? resPerm : 'default';
+          updatePermState(clean);
+          resolve(clean);
+        });
+      });
+      postMsg({
+        op: 'requestPermission',
+        frameToken,
+        reqId,
+        userInitiated,
+      });
+      if (typeof deprecatedCallback === 'function') {
+        p.then((res) => {
+          try {
+            deprecatedCallback(res);
+          } catch (_) {}
+        });
+      }
+      return p;
+    }
+  }
+
+  for (const kind of ['show', 'click', 'close', 'error']) {
+    defineProp(SatzNotification.prototype, 'on' + kind, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return this._on[kind];
+      },
+      set(fn) {
+        this._on[kind] = typeof fn === 'function' ? fn : null;
+      },
+    });
+  }
+
+  defineProp(window, 'Notification', {
+    value: SatzNotification,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  if (typeof window.ServiceWorkerRegistration === 'function' && window.ServiceWorkerRegistration.prototype) {
+    const swProto = window.ServiceWorkerRegistration.prototype;
+    defineProp(swProto, 'showNotification', {
+      writable: true,
+      configurable: true,
+      enumerable: true,
+      value: function showNotification(title, options) {
+        if (arguments.length === 0) {
+          return PromiseCtor.reject(new TypeError("Failed to execute 'showNotification': 1 argument required."));
+        }
+        const opts = options && typeof options === 'object' ? options : {};
+        const reqId = genId();
+        const nid = genId();
+        const inst = Object.create(SatzNotification.prototype);
+        inst._id = nid;
+        inst._closed = false;
+        inst._on = { show: null, click: null, close: null, error: null };
+        inst.title = String(title);
+        inst.body = opts.body !== undefined && opts.body !== null ? String(opts.body) : '';
+        inst.tag = opts.tag !== undefined && opts.tag !== null ? String(opts.tag) : '';
+        inst.icon = opts.icon !== undefined && opts.icon !== null ? String(opts.icon) : '';
+        inst.dir = opts.dir === 'ltr' || opts.dir === 'rtl' ? opts.dir : 'auto';
+        inst.lang = opts.lang !== undefined && opts.lang !== null ? String(opts.lang) : '';
+        inst.requireInteraction = Boolean(opts.requireInteraction);
+        inst.silent = Boolean(opts.silent);
+        inst.data = opts.data !== undefined ? opts.data : null;
+        instances.set(nid, inst);
+        return new PromiseCtor((resolve, reject) => {
+          pendingShows.set(reqId, { resolve, reject, nid });
+          postMsg({
+            op: 'showNotification',
+            frameToken,
+            reqId,
+            notifId: nid,
+            title: inst.title,
+            body: inst.body,
+            tag: inst.tag,
+            requireInteraction: inst.requireInteraction,
+            silent: inst.silent,
+          });
+        });
+      },
+    });
+    if (typeof swProto.getNotifications === 'function' || true) {
+      defineProp(swProto, 'getNotifications', {
+        writable: true,
+        configurable: true,
+        enumerable: true,
+        value: function getNotifications(filter) {
+          const wantTag =
+            filter && typeof filter === 'object' && filter.tag !== undefined
+              ? String(filter.tag)
+              : null;
+          const out = [];
+          instances.forEach((inst) => {
+            if (!inst._closed && (wantTag === null || inst.tag === wantTag)) {
+              out.push(inst);
+            }
+          });
+          return PromiseCtor.resolve(out);
+        },
+      });
+    }
+  }
+
+  try {
+    if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+      const origQuery = navigator.permissions.query.bind(navigator.permissions);
+      defineProp(navigator.permissions, 'query', {
+        writable: true,
+        configurable: true,
+        enumerable: true,
+        value: function query(desc) {
+          if (desc && desc.name === 'notifications') {
+            const st = new EventTargetCtor();
+            st._state = toPermissionsApiState(permState);
+            st.onchange = null;
+            defineProp(st, 'state', {
+              enumerable: true,
+              get() {
+                return st._state;
+              },
+            });
+            defineProp(st, 'name', {
+              enumerable: true,
+              get() {
+                return 'notifications';
+              },
+            });
+            permStatuses.add(st);
+            return PromiseCtor.resolve(st);
+          }
+          return origQuery(desc);
+        },
+      });
+    }
+  } catch (_) {}
+
+  defineProp(window, '__satzNotifyRecv', {
+    enumerable: false,
+    configurable: false,
+    writable: false,
+    value: function(msg) {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.op === 'syncPerm') {
+        updatePermState(msg.perm);
+        return;
+      }
+      if (msg.op === 'permResult') {
+        const resolver = pendingPerms.get(msg.reqId);
+        pendingPerms.delete(msg.reqId);
+        if (msg.perm === 'granted' || msg.perm === 'denied') {
+          updatePermState(msg.perm);
+        }
+        if (typeof resolver === 'function') {
+          resolver(msg.perm);
+        }
+        return;
+      }
+      if (msg.op === 'showResult') {
+        const entry = pendingShows.get(msg.reqId);
+        pendingShows.delete(msg.reqId);
+        if (entry) {
+          if (msg.ok) {
+            entry.resolve();
+          } else {
+            instances.delete(entry.nid);
+            entry.reject(createNotAllowedError('Notifications permission has not been granted.'));
+          }
+        }
+        return;
+      }
+      if (msg.op === 'notifEvent') {
+        const inst = instances.get(msg.notifId);
+        if (!inst) return;
+        if (msg.event === 'close') {
+          instances.delete(msg.notifId);
+          if (inst._closed) return;
+          inst._closed = true;
+        }
+        inst._emit(msg.event);
+      }
+    },
+  });
+
+  postMsg({ op: 'hello', frameToken });
+})();"#
+}
+
+#[cfg(target_os = "macos")]
+fn child_tab_bg_link_only_script() -> &'static str {
+    concat!(
+        child_tab_link_open_js!(
+            r#"const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.satzBg; if (h && typeof h.postMessage === 'function') { h.postMessage(m); return true; }"#
+        ),
+        "\n})();"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn child_tab_audio_monitor_script() -> &'static str {
+    r#"(() => {
   if (!window.__satzAudioInit) {
     window.__satzAudioInit = true;
     const frameId = Math.random().toString(36).slice(2) + ':' + Date.now();
@@ -1216,7 +2569,13 @@ fn child_tab_bg_open_script() -> &'static str {
     };
   }
 })();"#
-        )
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn child_tab_bg_open_script() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        child_tab_bg_link_only_script()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1229,15 +2588,31 @@ fn child_tab_bg_open_script() -> &'static str {
     }
 }
 
+pub fn format_popup_origin_title(url: &Url, opener_url: Option<&str>) -> String {
+    if matches!(url.scheme(), "http" | "https") {
+        if let Some(orig) = normalize_http_origin(url.as_str()) {
+            return orig;
+        }
+    }
+    if url.scheme() == "about" {
+        if let Some(opener_orig) = opener_url.and_then(normalize_http_origin) {
+            return format!("Popup ({})", opener_orig);
+        }
+        return "about:blank".to_string();
+    }
+    url.scheme().to_string()
+}
+
 /// Returns true when a new-window request should open natively with `window.opener`
 /// preserved (auth/OAuth/checkout popups, `about:blank` targets, or sized `window.open`
-/// dialogs) rather than being converted into an unlinked browser tab.
+/// dialogs) rather than being converted into an unlinked browser tab. Requires a user gesture.
 pub fn is_native_popup_request(
     url: &Url,
     has_window_features: bool,
     is_bg_gesture: bool,
+    has_user_gesture: bool,
 ) -> bool {
-    if is_bg_gesture {
+    if !has_user_gesture || is_bg_gesture {
         return false;
     }
     if url.scheme() == "about" || has_window_features {
@@ -1319,6 +2694,10 @@ objc2::define_class!(
             use objc2::DeclaredClass;
             unsafe {
                 let body = msg.body();
+                let msg_name_ns = msg.name();
+                let msg_name = std::ffi::CStr::from_ptr(msg_name_ns.UTF8String())
+                    .to_str()
+                    .unwrap_or("");
                 if let Ok(ns_str) = body.downcast::<objc2_foundation::NSString>() {
                     if let Ok(raw) = std::ffi::CStr::from_ptr(ns_str.UTF8String()).to_str() {
                         let ivars = this.ivars();
@@ -1329,8 +2708,105 @@ objc2::define_class!(
                         {
                             return;
                         }
-                        if raw.starts_with("__satz_") {
+                        if msg_name == "satzCred" {
+                            let world_ok = msg
+                                .world()
+                                .name()
+                                .is_some_and(|w| {
+                                    std::ffi::CStr::from_ptr(w.UTF8String()).to_str() == Ok("satz-cred")
+                                });
+                            if !world_ok {
+                                return;
+                            }
+                            let frame_info = msg.frameInfo();
+                            let sec_orig = frame_info.securityOrigin();
+                            let proto = std::ffi::CStr::from_ptr(sec_orig.protocol().UTF8String())
+                                .to_str()
+                                .unwrap_or("");
+                            let host = std::ffi::CStr::from_ptr(sec_orig.host().UTF8String())
+                                .to_str()
+                                .unwrap_or("");
+                            let raw_port = sec_orig.port();
+                            let port_opt = if raw_port > 0 { Some(raw_port as u16) } else { None };
+                            let Some(frame_origin) = canonical_origin_from_parts(proto, host, port_opt) else {
+                                return;
+                            };
+                            if !frame_info.isMainFrame() {
+                                let top_origin = ivars
+                                    .app
+                                    .get_webview(&tab_webview_label(&ivars.tab_id))
+                                    .and_then(|wv| wv.url().ok())
+                                    .and_then(|u| normalize_http_origin(u.as_str()))
+                                    .or_else(|| {
+                                        ivars
+                                            .app
+                                            .try_state::<WebviewManagerState>()
+                                            .and_then(|st| st.tab_urls.lock().ok().and_then(|m| m.get(&ivars.tab_id).cloned()))
+                                            .and_then(|u| normalize_http_origin(&u))
+                                    });
+                                if top_origin.as_deref() != Some(frame_origin.as_str()) {
+                                    return;
+                                }
+                            }
+                            handle_webview_cred_message(&ivars.app, &ivars.tab_id, &frame_origin, raw);
+                            return;
+                        }
+                        if msg_name == "satzNotify" {
+                            let frame_info = msg.frameInfo();
+                            let sec_orig = frame_info.securityOrigin();
+                            let proto = std::ffi::CStr::from_ptr(sec_orig.protocol().UTF8String())
+                                .to_str()
+                                .unwrap_or("");
+                            let host = std::ffi::CStr::from_ptr(sec_orig.host().UTF8String())
+                                .to_str()
+                                .unwrap_or("");
+                            let raw_port = sec_orig.port();
+                            let port_opt = if raw_port > 0 { Some(raw_port as u16) } else { None };
+                            let frame_origin = canonical_origin_from_parts(proto, host, port_opt);
+                            handle_macos_notification_message(
+                                &ivars.app,
+                                &ivars.tab_id,
+                                frame_origin.as_deref(),
+                                &frame_info,
+                                raw,
+                            );
+                            return;
+                        }
+                        if msg_name == "satzBg" {
+                            let world_ok = msg
+                                .world()
+                                .name()
+                                .is_some_and(|w| {
+                                    std::ffi::CStr::from_ptr(w.UTF8String()).to_str() == Ok("satz-bg")
+                                });
+                            if !world_ok {
+                                return;
+                            }
+                            let frame_info = msg.frameInfo();
+                            if !frame_info.isMainFrame() {
+                                return;
+                            }
+                            let sec_orig = frame_info.securityOrigin();
+                            let proto = std::ffi::CStr::from_ptr(sec_orig.protocol().UTF8String())
+                                .to_str()
+                                .unwrap_or("");
+                            let host = std::ffi::CStr::from_ptr(sec_orig.host().UTF8String())
+                                .to_str()
+                                .unwrap_or("");
+                            let raw_port = sec_orig.port();
+                            let port_opt = if raw_port > 0 { Some(raw_port as u16) } else { None };
+                            let Some(frame_origin) = canonical_origin_from_parts(proto, host, port_opt) else {
+                                return;
+                            };
+                            if let Some(top_origin) = resolve_tab_top_origin(&ivars.app, &ivars.tab_id) {
+                                if top_origin != frame_origin {
+                                    return;
+                                }
+                            }
                             handle_webview_bg_message(&ivars.app, &ivars.tab_id, raw);
+                            return;
+                        }
+                        if raw.starts_with("satz-cred|") || raw.starts_with("__satz_") {
                             return;
                         }
                         let playing = if let Some(fid) = raw.strip_prefix("1|") {
@@ -1370,6 +2846,361 @@ impl SatzAudioScriptHandler {
     }
 }
 
+#[cfg(target_os = "macos")]
+use objc2_web_kit::WKUIDelegate as SatzWKUIDelegate;
+
+#[cfg(target_os = "macos")]
+struct SatzChildUIDelegateIvars {
+    app: AppHandle,
+    tab_id: String,
+    inner: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn SatzWKUIDelegate>>>,
+}
+
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "SatzChildUIDelegate"]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = SatzChildUIDelegateIvars]
+    struct SatzChildUIDelegate;
+
+    unsafe impl SatzNSObjectProtocol for SatzChildUIDelegate {}
+
+    unsafe impl SatzWKUIDelegate for SatzChildUIDelegate {
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn request_media_capture_permission(
+            this: &SatzChildUIDelegate,
+            web_view: &objc2_web_kit::WKWebView,
+            origin: &objc2_web_kit::WKSecurityOrigin,
+            frame: &objc2_web_kit::WKFrameInfo,
+            capture_type: objc2_web_kit::WKMediaCaptureType,
+            decision_handler: &block2::DynBlock<dyn Fn(objc2_web_kit::WKPermissionDecision)>,
+        ) {
+            use objc2::DeclaredClass;
+            use objc2_web_kit::{WKMediaCaptureType, WKPermissionDecision};
+
+            let ivars = this.ivars();
+            let is_closing = ivars
+                .app
+                .try_state::<WebviewManagerState>()
+                .is_some_and(|st| st.is_tab_closing(&ivars.tab_id));
+            if is_closing {
+                (*decision_handler).call((WKPermissionDecision::Deny,));
+                return;
+            }
+
+            let top_url_str = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString().map(|s| s.to_string()))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ivars
+                        .app
+                        .try_state::<WebviewManagerState>()
+                        .and_then(|st| st.tab_urls.lock().unwrap().get(&ivars.tab_id).cloned())
+                })
+                .unwrap_or_default();
+            let top_orig = canonicalize_origin_from_url(&top_url_str);
+
+            let req_orig = unsafe {
+                let p = origin.protocol().to_string();
+                let h = origin.host().to_string();
+                let port = origin.port();
+                canonicalize_media_origin(&p, &h, port as i64)
+            };
+            let is_main = unsafe { frame.isMainFrame() };
+            let frame_sec = unsafe { frame.securityOrigin() };
+            let frame_orig = unsafe {
+                let p = frame_sec.protocol().to_string();
+                let h = frame_sec.host().to_string();
+                let port = frame_sec.port();
+                canonicalize_media_origin(&p, &h, port as i64)
+            };
+
+            let kind = match capture_type {
+                WKMediaCaptureType::Camera => MediaCaptureKind::Camera,
+                WKMediaCaptureType::Microphone => MediaCaptureKind::Microphone,
+                _ => MediaCaptureKind::CameraMicrophone,
+            };
+
+            let remembered = match (
+                ivars.app.try_state::<DbState>(),
+                top_orig.as_deref(),
+            ) {
+                (Some(db), Some(orig)) => resolve_remembered_media_state(&db, orig, kind),
+                _ => "ask".to_string(),
+            };
+
+            let outcome = decide_media_permission(
+                top_orig.as_deref(),
+                frame_orig.as_deref(),
+                req_orig.as_deref(),
+                is_main,
+                &remembered,
+            );
+
+            match outcome {
+                MediaPermissionOutcome::Grant => {
+                    (*decision_handler).call((WKPermissionDecision::Grant,));
+                }
+                MediaPermissionOutcome::Deny => {
+                    (*decision_handler).call((WKPermissionDecision::Deny,));
+                }
+                MediaPermissionOutcome::Prompt => {
+                    let Some(orig_clean) = top_orig else {
+                        (*decision_handler).call((WKPermissionDecision::Deny,));
+                        return;
+                    };
+                    let raw_ptr = decision_handler as *const block2::DynBlock<dyn Fn(WKPermissionDecision)> as *mut block2::DynBlock<dyn Fn(WKPermissionDecision)>;
+                    let Some(copied_block) = (unsafe { block2::RcBlock::copy(raw_ptr) }) else {
+                        (*decision_handler).call((WKPermissionDecision::Deny,));
+                        return;
+                    };
+                    enqueue_macos_media_permission_prompt(
+                        &ivars.app,
+                        &ivars.tab_id,
+                        &orig_clean,
+                        kind,
+                        copied_block,
+                    );
+                }
+            }
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            this: &SatzChildUIDelegate,
+            web_view: &objc2_web_kit::WKWebView,
+            parameters: &objc2_web_kit::WKOpenPanelParameters,
+            frame: &objc2_web_kit::WKFrameInfo,
+            completion_handler: &block2::DynBlock<
+                dyn Fn(*mut objc2_foundation::NSArray<objc2_foundation::NSURL>),
+            >,
+        ) {
+            use objc2::DeclaredClass;
+            if let Some(inner) = &this.ivars().inner {
+                unsafe {
+                    inner.webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler(
+                        web_view,
+                        parameters,
+                        frame,
+                        completion_handler,
+                    );
+                }
+            } else {
+                (*completion_handler).call((std::ptr::null_mut(),));
+            }
+        }
+
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_web_view(
+            this: &SatzChildUIDelegate,
+            web_view: &objc2_web_kit::WKWebView,
+            configuration: &objc2_web_kit::WKWebViewConfiguration,
+            navigation_action: &objc2_web_kit::WKNavigationAction,
+            window_features: &objc2_web_kit::WKWindowFeatures,
+        ) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebView>> {
+            use objc2::runtime::AnyObject;
+            use objc2::DeclaredClass;
+            use objc2_foundation::NSString;
+            use objc2_web_kit::WKNavigationType;
+
+            let ivars = this.ivars();
+            let nav_type = unsafe { navigation_action.navigationType() };
+            let nav_gesture = nav_type == WKNavigationType::LinkActivated
+                || nav_type == WKNavigationType::FormSubmitted;
+            let appkit_gesture = unsafe {
+                let ns_win: *mut AnyObject = objc2::msg_send![web_view, window];
+                if !ns_win.is_null() {
+                    let ev: *mut AnyObject = objc2::msg_send![&*ns_win, currentEvent];
+                    if !ev.is_null() {
+                        let ev_type: usize = objc2::msg_send![&*ev, type];
+                        matches!(ev_type, 1 | 2 | 3 | 4 | 10 | 11 | 25 | 26)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            let has_gesture = if let Some(wv_state) = ivars.app.try_state::<WebviewManagerState>() {
+                if nav_gesture || appkit_gesture {
+                    wv_state.record_user_gesture(&ivars.tab_id);
+                    true
+                } else {
+                    wv_state.has_recent_user_gesture(&ivars.tab_id)
+                }
+            } else {
+                nav_gesture || appkit_gesture
+            };
+            if !has_gesture {
+                None
+            } else if let Some(inner) = &ivars.inner {
+                let created = unsafe {
+                    inner.webView_createWebViewWithConfiguration_forNavigationAction_windowFeatures(
+                        web_view,
+                        configuration,
+                        navigation_action,
+                        window_features,
+                    )
+                };
+                if let Some(ref popup_wk) = created {
+                    let req_url = unsafe {
+                        navigation_action
+                            .request()
+                            .URL()
+                            .and_then(|u| u.absoluteString())
+                            .map(|s| s.to_string())
+                            .unwrap_or_default()
+                    };
+                    if let Ok(parsed) = Url::parse(&req_url) {
+                        let opener_url = ivars
+                            .app
+                            .try_state::<WebviewManagerState>()
+                            .and_then(|st| st.tab_urls.lock().ok().and_then(|m| m.get(&ivars.tab_id).cloned()));
+                        let title = format_popup_origin_title(&parsed, opener_url.as_deref());
+                        unsafe {
+                            let popup_win: *mut AnyObject = objc2::msg_send![&**popup_wk, window];
+                            if !popup_win.is_null() {
+                                let ns_title = NSString::from_str(&title);
+                                let _: () = objc2::msg_send![&*popup_win, setTitle: &*ns_title];
+                            }
+                        }
+                    }
+                }
+                created
+            } else {
+                None
+            }
+        }
+    }
+);
+
+#[cfg(target_os = "macos")]
+impl SatzChildUIDelegate {
+    fn new(
+        app: AppHandle,
+        tab_id: String,
+        inner: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn SatzWKUIDelegate>>>,
+        mtm: objc2_foundation::MainThreadMarker,
+    ) -> objc2::rc::Retained<Self> {
+        let alloc = mtm
+            .alloc::<SatzChildUIDelegate>()
+            .set_ivars(SatzChildUIDelegateIvars { app, tab_id, inner });
+        unsafe { objc2::msg_send![super(alloc), init] }
+    }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static MACOS_UI_DELEGATES: std::cell::RefCell<HashMap<String, objc2::rc::Retained<SatzChildUIDelegate>>> =
+        std::cell::RefCell::new(HashMap::new());
+    static MACOS_MEDIA_HANDLERS: std::cell::RefCell<
+        HashMap<String, block2::RcBlock<dyn Fn(objc2_web_kit::WKPermissionDecision)>>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(target_os = "macos")]
+fn next_media_prompt_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("mperm-{}", seq)
+}
+
+#[cfg(target_os = "macos")]
+fn enqueue_macos_media_permission_prompt(
+    app: &AppHandle,
+    tab_id: &str,
+    origin: &str,
+    kind: MediaCaptureKind,
+    handler_block: block2::RcBlock<dyn Fn(objc2_web_kit::WKPermissionDecision)>,
+) {
+    let handler_id = next_media_prompt_id();
+    MACOS_MEDIA_HANDLERS.with(|cell| {
+        cell.borrow_mut().insert(handler_id.clone(), handler_block);
+    });
+
+    if !enqueue_tab_permission_prompt_group(app, tab_id, origin, kind, handler_id.clone()) {
+        MACOS_MEDIA_HANDLERS.with(|cell| {
+            if let Some(h) = cell.borrow_mut().remove(&handler_id) {
+                h.call((objc2_web_kit::WKPermissionDecision::Deny,));
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_media_handlers_on_main(
+    app: &AppHandle,
+    handler_ids: Vec<String>,
+    allow: bool,
+) {
+    if handler_ids.is_empty() {
+        return;
+    }
+    let decision = if allow {
+        objc2_web_kit::WKPermissionDecision::Grant
+    } else {
+        objc2_web_kit::WKPermissionDecision::Deny
+    };
+    let dispatch = move || {
+        MACOS_MEDIA_HANDLERS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            for hid in handler_ids {
+                if let Some(block) = map.remove(&hid) {
+                    block.call((decision,));
+                }
+            }
+        });
+    };
+    if objc2_foundation::MainThreadMarker::new().is_some() {
+        dispatch();
+    } else {
+        let _ = app.run_on_main_thread(dispatch);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_macos_media_tab_state(app: &AppHandle, tab_id: &str, pending_ids: Vec<String>) {
+    resolve_macos_media_handlers_on_main(app, pending_ids, false);
+    let tid = tab_id.to_string();
+    let drop_delegate = move || {
+        MACOS_UI_DELEGATES.with(|cell| {
+            cell.borrow_mut().remove(&tid);
+        });
+    };
+    if objc2_foundation::MainThreadMarker::new().is_some() {
+        drop_delegate();
+    } else {
+        let _ = app.run_on_main_thread(drop_delegate);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn attach_macos_media_ui_delegate(app: &AppHandle, child_wv: &tauri::Webview, tab_id: &str) {
+    let app_clone = app.clone();
+    let tid = tab_id.to_string();
+    let _ = child_wv.with_webview(move |platform_wv| {
+        let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+            return;
+        };
+        unsafe {
+            let wk_ptr = platform_wv.inner() as *const objc2_web_kit::WKWebView;
+            if wk_ptr.is_null() {
+                return;
+            }
+            let wk = &*wk_ptr;
+            let prev = wk.UIDelegate();
+            let delegate = SatzChildUIDelegate::new(app_clone, tid.clone(), prev, mtm);
+            let proto = objc2::runtime::ProtocolObject::from_ref(&*delegate);
+            wk.setUIDelegate(Some(proto));
+            MACOS_UI_DELEGATES.with(|cell| {
+                cell.borrow_mut().insert(tid, delegate);
+            });
+        }
+    });
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub fn macos_safari_ua_application_name_from(ua: &str) -> &str {
     ua.rsplit(") ")
@@ -1382,14 +3213,19 @@ pub fn macos_safari_ua_application_name_from(ua: &str) -> &str {
 fn build_macos_tab_wk_config(
     app: AppHandle,
     tab_id: String,
+    ephemeral: bool,
     mtm: objc2_foundation::MainThreadMarker,
 ) -> SendableWkConfig {
     use objc2_foundation::{NSObjectProtocol, NSString};
-    use objc2_web_kit::{WKAudiovisualMediaTypes, WKWebViewConfiguration};
+    use objc2_web_kit::{WKAudiovisualMediaTypes, WKWebViewConfiguration, WKWebsiteDataStore};
 
     let config = unsafe { WKWebViewConfiguration::new(mtm) };
     // Allow incoming WebRTC call streams to play audio/video immediately and let pages open auth/call popups.
     unsafe {
+        if ephemeral {
+            let store = WKWebsiteDataStore::nonPersistentDataStore(mtm);
+            config.setWebsiteDataStore(&store);
+        }
         config.setMediaTypesRequiringUserActionForPlayback(WKAudiovisualMediaTypes::None);
         // Set applicationNameForUserAgent on configuration so native OAuth/media popups keep Safari UA tokens.
         if config.respondsToSelector(objc2::sel!(setApplicationNameForUserAgent:)) {
@@ -1406,31 +3242,86 @@ fn build_macos_tab_wk_config(
             prefs.setElementFullscreenEnabled(true);
         }
     }
+    let notifications_enabled = app
+        .try_state::<NotificationHub>()
+        .is_some_and(|h| h.is_feature_enabled());
     let handler = SatzAudioScriptHandler::new(app, tab_id, mtm);
     let proto_handler = objc2::runtime::ProtocolObject::from_ref(&*handler);
     let ucc = unsafe { config.userContentController() };
+    let bg_world = unsafe {
+        objc2_web_kit::WKContentWorld::worldWithName(&NSString::from_str("satz-bg"), mtm)
+    };
+    let bg_script = unsafe {
+        objc2_web_kit::WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            mtm.alloc::<objc2_web_kit::WKUserScript>(),
+            &NSString::from_str(child_tab_bg_link_only_script()),
+            objc2_web_kit::WKUserScriptInjectionTime::AtDocumentStart,
+            true,
+            &bg_world,
+        )
+    };
+    let cred_world = unsafe {
+        objc2_web_kit::WKContentWorld::worldWithName(&NSString::from_str("satz-cred"), mtm)
+    };
+    let cred_script = unsafe {
+        objc2_web_kit::WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            mtm.alloc::<objc2_web_kit::WKUserScript>(),
+            &NSString::from_str(child_tab_credential_capture_js()),
+            objc2_web_kit::WKUserScriptInjectionTime::AtDocumentEnd,
+            false,
+            &cred_world,
+        )
+    };
     unsafe {
         ucc.addScriptMessageHandler_name(proto_handler, &NSString::from_str("satzAudio"));
-        ucc.addScriptMessageHandler_name(proto_handler, &NSString::from_str("satzBg"));
+        ucc.addScriptMessageHandler_contentWorld_name(
+            proto_handler,
+            &bg_world,
+            &NSString::from_str("satzBg"),
+        );
+        ucc.addUserScript(&bg_script);
+        ucc.addScriptMessageHandler_contentWorld_name(
+            proto_handler,
+            &cred_world,
+            &NSString::from_str("satzCred"),
+        );
+        ucc.addUserScript(&cred_script);
+        if notifications_enabled {
+            let page_world = objc2_web_kit::WKContentWorld::pageWorld(mtm);
+            let notify_script = objc2_web_kit::WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                mtm.alloc::<objc2_web_kit::WKUserScript>(),
+                &NSString::from_str(child_tab_notification_shim_js()),
+                objc2_web_kit::WKUserScriptInjectionTime::AtDocumentStart,
+                false,
+                &page_world,
+            );
+            ucc.addScriptMessageHandler_contentWorld_name(
+                proto_handler,
+                &page_world,
+                &NSString::from_str("satzNotify"),
+            );
+            ucc.addUserScript(&notify_script);
+        }
     }
     SendableWkConfig(config)
 }
 
 #[cfg(target_os = "macos")]
-fn create_macos_tab_webview_configuration(
+fn create_macos_tab_webview_configuration_with_mode(
     app: &AppHandle,
     tab_id: &str,
+    ephemeral: bool,
 ) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
     let app_clone = app.clone();
     let tid = tab_id.to_string();
     if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
-        return Some(build_macos_tab_wk_config(app_clone, tid, mtm).0);
+        return Some(build_macos_tab_wk_config(app_clone, tid, ephemeral, mtm).0);
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<Option<SendableWkConfig>>(1);
     if app
         .run_on_main_thread(move || {
             let cfg = objc2_foundation::MainThreadMarker::new()
-                .map(|mtm| build_macos_tab_wk_config(app_clone, tid, mtm));
+                .map(|mtm| build_macos_tab_wk_config(app_clone, tid, ephemeral, mtm));
             let _ = tx.send(cfg);
         })
         .is_err()
@@ -1443,12 +3334,13 @@ fn create_macos_tab_webview_configuration(
         .map(|wrapped| wrapped.0)
 }
 
-fn build_child_tab_webview_builder(
+fn build_child_tab_webview_builder_with_mode(
     app: &AppHandle,
     tab_id: &str,
     label: &str,
     parsed_url: Url,
     emit_page_events: bool,
+    ephemeral: bool,
 ) -> WebviewBuilder<tauri::Wry> {
     let tid_load = tab_id.to_string();
     let tid_title = tab_id.to_string();
@@ -1457,34 +3349,79 @@ fn build_child_tab_webview_builder(
     let app_title = app.clone();
     let app_nw = app.clone();
 
-    let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed_url));
+    let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed_url)).incognito(ephemeral);
     // Keep WebView2's native evergreen UA on Windows so User-Agent stays aligned with Sec-CH-UA;
     // WKWebView on macOS omits Version/Safari tokens by default and requires the desktop UA.
     #[cfg(not(windows))]
     let builder = builder.user_agent(default_browser_user_agent());
     #[cfg(target_os = "macos")]
-    let builder = if let Some(wk_config) = create_macos_tab_webview_configuration(app, tab_id) {
+    let builder = if let Some(wk_config) =
+        create_macos_tab_webview_configuration_with_mode(app, tab_id, ephemeral)
+    {
         builder.with_webview_configuration(wk_config)
     } else {
         builder
     };
 
-    builder
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder
+        .initialization_script(child_tab_credential_capture_js())
+        .initialization_script(child_tab_bg_open_script());
+
+    let builder = builder
         .focused(false)
         // Throttle rather than suspend hidden tabs on macOS 14+ so FairPlay/HLS and audio tabs survive tab switches.
-        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Throttle)
-        .initialization_script_for_all_frames(child_tab_bg_open_script())
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Throttle);
+    #[cfg(target_os = "macos")]
+    let builder = builder.initialization_script_for_all_frames(child_tab_audio_monitor_script());
+
+    builder
         .on_new_window(move |url, features| {
             let has_window_features =
                 features.size().is_some() || features.position().is_some();
             let url_str = url.to_string();
-            let is_bg = app_nw
+            let (is_bg, has_user_gesture) = app_nw
                 .try_state::<WebviewManagerState>()
-                .map(|st| st.consume_bg_open_if_recent(&tid_nw, &url_str))
-                .unwrap_or(false);
-            if is_native_popup_request(&url, has_window_features, is_bg) {
-                return tauri::webview::NewWindowResponse::Allow;
+                .map(|st| {
+                    let bg = st.consume_bg_open_if_recent(&tid_nw, &url_str);
+                    let gest = bg || st.consume_recent_user_gesture(&tid_nw);
+                    (bg, gest)
+                })
+                .unwrap_or((false, false));
+            if !has_user_gesture {
+                return tauri::webview::NewWindowResponse::Deny;
             }
+            if is_native_popup_request(&url, has_window_features, is_bg, has_user_gesture) {
+                #[cfg(windows)]
+                {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static POPUP_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
+                    let seq = POPUP_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let popup_label = format!("satz-popup-{}", seq);
+                    let opener_url = app_nw
+                        .try_state::<WebviewManagerState>()
+                        .and_then(|st| st.tab_urls.lock().ok().and_then(|m| m.get(&tid_nw).cloned()));
+                    let popup_title = format_popup_origin_title(&url, opener_url.as_deref());
+                    if let Ok(popup_win) = tauri::WebviewWindowBuilder::new(
+                        &app_nw,
+                        &popup_label,
+                        WebviewUrl::External(url.clone()),
+                    )
+                    .title(&popup_title)
+                    .window_features(features)
+                    .build()
+                    {
+                        return tauri::webview::NewWindowResponse::Create { window: popup_win };
+                    }
+                    return tauri::webview::NewWindowResponse::Deny;
+                }
+                #[cfg(not(windows))]
+                {
+                    return tauri::webview::NewWindowResponse::Allow;
+                }
+            }
+            #[cfg(windows)]
+            let _ = features;
             if url.scheme() == "http" || url.scheme() == "https" {
                 let _ = app_nw.emit(
                     "tab-new-window-requested",
@@ -1516,6 +3453,18 @@ fn build_child_tab_webview_builder(
                     .lock()
                     .unwrap()
                     .insert(tid_load.clone(), url_str.clone());
+            }
+
+            let load_origin_opt = normalize_notification_origin(&url_str);
+            if payload.event() == PageLoadEvent::Started {
+                clear_tab_notifications_on_navigation(
+                    &app_load,
+                    &tid_load,
+                    load_origin_opt.as_deref(),
+                );
+            }
+            if let Some(origin) = load_origin_opt.as_deref() {
+                sync_permission_to_single_tab(&app_load, &tid_load, origin);
             }
 
             #[cfg(target_os = "macos")]
@@ -1681,35 +3630,359 @@ pub fn focus_webview_impl(app: &AppHandle, target: Option<&str>) -> Result<(), S
 }
 
 #[cfg(windows)]
-unsafe fn register_webview2_clipboard_permission(
+unsafe fn register_webview2_permissions(
+    app: AppHandle,
+    tab_id: Option<String>,
     core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
-    allow_background_clipboard: bool,
+    is_main_wv: bool,
 ) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        ICoreWebView2PermissionRequestedEventArgs2, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        COREWEBVIEW2_PERMISSION_STATE_DENY,
     };
-    use webview2_com::PermissionRequestedEventHandler;
+    use webview2_com::{take_pwstr, PermissionRequestedEventHandler};
+    use windows::core::{Interface, PWSTR};
 
-    let perm_handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+    let perm_handler = PermissionRequestedEventHandler::create(Box::new(move |sender, args| {
         let Some(args) = args else {
             return Ok(());
         };
         let mut kind = Default::default();
-        if args.PermissionKind(&mut kind).is_ok()
-            && kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
-        {
-            let mut user_initiated = windows::core::BOOL(0);
-            let allowed = allow_background_clipboard
-                || (args.IsUserInitiated(&mut user_initiated).is_ok()
-                    && user_initiated.as_bool());
-            if allowed {
+        if args.PermissionKind(&mut kind).is_err() {
+            return Ok(());
+        }
+        if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
+            if let Ok(args2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                let _ = args2.SetHandled(true);
+            }
+            if is_main_wv {
                 let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                return Ok(());
+            }
+            let Some(tid) = tab_id.clone() else {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                return Ok(());
+            };
+            let mut uri_ptr = PWSTR::null();
+            let raw_uri = if args.Uri(&mut uri_ptr).is_ok() {
+                take_pwstr(uri_ptr)
+            } else {
+                String::new()
+            };
+            let frame_origin = canonicalize_origin_from_url(&raw_uri);
+            let top_origin = sender
+                .as_ref()
+                .and_then(|s| {
+                    let mut p = PWSTR::null();
+                    s.Source(&mut p).ok().map(|_| take_pwstr(p))
+                })
+                .and_then(|u| canonicalize_origin_from_url(&u))
+                .or_else(|| resolve_tab_top_url(&app, &tid).and_then(|u| canonicalize_origin_from_url(&u)));
+            let mut ui_bool = windows::core::BOOL(0);
+            let user_initiated = args.IsUserInitiated(&mut ui_bool).is_ok() && ui_bool.as_bool();
+            let remembered = top_origin
+                .as_deref()
+                .and_then(|orig| {
+                    app.try_state::<DbState>()
+                        .and_then(|db| db.get_site_permission(orig, "clipboard_read").ok())
+                })
+                .unwrap_or_else(|| "ask".to_string());
+            match decide_clipboard_read_permission(
+                top_origin.as_deref(),
+                frame_origin.as_deref(),
+                frame_origin.as_deref(),
+                user_initiated,
+                &remembered,
+            ) {
+                MediaPermissionOutcome::Grant => {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                }
+                MediaPermissionOutcome::Deny => {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                }
+                MediaPermissionOutcome::Prompt => {
+                    let Some(orig) = top_origin else {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        return Ok(());
+                    };
+                    if let Ok(deferral) = args.GetDeferral() {
+                        let request_id = next_native_perm_req_id();
+                        win_notif_store::insert_pending_perm(
+                            request_id.clone(),
+                            tid.clone(),
+                            orig.clone(),
+                            args.clone(),
+                            deferral,
+                        );
+                        if !enqueue_tab_permission_prompt_group(
+                            &app,
+                            &tid,
+                            &orig,
+                            MediaCaptureKind::ClipboardRead,
+                            request_id.clone(),
+                        ) {
+                            win_notif_store::resolve_pending_perm_ids(&[request_id], false);
+                        }
+                    } else {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+            if let Ok(args2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                let _ = args2.SetHandled(true);
+            }
+            if is_main_wv {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                return Ok(());
+            }
+            let Some(tid) = tab_id.clone() else {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                return Ok(());
+            };
+            let mut uri_ptr = PWSTR::null();
+            let raw_uri = if args.Uri(&mut uri_ptr).is_ok() {
+                take_pwstr(uri_ptr)
+            } else {
+                String::new()
+            };
+            let origin_opt = normalize_notification_origin(&raw_uri);
+            let top_origin = sender
+                .as_ref()
+                .and_then(|s| {
+                    let mut p = PWSTR::null();
+                    s.Source(&mut p).ok().map(|_| take_pwstr(p))
+                })
+                .and_then(|u| normalize_notification_origin(&u))
+                .or_else(|| resolve_tab_top_origin(&app, &tid));
+            let is_same_origin = origin_opt
+                .as_ref()
+                .is_some_and(|o| top_origin.as_deref() == Some(o.as_str()));
+
+            let mut ui_bool = windows::core::BOOL(0);
+            let user_initiated = args.IsUserInitiated(&mut ui_bool).is_ok() && ui_bool.as_bool();
+
+            let (feature_enabled, master_enabled, stored_perm, session_dismissed) =
+                query_notification_perm_inputs(&app, &tid, origin_opt.as_deref());
+            let decision = compute_permission_decision(
+                feature_enabled,
+                master_enabled,
+                origin_opt.is_some(),
+                is_same_origin,
+                &stored_perm,
+                user_initiated,
+                session_dismissed,
+            );
+
+            match decision {
+                NotificationPermissionDecision::AllowImmediate => {
+                    if let Some(hub) = app.try_state::<NotificationHub>() {
+                        hub.record_permission_decision("allow_cached", user_initiated);
+                    }
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                }
+                NotificationPermissionDecision::DenyQuiet => {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                }
+                NotificationPermissionDecision::DenyQuietNoGesture => {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    if let Some(orig) = origin_opt.as_deref() {
+                        emit_quiet_permission_chip(&app, &tid, orig, session_dismissed, user_initiated);
+                    }
+                }
+                NotificationPermissionDecision::DeferAndPrompt => {
+                    let Some(orig) = origin_opt else {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        return Ok(());
+                    };
+                    if let Ok(deferral) = args.GetDeferral() {
+                        let request_id = next_native_perm_req_id();
+                        win_notif_store::insert_pending_perm(
+                            request_id.clone(),
+                            tid.clone(),
+                            orig.clone(),
+                            args.clone(),
+                            deferral,
+                        );
+                        queue_permission_prompt_to_ui(
+                            &app,
+                            request_id,
+                            &tid,
+                            &orig,
+                            None,
+                            None,
+                            user_initiated,
+                            "windows",
+                        );
+                    } else {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    }
+                }
             }
         }
         Ok(())
     }));
     let mut perm_token: i64 = 0;
     let _ = core_wv.add_PermissionRequested(&perm_handler, &mut perm_token);
+}
+
+#[cfg(windows)]
+unsafe fn register_webview2_notifications(
+    app: &AppHandle,
+    tab_id: &str,
+    core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_24;
+    use webview2_com::{
+        take_pwstr, NotificationCloseRequestedEventHandler, NotificationReceivedEventHandler,
+    };
+    use windows::core::{Interface, PWSTR};
+
+    let Ok(core_wv24) = core_wv.cast::<ICoreWebView2_24>() else {
+        return;
+    };
+    let app_n = app.clone();
+    let tid_n = tab_id.to_string();
+    let handler = NotificationReceivedEventHandler::create(Box::new(move |sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let _ = args.SetHandled(true);
+
+        let enabled = app_n
+            .try_state::<NotificationHub>()
+            .is_some_and(|h| h.is_feature_enabled());
+        if !enabled {
+            return Ok(());
+        }
+
+        let mut origin_ptr = PWSTR::null();
+        let sender_raw = if args.SenderOrigin(&mut origin_ptr).is_ok() {
+            take_pwstr(origin_ptr)
+        } else {
+            String::new()
+        };
+        let origin_opt = normalize_notification_origin(&sender_raw);
+        let top_url = sender
+            .as_ref()
+            .and_then(|s| {
+                let mut p = PWSTR::null();
+                s.Source(&mut p).ok().map(|_| take_pwstr(p))
+            })
+            .filter(|u| !u.is_empty())
+            .or_else(|| resolve_tab_top_url(&app_n, &tid_n))
+            .unwrap_or_default();
+        let top_origin = normalize_notification_origin(&top_url);
+        let is_same_origin = origin_opt
+            .as_ref()
+            .is_some_and(|o| top_origin.as_deref() == Some(o.as_str()));
+
+        let Ok(notif) = args.Notification() else {
+            return Ok(());
+        };
+        let mut ptr = PWSTR::null();
+        let title = if notif.Title(&mut ptr).is_ok() {
+            take_pwstr(ptr)
+        } else {
+            String::new()
+        };
+        let mut ptr = PWSTR::null();
+        let body = if notif.Body(&mut ptr).is_ok() {
+            take_pwstr(ptr)
+        } else {
+            String::new()
+        };
+        let mut ptr = PWSTR::null();
+        let tag = if notif.Tag(&mut ptr).is_ok() {
+            take_pwstr(ptr)
+        } else {
+            String::new()
+        };
+        let mut ri = windows::core::BOOL(0);
+        let require_interaction = notif.RequiresInteraction(&mut ri).is_ok() && ri.as_bool();
+        let mut si = windows::core::BOOL(0);
+        let silent = notif.IsSilent(&mut si).is_ok() && si.as_bool();
+
+        let Some(origin) = origin_opt else {
+            return Ok(());
+        };
+        let page_url = if is_same_origin && !top_url.is_empty() {
+            top_url
+        } else {
+            origin.clone()
+        };
+        let page_nid = next_native_perm_req_id();
+        let (is_tab_fs, is_win_focused) = read_tab_focus_and_fs(&app_n, &tid_n);
+
+        if let (Some(hub), Some(db)) = (
+            app_n.try_state::<NotificationHub>(),
+            app_n.try_state::<DbState>(),
+        ) {
+            let input = NotificationIngestInput {
+                source_kind: "web".to_string(),
+                source_id: origin.clone(),
+                native_origin: Some(origin),
+                conversation_id: None,
+                tab_id: Some(tid_n.clone()),
+                page_url,
+                profile_id: None,
+                title,
+                body,
+                tag,
+                require_interaction,
+                silent,
+                is_tab_fullscreen: is_tab_fs,
+                is_window_focused: is_win_focused,
+                is_same_origin_frame: is_same_origin,
+                page_notif_id: Some(page_nid.clone()),
+            };
+            if let Ok(IngestOutcome::Accepted { item, .. }) = hub.ingest(&app_n, &db, input) {
+                let _ = notif.ReportShown();
+                hub.register_active_handle(&item.id, &tid_n);
+                win_notif_store::insert_notif(tid_n.clone(), page_nid.clone(), notif.clone());
+
+                let app_close = app_n.clone();
+                let tid_close = tid_n.clone();
+                let db_id_close = item.id.clone();
+                let close_handler = NotificationCloseRequestedEventHandler::create(Box::new(
+                    move |_, _| {
+                        if let (Some(hub), Some(db)) = (
+                            app_close.try_state::<NotificationHub>(),
+                            app_close.try_state::<DbState>(),
+                        ) {
+                            let sink = TauriNotificationSink {
+                                app: app_close.clone(),
+                            };
+                            let activator = TauriNotificationActivator {
+                                app: app_close.clone(),
+                            };
+                            if let Ok(unread) =
+                                hub.dismiss_with_adapters(&db, &db_id_close, &sink, &activator)
+                            {
+                                let _ = app_close.emit(
+                                    "notification-dismissed",
+                                    serde_json::json!({
+                                        "id": db_id_close,
+                                        "unread_count": unread,
+                                    }),
+                                );
+                            }
+                        }
+                        win_notif_store::remove_by_page_id(&tid_close, &page_nid);
+                        Ok(())
+                    },
+                ));
+                let mut close_tok: i64 = 0;
+                let _ = notif.add_CloseRequested(&close_handler, &mut close_tok);
+            }
+        }
+        Ok(())
+    }));
+    let mut tok: i64 = 0;
+    let _ = core_wv24.add_NotificationReceived(&handler, &mut tok);
 }
 
 #[cfg(windows)]
@@ -1841,7 +4114,15 @@ pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
                         let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(true);
                     }
                 }
-                register_webview2_clipboard_permission(&core_wv, is_main_wv);
+                let tab_id_opt = (!is_main_wv)
+                    .then(|| {
+                        wv.label()
+                            .strip_prefix("tab-")
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .filter(|s| !s.is_empty());
+                register_webview2_permissions(app_outer.clone(), tab_id_opt, &core_wv, is_main_wv);
                 if is_main_wv {
                     let prev_main_fs: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
                     let app_main_fs = app_outer.clone();
@@ -1884,6 +4165,7 @@ fn attach_child_webview_accelerators(app: AppHandle, child_wv: &tauri::Webview, 
 
             let controller = platform_wv.controller();
             if let Ok(core_wv) = controller.CoreWebView2() {
+                register_webview2_notifications(&app, &tab_id, &core_wv);
                 let app_fs = app.clone();
                 let tid_fs = tab_id.clone();
                 register_webview2_fullscreen_listener(&core_wv, move |is_full| {
@@ -1916,7 +4198,42 @@ fn attach_child_webview_accelerators(app: AppHandle, child_wv: &tauri::Webview, 
                         let mut raw_ptr = PWSTR::null();
                         if args.TryGetWebMessageAsString(&mut raw_ptr).is_ok() {
                             let msg = take_pwstr(raw_ptr);
-                            handle_webview_bg_message(&app_msg, &tid_msg, &msg);
+                            if let Some(json_part) = msg.strip_prefix("satz-cred|") {
+                                let mut src_ptr = PWSTR::null();
+                                if args.Source(&mut src_ptr).is_ok() {
+                                    let src_url = take_pwstr(src_ptr);
+                                    if let Some(src_origin) = normalize_http_origin(&src_url) {
+                                        let top_origin = app_msg
+                                            .get_webview(&tab_webview_label(&tid_msg))
+                                            .and_then(|wv| wv.url().ok())
+                                            .and_then(|u| normalize_http_origin(u.as_str()))
+                                            .or_else(|| {
+                                                app_msg
+                                                    .try_state::<WebviewManagerState>()
+                                                    .and_then(|st| st.tab_urls.lock().ok().and_then(|m| m.get(&tid_msg).cloned()))
+                                                    .and_then(|u| normalize_http_origin(&u))
+                                            });
+                                        if top_origin.as_deref() == Some(src_origin.as_str()) {
+                                            handle_webview_cred_message(&app_msg, &tid_msg, &src_origin, json_part);
+                                        }
+                                    }
+                                }
+                                return Ok(());
+                            }
+                            let mut src_ptr = PWSTR::null();
+                            let src_matches_top = if args.Source(&mut src_ptr).is_ok() {
+                                let src_url = take_pwstr(src_ptr);
+                                normalize_http_origin(&src_url)
+                                    .is_some_and(|src_origin| {
+                                        resolve_tab_top_origin(&app_msg, &tid_msg)
+                                            .is_none_or(|top_orig| top_orig == src_origin)
+                                    })
+                            } else {
+                                false
+                            };
+                            if src_matches_top {
+                                handle_webview_bg_message(&app_msg, &tid_msg, &msg);
+                            }
                         }
                         Ok(())
                     },
@@ -2345,9 +4662,20 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 
 fn sidecar_port_and_token<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, String) {
     if let Some(sc) = app.try_state::<SidecarState>() {
-        return (sc.settings.port, sc.token.clone());
+        if let Some((port, _)) = sc.verified_port_and_base() {
+            return (port, sc.token.clone());
+        }
     }
-    (8020, String::new())
+    (0, String::new())
+}
+
+fn sidecar_port_and_native_token<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, String) {
+    if let Some(sc) = app.try_state::<SidecarState>() {
+        if let Some((port, _)) = sc.verified_port_and_base() {
+            return (port, sc.native_token.clone());
+        }
+    }
+    (0, String::new())
 }
 
 /// Captures the rendered DOM + visible text on Windows via WebView2 `ExecuteScript`
@@ -2366,42 +4694,157 @@ pub fn autofill_tab_credentials_impl(
     app: &AppHandle,
     tab_id: &str,
     _auto_submit: bool,
+    login_id: Option<&str>,
 ) -> Result<bool, String> {
     let label = tab_webview_label(tab_id);
     let Some(wv) = app.get_webview(&label) else {
         return Ok(false);
     };
     let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
-    let (port, token) = sidecar_port_and_token(app);
+    let (port, native_token) = sidecar_port_and_native_token(app);
     Ok(try_autofill_profile_credentials_on_webview(
         &wv,
         &url_str,
         port,
-        &token,
+        &native_token,
+        login_id,
     ))
+}
+
+pub fn build_credential_fill_js(
+    expected_origin: &str,
+    username: &str,
+    password: &str,
+    generated_mode: bool,
+) -> String {
+    let u_json = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".to_string());
+    let p_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_string());
+    let orig_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_string());
+    let gen_flag = if generated_mode { "true" } else { "false" };
+
+    format!(
+        r#"(() => {{
+            try {{
+                if (window.top !== window.self) return false;
+                const expectedOrigin = {orig_json};
+                if (!expectedOrigin || window.location.origin !== expectedOrigin) return false;
+                const uVal = {u_json};
+                const pVal = {p_json};
+                const isGen = {gen_flag};
+                const EXCLUDE_RE = /(?:cc-number|cc-exp|cc-csc|cc-name|cvv|cvc|card-number|security-code|one-time-code|otp|totp|2fa|mfa|search|query)/i;
+                const isVisible = (el) => {{
+                    if (!el || el.disabled || el.readOnly) return false;
+                    if (el.getAttribute && (el.getAttribute('aria-hidden') === 'true' || el.getAttribute('aria-disabled') === 'true')) return false;
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {{ width: 1, height: 1 }};
+                    return (r.width > 0 && r.height > 0) || el.offsetParent !== null;
+                }};
+                const isExcluded = (el) => {{
+                    const t = String(el.type || 'text').toLowerCase();
+                    if (['hidden', 'checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image', 'search'].includes(t)) return true;
+                    const sig = [el.getAttribute('autocomplete') || '', el.name || '', el.id || ''].join(' ');
+                    return EXCLUDE_RE.test(sig);
+                }};
+                const setNativeValue = (el, val) => {{
+                    const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                    if (desc && desc.set) {{ desc.set.call(el, val); }} else {{ el.value = val; }}
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }};
+
+                const activeEl = document.activeElement;
+                const activeForm = activeEl && activeEl.closest ? activeEl.closest('form') : null;
+                const allForms = Array.from(document.querySelectorAll('form'));
+                const pickScope = () => {{
+                    if (activeForm && activeForm.querySelector('input[type="password"]')) return activeForm;
+                    for (const f of allForms) {{
+                        const pw = Array.from(f.querySelectorAll('input[type="password"]')).find(isVisible);
+                        if (pw) return f;
+                    }}
+                    return document;
+                }};
+                const scope = pickScope();
+                const allPw = Array.from(scope.querySelectorAll('input[type="password"]')).filter((el) => isVisible(el) && !isExcluded(el));
+                if (allPw.length === 0) return false;
+
+                let filled = false;
+                if (isGen) {{
+                    const newPwFields = allPw.filter((el) => String(el.getAttribute('autocomplete') || '').toLowerCase() === 'new-password');
+                    const targets = newPwFields.length > 0 ? newPwFields : allPw;
+                    for (const el of targets) {{
+                        setNativeValue(el, pVal);
+                        filled = true;
+                    }}
+                    try {{ targets[0].focus(); }} catch (_) {{}}
+                    return filled;
+                }}
+
+                const userInputs = Array.from(scope.querySelectorAll(
+                    'input[autocomplete="username"], input[autocomplete="email"], input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[type="text"], input[type="tel"]'
+                )).filter((el) => isVisible(el) && !isExcluded(el) && String(el.type || '').toLowerCase() !== 'password');
+                if (uVal && userInputs.length > 0) {{
+                    setNativeValue(userInputs[0], uVal);
+                    filled = true;
+                }}
+                if (pVal && allPw.length > 0) {{
+                    setNativeValue(allPw[0], pVal);
+                    filled = true;
+                }}
+                return filled;
+            }} catch (e) {{ return false; }}
+        }})()"#
+    )
+}
+
+fn eval_credential_fill_js<R: tauri::Runtime>(webview: &tauri::Webview<R>, js: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let js_owned = js.to_string();
+        let _ = webview.with_webview(move |platform_wv| unsafe {
+            use objc2_web_kit::{WKContentWorld, WKWebView};
+            let wk_ptr = platform_wv.inner() as *const WKWebView;
+            if wk_ptr.is_null() {
+                return;
+            }
+            let wk: &WKWebView = &*wk_ptr;
+            if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                let cred_world = WKContentWorld::worldWithName(
+                    &objc2_foundation::NSString::from_str("satz-cred"),
+                    mtm,
+                );
+                wk.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    &objc2_foundation::NSString::from_str(&js_owned),
+                    None,
+                    &cred_world,
+                    None,
+                );
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = webview.eval(js);
+    }
 }
 
 fn try_autofill_profile_credentials_on_webview<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     url: &str,
     port: u16,
-    token: &str,
+    native_token: &str,
+    login_id: Option<&str>,
 ) -> bool {
-    if url.is_empty() {
+    if port == 0 || url.is_empty() || native_token.is_empty() {
         return false;
     }
-    let Ok(parsed_page_url) = Url::parse(url) else {
+    let Some(expected_origin) = normalize_http_origin(url) else {
         return false;
     };
-    if parsed_page_url.scheme() != "http" && parsed_page_url.scheme() != "https" {
-        return false;
-    }
-    let expected_origin = parsed_page_url.origin().ascii_serialization();
-    if expected_origin.is_empty() || expected_origin == "null" {
-        return false;
-    }
 
-    let req_body = serde_json::json!({ "target": url }).to_string();
+    let mut body_obj = serde_json::json!({ "url": url });
+    if let Some(lid) = login_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body_obj["login_id"] = serde_json::Value::String(lid.to_string());
+    }
+    let req_body = body_obj.to_string();
     let addr_str = format!("127.0.0.1:{}", port);
     let Ok(sock_addr) = addr_str.parse() else {
         return false;
@@ -2412,9 +4855,9 @@ fn try_autofill_profile_credentials_on_webview<R: tauri::Runtime>(
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let req = format!(
-        "POST /passwords/match HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Satz-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /passwords/fill_payload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Satz-Native-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         port,
-        token,
+        native_token,
         req_body.len(),
         req_body
     );
@@ -2431,14 +4874,14 @@ fn try_autofill_profile_credentials_on_webview<R: tauri::Runtime>(
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_part) else {
         return false;
     };
-    let Some(creds) = parsed.get("credentials").and_then(|c| c.as_object()) else {
+    if !parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         return false;
-    };
-    let username = creds
+    }
+    let username = parsed
         .get("username")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let password = creds
+    let password = parsed
         .get("password")
         .and_then(|v| v.as_str())
         .unwrap_or("");
@@ -2446,48 +4889,122 @@ fn try_autofill_profile_credentials_on_webview<R: tauri::Runtime>(
         return false;
     }
 
-    let u_json = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".to_string());
-    let p_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_string());
-    let orig_json = serde_json::to_string(&expected_origin).unwrap_or_else(|_| "\"\"".to_string());
+    // M4 security invariant: re-check live webview origin right before JS evaluation
+    let current_origin = webview
+        .url()
+        .ok()
+        .and_then(|u| normalize_http_origin(u.as_str()));
+    if current_origin.as_deref() != Some(expected_origin.as_str()) {
+        return false;
+    }
 
-    // Section 2.3:
-    // - Only runs on explicit user action
-    // - Verifies `window.location.origin === expectedOrigin`
-    // - Only fills top frame (`window.top === window.self`)
-    // - Never auto-submits the form
-    let js = format!(
-        r#"(() => {{
-            try {{
-                if (window.top !== window.self) return false;
-                const expectedOrigin = {orig_json};
-                if (!expectedOrigin || window.location.origin !== expectedOrigin) return false;
-                const uVal = {u_json};
-                const pVal = {p_json};
-                const setNativeValue = (el, val) => {{
-                    const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                    if (desc && desc.set) {{ desc.set.call(el, val); }} else {{ el.value = val; }}
-                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                }};
-                const passInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(el => el.offsetParent !== null);
-                if (passInputs.length === 0) return false;
-                const userInputs = Array.from(document.querySelectorAll('input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[autocomplete="username"], input[type="text"]')).filter(el => el.offsetParent !== null);
-                let filled = false;
-                if (uVal && userInputs.length > 0) {{
-                    setNativeValue(userInputs[0], uVal);
-                    filled = true;
-                }}
-                if (pVal && passInputs.length > 0) {{
-                    setNativeValue(passInputs[0], pVal);
-                    filled = true;
-                }}
-                return filled;
-            }} catch (e) {{ return false; }}
-        }})()"#
-    );
-
-    let _ = webview.eval(&js);
+    let js = build_credential_fill_js(&expected_origin, username, password, false);
+    eval_credential_fill_js(webview, &js);
     true
+}
+
+pub fn fill_generated_password_in_tab_impl(app: &AppHandle, tab_id: &str) -> Result<bool, String> {
+    let label = tab_webview_label(tab_id);
+    let Some(wv) = app.get_webview(&label) else {
+        return Ok(false);
+    };
+    let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+    let Some(expected_origin) = normalize_http_origin(&url_str) else {
+        return Ok(false);
+    };
+    let (port, ui_token) = sidecar_port_and_token(app);
+    let (_, native_token) = sidecar_port_and_native_token(app);
+    if port == 0 || ui_token.is_empty() || native_token.is_empty() {
+        return Ok(false);
+    }
+
+    let addr_str = format!("127.0.0.1:{}", port);
+    let Ok(sock_addr) = addr_str.parse() else {
+        return Ok(false);
+    };
+    let gen_body = r#"{"length":20,"digits":true,"symbols":true,"uppercase":true,"lowercase":true}"#;
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(600)) else {
+        return Ok(false);
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let req = format!(
+        "POST /passwords/generate HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Satz-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        port, ui_token, gen_body.len(), gen_body
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return Ok(false);
+    }
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    let resp_str = String::from_utf8_lossy(&resp);
+    let Some(body_idx) = resp_str.find("\r\n\r\n") else {
+        return Ok(false);
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&resp_str[body_idx + 4..]) else {
+        return Ok(false);
+    };
+    let password = parsed.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if password.is_empty() {
+        return Ok(false);
+    }
+
+    // Re-check live URL right before filling & staging
+    let current_origin = wv.url().ok().and_then(|u| normalize_http_origin(u.as_str()));
+    if current_origin.as_deref() != Some(expected_origin.as_str()) {
+        return Ok(false);
+    }
+
+    // Stage generated password in RAM pending store & emit satz://password-pending (no secret!)
+    let stage_title = Url::parse(&expected_origin)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    let stage_body = serde_json::json!({
+        "origin": expected_origin,
+        "title": stage_title,
+        "username": "",
+        "password": password,
+        "source": "generated",
+    })
+    .to_string();
+    if let Ok(mut st_stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(600)) {
+        let _ = st_stream.set_write_timeout(Some(Duration::from_millis(1200)));
+        let _ = st_stream.set_read_timeout(Some(Duration::from_millis(1200)));
+        let st_req = format!(
+            "POST /passwords/pending/stage HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Satz-Native-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            port, native_token, stage_body.len(), stage_body
+        );
+        if st_stream.write_all(st_req.as_bytes()).is_ok() {
+            let mut st_resp = Vec::new();
+            let _ = st_stream.read_to_end(&mut st_resp);
+            let st_str = String::from_utf8_lossy(&st_resp);
+            if let Some(b_idx) = st_str.find("\r\n\r\n") {
+                if let Ok(mut st_json) = serde_json::from_str::<serde_json::Value>(&st_str[b_idx + 4..]) {
+                    if st_json.get("staged").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let locked = st_json.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if let Some(p_obj) = st_json.get_mut("pending") {
+                            if let Some(map) = p_obj.as_object_mut() {
+                                map.remove("password");
+                            }
+                            let _ = app.emit(
+                                "satz://password-pending",
+                                PasswordPendingEventPayload {
+                                    tab_id: tab_id.to_string(),
+                                    locked,
+                                    pending: p_obj.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let js = build_credential_fill_js(&expected_origin, "", password, true);
+    eval_credential_fill_js(&wv, &js);
+    Ok(true)
 }
 
 fn trigger_dom_capture_with_completion<R: tauri::Runtime>(
@@ -2556,7 +5073,7 @@ fn trigger_dom_capture_with_completion<R: tauri::Runtime>(
             use objc2_foundation::{
                 NSError, NSJSONSerialization, NSJSONWritingOptions, NSString, NSUTF8StringEncoding,
             };
-            use objc2_web_kit::WKWebView;
+            use objc2_web_kit::{WKContentWorld, WKWebView};
 
             let wk_ptr = platform_wv.inner() as *const WKWebView;
             if wk_ptr.is_null() {
@@ -2597,10 +5114,18 @@ fn trigger_dom_capture_with_completion<R: tauri::Runtime>(
                 });
             });
 
-            wk_webview.evaluateJavaScript_completionHandler(
-                &NSString::from_str(dom_capture_js()),
-                Some(&handler),
-            );
+            if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                let capture_world =
+                    WKContentWorld::worldWithName(&NSString::from_str("satz-capture"), mtm);
+                wk_webview.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    &NSString::from_str(dom_capture_js()),
+                    None,
+                    &capture_world,
+                    Some(&handler),
+                );
+            } else if let Some(tx) = done_tx {
+                let _ = tx.send(());
+            }
         });
         if res.is_err() {
             if let Some(tx) = tx_outer {
@@ -2621,15 +5146,31 @@ fn trigger_dom_capture_with_completion<R: tauri::Runtime>(
     }
 }
 
-/// Navigates a tab's live WebView2 (or spawns an off-screen WebView2 if the user is on the `[1 chat]` tab),
-/// waits up to `timeout_ms` for the page + SPA content to render, and captures its DOM + findings into `/ingest`.
-pub fn navigate_and_capture_tab_impl(
+fn build_child_tab_webview_builder(
+    app: &AppHandle,
+    tab_id: &str,
+    label: &str,
+    parsed_url: Url,
+    emit_page_events: bool,
+) -> WebviewBuilder<tauri::Wry> {
+    build_child_tab_webview_builder_with_mode(
+        app,
+        tab_id,
+        label,
+        parsed_url,
+        emit_page_events,
+        false,
+    )
+}
+
+pub fn navigate_and_capture_tab_with_mode(
     app: &AppHandle,
     db: &DbState,
     wv_state: &WebviewManagerState,
     tab_id: &str,
     raw_url: &str,
     wait_ms: u64,
+    ephemeral: bool,
 ) -> Result<String, String> {
     let parsed_url = normalize_url(raw_url)?;
     let normalized_str = parsed_url.to_string();
@@ -2643,26 +5184,53 @@ pub fn navigate_and_capture_tab_impl(
     let _ = db.record_tab_navigation_or_title(tab_id, Some(&normalized_str), None);
 
     let label = tab_webview_label(tab_id);
-    if let Some(existing_wv) = app.get_webview(&label) {
-        let same_url = existing_wv
-            .url()
-            .ok()
-            .map(|u| {
-                u.as_str().trim_end_matches('/') == parsed_url.as_str().trim_end_matches('/')
-            })
-            .unwrap_or(false);
-        if !same_url {
-            let _ = existing_wv.navigate(parsed_url);
+    if !ephemeral {
+        if let Some(existing_wv) = app.get_webview(&label) {
+            let same_url = existing_wv
+                .url()
+                .ok()
+                .map(|u| {
+                    u.as_str().trim_end_matches('/') == parsed_url.as_str().trim_end_matches('/')
+                })
+                .unwrap_or(false);
+            if !same_url {
+                let _ = existing_wv.navigate(parsed_url);
+            }
+        } else if let Some(window) = app.get_window("main") {
+            let builder = build_child_tab_webview_builder(
+                app,
+                tab_id,
+                &label,
+                parsed_url,
+                false,
+            );
+
+            let inset = window_titlebar_inset(&window);
+            if let Ok(child_wv) = window.add_child(
+                builder,
+                LogicalPosition::new(220.0, 108.0 + inset),
+                LogicalSize::new(940.0, 720.0),
+            ) {
+                #[cfg(windows)]
+                attach_child_webview_accelerators(app.clone(), &child_wv, tab_id.to_string());
+                #[cfg(target_os = "macos")]
+                attach_macos_media_ui_delegate(app, &child_wv, tab_id);
+                let is_vis = wv_state.visible_tabs.lock().unwrap().contains(tab_id);
+                if !is_vis {
+                    let _ = child_wv.hide();
+                }
+            }
         }
     } else if let Some(window) = app.get_window("main") {
-        let builder = build_child_tab_webview_builder(
+        close_tab_webview(app, wv_state, tab_id);
+        let builder = build_child_tab_webview_builder_with_mode(
             app,
             tab_id,
             &label,
             parsed_url,
             false,
+            true,
         );
-
         let inset = window_titlebar_inset(&window);
         if let Ok(child_wv) = window.add_child(
             builder,
@@ -2671,10 +5239,9 @@ pub fn navigate_and_capture_tab_impl(
         ) {
             #[cfg(windows)]
             attach_child_webview_accelerators(app.clone(), &child_wv, tab_id.to_string());
-            let is_vis = wv_state.visible_tabs.lock().unwrap().contains(tab_id);
-            if !is_vis {
-                let _ = child_wv.hide();
-            }
+            #[cfg(target_os = "macos")]
+            attach_macos_media_ui_delegate(app, &child_wv, tab_id);
+            let _ = child_wv.hide();
         }
     }
 
@@ -2693,6 +5260,19 @@ pub fn navigate_and_capture_tab_impl(
     }
 
     Ok(normalized_str)
+}
+
+/// Navigates a tab's live WebView2 (or spawns an off-screen WebView2 if the user is on the `[1 chat]` tab),
+/// waits up to `timeout_ms` for the page + SPA content to render, and captures its DOM + findings into `/ingest`.
+pub fn navigate_and_capture_tab_impl(
+    app: &AppHandle,
+    db: &DbState,
+    wv_state: &WebviewManagerState,
+    tab_id: &str,
+    raw_url: &str,
+    wait_ms: u64,
+) -> Result<String, String> {
+    navigate_and_capture_tab_with_mode(app, db, wv_state, tab_id, raw_url, wait_ms, false)
 }
 /// All other open tabs (including tabs suspended by the LRU cap) use their cached capture.
 /// Waits on all receivers against one shared deadline of 800 ms total.
@@ -2928,7 +5508,7 @@ fn eval_webview_script_string<R: tauri::Runtime>(
             use objc2_foundation::{
                 NSError, NSJSONSerialization, NSJSONWritingOptions, NSString, NSUTF8StringEncoding,
             };
-            use objc2_web_kit::WKWebView;
+            use objc2_web_kit::{WKContentWorld, WKWebView};
 
             let wk_ptr = platform_wv.inner() as *const WKWebView;
             if wk_ptr.is_null() {
@@ -2936,6 +5516,7 @@ fn eval_webview_script_string<R: tauri::Runtime>(
                 return;
             }
             let wk_webview: &WKWebView = &*wk_ptr;
+            let tx_cb = tx_done.clone();
             let handler = RcBlock::new(move |val: *mut AnyObject, _err: *mut NSError| {
                 let mut result_str = String::new();
                 if !val.is_null() {
@@ -2950,12 +5531,20 @@ fn eval_webview_script_string<R: tauri::Runtime>(
                         }
                     }
                 }
-                let _ = tx_done.send(result_str);
+                let _ = tx_cb.send(result_str);
             });
-            wk_webview.evaluateJavaScript_completionHandler(
-                &NSString::from_str(&script_owned),
-                Some(&handler),
-            );
+            if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                let capture_world =
+                    WKContentWorld::worldWithName(&NSString::from_str("satz-capture"), mtm);
+                wk_webview.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    &NSString::from_str(&script_owned),
+                    None,
+                    &capture_world,
+                    Some(&handler),
+                );
+            } else {
+                let _ = tx_done.send(String::new());
+            }
         });
         if res.is_err() {
             return None;
@@ -3404,6 +5993,9 @@ fn post_ingest_to_sidecar<R: tauri::Runtime>(
     });
 
     let (port, token) = sidecar_port_and_token(app);
+    if port == 0 || token.is_empty() {
+        return;
+    }
     let addr_str = format!("127.0.0.1:{}", port);
     let Ok(sock_addr) = addr_str.parse() else {
         return;
@@ -3677,6 +6269,23 @@ pub fn build_tab_action_js(action: &TabActionPayload) -> String {
     )
 }
 
+pub fn validate_expected_http_origin(raw_origin: &str) -> Result<String, String> {
+    let trimmed = raw_origin.trim();
+    if trimmed.is_empty() {
+        return Err("expected_origin is required for tab actions.".to_string());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| "expected_origin must be a valid http(s) origin.".to_string())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("expected_origin must use http:// or https://.".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("expected_origin must include a valid host.".to_string());
+    }
+    Ok(parsed.origin().ascii_serialization())
+}
+
 pub fn run_tab_action_impl(
     app: &AppHandle,
     db: &DbState,
@@ -3684,6 +6293,11 @@ pub fn run_tab_action_impl(
     tab_id: &str,
     action: &TabActionPayload,
 ) -> Result<serde_json::Value, String> {
+    let is_capture_products = action.action_kind.eq_ignore_ascii_case("capture_products");
+    if !is_capture_products {
+        validate_expected_http_origin(&action.expected_origin)?;
+    }
+
     let label = tab_webview_label(tab_id);
     if app.get_webview(&label).is_none() {
         let tab_url = db
@@ -4001,19 +6615,52 @@ pub fn build_translate_extract_js() -> String {
     )
 }
 
-pub fn build_translate_apply_js(mode: &str, segments: Option<&serde_json::Value>) -> String {
-    let mode_json = serde_json::to_string(mode).unwrap_or_else(|_| "\"apply\"".to_string());
-    let segs_json = segments
-        .and_then(|v| serde_json::to_string(v).ok())
-        .unwrap_or_else(|| "{}".to_string());
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranslateApplyMode {
+    Apply,
+    Restore,
+    Reapply,
+}
+
+impl TranslateApplyMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "apply" => Ok(Self::Apply),
+            "restore" => Ok(Self::Restore),
+            "reapply" => Ok(Self::Reapply),
+            other => Err(format!("Unsupported translation mode: {}", other)),
+        }
+    }
+}
+
+pub fn build_translate_apply_js(
+    mode: &str,
+    segments: Option<&serde_json::Value>,
+) -> Result<String, String> {
+    let parsed_mode = TranslateApplyMode::parse(mode)?;
+    let segs_obj = match segments {
+        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map.clone()),
+        _ => serde_json::Value::Object(serde_json::Map::new()),
+    };
+    let args_json = serde_json::to_string(&serde_json::json!({
+        "mode": parsed_mode,
+        "segments": segs_obj,
+    }))
+    .map_err(|e| e.to_string())?
+    .replace('<', "\\u003c")
+    .replace('>', "\\u003e")
+    .replace('\u{2028}', "\\u2028")
+    .replace('\u{2029}', "\\u2029");
 
     let tpl = r##"(() => {
   try {
     if (window.top !== window.self) {
       return JSON.stringify({ ok: false, error: 'Top frame required.' });
     }
-    const mode = __MODE__;
-    const segments = __SEGMENTS__ || {};
+    const __satzArgs = __SATZ_ARGS__;
+    const mode = __satzArgs.mode;
+    const segments = (__satzArgs.segments && typeof __satzArgs.segments === 'object') ? __satzArgs.segments : {};
     const store = window.__satzTr;
     if (!store) {
       return JSON.stringify({ ok: false, status: 'missing_state', showing_translated: false });
@@ -4141,7 +6788,7 @@ pub fn build_translate_apply_js(mode: &str, segments: Option<&serde_json::Value>
   }
 })()"##;
 
-    tpl.replace("__MODE__", &mode_json).replace("__SEGMENTS__", &segs_json)
+    Ok(tpl.replace("__SATZ_ARGS__", &args_json))
 }
 
 pub fn extract_tab_translation_dom_impl(
@@ -4178,6 +6825,41 @@ pub fn extract_tab_translation_dom_impl(
     }))
 }
 
+pub fn respond_tab_media_permission_impl(
+    app: &AppHandle,
+    db: &DbState,
+    wv_state: &WebviewManagerState,
+    request_id: &str,
+    decision: &str,
+) -> Result<(), String> {
+    let clean_dec = match decision.trim().to_ascii_lowercase().as_str() {
+        "allow" => "allow",
+        "block" => "block",
+        _ => return Err("Permission decision must be 'allow' or 'block'.".to_string()),
+    };
+    let group_opt = wv_state.pending_media_prompts.lock().unwrap().remove(request_id);
+    let Some(group) = group_opt else {
+        return Ok(());
+    };
+    let _ = db.set_site_permission(&group.origin, group.kind.as_str(), clean_dec);
+    let _ = app.emit(
+        "tab-media-permission-resolved",
+        serde_json::json!({
+            "request_id": group.request_id,
+            "tab_id": group.tab_id,
+            "origin": group.origin,
+            "state": clean_dec
+        }),
+    );
+    #[cfg(target_os = "macos")]
+    resolve_macos_media_handlers_on_main(app, group.waiting_request_ids, clean_dec == "allow");
+    #[cfg(windows)]
+    resolve_windows_tab_permissions_on_main(app, group.waiting_request_ids, clean_dec == "allow");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = app;
+    Ok(())
+}
+
 pub fn apply_tab_translation_segments_impl(
     app: &AppHandle,
     tab_id: &str,
@@ -4191,7 +6873,7 @@ pub fn apply_tab_translation_segments_impl(
             "error": "Tab webview is not mounted."
         }));
     };
-    let script = build_translate_apply_js(mode, segments);
+    let script = build_translate_apply_js(mode, segments)?;
     let raw_res = eval_webview_script_string(&wv, &script, Duration::from_millis(4000))
         .unwrap_or_default();
     Ok(decode_webview_json_value(&raw_res).unwrap_or_else(|| {
@@ -4452,11 +7134,25 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
         let cid = req_json.get("conversation_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let raw_url = req_json.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let explicit_tid = req_json.get("tab_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let reuse_tab = req_json.get("reuse_tab").and_then(|v| v.as_bool()).unwrap_or(true);
+        let ephemeral = req_json.get("ephemeral").and_then(|v| v.as_bool()).unwrap_or(false);
+        let reuse_tab = !ephemeral
+            && req_json
+                .get("reuse_tab")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
         let wait_ms = req_json.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(2400);
 
         if cid.is_empty() || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://")) {
             write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "conversation_id and http(s) url required"}));
+            return;
+        }
+        if let Err(err) = validate_bridge_public_http_url(&raw_url) {
+            write_bridge_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &serde_json::json!({"ok": false, "blocked": true, "error": err}),
+            );
             return;
         }
 
@@ -4497,11 +7193,31 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
             }
         }
 
-        match navigate_and_capture_tab_impl(&app, &db, &wv_state, &target_tab_id, &raw_url, wait_ms) {
+        match navigate_and_capture_tab_with_mode(
+            &app,
+            &db,
+            &wv_state,
+            &target_tab_id,
+            &raw_url,
+            wait_ms,
+            ephemeral,
+        ) {
             Ok(final_url) => {
                 let (aff_url, aff_title, aff_elements) =
                     refresh_tab_affordances_snapshot(&app, &wv_state, &target_tab_id);
+                if ephemeral {
+                    close_tab_webview(&app, &wv_state, &target_tab_id);
+                }
                 let resolved_url = if !aff_url.is_empty() { aff_url } else { final_url };
+                if let Err(err) = validate_bridge_public_http_url(&resolved_url) {
+                    write_bridge_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"ok": false, "blocked": true, "error": err}),
+                    );
+                    return;
+                }
                 if !aff_title.is_empty() || !resolved_url.is_empty() {
                     let _ = db.record_tab_navigation_or_title(
                         &target_tab_id,
@@ -4771,6 +7487,15 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
             write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "conversation_id and http(s) url required"}));
             return;
         }
+        if let Err(err) = validate_bridge_public_http_url(&raw_url) {
+            write_bridge_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &serde_json::json!({"ok": false, "blocked": true, "error": err}),
+            );
+            return;
+        }
 
         let db = app.state::<DbState>();
         let wv_state = app.state::<WebviewManagerState>();
@@ -4791,6 +7516,153 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
             Err(err) => {
                 write_bridge_json_response(&mut stream, 500, "Capture Error", &serde_json::json!({"ok": false, "status": "error", "error": err}));
             }
+        }
+        return;
+    }
+
+    if method == "GET" && route_path == "/notifications/settings" {
+        let db = app.state::<DbState>();
+        let hub = app.state::<NotificationHub>();
+        let settings = db.get_notification_settings().map_err(|e| e.to_string());
+        let perms = hub.site_permission_list(&db, "notifications");
+        match (settings, perms) {
+            (Ok(s), Ok(p)) => {
+                write_bridge_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "settings": s,
+                        "site_permissions": p,
+                    }),
+                );
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                write_bridge_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Error",
+                    &serde_json::json!({"ok": false, "error": e}),
+                );
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && route_path == "/notifications/site_permission" {
+        let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(body_slice) else {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "invalid json"}));
+            return;
+        };
+        let raw_orig = req_json.get("origin").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let Some(norm) = normalize_notification_origin(raw_orig) else {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "invalid notification origin"}));
+            return;
+        };
+        let clean_state = req_json
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ask")
+            .trim()
+            .to_ascii_lowercase();
+        let db = app.state::<DbState>();
+        let hub = app.state::<NotificationHub>();
+        let res = match clean_state.as_str() {
+            "allow" | "block" => hub
+                .site_permission_set(&db, &norm, "notifications", &clean_state)
+                .map(|row| {
+                    sync_permission_to_tabs_for_origin(&app, &row.origin, &row.state);
+                    let _ = app.emit("notification-site-permission-updated", &row);
+                    serde_json::json!({"ok": true, "origin": row.origin, "state": row.state})
+                }),
+            "ask" => hub
+                .site_permission_remove(&db, &norm, "notifications")
+                .map(|_| {
+                    sync_permission_to_tabs_for_origin(&app, &norm, "ask");
+                    let _ = app.emit(
+                        "notification-site-permission-updated",
+                        serde_json::json!({"origin": norm, "kind": "notifications", "state": "ask"}),
+                    );
+                    serde_json::json!({"ok": true, "origin": norm, "state": "ask"})
+                }),
+            _ => Err("state must be allow, block, or ask".to_string()),
+        };
+        match res {
+            Ok(v) => write_bridge_json_response(&mut stream, 200, "OK", &v),
+            Err(e) => write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": e})),
+        }
+        return;
+    }
+
+    if method == "POST" && route_path == "/notifications/ingest_internal" {
+        let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(body_slice) else {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "invalid json"}));
+            return;
+        };
+        let hub = app.state::<NotificationHub>();
+        if !hub.is_feature_enabled() {
+            write_bridge_json_response(&mut stream, 200, "OK", &serde_json::json!({"ok": true, "dropped": "feature_disabled"}));
+            return;
+        }
+        let db = app.state::<DbState>();
+        let kind_raw = req_json
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("system")
+            .trim()
+            .to_ascii_lowercase();
+        let source_kind = if kind_raw == "mail" { "mail" } else { "system" };
+        let opt_str = |k: &str| -> Option<String> {
+            req_json
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let profile_id = opt_str("profile_id");
+        if source_kind == "mail" {
+            let active_prof = hub.get_active_profile();
+            if active_prof.is_none() || (profile_id.is_some() && active_prof != profile_id) {
+                write_bridge_json_response(&mut stream, 200, "OK", &serde_json::json!({"ok": true, "dropped": "profile_mismatch"}));
+                return;
+            }
+        }
+        let mut conv_id = opt_str("conversation_id");
+        if source_kind == "mail" && conv_id.is_none() {
+            if let Ok(mail_conv) = db.ensure_mail_conversation() {
+                conv_id = Some(mail_conv.id);
+            }
+        }
+        let is_tab_fs = app
+            .try_state::<WebviewManagerState>()
+            .is_some_and(|wv| wv.active_fullscreen_tab().is_some());
+        let is_win_focused = app
+            .get_window("main")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+        let input = NotificationIngestInput {
+            source_kind: source_kind.to_string(),
+            source_id: opt_str("source_id").unwrap_or_else(|| source_kind.to_string()),
+            native_origin: None,
+            conversation_id: conv_id,
+            tab_id: opt_str("tab_id"),
+            page_url: opt_str("page_url").unwrap_or_default(),
+            profile_id,
+            title: opt_str("title").unwrap_or_default(),
+            body: opt_str("body").unwrap_or_default(),
+            tag: opt_str("tag").unwrap_or_default(),
+            require_interaction: req_json.get("require_interaction").and_then(|v| v.as_bool()).unwrap_or(false),
+            silent: req_json.get("silent").and_then(|v| v.as_bool()).unwrap_or(false),
+            is_tab_fullscreen: is_tab_fs,
+            is_window_focused: is_win_focused,
+            is_same_origin_frame: true,
+            page_notif_id: None,
+        };
+        match hub.ingest(&app, &db, input) {
+            Ok(outcome) => write_bridge_json_response(&mut stream, 200, "OK", &serde_json::json!({"ok": true, "outcome": outcome})),
+            Err(e) => write_bridge_json_response(&mut stream, 500, "Internal Error", &serde_json::json!({"ok": false, "error": e})),
         }
         return;
     }
@@ -4883,6 +7755,8 @@ pub fn navigate_and_run_shop_capture_impl(
         ) {
             #[cfg(windows)]
             attach_child_webview_accelerators(app.clone(), &child_wv, target_tab_id.clone());
+            #[cfg(target_os = "macos")]
+            attach_macos_media_ui_delegate(app, &child_wv, &target_tab_id);
             if focus_during_capture {
                 let _ = child_wv.show();
                 let _ = child_wv.set_focus();
@@ -4926,13 +7800,17 @@ pub fn navigate_and_run_shop_capture_impl(
         }
     }
 
+    let expected_origin = Url::parse(&normalized_str)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
     let mut cap = run_tab_action_impl(
         app,
         db,
         wv_state,
         &target_tab_id,
         &TabActionPayload {
-            expected_origin: String::new(),
+            expected_origin,
             eid: String::new(),
             action_kind: "capture_products".to_string(),
             value: String::new(),
@@ -5002,6 +7880,1019 @@ pub fn start_webview_bridge(app: AppHandle, bridge_token: String) -> Option<Stri
         }
     });
     Some(url)
+}
+
+static NATIVE_PERM_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_native_perm_req_id() -> String {
+    let n = NATIVE_PERM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("nperm-{}-{}", nanos, n)
+}
+
+fn resolve_tab_top_url(app: &AppHandle, tab_id: &str) -> Option<String> {
+    app.get_webview(&tab_webview_label(tab_id))
+        .and_then(|wv| wv.url().ok())
+        .map(|u| u.to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            app.try_state::<WebviewManagerState>().and_then(|st| {
+                st.tab_urls
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(tab_id).cloned())
+            })
+        })
+}
+
+fn resolve_tab_top_origin(app: &AppHandle, tab_id: &str) -> Option<String> {
+    resolve_tab_top_url(app, tab_id).and_then(|u| normalize_notification_origin(&u))
+}
+
+fn read_tab_focus_and_fs(app: &AppHandle, tab_id: &str) -> (bool, bool) {
+    let is_tab_fs = app
+        .try_state::<WebviewManagerState>()
+        .is_some_and(|st| st.active_fullscreen_tab().is_some_and(|(ft, _)| ft == tab_id));
+    let is_win_focused = app
+        .get_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or_else(|| {
+            app.try_state::<NotificationHub>()
+                .is_some_and(|h| h.is_window_focused())
+        });
+    (is_tab_fs, is_win_focused)
+}
+
+fn query_notification_perm_inputs(
+    app: &AppHandle,
+    tab_id: &str,
+    origin_opt: Option<&str>,
+) -> (bool, bool, String, bool) {
+    let Some(hub) = app.try_state::<NotificationHub>() else {
+        return (false, false, "block".to_string(), false);
+    };
+    let feature_enabled = hub.is_feature_enabled();
+    let Some(db) = app.try_state::<DbState>() else {
+        return (feature_enabled, true, "ask".to_string(), false);
+    };
+    let master_enabled = db
+        .get_notification_settings()
+        .map(|s| s.master_enabled)
+        .unwrap_or(true);
+    let stored = origin_opt
+        .and_then(|orig| hub.site_permission_get(&db, orig, "notifications").ok())
+        .unwrap_or_else(|| "ask".to_string());
+    let session_dismissed = origin_opt
+        .is_some_and(|orig| hub.is_session_dismissed(tab_id, orig));
+    (feature_enabled, master_enabled, stored, session_dismissed)
+}
+
+fn emit_quiet_permission_chip(
+    app: &AppHandle,
+    tab_id: &str,
+    origin: &str,
+    session_dismissed: bool,
+    user_initiated: bool,
+) {
+    if let Some(hub) = app.try_state::<NotificationHub>() {
+        hub.record_permission_decision(
+            if session_dismissed {
+                "session_dismissed_skip"
+            } else {
+                "quiet_no_gesture"
+            },
+            user_initiated,
+        );
+    }
+    let host = Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| origin.to_string());
+    let _ = app.emit(
+        "notification-permission-quiet",
+        serde_json::json!({
+            "tab_id": tab_id,
+            "origin": origin,
+            "host": host,
+            "blocked_reason": if session_dismissed { "session_dismissed" } else { "no_gesture" },
+        }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_permission_prompt_to_ui(
+    app: &AppHandle,
+    request_id: String,
+    tab_id: &str,
+    origin: &str,
+    frame_token: Option<String>,
+    nonce: Option<String>,
+    user_initiated: bool,
+    source_platform: &str,
+) {
+    let host = Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| origin.to_string());
+    let req = PendingPermissionRequest {
+        request_id,
+        tab_id: tab_id.to_string(),
+        origin: origin.to_string(),
+        host,
+        frame_token,
+        nonce,
+        user_initiated,
+        source_platform: source_platform.to_string(),
+    };
+    if let Some(hub) = app.try_state::<NotificationHub>() {
+        hub.register_pending_permission(req.clone());
+    }
+    let _ = app.emit("notification-permission-requested", req);
+}
+
+#[cfg(target_os = "macos")]
+mod macos_notif_store {
+    use objc2::rc::Retained;
+    use objc2_web_kit::WKFrameInfo;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    pub(crate) struct MacPendingPerm {
+        pub tab_id: String,
+        pub req_id: String,
+        pub frame_info: Retained<WKFrameInfo>,
+    }
+
+    pub(crate) struct MacLiveFrame {
+        pub tab_id: String,
+        pub origin: String,
+        pub is_same_origin: bool,
+        pub frame_info: Retained<WKFrameInfo>,
+    }
+
+    thread_local! {
+        pub(crate) static PENDING_PERMS: RefCell<HashMap<String, MacPendingPerm>> =
+            RefCell::new(HashMap::new());
+        pub(crate) static NOTIF_FRAMES: RefCell<HashMap<(String, String), String>> =
+            RefCell::new(HashMap::new());
+        pub(crate) static LIVE_FRAMES: RefCell<HashMap<String, MacLiveFrame>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn drop_tab(tab_id: &str) {
+        PENDING_PERMS.with(|m| m.borrow_mut().retain(|_, v| v.tab_id != tab_id));
+        NOTIF_FRAMES.with(|m| m.borrow_mut().retain(|(tid, _), _| tid != tab_id));
+        LIVE_FRAMES.with(|m| m.borrow_mut().retain(|_, v| v.tab_id != tab_id));
+    }
+
+    pub(crate) fn drop_tab_pending_and_notifs(tab_id: &str) {
+        PENDING_PERMS.with(|m| m.borrow_mut().retain(|_, v| v.tab_id != tab_id));
+        NOTIF_FRAMES.with(|m| m.borrow_mut().retain(|(tid, _), _| tid != tab_id));
+        LIVE_FRAMES.with(|m| m.borrow_mut().retain(|_, v| v.tab_id != tab_id));
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct SendableWkFrame(Option<std::ptr::NonNull<objc2_web_kit::WKFrameInfo>>);
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for SendableWkFrame {}
+
+#[cfg(target_os = "macos")]
+impl Drop for SendableWkFrame {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.0.take() {
+            unsafe {
+                let _ = objc2::rc::Retained::from_raw(ptr.as_ptr());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn eval_macos_notify_recv(
+    app: &AppHandle,
+    tab_id: &str,
+    frame_info: Option<&objc2_web_kit::WKFrameInfo>,
+    payload: serde_json::Value,
+) {
+    use objc2::Message;
+
+    if objc2_foundation::MainThreadMarker::new().is_none() {
+        return;
+    }
+    let Some(wv) = app.get_webview(&tab_webview_label(tab_id)) else {
+        return;
+    };
+    let Ok(json_str) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let js = format!("window.__satzNotifyRecv&&window.__satzNotifyRecv({});", json_str);
+    let send_frame = SendableWkFrame(frame_info.and_then(|f| {
+        let retained = f.retain();
+        std::ptr::NonNull::new(objc2::rc::Retained::into_raw(retained))
+    }));
+    let _ = wv.with_webview(move |platform_wv| unsafe {
+        let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+            return;
+        };
+        let mut frame_guard = send_frame;
+        let frame_retained = frame_guard
+            .0
+            .take()
+            .and_then(|p| objc2::rc::Retained::from_raw(p.as_ptr()));
+        let wk_ptr = platform_wv.inner() as *const objc2_web_kit::WKWebView;
+        if wk_ptr.is_null() {
+            return;
+        }
+        let wk: &objc2_web_kit::WKWebView = &*wk_ptr;
+        let page_world = objc2_web_kit::WKContentWorld::pageWorld(mtm);
+        let ns_js = objc2_foundation::NSString::from_str(&js);
+        wk.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &ns_js,
+            frame_retained.as_deref(),
+            &page_world,
+            None,
+        );
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn effective_web_perm_string(
+    app: &AppHandle,
+    origin_opt: Option<&str>,
+    is_same_origin: bool,
+) -> &'static str {
+    let Some(hub) = app.try_state::<NotificationHub>() else {
+        return "denied";
+    };
+    if !hub.is_feature_enabled() || !is_same_origin {
+        return "denied";
+    }
+    let Some(origin) = origin_opt else {
+        return "denied";
+    };
+    let Some(db) = app.try_state::<DbState>() else {
+        return "default";
+    };
+    match hub
+        .site_permission_get(&db, origin, "notifications")
+        .as_deref()
+    {
+        Ok("allow") => "granted",
+        Ok("block") => "denied",
+        _ => "default",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_notification_message(
+    app: &AppHandle,
+    tab_id: &str,
+    native_frame_origin: Option<&str>,
+    frame_info: &objc2_web_kit::WKFrameInfo,
+    raw_json: &str,
+) {
+    use objc2::Message;
+    if raw_json.len() > 16384 {
+        return;
+    }
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return;
+    };
+    let op = parsed.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let frame_token = parsed
+        .get("frameToken")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let origin_opt = native_frame_origin.and_then(normalize_notification_origin);
+    let top_origin = resolve_tab_top_origin(app, tab_id);
+    let is_same_origin = unsafe { frame_info.isMainFrame() }
+        || origin_opt
+            .as_ref()
+            .is_some_and(|o| top_origin.as_deref() == Some(o.as_str()));
+
+    if op == "hello" {
+        if !frame_token.is_empty() && frame_token.len() <= 128 {
+            macos_notif_store::LIVE_FRAMES.with(|m| {
+                let mut map = m.borrow_mut();
+                let tab_cnt = map.values().filter(|v| v.tab_id == tab_id).count();
+                if can_insert_tab_scoped_entry(
+                    tab_cnt,
+                    map.len(),
+                    map.contains_key(&frame_token),
+                    MAX_TAB_FRAMES,
+                    MAX_GLOBAL_LIVE_FRAMES,
+                ) {
+                    map.insert(
+                        frame_token.clone(),
+                        macos_notif_store::MacLiveFrame {
+                            tab_id: tab_id.to_string(),
+                            origin: origin_opt.clone().unwrap_or_default(),
+                            is_same_origin,
+                            frame_info: frame_info.retain(),
+                        },
+                    );
+                }
+            });
+        }
+        let perm = effective_web_perm_string(app, origin_opt.as_deref(), is_same_origin);
+        eval_macos_notify_recv(
+            app,
+            tab_id,
+            Some(frame_info),
+            serde_json::json!({ "op": "syncPerm", "perm": perm }),
+        );
+        return;
+    }
+
+    if op == "requestPermission" {
+        let req_id = parsed
+            .get("reqId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let user_initiated = parsed
+            .get("userInitiated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (feature_enabled, master_enabled, stored_perm, session_dismissed) =
+            query_notification_perm_inputs(app, tab_id, origin_opt.as_deref());
+        let decision = compute_permission_decision(
+            feature_enabled,
+            master_enabled,
+            origin_opt.is_some(),
+            is_same_origin,
+            &stored_perm,
+            user_initiated,
+            session_dismissed,
+        );
+        match decision {
+            NotificationPermissionDecision::AllowImmediate => {
+                if let Some(hub) = app.try_state::<NotificationHub>() {
+                    hub.record_permission_decision("allow_cached", user_initiated);
+                }
+                eval_macos_notify_recv(
+                    app,
+                    tab_id,
+                    Some(frame_info),
+                    serde_json::json!({ "op": "permResult", "reqId": req_id, "perm": "granted" }),
+                );
+            }
+            NotificationPermissionDecision::DenyQuiet => {
+                eval_macos_notify_recv(
+                    app,
+                    tab_id,
+                    Some(frame_info),
+                    serde_json::json!({ "op": "permResult", "reqId": req_id, "perm": "denied" }),
+                );
+            }
+            NotificationPermissionDecision::DenyQuietNoGesture => {
+                if let Some(orig) = origin_opt.as_deref() {
+                    emit_quiet_permission_chip(
+                        app,
+                        tab_id,
+                        orig,
+                        session_dismissed,
+                        user_initiated,
+                    );
+                }
+                eval_macos_notify_recv(
+                    app,
+                    tab_id,
+                    Some(frame_info),
+                    serde_json::json!({ "op": "permResult", "reqId": req_id, "perm": "default" }),
+                );
+            }
+            NotificationPermissionDecision::DeferAndPrompt => {
+                let Some(orig) = origin_opt else {
+                    eval_macos_notify_recv(
+                        app,
+                        tab_id,
+                        Some(frame_info),
+                        serde_json::json!({ "op": "permResult", "reqId": req_id, "perm": "denied" }),
+                    );
+                    return;
+                };
+                let request_id = next_native_perm_req_id();
+                let inserted = macos_notif_store::PENDING_PERMS.with(|m| {
+                    let mut map = m.borrow_mut();
+                    let tab_cnt = map.values().filter(|v| v.tab_id == tab_id).count();
+                    if !can_insert_tab_scoped_entry(
+                        tab_cnt,
+                        map.len(),
+                        map.contains_key(&request_id),
+                        MAX_TAB_FRAMES,
+                        MAX_GLOBAL_LIVE_FRAMES,
+                    ) {
+                        return false;
+                    }
+                    map.insert(
+                        request_id.clone(),
+                        macos_notif_store::MacPendingPerm {
+                            tab_id: tab_id.to_string(),
+                            req_id: req_id.clone(),
+                            frame_info: frame_info.retain(),
+                        },
+                    );
+                    true
+                });
+                if !inserted {
+                    eval_macos_notify_recv(
+                        app,
+                        tab_id,
+                        Some(frame_info),
+                        serde_json::json!({ "op": "permResult", "reqId": req_id, "perm": "denied" }),
+                    );
+                    return;
+                }
+                queue_permission_prompt_to_ui(
+                    app,
+                    request_id,
+                    tab_id,
+                    &orig,
+                    Some(frame_token),
+                    Some(req_id),
+                    user_initiated,
+                    "macos",
+                );
+            }
+        }
+        return;
+    }
+
+    if op == "notify" || op == "showNotification" {
+        let notif_id = parsed
+            .get("notifId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let req_id = parsed
+            .get("reqId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let enabled = app
+            .try_state::<NotificationHub>()
+            .is_some_and(|h| h.is_feature_enabled());
+        if !enabled || notif_id.is_empty() {
+            if op == "showNotification" && !req_id.is_empty() {
+                eval_macos_notify_recv(
+                    app,
+                    tab_id,
+                    Some(frame_info),
+                    serde_json::json!({ "op": "showResult", "reqId": req_id, "ok": false }),
+                );
+            }
+            return;
+        }
+        let Some(orig) = origin_opt else {
+            if op == "showNotification" && !req_id.is_empty() {
+                eval_macos_notify_recv(
+                    app,
+                    tab_id,
+                    Some(frame_info),
+                    serde_json::json!({ "op": "showResult", "reqId": req_id, "ok": false }),
+                );
+            }
+            return;
+        };
+        if !frame_token.is_empty() && frame_token.len() <= 128 {
+            macos_notif_store::LIVE_FRAMES.with(|m| {
+                let mut map = m.borrow_mut();
+                let tab_cnt = map.values().filter(|v| v.tab_id == tab_id).count();
+                if can_insert_tab_scoped_entry(
+                    tab_cnt,
+                    map.len(),
+                    map.contains_key(&frame_token),
+                    MAX_TAB_FRAMES,
+                    MAX_GLOBAL_LIVE_FRAMES,
+                ) {
+                    map.insert(
+                        frame_token.clone(),
+                        macos_notif_store::MacLiveFrame {
+                            tab_id: tab_id.to_string(),
+                            origin: orig.clone(),
+                            is_same_origin,
+                            frame_info: frame_info.retain(),
+                        },
+                    );
+                }
+            });
+            macos_notif_store::NOTIF_FRAMES.with(|m| {
+                let mut map = m.borrow_mut();
+                let key = (tab_id.to_string(), notif_id.clone());
+                let tab_cnt = map.keys().filter(|(tid, _)| tid == tab_id).count();
+                if can_insert_tab_scoped_entry(
+                    tab_cnt,
+                    map.len(),
+                    map.contains_key(&key),
+                    MAX_TAB_FRAMES,
+                    MAX_GLOBAL_LIVE_FRAMES,
+                ) {
+                    map.insert(key, frame_token.clone());
+                }
+            });
+        }
+        let top_url = resolve_tab_top_url(app, tab_id).unwrap_or_else(|| orig.clone());
+        let page_url = if is_same_origin && normalize_notification_origin(&top_url).as_deref() == Some(orig.as_str()) {
+            top_url
+        } else {
+            orig.clone()
+        };
+        let (is_tab_fs, is_win_focused) = read_tab_focus_and_fs(app, tab_id);
+        let input = NotificationIngestInput {
+            source_kind: "web".to_string(),
+            source_id: orig.clone(),
+            native_origin: Some(orig),
+            conversation_id: None,
+            tab_id: Some(tab_id.to_string()),
+            page_url,
+            profile_id: None,
+            title: parsed
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            body: parsed
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tag: parsed
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            require_interaction: parsed
+                .get("requireInteraction")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            silent: parsed
+                .get("silent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            is_tab_fullscreen: is_tab_fs,
+            is_window_focused: is_win_focused,
+            is_same_origin_frame: is_same_origin,
+            page_notif_id: Some(notif_id.clone()),
+        };
+
+        let accepted = match (
+            app.try_state::<NotificationHub>(),
+            app.try_state::<DbState>(),
+        ) {
+            (Some(hub), Some(db)) => match hub.ingest(app, &db, input) {
+                Ok(IngestOutcome::Accepted { item, .. }) => {
+                    hub.register_active_handle(&item.id, tab_id);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+
+        if !accepted {
+            macos_notif_store::NOTIF_FRAMES.with(|m| {
+                m.borrow_mut().remove(&(tab_id.to_string(), notif_id));
+            });
+        }
+        if op == "showNotification" && !req_id.is_empty() {
+            eval_macos_notify_recv(
+                app,
+                tab_id,
+                Some(frame_info),
+                serde_json::json!({ "op": "showResult", "reqId": req_id, "ok": accepted }),
+            );
+        }
+        return;
+    }
+
+    if op == "close" {
+        let notif_id = parsed
+            .get("notifId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if notif_id.is_empty() {
+            return;
+        }
+        macos_notif_store::NOTIF_FRAMES.with(|m| {
+            m.borrow_mut()
+                .remove(&(tab_id.to_string(), notif_id.to_string()));
+        });
+        if let (Some(hub), Some(db)) = (
+            app.try_state::<NotificationHub>(),
+            app.try_state::<DbState>(),
+        ) {
+            if let Some(db_id) = hub.find_db_id_for_page_notif(tab_id, notif_id) {
+                let sink = TauriNotificationSink { app: app.clone() };
+                let activator = TauriNotificationActivator { app: app.clone() };
+                if let Ok(unread) = hub.dismiss_with_adapters(&db, &db_id, &sink, &activator) {
+                    let _ = app.emit(
+                        "notification-dismissed",
+                        serde_json::json!({
+                            "id": db_id,
+                            "unread_count": unread,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_notif_store {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Deferral, ICoreWebView2Notification,
+        ICoreWebView2PermissionRequestedEventArgs, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    };
+
+    pub(crate) struct WinPendingPerm {
+        pub tab_id: String,
+        pub args: ICoreWebView2PermissionRequestedEventArgs,
+        pub deferral: ICoreWebView2Deferral,
+    }
+
+    thread_local! {
+        pub(crate) static PENDING_PERMS: RefCell<HashMap<String, WinPendingPerm>> =
+            RefCell::new(HashMap::new());
+        pub(crate) static NOTIFS: RefCell<HashMap<(String, String), ICoreWebView2Notification>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn resolve_pending_perm_ids(handler_ids: &[String], allow: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2PermissionRequestedEventArgs2, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            COREWEBVIEW2_PERMISSION_STATE_DENY,
+        };
+        use windows::core::Interface;
+
+        let state_val = if allow {
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW
+        } else {
+            COREWEBVIEW2_PERMISSION_STATE_DENY
+        };
+        PENDING_PERMS.with(|m| {
+            let mut map = m.borrow_mut();
+            for hid in handler_ids {
+                if let Some(entry) = map.remove(hid) {
+                    unsafe {
+                        if let Ok(args2) =
+                            entry.args.cast::<ICoreWebView2PermissionRequestedEventArgs2>()
+                        {
+                            let _ = args2.SetHandled(true);
+                        }
+                        let _ = entry.args.SetState(state_val);
+                        let _ = entry.deferral.Complete();
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) fn insert_pending_perm(
+        request_id: String,
+        tab_id: String,
+        _origin: String,
+        args: ICoreWebView2PermissionRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
+    ) {
+        PENDING_PERMS.with(|m| {
+            let mut map = m.borrow_mut();
+            let tab_cnt = map.values().filter(|v| v.tab_id == tab_id).count();
+            if !super::can_insert_tab_scoped_entry(
+                tab_cnt,
+                map.len(),
+                map.contains_key(&request_id),
+                super::MAX_TAB_FRAMES,
+                super::MAX_GLOBAL_LIVE_FRAMES,
+            ) {
+                let _ = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
+                let _ = unsafe { deferral.Complete() };
+                return;
+            }
+            map.insert(
+                request_id,
+                WinPendingPerm {
+                    tab_id,
+                    args,
+                    deferral,
+                },
+            );
+        });
+    }
+
+    pub(crate) fn insert_notif(
+        tab_id: String,
+        page_notif_id: String,
+        notif: ICoreWebView2Notification,
+    ) {
+        NOTIFS.with(|m| {
+            m.borrow_mut().insert((tab_id, page_notif_id), notif);
+        });
+    }
+
+    pub(crate) fn remove_by_page_id(tab_id: &str, page_notif_id: &str) {
+        NOTIFS.with(|m| {
+            m.borrow_mut()
+                .remove(&(tab_id.to_string(), page_notif_id.to_string()));
+        });
+    }
+
+    pub(crate) unsafe fn drop_tab(tab_id: &str) {
+        PENDING_PERMS.with(|m| {
+            let mut map = m.borrow_mut();
+            let keys: Vec<String> = map
+                .iter()
+                .filter_map(|(k, v)| (v.tab_id == tab_id).then(|| k.clone()))
+                .collect();
+            for k in keys {
+                if let Some(entry) = map.remove(&k) {
+                    let _ = entry.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    let _ = entry.deferral.Complete();
+                }
+            }
+        });
+        NOTIFS.with(|m| {
+            m.borrow_mut().retain(|(tid, _), _| tid != tab_id);
+        });
+    }
+}
+
+pub fn dispatch_notification_page_event(
+    app: &AppHandle,
+    tab_id: &str,
+    notif_id: &str,
+    event_name: &str,
+) {
+    if !matches!(event_name, "show" | "click" | "close" | "error") {
+        return;
+    }
+    let app_run = app.clone();
+    let tid = tab_id.to_string();
+    let nid = notif_id.to_string();
+    let ev = event_name.to_string();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let frame_opt = macos_notif_store::NOTIF_FRAMES.with(|m| {
+                let mut map = m.borrow_mut();
+                let key = (tid.clone(), nid.clone());
+                let token = if ev == "close" || ev == "error" {
+                    map.remove(&key)
+                } else {
+                    map.get(&key).cloned()
+                }?;
+                macos_notif_store::LIVE_FRAMES.with(|lf| {
+                    lf.borrow()
+                        .get(&token)
+                        .map(|f| f.frame_info.clone())
+                })
+            });
+            if let Some(frame_info) = frame_opt {
+                eval_macos_notify_recv(
+                    &app_run,
+                    &tid,
+                    Some(&frame_info),
+                    serde_json::json!({ "op": "notifEvent", "notifId": nid, "event": ev }),
+                );
+            }
+        }
+        #[cfg(windows)]
+        unsafe {
+            win_notif_store::NOTIFS.with(|m| {
+                let mut map = m.borrow_mut();
+                let key = (tid.clone(), nid.clone());
+                let notif_opt = if ev == "close" || ev == "error" {
+                    map.remove(&key)
+                } else {
+                    map.get(&key).cloned()
+                };
+                if let Some(notif) = notif_opt {
+                    match ev.as_str() {
+                        "click" => {
+                            let _ = notif.ReportClicked();
+                        }
+                        "close" => {
+                            let _ = notif.ReportClosed();
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (&app_run, &tid, &nid, &ev);
+        }
+    });
+}
+
+pub fn resolve_native_permission_request(
+    app: &AppHandle,
+    req: &PendingPermissionRequest,
+    decision: &str,
+) {
+    let app_run = app.clone();
+    let req_c = req.clone();
+    let dec = decision.to_string();
+    let _ = app.run_on_main_thread(move || {
+        let perm_api = match dec.as_str() {
+            "allow" => "granted",
+            "block" => "denied",
+            _ => "default",
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let entry_opt = macos_notif_store::PENDING_PERMS
+                .with(|m| m.borrow_mut().remove(&req_c.request_id));
+            if let Some(entry) = entry_opt {
+                eval_macos_notify_recv(
+                    &app_run,
+                    &entry.tab_id,
+                    Some(&entry.frame_info),
+                    serde_json::json!({
+                        "op": "permResult",
+                        "reqId": entry.req_id,
+                        "perm": perm_api,
+                    }),
+                );
+            }
+            if dec == "allow" || dec == "block" {
+                sync_permission_to_tabs_for_origin(&app_run, &req_c.origin, &dec);
+            }
+        }
+        #[cfg(windows)]
+        {
+            win_notif_store::resolve_pending_perm_ids(&[req_c.request_id.clone()], dec == "allow");
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (&app_run, &req_c, &dec, perm_api);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn resolve_windows_tab_permissions_on_main(app: &AppHandle, handler_ids: Vec<String>, allow: bool) {
+    if handler_ids.is_empty() {
+        return;
+    }
+    let _ = app.run_on_main_thread(move || {
+        win_notif_store::resolve_pending_perm_ids(&handler_ids, allow);
+    });
+}
+
+fn sync_permission_to_single_tab(app: &AppHandle, tab_id: &str, origin: &str) {
+    let Some(norm) = normalize_notification_origin(origin) else {
+        return;
+    };
+    let perm_str = app
+        .try_state::<NotificationHub>()
+        .and_then(|hub| {
+            if !hub.is_feature_enabled() {
+                return Some("block".to_string());
+            }
+            app.try_state::<DbState>()
+                .and_then(|db| hub.site_permission_get(&db, &norm, "notifications").ok())
+        })
+        .unwrap_or_else(|| "ask".to_string());
+    let perm_api = match perm_str.as_str() {
+        "allow" => "granted",
+        "block" => "denied",
+        _ => "default",
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let app_run = app.clone();
+        let tid = tab_id.to_string();
+        let api_str = perm_api.to_string();
+        let _ = app.run_on_main_thread(move || {
+            let frames: Vec<(objc2::rc::Retained<objc2_web_kit::WKFrameInfo>, bool)> =
+                macos_notif_store::LIVE_FRAMES.with(|lf| {
+                    lf.borrow()
+                        .values()
+                        .filter(|f| f.tab_id == tid && f.origin == norm)
+                        .map(|f| (f.frame_info.clone(), f.is_same_origin))
+                        .collect()
+                });
+            for (fi, is_same) in frames {
+                eval_macos_notify_recv(
+                    &app_run,
+                    &tid,
+                    Some(&fi),
+                    serde_json::json!({
+                        "op": "syncPerm",
+                        "perm": if is_same { api_str.as_str() } else { "denied" },
+                    }),
+                );
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, tab_id, norm, perm_api);
+    }
+}
+
+pub fn sync_permission_to_tabs_for_origin(app: &AppHandle, origin: &str, perm_state: &str) {
+    let Some(norm) = normalize_notification_origin(origin) else {
+        return;
+    };
+    let perm_api = match perm_state.trim().to_ascii_lowercase().as_str() {
+        "allow" => "granted",
+        "block" => "denied",
+        _ => "default",
+    };
+    let app_run = app.clone();
+    let api_str = perm_api.to_string();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let frames: Vec<(String, objc2::rc::Retained<objc2_web_kit::WKFrameInfo>, bool)> =
+                macos_notif_store::LIVE_FRAMES.with(|lf| {
+                    lf.borrow()
+                        .values()
+                        .filter(|f| f.origin == norm)
+                        .map(|f| (f.tab_id.clone(), f.frame_info.clone(), f.is_same_origin))
+                        .collect()
+                });
+            for (tid, fi, is_same) in frames {
+                eval_macos_notify_recv(
+                    &app_run,
+                    &tid,
+                    Some(&fi),
+                    serde_json::json!({
+                        "op": "syncPerm",
+                        "perm": if is_same { api_str.as_str() } else { "denied" },
+                    }),
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (&app_run, &norm, &api_str);
+        }
+    });
+}
+
+fn clear_tab_notifications_on_navigation(
+    app: &AppHandle,
+    tab_id: &str,
+    keep_origin: Option<&str>,
+) {
+    let had_pending = app
+        .try_state::<NotificationHub>()
+        .map(|hub| {
+            let had = hub.pending_permission_count_for_tab(tab_id) > 0;
+            hub.drop_tab_navigation_handles(tab_id, keep_origin);
+            had
+        })
+        .unwrap_or(false);
+    if had_pending {
+        let _ = app.emit(
+            "notification-permission-cleared",
+            serde_json::json!({ "tab_id": tab_id }),
+        );
+    }
+    let app_run = app.clone();
+    let tid = tab_id.to_string();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        macos_notif_store::drop_tab_pending_and_notifs(&tid);
+        #[cfg(windows)]
+        unsafe {
+            win_notif_store::drop_tab(&tid);
+        }
+        let _ = (&app_run, &tid);
+    });
+}
+
+pub fn drop_native_tab_notification_handles(app: &AppHandle, tab_id: &str) {
+    let _ = app.emit(
+        "notification-permission-cleared",
+        serde_json::json!({ "tab_id": tab_id }),
+    );
+    let app_run = app.clone();
+    let tid = tab_id.to_string();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        macos_notif_store::drop_tab(&tid);
+        #[cfg(windows)]
+        unsafe {
+            win_notif_store::drop_tab(&tid);
+        }
+        let _ = (&app_run, &tid);
+    });
 }
 
 #[cfg(test)]
@@ -5390,12 +9281,227 @@ mod tests {
         let apply_js = build_translate_apply_js(
             "apply",
             Some(&serde_json::json!({"__title__": "Translated Page", "b0": "Hallo [[0]]Welt[[/0]]"})),
-        );
+        )
+        .expect("apply mode should build JS");
         assert!(apply_js.contains("Translated Page"));
         assert!(apply_js.contains("showingTranslated"));
-        let restore_js = build_translate_apply_js("restore", None);
+        assert!(apply_js.contains("\"mode\":\"apply\""));
+        assert!(!apply_js.contains("__SATZ_ARGS__"));
+
+        let restore_js = build_translate_apply_js("restore", None).expect("restore mode should build JS");
         assert!(restore_js.contains("origTitle"));
-        assert!(restore_js.contains("\"restore\""));
+        assert!(restore_js.contains("\"mode\":\"restore\""));
+
+        let reapply_js = build_translate_apply_js("reapply", None).expect("reapply mode should build JS");
+        assert!(reapply_js.contains("\"mode\":\"reapply\""));
+
+        // Invalid mode rejection & safe JSON escaping
+        assert!(build_translate_apply_js("invalid'; alert(1); //", None).is_err());
+        assert!(build_translate_apply_js("", None).is_err());
+        let tricky_js = build_translate_apply_js(
+            "apply",
+            Some(&serde_json::json!({"b0": "</script><img src=x>", "bad\";window.x=1;//": "v"})),
+        )
+        .expect("arbitrary keys/values serialize inside single JSON object");
+        assert!(!tricky_js.contains("</script>"));
+        assert!(tricky_js.contains("\\u003c/script\\u003e"));
+        assert!(tricky_js.contains("bad\\\";window.x=1;//"));
+
+        // Expected HTTP origin check
+        assert_eq!(
+            validate_expected_http_origin("https://example.com/path").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            validate_expected_http_origin("http://127.0.0.1:8080/a").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert!(validate_expected_http_origin("").is_err());
+        assert!(validate_expected_http_origin("javascript:alert(1)").is_err());
+        assert!(validate_expected_http_origin("file:///tmp/x").is_err());
+    }
+
+    #[test]
+    fn test_media_permission_decision_and_origin_rules() {
+        assert_eq!(
+            canonicalize_media_origin("https", "Meet.Example", 443).as_deref(),
+            Some("https://meet.example")
+        );
+        assert_eq!(
+            canonicalize_media_origin("https", "meet.example", 8443).as_deref(),
+            Some("https://meet.example:8443")
+        );
+        assert!(canonicalize_media_origin("file", "", 0).is_none());
+        assert!(canonicalize_media_origin("about", "blank", 0).is_none());
+
+        assert_eq!(
+            decide_media_permission(
+                Some("https://meet.example"),
+                Some("https://meet.example"),
+                Some("https://meet.example"),
+                true,
+                "ask",
+            ),
+            MediaPermissionOutcome::Prompt
+        );
+        assert_eq!(
+            decide_media_permission(
+                Some("https://meet.example"),
+                Some("https://meet.example"),
+                Some("https://meet.example"),
+                true,
+                "allow",
+            ),
+            MediaPermissionOutcome::Grant
+        );
+        assert_eq!(
+            decide_media_permission(
+                Some("https://meet.example"),
+                Some("https://meet.example"),
+                Some("https://meet.example"),
+                true,
+                "block",
+            ),
+            MediaPermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide_media_permission(
+                Some("https://meet.example"),
+                Some("https://meet.example"),
+                Some("https://meet.example"),
+                false,
+                "allow",
+            ),
+            MediaPermissionOutcome::Grant
+        );
+        assert_eq!(
+            decide_media_permission(
+                Some("https://meet.example"),
+                Some("https://evil.other.example"),
+                Some("https://evil.other.example"),
+                false,
+                "allow",
+            ),
+            MediaPermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide_media_permission(
+                Some("https://meet.example"),
+                Some("https://evil.other.example"),
+                Some("https://evil.other.example"),
+                false,
+                "ask",
+            ),
+            MediaPermissionOutcome::Deny
+        );
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::DbState::init_connection(&conn).unwrap();
+        let db = crate::db::DbState {
+            conn: std::sync::Mutex::new(conn),
+            db_path: std::path::PathBuf::from(":memory:"),
+        };
+        assert_eq!(
+            resolve_remembered_media_state(&db, "https://meet.example", MediaCaptureKind::CameraMicrophone),
+            "ask"
+        );
+        db.set_site_permission("https://meet.example", "camera_microphone", "allow")
+            .unwrap();
+        assert_eq!(
+            resolve_remembered_media_state(&db, "https://meet.example", MediaCaptureKind::Camera),
+            "allow"
+        );
+        assert_eq!(
+            resolve_remembered_media_state(&db, "https://meet.example", MediaCaptureKind::Microphone),
+            "allow"
+        );
+        db.set_site_permission("https://meet.example", "microphone", "block")
+            .unwrap();
+        assert_eq!(
+            resolve_remembered_media_state(&db, "https://meet.example", MediaCaptureKind::CameraMicrophone),
+            "block"
+        );
+        assert!(MediaCaptureKind::CameraMicrophone.can_combine_with(MediaCaptureKind::Camera));
+        assert!(!MediaCaptureKind::ClipboardRead.can_combine_with(MediaCaptureKind::Camera));
+        assert_eq!(
+            MediaCaptureKind::parse("clipboard_read"),
+            Some(MediaCaptureKind::ClipboardRead)
+        );
+    }
+
+    #[test]
+    fn test_clipboard_read_permission_origin_frame_and_gesture_rules() {
+        assert_eq!(
+            decide_clipboard_read_permission(
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                false,
+                "ask",
+            ),
+            MediaPermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide_clipboard_read_permission(
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                true,
+                "ask",
+            ),
+            MediaPermissionOutcome::Prompt
+        );
+        assert_eq!(
+            decide_clipboard_read_permission(
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                true,
+                "allow",
+            ),
+            MediaPermissionOutcome::Grant
+        );
+        assert_eq!(
+            decide_clipboard_read_permission(
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                false,
+                "allow",
+            ),
+            MediaPermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide_clipboard_read_permission(
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                Some("https://docs.example"),
+                true,
+                "block",
+            ),
+            MediaPermissionOutcome::Deny
+        );
+        // Cross-origin subframe is denied even with gesture + remembered top allow
+        assert_eq!(
+            decide_clipboard_read_permission(
+                Some("https://docs.example"),
+                Some("https://tracker.other.example"),
+                Some("https://tracker.other.example"),
+                true,
+                "allow",
+            ),
+            MediaPermissionOutcome::Deny
+        );
+        assert_eq!(
+            decide_clipboard_read_permission(
+                Some("file:///tmp/x"),
+                Some("file:///tmp/x"),
+                Some("file:///tmp/x"),
+                true,
+                "allow",
+            ),
+            MediaPermissionOutcome::Deny
+        );
     }
 
     #[test]
@@ -5404,43 +9510,137 @@ mod tests {
         assert!(is_native_popup_request(
             &Url::parse("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc").unwrap(),
             true,
-            false
+            false,
+            true
         ));
         assert!(is_native_popup_request(
             &Url::parse("https://accounts.google.com/gsi/select?client_id=abc").unwrap(),
             false,
-            false
+            false,
+            true
         ));
         assert!(is_native_popup_request(
             &Url::parse("about:blank").unwrap(),
             false,
-            false
+            false,
+            true
         ));
         assert!(is_native_popup_request(
             &Url::parse("https://watch-corridor.firebaseapp.com/__/auth/handler").unwrap(),
             false,
-            false
+            false,
+            true
         ));
         assert!(is_native_popup_request(
             &Url::parse("https://example.com/dialog").unwrap(),
             true,
-            false
+            false,
+            true
         ));
         assert!(!is_native_popup_request(
             &Url::parse("https://www.corridordigital.com/videos").unwrap(),
             false,
-            false
+            false,
+            true
         ));
         assert!(!is_native_popup_request(
             &Url::parse("https://github.com/feamando/satz-browser").unwrap(),
+            false,
+            false,
+            true
+        ));
+        assert!(!is_native_popup_request(
+            &Url::parse("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc").unwrap(),
+            true,
+            true,
+            true
+        ));
+        // Unsolicited requests without a user gesture are denied even with auth/size features
+        assert!(!is_native_popup_request(
+            &Url::parse("about:blank").unwrap(),
+            true,
             false,
             false
         ));
         assert!(!is_native_popup_request(
             &Url::parse("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc").unwrap(),
             true,
-            true
+            false,
+            false
         ));
+    }
+
+    #[test]
+    fn test_popup_origin_title_satzbg_timestamp_and_frame_caps() {
+        assert_eq!(
+            format_popup_origin_title(
+                &Url::parse("https://accounts.google.com/o/oauth2/auth?x=1").unwrap(),
+                Some("https://app.example.org/login")
+            ),
+            "https://accounts.google.com"
+        );
+        assert_eq!(
+            format_popup_origin_title(
+                &Url::parse("about:blank").unwrap(),
+                Some("https://app.example.org/login")
+            ),
+            "Popup (https://app.example.org)"
+        );
+
+        let now_ms = 1_700_000_000_000u64;
+        assert_eq!(
+            parse_satz_bg_message("__satz_user_gesture__:1700000000000", now_ms),
+            Some(SatzBgCommand::UserGesture)
+        );
+        assert_eq!(
+            parse_satz_bg_message("__satz_bg_open__:1699999999000", now_ms),
+            Some(SatzBgCommand::BgOpenGesture)
+        );
+        assert_eq!(
+            parse_satz_bg_message(
+                "__satz_bg_fallback__:1700000000000:https://news.example/story",
+                now_ms
+            ),
+            Some(SatzBgCommand::OpenFallback {
+                url: "https://news.example/story".to_string(),
+                background: true
+            })
+        );
+        assert_eq!(parse_satz_bg_message("__satz_bg_open__", now_ms), None);
+        assert_eq!(
+            parse_satz_bg_message("__satz_bg_open__:1699999990000", now_ms),
+            None
+        );
+        assert_eq!(
+            parse_satz_bg_message(
+                "__satz_bg_fallback__:https://news.example/no-ts",
+                now_ms
+            ),
+            None
+        );
+
+        let bg_js = child_tab_bg_open_script();
+        assert!(bg_js.contains("window.top !== window"));
+        assert!(bg_js.contains("e.isTrusted"));
+
+        let st = WebviewManagerState::default();
+        assert!(!st.has_recent_user_gesture("tab-p"));
+        st.record_user_gesture("tab-p");
+        assert!(st.has_recent_user_gesture("tab-p"));
+        assert!(st.consume_recent_user_gesture("tab-p"));
+        assert!(!st.consume_recent_user_gesture("tab-p"));
+
+        assert!(can_insert_tab_scoped_entry(63, 63, false, MAX_TAB_FRAMES, MAX_GLOBAL_LIVE_FRAMES));
+        assert!(!can_insert_tab_scoped_entry(64, 64, false, MAX_TAB_FRAMES, MAX_GLOBAL_LIVE_FRAMES));
+        assert!(can_insert_tab_scoped_entry(64, 64, true, MAX_TAB_FRAMES, MAX_GLOBAL_LIVE_FRAMES));
+        #[cfg(target_os = "macos")]
+        {
+            for i in 0..70 {
+                assert!(st.update_macos_audio_frame("tab-cap", &format!("f-{}", i), true));
+            }
+            let cnt = st.audible_frames.lock().unwrap().get("tab-cap").map(|s| s.len()).unwrap_or(0);
+            assert_eq!(cnt, MAX_TAB_FRAMES);
+        }
     }
 
     #[test]
@@ -5612,7 +9812,11 @@ mod tests {
         assert!(TAB_MEDIA_TEARDOWN_JS.contains("exitPictureInPicture"));
         let bg = child_tab_bg_open_script();
         #[cfg(target_os = "macos")]
-        assert!(bg.contains("__satzStopMedia"));
+        {
+            let audio_js = child_tab_audio_monitor_script();
+            assert!(audio_js.contains("__satzStopMedia"));
+            assert!(!audio_js.contains("satzBg"));
+        }
         let _ = bg;
     }
 
@@ -5664,5 +9868,145 @@ mod tests {
         assert!(is_valid_tab_control_action("reload"));
         assert!(!is_valid_tab_control_action("navigate"));
         assert!(!is_valid_tab_control_action("eval"));
+    }
+
+    #[test]
+    fn test_credential_capture_js_origin_helper_and_rate_limiter() {
+        let js = child_tab_credential_capture_js();
+        assert!(js.contains("one-time-code"));
+        assert!(js.contains("cc-number"));
+        assert!(js.contains("username_hint"));
+        assert!(js.contains("login_capture"));
+        #[cfg(target_os = "macos")]
+        assert!(js.contains("satzCred"));
+        #[cfg(not(target_os = "macos"))]
+        assert!(js.contains("satz-cred|"));
+
+        assert_eq!(
+            canonical_origin_from_parts("https", "GitHub.com", Some(443)).as_deref(),
+            Some("https://github.com")
+        );
+        assert_eq!(
+            canonical_origin_from_parts("http", "127.0.0.1", Some(8080)).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert!(canonical_origin_from_parts("file", "localhost", None).is_none());
+        assert!(canonical_origin_from_parts("javascript", "evil.com", None).is_none());
+        assert_eq!(
+            normalize_http_origin("https://App.Example.com/login?next=/"),
+            Some("https://app.example.com".to_string())
+        );
+
+        let st = WebviewManagerState::default();
+        for _ in 0..5 {
+            assert!(st.allow_cred_capture_event("tab-rate"));
+        }
+        assert!(!st.allow_cred_capture_event("tab-rate"), "6th event within 10s must be rate limited");
+        assert!(st.allow_cred_capture_event("tab-other"));
+
+        st.record_username_hint("tab-u", "accounts.example.com", "alice@example.com");
+        assert_eq!(
+            st.take_username_hint("tab-u", "accounts.example.com").as_deref(),
+            Some("alice@example.com")
+        );
+        assert!(st.take_username_hint("tab-u", "accounts.example.com").is_none());
+    }
+
+    #[test]
+    fn test_credential_fill_js_and_dom_capture_no_leak() {
+        let fill_js = build_credential_fill_js(
+            "https://github.com",
+            "alice@example.com",
+            "Secret\"Pass\\123",
+            false,
+        );
+        assert!(fill_js.contains("window.location.origin !== expectedOrigin"));
+        assert!(fill_js.contains("window.top !== window.self"));
+        assert!(fill_js.contains("HTMLInputElement.prototype"));
+        assert!(fill_js.contains("activeElement"));
+        assert!(!fill_js.contains("setAttribute"), "fill must never write value attribute into DOM");
+        assert!(!fill_js.contains(".submit("), "fill must never auto-submit");
+        assert!(!fill_js.contains(".click("), "fill must never auto-click submit");
+
+        let gen_js = build_credential_fill_js("https://github.com", "", "GenPw!999", true);
+        assert!(gen_js.contains("new-password"));
+        assert!(gen_js.contains("isGen = true"));
+
+        // DOM capture affordances must exclude password / sensitive fields
+        assert!(COLLECT_AFFORDANCES_BODY.contains("SENSITIVE_RE"));
+        assert!(COLLECT_AFFORDANCES_BODY.contains("isSensitive"));
+        assert!(COLLECT_AFFORDANCES_BODY.contains("current-password"));
+        assert!(dom_capture_js().contains("if (!isVisible(el) || isSensitive(el)) continue;"));
+    }
+
+    #[test]
+    fn test_notification_shim_js_template_and_security_guards() {
+        let js = child_tab_notification_shim_js();
+        assert!(js.contains("window.webkit.messageHandlers.satzNotify"));
+        assert!(js.contains("ServiceWorkerRegistration"));
+        assert!(js.contains("showNotification"));
+        assert!(js.contains("requestPermission"));
+        assert!(js.contains("navigator.permissions.query"));
+        assert!(js.contains("isTrusted"));
+        assert!(js.contains("__satzNotifyRecv"));
+        assert!(!js.contains("fetch("));
+        assert!(!js.contains("localStorage"));
+        assert!(!js.contains("__TAURI__"));
+    }
+
+    #[test]
+    fn test_validate_bridge_public_http_url_and_ip_checks() {
+        for bad in [
+            "http://127.0.0.1:8020/health",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/secret",
+            "http://172.16.0.1/",
+            "http://192.168.1.10/",
+            "http://100.64.1.2/",
+            "http://[::1]:8080/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://127.0.0.1.nip.io/",
+            "http://metadata.google.internal/",
+            "http://router.lan/",
+            "https://user:pass@example.com/path",
+            "file:///etc/passwd",
+            "satzmail://message/1",
+        ] {
+            assert!(
+                validate_bridge_public_http_url_with_ips(bad, false).is_err(),
+                "expected blocked URL: {}",
+                bad
+            );
+            assert!(
+                validate_bridge_public_http_url(bad).is_err(),
+                "expected blocked resolved URL: {}",
+                bad
+            );
+        }
+
+        assert!(validate_bridge_public_http_url_with_ips("https://93.184.216.34/page", false).is_ok());
+        assert!(validate_bridge_public_http_url("https://93.184.216.34/page").is_ok());
+    }
+
+    #[test]
+    fn test_ephemeral_reader_mode_defaults_and_non_persistent_flag() {
+        let req_ephemeral: serde_json::Value =
+            serde_json::json!({"conversation_id": "c1", "url": "https://93.184.216.34/", "ephemeral": true, "reuse_tab": true});
+        let eph = req_ephemeral
+            .get("ephemeral")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let reuse = !eph
+            && req_ephemeral
+                .get("reuse_tab")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+        assert!(eph);
+        assert!(!reuse);
     }
 }

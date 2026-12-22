@@ -1085,8 +1085,11 @@ class ContactsManager:
                 SELECT account_id, folder, from_addr, from_name, to_json, cc_json, date, answered
                 FROM messages
                 WHERE hidden = 0
-                  AND (UPPER(folder) IN ('SENT', 'SENT ITEMS', 'SENT MESSAGES', '[GMAIL]/SENT MAIL', 'GESENDET', 'INBOX.SENT')
-                       OR LOWER(from_addr) IN (SELECT LOWER(email) FROM accounts))
+                  AND UPPER(TRIM(folder)) IN (
+                      'SENT', 'SENT ITEMS', 'SENT MESSAGES',
+                      '[GMAIL]/SENT MAIL', '[GOOGLE MAIL]/SENT MAIL',
+                      'GESENDET', 'INBOX.SENT'
+                  )
                 ORDER BY date ASC
                 """
             ).fetchall()

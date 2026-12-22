@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Notification Fixture: Request on Load</title>
+</head>
+<body>
+  <h1>Request Notification Permission Without Gesture (Quiet UI expected)</h1>
+  <pre id="status">running...</pre>
+  <script>
+    (async () => {
+      const st = document.getElementById("status");
+      if (!window.Notification) {
+        st.textContent = "unsupported";
+        return;
+      }
+      const res = await Notification.requestPermission();
+      st.textContent = "on_load_result=" + res + " permission=" + Notification.permission;
+    })();
+  </script>
+</body>
+</html>

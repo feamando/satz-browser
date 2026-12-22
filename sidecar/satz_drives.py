@@ -176,13 +176,31 @@ def append_google_authuser(url: str, email: str) -> str:
 # ── In-Memory Document Text Extractors (Zero Disk Writes) ────────────────
 
 
+_MAX_ZIP_DECOMPRESSED_BYTES = 24 * 1024 * 1024
+_MAX_ZIP_MEMBER_BYTES = 8 * 1024 * 1024
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, name: str, remaining_budget: list[int]) -> bytes:
+    info = zf.getinfo(name)
+    max_allowed = min(_MAX_ZIP_MEMBER_BYTES, remaining_budget[0])
+    if max_allowed <= 0 or info.file_size > max_allowed:
+        raise ValueError("Document archive exceeds safe decompressed size limit.")
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_allowed + 1)
+    if len(data) > max_allowed:
+        raise ValueError("Document archive exceeds safe decompressed size limit.")
+    remaining_budget[0] -= len(data)
+    return data
+
+
 def extract_docx_text_in_memory(raw_bytes: bytes) -> str:
     if not raw_bytes:
         return ""
+    budget = [_MAX_ZIP_DECOMPRESSED_BYTES]
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         if "word/document.xml" not in zf.namelist():
             return ""
-        xml_bytes = zf.read("word/document.xml")
+        xml_bytes = _read_zip_member_bounded(zf, "word/document.xml", budget)
     root = ET.fromstring(xml_bytes)
     paragraphs: list[str] = []
     for elem in root.iter():
@@ -204,11 +222,12 @@ def extract_docx_text_in_memory(raw_bytes: bytes) -> str:
 def extract_xlsx_text_in_memory(raw_bytes: bytes) -> str:
     if not raw_bytes:
         return ""
+    budget = [_MAX_ZIP_DECOMPRESSED_BYTES]
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         names = set(zf.namelist())
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = ET.fromstring(_read_zip_member_bounded(zf, "xl/sharedStrings.xml", budget))
             for si in ss_root.iter():
                 if si.tag.rsplit("}", 1)[-1] == "si":
                     parts = [
@@ -223,7 +242,7 @@ def extract_xlsx_text_in_memory(raw_bytes: bytes) -> str:
         )[:6]
         out_lines: list[str] = []
         for idx, sf in enumerate(sheet_files, start=1):
-            sh_root = ET.fromstring(zf.read(sf))
+            sh_root = ET.fromstring(_read_zip_member_bounded(zf, sf, budget))
             sheet_rows: list[str] = []
             for row_el in sh_root.iter():
                 if row_el.tag.rsplit("}", 1)[-1] != "row":
@@ -265,6 +284,7 @@ def extract_xlsx_text_in_memory(raw_bytes: bytes) -> str:
 def extract_pptx_text_in_memory(raw_bytes: bytes) -> str:
     if not raw_bytes:
         return ""
+    budget = [_MAX_ZIP_DECOMPRESSED_BYTES]
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         slide_names = [
             n for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)
@@ -272,7 +292,7 @@ def extract_pptx_text_in_memory(raw_bytes: bytes) -> str:
         slide_names.sort(key=lambda s: int(re.search(r"(\d+)", s).group(1)))  # type: ignore[union-attr]
         slides_out: list[str] = []
         for idx, sname in enumerate(slide_names[:60], start=1):
-            s_root = ET.fromstring(zf.read(sname))
+            s_root = ET.fromstring(_read_zip_member_bounded(zf, sname, budget))
             paras: list[str] = []
             for elem in s_root.iter():
                 if elem.tag.rsplit("}", 1)[-1] == "p":
@@ -487,16 +507,22 @@ class OneDriveOAuthManager:
     def _http_post_form(self, url: str, form_data: dict[str, str]) -> dict[str, Any]:
         if self._token_requester is not None:
             return self._token_requester(url, form_data)
+        from satz_safe_fetch import safe_fetch
+
         encoded = urllib.parse.urlencode(form_data).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=encoded,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
+            resp = safe_fetch(
+                url,
+                method="POST",
+                data=encoded,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                max_bytes=2_000_000,
+                timeout=15.0,
+                allow_redirects=False,
+                require_https=True,
+                purpose="drive_oauth_token",
+            )
+            return json.loads(resp.text(errors="replace"))
         except urllib.error.HTTPError as he:
             detail = ""
             try:
@@ -508,14 +534,20 @@ class OneDriveOAuthManager:
     def _http_get_me(self, access_token: str) -> dict[str, Any]:
         if self._userinfo_requester is not None:
             return self._userinfo_requester(access_token)
-        req = urllib.request.Request(
-            f"{GRAPH_BASE_URL}/me",
-            headers={"Authorization": f"Bearer {access_token}"},
-            method="GET",
-        )
+        from satz_safe_fetch import safe_fetch
+
         try:
-            with urllib.request.urlopen(req, timeout=12.0) as resp:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
+            resp = safe_fetch(
+                f"{GRAPH_BASE_URL}/me",
+                method="GET",
+                headers={"Authorization": f"Bearer {access_token}"},
+                max_bytes=1_000_000,
+                timeout=12.0,
+                allow_redirects=True,
+                require_https=True,
+                purpose="drive_userinfo",
+            )
+            return json.loads(resp.text(errors="replace"))
         except Exception:
             return {}
 
@@ -625,7 +657,7 @@ class OneDriveOAuthManager:
         client_secret: str = "",
         login_hint: str = "",
         redirect_port: int | None = None,
-        redirect_host: str = "localhost",
+        redirect_host: str = "127.0.0.1",
         callback_path: str = "/oauth/onedrive/callback",
     ) -> dict[str, Any]:
         profile_id = self._require_unlocked()
@@ -652,7 +684,7 @@ class OneDriveOAuthManager:
         except ValueError:
             saved_port = 0
         bind_port = int(redirect_port if redirect_port is not None else saved_port or 0)
-        host_norm = "127.0.0.1" if redirect_host == "127.0.0.1" else "localhost"
+        host_norm = "localhost" if redirect_host == "localhost" else "127.0.0.1"
         path_norm = callback_path if callback_path.startswith("/") else f"/{callback_path}"
 
         code_verifier = secrets.token_urlsafe(64)[:96]
@@ -708,11 +740,12 @@ class OneDriveOAuthManager:
                 self.end_headers()
                 self.wfile.write(body)
 
-                def _shutdown_later() -> None:
-                    time.sleep(0.35)
-                    mgr._close_server(session_id)
+                if not res.get("state_mismatch"):
+                    def _shutdown_later() -> None:
+                        time.sleep(0.35)
+                        mgr._close_server(session_id)
 
-                threading.Thread(target=_shutdown_later, daemon=True).start()
+                    threading.Thread(target=_shutdown_later, daemon=True).start()
 
         server = ThreadingHTTPServer(("127.0.0.1", bind_port), _CallbackHandler)
         actual_port = server.server_address[1]
@@ -788,9 +821,7 @@ class OneDriveOAuthManager:
                 return {"ok": False, "error": sess["error"]}
             expected_state = str(sess.get("state") or "")
             if not state or not hmac.compare_digest(state.encode("utf-8"), expected_state.encode("utf-8")):
-                sess["status"] = "error"
-                sess["error"] = "Invalid OAuth CSRF state parameter."
-                return {"ok": False, "error": sess["error"]}
+                return {"ok": False, "error": "Invalid OAuth CSRF state parameter.", "state_mismatch": True}
             if error:
                 sess["status"] = "error"
                 sess["error"] = error
@@ -1148,17 +1179,23 @@ class SatzDrivesManager:
     def _http_get_json(self, url: str, access_token: str) -> dict[str, Any]:
         if self._http_json_getter is not None:
             return self._http_json_getter(url, access_token)
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Accept": "application/json",
-            },
-            method="GET",
-        )
+        from satz_safe_fetch import safe_fetch
+
         try:
-            with urllib.request.urlopen(req, timeout=20.0) as resp:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
+            resp = safe_fetch(
+                url,
+                method="GET",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json",
+                },
+                max_bytes=8_000_000,
+                timeout=20.0,
+                allow_redirects=True,
+                require_https=True,
+                purpose="drive_api",
+            )
+            return json.loads(resp.text(errors="replace"))
         except urllib.error.HTTPError as he:
             detail = ""
             try:
@@ -1173,31 +1210,23 @@ class SatzDrivesManager:
         access_token: str,
         max_bytes: int = MAX_EXTRACT_BYTES,
     ) -> bytes:
-        """Streams response strictly into a bounded `io.BytesIO` buffer in RAM; never touches disk."""
+        """Streams response strictly into a bounded buffer in RAM; never touches disk."""
         if self._http_bytes_getter is not None:
             raw = self._http_bytes_getter(url, access_token, max_bytes)
             return raw[:max_bytes]
-        req = urllib.request.Request(
+        from satz_safe_fetch import safe_fetch
+
+        resp = safe_fetch(
             url,
-            headers={"Authorization": f"Bearer {access_token}"},
             method="GET",
+            headers={"Authorization": f"Bearer {access_token}"},
+            max_bytes=max_bytes,
+            timeout=25.0,
+            allow_redirects=True,
+            require_https=True,
+            purpose="drive_download",
         )
-        buf = io.BytesIO()
-        try:
-            with urllib.request.urlopen(req, timeout=25.0) as resp:
-                total = 0
-                while True:
-                    chunk = resp.read(65_536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > max_bytes:
-                        buf.write(chunk[: max(0, max_bytes - (total - len(chunk)))])
-                        break
-                    buf.write(chunk)
-            return buf.getvalue()
-        finally:
-            buf.close()
+        return resp.content[:max_bytes]
 
     # ── Onboarding & Status ──────────────────────────────────────────────
 
@@ -1208,7 +1237,7 @@ class SatzDrivesManager:
         client_secret: str = "",
         client_secret_json: str = "",
         login_hint: str = "",
-        hd: str = "hellofresh.com",
+        hd: str = "",
         redirect_port: int | None = None,
     ) -> dict[str, Any]:
         g_status = self.runtime.google_auth.get_status()

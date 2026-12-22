@@ -5,6 +5,7 @@ and shipped Planck runtime discovery for Satz.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,19 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+from planck_vendor.src.planck3.ckpt_io import (
+    MIN_TORCH_VERSION,
+    SHIPPED_PLANCK_ALLOWED_SHA256,
+    SHIPPED_PLANCK_SHA256_SET,
+    UntrustedCheckpointError,
+    ensure_safe_torch_version,
+    load_sharded_or_pt,
+    safe_torch_load,
+    verify_planck_manifest_integrity,
+)
+
+ensure_safe_torch_version  # Re-exported runtime floor helper
 
 SIDE_ROOT = Path(__file__).resolve().parent
 VENDOR_PLANCK_ROOT = SIDE_ROOT / "planck_vendor"
@@ -124,10 +138,49 @@ HF_WHISPER_CATALOG: list[dict[str, Any]] = [
 _HF_WHISPER_REPO_IDS = {str(item["repo_id"]).lower() for item in HF_WHISPER_CATALOG}
 
 _HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_HF_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SKIP_EXTS = (".msgpack", ".h5", ".ot", ".onnx", ".tflite", ".pb")
 _SKIP_PREFIXES = ("original/", "flax_model", "tf_model", "rust_model", ".git/")
 _WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".npz")
 _HF_ALLOWED_HOST = "huggingface.co"
+
+
+def build_safe_from_pretrained_kwargs(model_ref: str | Path, **extra: Any) -> dict[str, Any]:
+    """Builds strict Transformers `from_pretrained` kwargs forcing `trust_remote_code=False` and `use_safetensors=True` when available."""
+    kwargs: dict[str, Any] = dict(extra)
+    kwargs["trust_remote_code"] = False
+    p = Path(str(model_ref))
+    if p.is_dir():
+        has_safetensors = any(f.is_file() for f in p.glob("*.safetensors")) or any(
+            f.is_file() for f in p.rglob("*.safetensors")
+        )
+        has_pickle_weights = any(
+            f.is_file() and f.name.lower().endswith((".bin", ".pt", ".pth"))
+            for f in p.iterdir()
+        )
+        if has_safetensors or not has_pickle_weights:
+            kwargs["use_safetensors"] = True
+    else:
+        kwargs.setdefault("use_safetensors", True)
+    return kwargs
+
+
+def _file_sha256_hex(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _git_blob_sha1_hex(path: Path) -> str:
+    raw = path.read_bytes()
+    hdr = f"blob {len(raw)}\0".encode("utf-8")
+    return hashlib.sha1(hdr + raw).hexdigest().lower()
 
 
 def _is_whisper_repo_id(repo_id: str) -> bool:
@@ -239,14 +292,22 @@ def _pick_hf_repo_files(siblings: list[dict[str, Any]]) -> list[dict[str, Any]]:
         low = fn.lower()
         if low.startswith(_SKIP_PREFIXES) or low.endswith(_SKIP_EXTS):
             continue
-        if has_safetensors and low.endswith(".bin") and "pytorch_model" in low:
+        if has_safetensors and low.endswith((".bin", ".pt", ".pth")):
             continue
         if low in ("readme.md", "license", "license.txt", "notice"):
             continue
         sz = s.get("size")
-        if sz is None and isinstance(s.get("lfs"), dict):
-            sz = s["lfs"].get("size")
-        chosen.append({"path": fn, "size": int(sz or 0)})
+        lfs_obj = s.get("lfs") if isinstance(s.get("lfs"), dict) else {}
+        if sz is None and lfs_obj:
+            sz = lfs_obj.get("size")
+        sha256_hex = str(lfs_obj.get("sha256") or "").strip().lower()
+        git_oid = str(s.get("oid") or "").strip().lower()
+        entry: dict[str, Any] = {"path": fn, "size": int(sz or 0)}
+        if _SHA256_HEX_RE.match(sha256_hex):
+            entry["sha256"] = sha256_hex
+        if _HF_COMMIT_SHA_RE.match(git_oid):
+            entry["oid"] = git_oid
+        chosen.append(entry)
     return chosen
 
 
@@ -278,7 +339,7 @@ def open_native_file_dialog(mode: str = "directory", title: str = "Select model"
             ps_script = (
                 "Add-Type -AssemblyName System.Windows.Forms; "
                 "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
-                f"$d.Description = '{safe_title}'; "
+                "$d.Description = [string]$env:SATZ_PICKER_TITLE; "
                 "$d.ShowNewFolderButton = $true; "
                 "$res = $d.ShowDialog(); "
                 "if ($res -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
@@ -287,18 +348,20 @@ def open_native_file_dialog(mode: str = "directory", title: str = "Select model"
             ps_script = (
                 "Add-Type -AssemblyName System.Windows.Forms; "
                 "$d = New-Object System.Windows.Forms.OpenFileDialog; "
-                f"$d.Title = '{safe_title}'; "
+                "$d.Title = [string]$env:SATZ_PICKER_TITLE; "
                 "$d.Filter = 'Model files (*.pt;manifest.json;*.safetensors;config.json)|*.pt;*.json;*.safetensors|All files (*.*)|*.*'; "
                 "$res = $d.ShowDialog(); "
                 "if ($res -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
             )
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        ps_env = {**os.environ, "SATZ_PICKER_TITLE": safe_title}
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
             capture_output=True,
             text=True,
             timeout=180,
             creationflags=flags,
+            env=ps_env,
         )
         if proc.returncode != 0:
             return "", False, (proc.stderr or "").strip() or "Windows file picker failed"
@@ -344,6 +407,7 @@ class LocalModelManager:
             "version": 1,
             "custom_llms": [],
             "whisper_models": [],
+            "trusted_checkpoint_sha256s": {},
             "overrides": {
                 "chat_llm_path": "",
                 "whisper_path": "",
@@ -368,6 +432,12 @@ class LocalModelManager:
                         base["whisper_models"] = [
                             dict(x) for x in parsed["whisper_models"] if isinstance(x, dict) and x.get("path")
                         ]
+                    if isinstance(parsed.get("trusted_checkpoint_sha256s"), dict):
+                        base["trusted_checkpoint_sha256s"] = {
+                            str(k).strip().lower(): dict(v) if isinstance(v, dict) else {"trusted_at": time.time()}
+                            for k, v in parsed["trusted_checkpoint_sha256s"].items()
+                            if _SHA256_HEX_RE.match(str(k or "").strip())
+                        }
                     if isinstance(parsed.get("overrides"), dict):
                         for k in base["overrides"]:
                             val = str(parsed["overrides"].get(k) or "").strip()
@@ -377,11 +447,37 @@ class LocalModelManager:
                 pass
         return base
 
+    def is_checkpoint_hash_trusted(self, sha256_hex: str) -> bool:
+        norm = str(sha256_hex or "").strip().lower()
+        if not _SHA256_HEX_RE.match(norm):
+            return False
+        if norm in SHIPPED_PLANCK_SHA256_SET:
+            return True
+        with self.lock:
+            return norm in (self._data.get("trusted_checkpoint_sha256s") or {})
+
+    def trust_checkpoint_hash(self, sha256_hex: str, path: str = "") -> dict[str, Any]:
+        norm = str(sha256_hex or "").strip().lower()
+        if not _SHA256_HEX_RE.match(norm):
+            return {"ok": False, "error": "Invalid SHA-256 checkpoint digest."}
+        with self.lock:
+            trusted = self._data.setdefault("trusted_checkpoint_sha256s", {})
+            trusted[norm] = {
+                "path": str(path or ""),
+                "trusted_at": time.time(),
+            }
+            self._save_config()
+        return {"ok": True, "sha256": norm, "path": str(path or "")}
+
     def _save_config(self) -> None:
+        from satz_passwords import atomic_write_text
+
         self.app_data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.config_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        tmp.replace(self.config_path)
+        atomic_write_text(
+            self.config_path,
+            json.dumps(self._data, indent=2, ensure_ascii=False) + "\n",
+            private=False,
+        )
 
     def resolve_hf_token(self, explicit_token: str = "") -> str:
         if (explicit_token or "").strip():
@@ -572,7 +668,11 @@ class LocalModelManager:
             if cand.exists():
                 return cand, "local_sgs"
         if SHIPPED_PLANCK_READER.is_file():
-            return SHIPPED_PLANCK_READER, "shipped"
+            try:
+                verify_planck_manifest_integrity(SHIPPED_PLANCK_READER, require_allowlist=True)
+                return SHIPPED_PLANCK_READER, "shipped"
+            except Exception:
+                return None, "missing"
         return None, "missing"
 
     def resolve_planck13_encoder(self) -> tuple[Path | None, Path | None, str]:
@@ -599,7 +699,11 @@ class LocalModelManager:
             return sgs_ckpt, sgs_tok, "local_sgs"
 
         if SHIPPED_PLANCK_ENCODER.is_file() and SHIPPED_PLANCK_TOKENIZER.is_file():
-            return SHIPPED_PLANCK_ENCODER, SHIPPED_PLANCK_TOKENIZER, "shipped"
+            try:
+                verify_planck_manifest_integrity(SHIPPED_PLANCK_ENCODER, require_allowlist=True)
+                return SHIPPED_PLANCK_ENCODER, SHIPPED_PLANCK_TOKENIZER, "shipped"
+            except Exception:
+                return None, None, "missing"
 
         return None, None, "missing"
 
@@ -777,6 +881,7 @@ class LocalModelManager:
         raw_path: str,
         label: str = "",
         set_active: bool = False,
+        trust_unverified: bool = False,
     ) -> dict[str, Any]:
         slot = (role_slot or "chat_llm").strip().lower()
         clean_raw = (raw_path or "").strip()
@@ -838,6 +943,29 @@ class LocalModelManager:
             ok, err = _is_hf_llm_dir_valid(p)
             if not ok:
                 return {"ok": False, "error": err}
+            has_st = any(f.is_file() for f in p.glob("*.safetensors"))
+            if not has_st:
+                for wf in sorted(p.iterdir()):
+                    if wf.is_file() and wf.name.lower().endswith((".bin", ".pt", ".pth")):
+                        try:
+                            safe_torch_load(
+                                wf,
+                                map_location="cpu",
+                                label=str(wf),
+                                is_hash_trusted=self.is_checkpoint_hash_trusted,
+                                verify_only=True,
+                            )
+                        except UntrustedCheckpointError as uce:
+                            if trust_unverified:
+                                self.trust_checkpoint_hash(uce.sha256, str(wf))
+                            else:
+                                return {
+                                    "ok": False,
+                                    "requires_trust_confirmation": True,
+                                    "sha256": uce.sha256,
+                                    "path": str(wf),
+                                    "error": str(uce),
+                                }
             with self.lock:
                 if slot == "gemma_override":
                     self._data["overrides"]["chat_llm_path"] = str(p)
@@ -893,6 +1021,30 @@ class LocalModelManager:
                     "ok": False,
                     "error": f"No readable checkpoint (.pt or manifest.json) found at {p}",
                 }
+            if target.suffix.lower() in (".pt", ".pth", ".bin") or target.name == "manifest.json":
+                try:
+                    load_sharded_or_pt(
+                        target,
+                        is_hash_trusted=self.is_checkpoint_hash_trusted,
+                        require_shipped_allowlist=False,
+                        verify_only=True,
+                    )
+                except UntrustedCheckpointError as uce:
+                    if trust_unverified:
+                        self.trust_checkpoint_hash(uce.sha256, str(target))
+                    else:
+                        return {
+                            "ok": False,
+                            "requires_trust_confirmation": True,
+                            "sha256": uce.sha256,
+                            "path": str(target),
+                            "error": str(uce),
+                        }
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "error": f"Invalid or corrupted checkpoint {target}: {exc}",
+                    }
             ov_key = (
                 "hertz_reader_path"
                 if slot == "reader_hertz"
@@ -987,8 +1139,17 @@ class LocalModelManager:
                     kept_w.append(entry)
                 if not removed_path:
                     slug = mid.replace("whisper:", "", 1).replace("/", "--")
-                    cand_dir = self.whisper_dir / slug
-                    if cand_dir.is_dir():
+                    if (
+                        not slug
+                        or slug in (".", "..")
+                        or ".." in slug
+                        or "\\" in slug
+                        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,180}", slug)
+                    ):
+                        return {"ok": False, "error": f"Invalid whisper model id: {mid}"}
+                    whisper_root = self.whisper_dir.resolve()
+                    cand_dir = (whisper_root / slug).resolve()
+                    if cand_dir != whisper_root and cand_dir.parent == whisper_root and cand_dir.is_dir():
                         removed_path = str(cand_dir)
                 if not removed_path:
                     return {"ok": False, "error": f"Whisper model not found: {mid}"}
@@ -1012,7 +1173,12 @@ class LocalModelManager:
             try:
                 rp = Path(removed_path).resolve()
                 managed_root = self.models_dir.resolve()
-                if managed_root in rp.parents and rp.exists():
+                whisper_root = self.whisper_dir.resolve()
+                if (
+                    rp not in (managed_root, whisper_root)
+                    and (managed_root in rp.parents or whisper_root in rp.parents)
+                    and rp.exists()
+                ):
                     shutil.rmtree(rp, ignore_errors=True)
             except Exception:
                 pass
@@ -1109,12 +1275,26 @@ class LocalModelManager:
         except Exception as exc:
             return {"ok": False, "error": f"Failed to inspect {rid}: {exc}"}
 
+        revision = str(data.get("sha") or "").strip()
+        if not _HF_COMMIT_SHA_RE.match(revision):
+            return {
+                "ok": False,
+                "error": f"Refusing unpinned Hugging Face repository {rid}: missing 40-char commit revision.",
+            }
         siblings = data.get("siblings") or []
         files = _pick_hf_repo_files(siblings)
+        for finfo in files:
+            fn = str(finfo.get("path") or "").lower()
+            if fn.endswith(_WEIGHT_EXTS) and not _SHA256_HEX_RE.match(str(finfo.get("sha256") or "")):
+                return {
+                    "ok": False,
+                    "error": f"Missing SHA-256 digest for model weight file '{finfo.get('path')}' in {rid}.",
+                }
         total_bytes = sum(f["size"] for f in files)
         return {
             "ok": True,
             "repo_id": rid,
+            "revision": revision,
             "gated": bool(data.get("gated")),
             "private": bool(data.get("private")),
             "pipeline_tag": str(data.get("pipeline_tag") or ""),
@@ -1147,6 +1327,9 @@ class LocalModelManager:
         if not inspected.get("ok"):
             return inspected
         files: list[dict[str, Any]] = inspected.get("files") or []
+        pinned_revision = str(inspected.get("revision") or "").strip()
+        if not _HF_COMMIT_SHA_RE.match(pinned_revision):
+            return {"ok": False, "error": f"Refusing unpinned download for {rid}."}
         if not files:
             return {"ok": False, "error": f"No downloadable model files found in {rid}."}
         has_config = any(f["path"] == "config.json" for f in files)
@@ -1167,6 +1350,7 @@ class LocalModelManager:
         job: dict[str, Any] = {
             "download_id": dl_id,
             "repo_id": rid,
+            "revision": pinned_revision,
             "target_dir": str(dest_dir),
             "role_slot": "whisper" if is_whisper else "chat_llm",
             "state": "queued",
@@ -1189,7 +1373,7 @@ class LocalModelManager:
 
         t = threading.Thread(
             target=self._run_hf_download_worker,
-            args=(dl_id, rid, files, dest_dir, eff_tok, bool(use_as_chat), is_whisper, cancel_ev),
+            args=(dl_id, rid, pinned_revision, files, dest_dir, eff_tok, bool(use_as_chat), is_whisper, cancel_ev),
             daemon=True,
             name=f"hf-dl-{slug[:24]}",
         )
@@ -1200,6 +1384,7 @@ class LocalModelManager:
         self,
         dl_id: str,
         repo_id: str,
+        pinned_revision: str,
         files: list[dict[str, Any]],
         dest_dir: Path,
         hf_token: str,
@@ -1235,6 +1420,8 @@ class LocalModelManager:
 
                 rel_name = finfo["path"]
                 expected_sz = int(finfo.get("size") or 0)
+                expected_sha256 = str(finfo.get("sha256") or "").strip().lower()
+                expected_oid = str(finfo.get("oid") or "").strip().lower()
                 out_file = (dest_dir / rel_name).resolve()
                 if dest_dir.resolve() not in out_file.parents and out_file != dest_dir.resolve():
                     raise RuntimeError(f"Unsafe file path in repo: {rel_name}")
@@ -1244,17 +1431,27 @@ class LocalModelManager:
                     self._downloads[dl_id]["current_file"] = rel_name
 
                 if out_file.is_file() and expected_sz > 0 and out_file.stat().st_size == expected_sz:
-                    completed_bytes_before += expected_sz
-                    with self.lock:
-                        self._downloads[dl_id]["files_done"] = idx + 1
-                        self._downloads[dl_id]["downloaded_bytes"] = completed_bytes_before
-                        tb = max(1, int(self._downloads[dl_id]["total_bytes"] or completed_bytes_before))
-                        self._downloads[dl_id]["pct"] = min(100.0, round(100.0 * completed_bytes_before / tb, 1))
-                    continue
+                    existing_ok = True
+                    if expected_sha256:
+                        existing_ok = _file_sha256_hex(out_file) == expected_sha256
+                    elif expected_oid:
+                        existing_ok = _git_blob_sha1_hex(out_file) == expected_oid
+                    if existing_ok:
+                        completed_bytes_before += expected_sz
+                        with self.lock:
+                            self._downloads[dl_id]["files_done"] = idx + 1
+                            self._downloads[dl_id]["downloaded_bytes"] = completed_bytes_before
+                            tb = max(1, int(self._downloads[dl_id]["total_bytes"] or completed_bytes_before))
+                            self._downloads[dl_id]["pct"] = min(100.0, round(100.0 * completed_bytes_before / tb, 1))
+                        continue
+                    out_file.unlink(missing_ok=True)
 
                 part_file = out_file.with_name(out_file.name + ".part")
                 existing_part = part_file.stat().st_size if part_file.is_file() else 0
-                url = f"https://huggingface.co/{urllib.parse.quote(repo_id, safe='/')}/resolve/main/{urllib.parse.quote(rel_name, safe='/')}"
+                url = (
+                    f"https://huggingface.co/{urllib.parse.quote(repo_id, safe='/')}"
+                    f"/resolve/{urllib.parse.quote(pinned_revision, safe='')}/{urllib.parse.quote(rel_name, safe='/')}"
+                )
                 hdrs = {"User-Agent": "satz-browser/0.5"}
                 if hf_token:
                     hdrs["Authorization"] = f"Bearer {hf_token}"
@@ -1304,6 +1501,21 @@ class LocalModelManager:
                             self._downloads[dl_id]["pct"] = min(99.9, round(100.0 * total_done / tb, 1))
                             self._downloads[dl_id]["speed_bps"] = round(total_done / elapsed, 1)
 
+                if expected_sha256:
+                    actual_sha = _file_sha256_hex(part_file)
+                    if actual_sha != expected_sha256:
+                        part_file.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            f"SHA-256 verification failed for {rel_name}: expected {expected_sha256}, got {actual_sha}"
+                        )
+                elif expected_oid:
+                    actual_oid = _git_blob_sha1_hex(part_file)
+                    if actual_oid != expected_oid:
+                        part_file.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            f"Digest verification failed for {rel_name}: expected {expected_oid}, got {actual_oid}"
+                        )
+
                 part_file.replace(out_file)
                 completed_bytes_before += file_written
                 with self.lock:
@@ -1311,6 +1523,22 @@ class LocalModelManager:
                     self._downloads[dl_id]["downloaded_bytes"] = completed_bytes_before
                     tb = max(completed_bytes_before, int(self._downloads[dl_id]["total_bytes"] or 0), 1)
                     self._downloads[dl_id]["pct"] = min(100.0, round(100.0 * completed_bytes_before / tb, 1))
+
+            from satz_passwords import atomic_write_text
+
+            atomic_write_text(
+                dest_dir / "pinned_revision.json",
+                json.dumps(
+                    {
+                        "repo_id": repo_id,
+                        "revision": pinned_revision,
+                        "files": files,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                private=False,
+            )
 
             if is_whisper:
                 ok, err = _is_whisper_dir_valid(dest_dir)

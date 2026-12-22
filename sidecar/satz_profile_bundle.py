@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -20,11 +21,16 @@ from pathlib import Path
 from typing import Any
 
 from satz_passwords import (
+    MAX_EXPORT_DECOMPRESS_BYTES,
+    MAX_EXPORT_ENVELOPE_BYTES,
     PIN_REGEX,
+    PORTABLE_BUNDLE_V2_FORMAT,
     _slugify_profile,
     _utc_iso,
+    atomic_write_bytes,
+    atomic_write_text,
     decrypt_portable_bundle,
-    encrypt_portable_bundle,
+    encrypt_portable_bundle_v2,
 )
 
 # Excludes bulky re-fetchable caches (mail bodies/HTML/attachments, drive file trees, news articles).
@@ -38,6 +44,29 @@ SYNC_META_TABLES_CONFIG: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("satz_bookmarks", "bookmark_id", ("changed_at", "last_indexed_at")),
     ("satz_watches", "watch_id", ("changed_at", "last_checked_at", "created_at")),
 )
+
+
+def _safe_bundle_rel_dest(root_dir: Path, raw_rel: Any) -> tuple[str, Path] | None:
+    rel_s = str(raw_rel or "").strip().replace("\\", "/")
+    if (
+        not rel_s
+        or "\x00" in rel_s
+        or rel_s.startswith("/")
+        or ":" in rel_s
+        or re.match(r"^[a-zA-Z]:", rel_s)
+    ):
+        return None
+    clean_rel = Path(rel_s)
+    if clean_rel.drive or clean_rel.root or clean_rel.is_absolute() or ".." in clean_rel.parts:
+        return None
+    root_resolved = root_dir.resolve()
+    try:
+        dest = (root_resolved / clean_rel).resolve()
+    except Exception:
+        return None
+    if not dest.is_relative_to(root_resolved) or dest == root_resolved:
+        return None
+    return clean_rel.as_posix(), dest
 
 
 def _to_epoch(val: Any) -> float:
@@ -1135,11 +1164,12 @@ def _merge_mail_snapshot(
     model_files = snap.get("mail_model_files") or {}
     if model_files:
         mail_model_dir.mkdir(parents=True, exist_ok=True)
+        model_root = mail_model_dir.resolve()
         for rel, meta in model_files.items():
-            clean_rel = Path(str(rel))
-            if clean_rel.is_absolute() or ".." in clean_rel.parts:
+            resolved_mod = _safe_bundle_rel_dest(model_root, rel)
+            if resolved_mod is None:
                 continue
-            dest = mail_model_dir / clean_rel
+            _rel_posix, dest = resolved_mod
             inc_mtime = float(meta.get("mtime") or 0.0)
             if dest.exists() and is_merge:
                 try:
@@ -1150,7 +1180,7 @@ def _merge_mail_snapshot(
             try:
                 raw_bytes = base64.b64decode(meta.get("b64") or "")
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(raw_bytes)
+                atomic_write_bytes(dest, raw_bytes, private=False)
                 if inc_mtime > 0.0:
                     os.utime(dest, (inc_mtime, inc_mtime))
             except Exception:
@@ -1234,25 +1264,62 @@ def _merge_drives_snapshot(conn: sqlite3.Connection, snap: dict[str, Any], *, is
 
 def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any]], *, is_merge: bool) -> None:
     """Unpacks or most-recent-wins merges `brain/` Markdown notes and `registry.yaml`, then rebuilds `BRAIN.md`."""
-    from satz_brain import SatzBrain, _dump_yaml, _load_yaml
+    from satz_brain import SatzBrain, _dump_yaml, _load_yaml, safe_brain_ref_path
 
     brain_dir.mkdir(parents=True, exist_ok=True)
+    brain_root = brain_dir.resolve()
     incoming_reg: dict[str, Any] | None = None
+    now_ts = time.time()
+
+    def _safe_bundle_brain_dest(raw_rel: Any) -> tuple[str, Path] | None:
+        return _safe_bundle_rel_dest(brain_root, raw_rel)
+
+    def _sanitize_incoming_entities(raw_entities: dict[str, Any]) -> dict[str, Any]:
+        cleaned: dict[str, Any] = {}
+        for slug, inc_entry in raw_entities.items():
+            if not isinstance(inc_entry, dict):
+                continue
+            item = dict(inc_entry)
+            raw_ref = item.get("$ref")
+            if raw_ref:
+                safe_p = safe_brain_ref_path(brain_root, raw_ref)
+                if safe_p is None:
+                    item["$ref"] = ""
+                    item["$invalid_ref"] = True
+                else:
+                    item["$ref"] = safe_p.relative_to(brain_root).as_posix()
+            cleaned[slug] = item
+        return cleaned
 
     if not is_merge or not (brain_dir / "registry.yaml").exists():
         # Fresh install into empty Brain directory
         for rel, meta in (brain_files or {}).items():
-            clean_rel = Path(str(rel))
-            if clean_rel.is_absolute() or ".." in clean_rel.parts:
+            resolved = _safe_bundle_brain_dest(rel)
+            if resolved is None:
                 continue
-            dest = brain_dir / clean_rel
+            rel_posix, dest = resolved
+            if rel_posix == "BRAIN.md":
+                continue
             try:
                 raw_bytes = base64.b64decode(meta.get("b64") or "")
             except Exception:
                 continue
+            if rel_posix == "registry.yaml":
+                try:
+                    parsed = _load_yaml(raw_bytes.decode("utf-8", errors="ignore"))
+                    if isinstance(parsed, dict):
+                        if isinstance(parsed.get("entities"), dict):
+                            parsed["entities"] = _sanitize_incoming_entities(parsed["entities"])
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        atomic_write_text(dest, _dump_yaml(parsed), private=False)
+                except Exception:
+                    pass
+                continue
+            if dest.suffix.lower() != ".md":
+                continue
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(raw_bytes)
-            mtime = float(meta.get("mtime") or 0.0)
+            atomic_write_bytes(dest, raw_bytes, private=False)
+            mtime = min(float(meta.get("mtime") or 0.0), now_ts)
             if mtime > 0.0:
                 try:
                     os.utime(dest, (mtime, mtime))
@@ -1265,10 +1332,10 @@ def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any
 
     # UUID merge: compare per-file updated timestamps
     for rel, meta in (brain_files or {}).items():
-        clean_rel = Path(str(rel))
-        if clean_rel.is_absolute() or ".." in clean_rel.parts:
+        resolved = _safe_bundle_brain_dest(rel)
+        if resolved is None:
             continue
-        rel_posix = clean_rel.as_posix()
+        rel_posix, dest = resolved
         try:
             raw_bytes = base64.b64decode(meta.get("b64") or "")
         except Exception:
@@ -1281,13 +1348,12 @@ def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any
             except Exception:
                 pass
             continue
-        if rel_posix == "BRAIN.md":
-            # Regenerated from merged registry below
+        if rel_posix == "BRAIN.md" or dest.suffix.lower() != ".md":
+            # Regenerated from merged registry below; ignore non-markdown artifacts
             continue
 
-        dest = brain_dir / clean_rel
-        inc_mtime = float(meta.get("mtime") or 0.0)
-        inc_ts = _frontmatter_epoch(raw_bytes, fallback_mtime=inc_mtime)
+        inc_mtime = min(float(meta.get("mtime") or 0.0), now_ts)
+        inc_ts = min(_frontmatter_epoch(raw_bytes, fallback_mtime=inc_mtime), now_ts)
         write_file = not dest.exists()
         if dest.exists():
             try:
@@ -1299,7 +1365,7 @@ def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any
                 write_file = True
         if write_file:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(raw_bytes)
+            atomic_write_bytes(dest, raw_bytes, private=False)
             if inc_mtime > 0.0:
                 try:
                     os.utime(dest, (inc_mtime, inc_mtime))
@@ -1311,16 +1377,18 @@ def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any
     loc_reg = sb._load_registry(copy_for_write=True)
     if incoming_reg and isinstance(incoming_reg.get("entities"), dict):
         loc_entities: dict[str, Any] = dict(loc_reg.get("entities") or {})
-        for slug, inc_entry in incoming_reg["entities"].items():
-            if not isinstance(inc_entry, dict):
-                continue
+        sanitized_inc = _sanitize_incoming_entities(incoming_reg["entities"])
+        for slug, inc_entry in sanitized_inc.items():
             loc_entry = loc_entities.get(slug)
             if not isinstance(loc_entry, dict):
                 loc_entities[slug] = inc_entry
                 continue
-            inc_ets = max(
-                _to_epoch(inc_entry.get("updated")),
-                _to_epoch(inc_entry.get("created")),
+            inc_ets = min(
+                max(
+                    _to_epoch(inc_entry.get("updated")),
+                    _to_epoch(inc_entry.get("created")),
+                ),
+                now_ts,
             )
             loc_ets = max(
                 _to_epoch(loc_entry.get("updated")),
@@ -1339,16 +1407,23 @@ def export_profile_bundle(
     *,
     profile_id: str | None = None,
     pin: str | None = None,
+    passphrase: str | None = None,
+    use_recovery_code: bool = False,
 ) -> dict[str, Any]:
     """
     Exports a profile's decrypted vault + Brain + settings/knowledge setups into a standalone
-    PIN-encrypted `.satzprofile` bundle (no hardware/keychain dependency).
+    v2 `.satzprofile` bundle protected by a >=12-char passphrase or generated 128-bit recovery code
+    (Argon2id m=256 MiB, t=3). Requires recent PIN re-authentication.
     """
     runtime.passwords.on_progress and runtime._relay_password_progress("vault", "running", "exporting_profile")
-    target_meta, env_map, vault_meta_ts, verified_pin = runtime.passwords.export_profile_vault(
+    target_meta, v2_payload, _verified_pin = runtime.passwords.export_profile_vault_v2(
         profile_id=profile_id,
         pin=pin,
     )
+    env_map = dict(v2_payload.get("secrets") or {})
+    vault_meta_ts = dict(v2_payload.get("meta_ts") or {})
+    vault_logins = list(v2_payload.get("logins") or [])
+    vault_never_save = list(v2_payload.get("never_save") or [])
     pid = str(target_meta["id"])
     pdir = runtime.passwords.get_profile_dir(pid)
     brain_files = _read_dir_files(pdir / "brain")
@@ -1357,6 +1432,9 @@ def export_profile_bundle(
         _to_epoch(target_meta.get("updated_at")),
         max((float(v) for v in (vault_meta_ts.get("k") or {}).values()), default=0.0),
         max((float(v) for v in (vault_meta_ts.get("d") or {}).values()), default=0.0),
+        max((float(v) for v in (vault_meta_ts.get("l") or {}).values()), default=0.0),
+        max((float(v) for v in (vault_meta_ts.get("ld") or {}).values()), default=0.0),
+        max((float(v) for v in (vault_meta_ts.get("n") or {}).values()), default=0.0),
         max((float(v.get("mtime") or 0.0) for v in brain_files.values()), default=0.0),
     )
 
@@ -1432,7 +1510,11 @@ def export_profile_bundle(
             "updated_at": eff_updated_iso,
         },
         "vault": {
+            "format": "satz-vault/2",
             "env": env_map,
+            "secrets": env_map,
+            "logins": vault_logins,
+            "never_save": vault_never_save,
             "meta_ts": vault_meta_ts,
         },
         "brain_files": brain_files,
@@ -1441,16 +1523,26 @@ def export_profile_bundle(
         "drives_store": drives_snap,
     }
     payload_bytes = json.dumps(bundle_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    enc_bytes = encrypt_portable_bundle(payload_bytes, verified_pin)
+    enc_bytes, recovery_code, secret_kind = encrypt_portable_bundle_v2(
+        payload_bytes,
+        passphrase=passphrase,
+        use_recovery_code=use_recovery_code,
+    )
     runtime.passwords.on_progress and runtime._relay_password_progress("vault", "done", None)
-    return {
+    out: dict[str, Any] = {
         "profile_id": pid,
         "profile_uuid": str(target_meta.get("uuid") or ""),
         "profile_name": str(target_meta.get("name") or pid),
         "filename": f"{_slugify_profile(pid)}.satzprofile",
         "bytes_len": len(enc_bytes),
         "bundle_b64": base64.b64encode(enc_bytes).decode("ascii"),
+        "bundle_version": 2,
+        "format": PORTABLE_BUNDLE_V2_FORMAT,
+        "secret_kind": secret_kind,
     }
+    if recovery_code:
+        out["recovery_code"] = recovery_code
+    return out
 
 
 def import_profile_bundle(
@@ -1462,16 +1554,27 @@ def import_profile_bundle(
     activate: bool = True,
 ) -> dict[str, Any]:
     """
-    Decrypts an offline `.satzprofile` bundle with the user's 6-digit PIN and installs it
-    as a normal local profile, or merges settings/credentials/Brain by most-recent timestamp
-    if a local profile with the same UUID already exists.
+    Decrypts an offline v2 (passphrase/recovery code) or legacy v1 (PIN) `.satzprofile` bundle and installs
+    or merges it into the local device, using `local_pin` to seal the local OS-bound vault.
     """
-    clean_pin = (pin or "").strip()
-    if not PIN_REGEX.match(clean_pin):
-        raise ValueError("PIN must be exactly 6 digits.")
+    if not raw_bundle_bytes or len(raw_bundle_bytes) > MAX_EXPORT_ENVELOPE_BYTES:
+        raise ValueError("Unsupported profile file size.")
+    try:
+        outer_env = json.loads(raw_bundle_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Invalid backup secret or corrupted profile file.") from exc
+    envelope_ver = outer_env.get("v") if isinstance(outer_env, dict) else None
+    clean_secret = (pin or "").strip()
+    if envelope_ver != 2:
+        if not PIN_REGEX.match(clean_secret):
+            raise ValueError("PIN must be exactly 6 digits.")
 
     runtime._relay_password_progress("vault", "running", "decrypting_bundle")
-    plaintext_bytes = decrypt_portable_bundle(raw_bundle_bytes, clean_pin)
+    plaintext_bytes = decrypt_portable_bundle(
+        raw_bundle_bytes,
+        clean_secret,
+        max_decompress_bytes=MAX_EXPORT_DECOMPRESS_BYTES,
+    )
     try:
         bundle_obj = json.loads(plaintext_bytes.decode("utf-8"))
     except Exception as exc:
@@ -1481,16 +1584,43 @@ def import_profile_bundle(
 
     manifest = bundle_obj.get("manifest") if isinstance(bundle_obj.get("manifest"), dict) else {}
     vault_data = bundle_obj.get("vault") if isinstance(bundle_obj.get("vault"), dict) else {}
-    incoming_env = {str(k): str(v) for k, v in (vault_data.get("env") or {}).items()}
+    raw_secrets = vault_data.get("secrets") if isinstance(vault_data.get("secrets"), dict) else vault_data.get("env")
+    incoming_env = {str(k): str(v) for k, v in (raw_secrets or {}).items()}
     incoming_meta_ts = vault_data.get("meta_ts") if isinstance(vault_data.get("meta_ts"), dict) else {}
+    incoming_format = str(vault_data.get("format") or "")
+    mail_snap = bundle_obj.get("mail_store") if isinstance(bundle_obj.get("mail_store"), dict) else {}
+    if incoming_format != "satz-vault/2" and vault_data.get("logins") is None:
+        # Upgrade legacy v1 bundle payload first (respecting mail accounts in bundle snapshot)
+        snap_mail_prefixes = {
+            str(a.get("vault_prefix") or "").strip().upper()
+            for a in (mail_snap.get("accounts") or [])
+            if isinstance(a, dict) and str(a.get("vault_prefix") or "").strip()
+        }
+        migrated_bundle = runtime.passwords._migrate_v1_payload_to_v2(
+            incoming_env,
+            incoming_meta_ts,
+            mail_prefixes=snap_mail_prefixes,
+        )
+        incoming_env = migrated_bundle["secrets"]
+        incoming_logins = migrated_bundle["logins"]
+        incoming_never_save = migrated_bundle["never_save"]
+        incoming_meta_ts = migrated_bundle["meta_ts"]
+        incoming_format = "satz-vault/2"
+    else:
+        incoming_logins = list(vault_data.get("logins") or []) if isinstance(vault_data.get("logins"), list) else None
+        incoming_never_save = list(vault_data.get("never_save") or []) if isinstance(vault_data.get("never_save"), list) else None
 
     runtime._relay_password_progress("vault", "running", "merging_profile")
     prepared = runtime.passwords.prepare_profile_import(
         manifest,
         incoming_env,
         incoming_meta_ts,
-        clean_pin,
+        "" if envelope_ver == 2 else clean_secret,
         local_pin=local_pin,
+        incoming_logins=incoming_logins,
+        incoming_never_save=incoming_never_save,
+        incoming_format=incoming_format,
+        require_local_pin_for_create=(envelope_ver == 2),
     )
     pid = str(prepared["pid"])
     pdir = Path(prepared["pdir"])

@@ -47,6 +47,7 @@ def _check_runtime_imports() -> None:
         ("transformers", "transformers"),
         ("trafilatura", "trafilatura"),
         ("ddgs", "ddgs"),
+        ("nh3", "nh3"),
     )
     missing = []
     for mod_name, pkg_name in required:
@@ -82,6 +83,10 @@ def main() -> int:
     ver = check_version_parity()
     check_ui_and_weight_limits()
     check_privacy_and_secrets(mode="all")
+    import prepare_sidecar_bundle
+
+    lock_info = prepare_sidecar_bundle.verify_runtime_lockfiles()
+    print(f"[release-gate] Runtime hashed lockfiles verified: {lock_info['locks']}", flush=True)
     print(f"[release-gate] Version & privacy security audit verified: {ver}", flush=True)
 
     _run(["npm", "run", "build"], "Frontend tsc + Vite build")
@@ -129,7 +134,9 @@ def main() -> int:
                 "sidecar.test_news_orchestration",
                 "sidecar.test_topic_suggestions",
                 "sidecar.test_device_unlock",
+                "sidecar.test_password_vault",
                 "sidecar.test_providers",
+                "sidecar.test_safe_fetch",
                 "sidecar.test_shop_m0_spike",
                 "sidecar.test_chat_intent",
                 "sidecar.test_artifacts",

@@ -30,7 +30,7 @@ Reference from [INSTRUCTIONS.md](INSTRUCTIONS.md) Â· Hub: [dev/](../README.md) Â
 - **Keychain & Path Parity:** Tests run with `SATZ_MEMORY_KEYRING=1` so adhoc macOS binaries never hit `-25244` owner conflicts in `login.keychain-db`, `satz_passwords.py` recovers with scoped `device_key_account` on real `-25244` collisions, and temp-path tests `.resolve()` macOS `/var` symlinks. Whenever creating or editing `scripts/*.sh` on Windows, keep git executable mode `100755` (`git update-index --chmod=+x scripts/<name>.sh`).
 - **Checks:**
   ```bash
-  SATZ_MEMORY_KEYRING=1 .venv/bin/python -m unittest sidecar.test_local_models sidecar.test_i18n sidecar.test_m16 sidecar.test_m18 sidecar.test_satz_models sidecar.test_settings_tools sidecar.test_web_harness sidecar.test_satz_news sidecar.test_telemetry sidecar.test_translation sidecar.test_profile_transfer sidecar.test_dev_brain -v
+  SATZ_MEMORY_KEYRING=1 .venv/bin/python -m unittest sidecar.test_local_models sidecar.test_i18n sidecar.test_m16 sidecar.test_m18 sidecar.test_satz_models sidecar.test_settings_tools sidecar.test_web_harness sidecar.test_satz_news sidecar.test_telemetry sidecar.test_translation sidecar.test_profile_transfer sidecar.test_password_vault sidecar.test_dev_brain -v
   ```
 
 ### D. Desktop Re-Verify Workflow (Windows)

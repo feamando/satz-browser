@@ -1,0 +1,37 @@
+# v0.36 Notifications System Tasks
+
+- [x] **M0a - Plan & spec:** Create `dev/plans/v0.36-notifications/v1.md` and `tasks.md`; Dev Brain reindex/monitor/eval.
+- [x] **M0b - Prototype:** `docs/design/v2/notifications-v1.html` (bell + badge next to Brain, banner stack above footer, feed with Today/Yesterday/Earlier, right-click dismiss, permission bar, quiet chip, empty state; light/dark; 390 px + 1200 px; RTL).
+- [x] **M1 - Storage & hub (`src-tauri/src/db.rs`, `src-tauri/src/notifications.rs`, `src-tauri/src/lib.rs`):**
+  - [x] Additive `notifications` + `site_permissions` tables, indexes, retention purge (30 days / 1,000 rows).
+  - [x] `NotificationHub::ingest` (validation, permission, rate limit, tag replace, insert, `notification-added` event); no focus or tab activation on ingest.
+  - [x] Tauri commands: list (cursor), unread count, mark read, dismiss, remove, clear all, activate, site permission get/set/list, settings get/set.
+  - [x] `cargo test`: migration on a copy, retention, tag replace, rate limit, validation, mail profile gating, no-focus assertion, activate + reopen when tab gone.
+- [x] **M2 - Rail UI (`src/rail.ts`, `src/notifications.ts`, `src/main.ts`, `src/state.ts`, `src/types.ts`, `src/design-system/icons.ts`, `components.css`, `docs/design/COMPONENTS.yaml`, `src/i18n/catalog.ts`):**
+  - [x] `#rail-notifications-btn` after `#rail-open-brain-btn` with `bell` / `bell-off` glyphs and a `9+` count badge.
+  - [x] `#region-notif-banners` stack above `.side-foot` (max 3, 6 s, hover pause, `requireInteraction`, reduced motion).
+  - [x] Left-click → `notifications_activate` → `selectConversation(conv, { targetTabId })`; right-click → dismiss; `Enter` / `Delete` / hover `×`.
+  - [x] Feed popover inside the rail: filters, groups, 50-per-page infinite scroll, mark all read, clear all, Do Not Disturb, row right-click remove with undo, hover `Mute {site}`.
+  - [x] `state.notifBadgeConvIds` dot on conversation rows, cleared on `selectConversation`.
+- [x] **M3 - Windows WebView2 (`src-tauri/src/webview_manager.rs`):**
+  - [x] `PermissionRequested` for `NOTIFICATIONS` with deferral + gesture check.
+  - [x] `ICoreWebView2_24::NotificationReceived` with `SetHandled(true)`; `ReportShown/Clicked/Closed`; handle map cleanup on tab close (verify API in `webview2-com =0.38.2`, shim fallback if missing).
+- [x] **M4 - macOS WKWebView (`src-tauri/src/webview_manager.rs`):**
+  - [x] `child_tab_notification_shim_js()` (spec-shaped `Notification`, `requestPermission`, `close`, events, `showNotification` on registration).
+  - [x] `satzNotify` handler (register/remove beside `satzAudio`/`satzBg`), origin from `frameInfo.securityOrigin`, frame-scoped callback dispatcher with per-frame token.
+  - [x] Refuse non-https (except localhost), opaque origins and cross-origin iframes.
+- [x] **M5 - Permissions & Settings (`src/tabs.ts`, `src/knowledge.ts`, `sidecar/satz_tools/`):**
+  - [x] Permission bar (gesture) and quiet `bell-off` chip (no gesture); site menu control.
+  - [x] Notifications Settings section (master, banners, OS notifications, badge, DND schedule, mail, system, site list, retention).
+  - [x] `settings_get_notification_settings` (read) + `settings_prepare_set_site_notification_permission` (`confirm_gate`); tests.
+- [x] **M6 - Internal sources (`src/updater.ts`, `src/mail.ts`, sidecar mail sync + download jobs):**
+  - [x] Mail: `email` + `ping` only, grouping over 2, profile-gated rows, optional subject.
+  - [x] Update ready; model / voice download done or failed.
+- [x] **M7 - OS notifications & badge:**
+  - [x] macOS `UNUserNotificationCenter` with click delegate (lazy authorization); Windows WinRT toast with `Activated`; withdraw on read; plugin fallback recorded if used.
+  - [x] Dock badge (macOS) / taskbar overlay (Windows) with setting.
+- [x] **M8 - Verification & closeout:**
+  - [x] HTML fixtures in `scripts/fixtures/notifications/` and `scripts/design_probe.mjs --check-notifications` (banner appears while `activeTabId` is unchanged; left-click jumps; real right-click dismisses).
+  - [x] Telemetry no-PII test; build, i18n check, design lint, component registry, CDP probe, full Rust/sidecar tests, Dev Brain reindex/monitor/eval (note: `security_audit --mode all` / `release_gate.py` halted only on unrelated `behavior_log.jsonl:540` entry).
+  - [x] Update `dev/versions/NOTES_v0.36.md` and `dev/docs/PLATFORMS.md`.
+  - [ ] macOS + Windows manual field test (section 4.2 - owner to run on bundled builds).

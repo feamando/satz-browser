@@ -75,8 +75,10 @@ def infer_arch(state: dict) -> dict:
 
 def load_model(args, device):
     """Load model from checkpoint, auto-inferring architecture."""
+    from src.planck3.ckpt_io import safe_torch_load
+
     print(f"Loading checkpoint: {args.checkpoint}")
-    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    ckpt = safe_torch_load(args.checkpoint, map_location=device)
     state = ckpt["model"] if "model" in ckpt else ckpt
     state = migrate_state_dict(state)
 

@@ -3,8 +3,9 @@ import { icon } from "./design-system/icons";
 import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount } from "./i18n";
 import { isModKey } from "./keys";
-import { escapeHtml, extractDomain, formatClockSecs, getTabOpeningElapsedMs, isMeetingUrl, MOD_LABEL, state } from "./state";
-import type { TabBoundsSpec } from "./types";
+import { normalizeNotifSiteOriginFromUrl } from "./notifications";
+import { escapeHtml, extractDomain, formatClockSecs, getTabOpeningElapsedMs, isMeetingUrl, isNotificationsV1Enabled, isPasswordsV2Enabled, MOD_LABEL, state } from "./state";
+import type { SitePermissionState, TabBoundsSpec } from "./types";
 
 export interface TopBarActions {
   onNavTab: (tabId: string, action: "back" | "forward" | "reload") => void;
@@ -12,8 +13,14 @@ export interface TopBarActions {
   onTranslateTab?: (tabId: string, force?: boolean) => void;
   onWatchTab: (tabId: string) => void;
   onClipTabToNote?: (tabId: string) => void;
-  onAutofillTab: (tabId: string) => void;
+  onAutofillTab: (tabId: string, loginId?: string) => void;
+  onToggleFillChooser?: (tabId: string) => void;
+  onGeneratePasswordTab?: (tabId: string) => void;
+  onOpenPasswordsLane?: () => void;
+  onUnlockForPasswords?: () => void;
   onToggleCodesPopover: (tabId: string) => void;
+  onToggleSiteNotifMenu?: (tabId: string) => void;
+  onSetSiteNotifPerm?: (tabId: string, origin: string, perm: SitePermissionState) => void;
   onRunComparer: () => void;
   onExitCompare: () => void;
   onToggleCompareMode: () => void;
@@ -38,18 +45,146 @@ export interface TabStripActions {
   onOpenNewsHome?: () => void;
 }
 
-function syncChromeContainer(): void {
+export interface PasswordBarActions {
+  onCommit: (pendingId: string, opts: { username?: string; createNew?: boolean; loginId?: string }) => void;
+  onDismiss: (pendingId: string) => void;
+  onNeverSave: (pendingId: string, origin: string) => void;
+  onUnlock: () => void;
+}
+
+export function syncChromeContainer(): void {
   const chrome = document.getElementById("region-chrome");
   const topEl = document.getElementById("region-top");
   const stripEl = document.getElementById("region-tab-strip");
+  const pwBarEl = document.getElementById("region-pw-bar");
+  const notifBarEl = document.getElementById("region-notif-perm-bar");
   if (!chrome || !topEl || !stripEl) return;
-  const bothHidden =
-    topEl.classList.contains("hidden") && stripEl.classList.contains("hidden");
+  const allHidden =
+    topEl.classList.contains("hidden") &&
+    stripEl.classList.contains("hidden") &&
+    (!pwBarEl || pwBarEl.classList.contains("hidden")) &&
+    (!notifBarEl || notifBarEl.classList.contains("hidden"));
   chrome.classList.add("chrome", "glass");
-  chrome.classList.toggle("hidden", bothHidden);
+  chrome.classList.toggle("hidden", allHidden);
   if (state.activeDetail) {
     scheduleWebviewLayoutSync();
   }
+}
+
+export function renderPasswordSaveBar(actions: PasswordBarActions): void {
+  const bar = document.getElementById("region-pw-bar");
+  if (!bar) return;
+
+  if (
+    !isPasswordsV2Enabled() ||
+    state.showKnowledgeView ||
+    state.showBrainView ||
+    state.pendingPasswords.length === 0
+  ) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    syncChromeContainer();
+    return;
+  }
+
+  const item = state.pendingPasswords[0];
+  bar.classList.remove("hidden");
+
+  if (item.locked || !state.knowledge.profile?.unlocked) {
+    bar.innerHTML = `
+      <div class="pw-save-bar-lead">
+        ${icon("lock", "ico-sm")}
+        <span class="pw-save-bar-title">${escapeHtml(t("pw.bar.locked_prompt", { host: item.host || item.origin }))}</span>
+      </div>
+      <div class="pw-save-bar-acts">
+        <button id="pw-bar-unlock-btn" class="btn btn--primary btn--s" type="button">${escapeHtml(t("pw.bar.unlock"))}</button>
+        <button id="pw-bar-dismiss-btn" class="btn btn--secondary btn--s" type="button">${escapeHtml(t("pw.bar.not_now"))}</button>
+      </div>
+    `;
+    bar.querySelector("#pw-bar-unlock-btn")?.addEventListener("click", () => actions.onUnlock());
+    bar.querySelector("#pw-bar-dismiss-btn")?.addEventListener("click", () => actions.onDismiss(item.pending_id));
+    syncChromeContainer();
+    return;
+  }
+
+  const cands = Array.isArray(item.existing_candidates) ? item.existing_candidates : [];
+  const defaultChoice =
+    item.mode === "update_or_save" || item.mode === "update"
+      ? (state.pendingPasswordChoiceById[item.pending_id] || item.matching_login_id || cands[0]?.id || "__new__")
+      : "__new__";
+  const showSelector = item.mode === "update_or_save" || (item.mode === "update" && cands.length > 0);
+  const promptText =
+    item.mode === "update"
+      ? t("pw.bar.update_prompt", {
+          username: item.username || cands[0]?.username || item.host,
+          host: item.host || item.origin,
+        })
+      : item.mode === "update_or_save"
+        ? t("pw.bar.update_or_save_prompt", { host: item.host || item.origin })
+        : t("pw.bar.save_prompt", { host: item.host || item.origin });
+  const primaryLabel =
+    defaultChoice !== "__new__" && item.mode !== "save" ? t("pw.bar.update") : t("pw.bar.save");
+
+  bar.innerHTML = `
+    <div class="pw-save-bar-lead">
+      ${icon("lock", "ico-sm")}
+      <span class="pw-save-bar-title">${escapeHtml(promptText)}</span>
+      ${
+        showSelector
+          ? `<select id="pw-bar-choice-select" class="pw-save-bar-select">
+              ${cands
+                .map(
+                  (c) =>
+                    `<option value="${escapeHtml(c.id)}"${defaultChoice === c.id ? " selected" : ""}>${escapeHtml(
+                      t("pw.bar.update_candidate", { username: c.username || c.title || item.host })
+                    )}</option>`
+                )
+                .join("")}
+              <option value="__new__"${defaultChoice === "__new__" ? " selected" : ""}>${escapeHtml(
+                t("pw.bar.save_new_option", { username: item.username || item.host })
+              )}</option>
+            </select>`
+          : `<input id="pw-bar-user-input" class="pw-save-bar-user" type="text" spellcheck="false" autocomplete="off" placeholder="${escapeHtml(
+              t("pw.bar.username_ph")
+            )}" value="${escapeHtml(item.username)}" />`
+      }
+    </div>
+    <div class="pw-save-bar-acts">
+      <button id="pw-bar-save-btn" class="btn btn--primary btn--s" type="button">${escapeHtml(primaryLabel)}</button>
+      ${
+        item.mode !== "update"
+          ? `<button id="pw-bar-never-btn" class="btn btn--secondary btn--s" type="button">${escapeHtml(t("pw.bar.never"))}</button>`
+          : ""
+      }
+      <button id="pw-bar-dismiss-btn" class="btn btn--secondary btn--s" type="button">${escapeHtml(t("pw.bar.not_now"))}</button>
+    </div>
+  `;
+
+  const selEl = bar.querySelector("#pw-bar-choice-select") as HTMLSelectElement | null;
+  selEl?.addEventListener("change", () => {
+    state.pendingPasswordChoiceById[item.pending_id] = selEl.value;
+    const saveBtn = bar.querySelector("#pw-bar-save-btn");
+    if (saveBtn) {
+      saveBtn.textContent = selEl.value === "__new__" ? t("pw.bar.save") : t("pw.bar.update");
+    }
+  });
+  bar.querySelector("#pw-bar-save-btn")?.addEventListener("click", () => {
+    const userInput = bar.querySelector("#pw-bar-user-input") as HTMLInputElement | null;
+    const choice = selEl ? selEl.value : item.mode === "update" ? item.matching_login_id || "__new__" : "__new__";
+    const createNew = choice === "__new__";
+    actions.onCommit(item.pending_id, {
+      username: userInput ? userInput.value.trim() : item.username,
+      createNew,
+      loginId: createNew ? undefined : choice,
+    });
+  });
+  bar.querySelector("#pw-bar-never-btn")?.addEventListener("click", () => {
+    actions.onNeverSave(item.pending_id, item.origin);
+  });
+  bar.querySelector("#pw-bar-dismiss-btn")?.addEventListener("click", () => {
+    actions.onDismiss(item.pending_id);
+  });
+  syncChromeContainer();
 }
 
 export function renderTopBar(actions: TopBarActions): void {
@@ -122,9 +257,69 @@ export function renderTopBar(actions: TopBarActions): void {
     const isSecure = siteTab.url.startsWith("https://");
     const addrIcon = isSecure ? icon("lock", "ico-sm") : icon("globe", "ico-sm");
     const displayVal = siteTab.url === "about:blank" ? "" : siteTab.url;
+    const notifV1 = isNotificationsV1Enabled();
+    const siteNotifOrigin = notifV1 ? normalizeNotifSiteOriginFromUrl(siteTab.url) : null;
+    const cachedPermEntry = siteNotifOrigin ? state.tabNotifPermByTab[siteTab.id] : undefined;
+    const currentSitePerm: SitePermissionState =
+      cachedPermEntry && cachedPermEntry.origin === siteNotifOrigin ? cachedPermEntry.state : "ask";
+    const isQuietBlocked = Boolean(
+      siteNotifOrigin &&
+        state.notifQuietBlockedByTab[siteTab.id] === siteNotifOrigin &&
+        currentSitePerm !== "allow"
+    );
+    const siteMenuOpen = Boolean(siteNotifOrigin && state.siteNotifMenuOpenTabId === siteTab.id);
+    const siteHostLabel = siteNotifOrigin ? extractDomain(siteNotifOrigin) : tabDomain;
+
+    const siteLeadHtml = siteNotifOrigin
+      ? `
+        <div class="notif-site-anchor">
+          <button
+            id="top-site-info-btn"
+            type="button"
+            class="ibtn ibtn--s notif-site-btn ${siteMenuOpen ? "active on" : ""}"
+            data-site-info-tab="${escapeHtml(siteTab.id)}"
+            aria-expanded="${siteMenuOpen ? "true" : "false"}"
+            title="${escapeHtml(t("notif.site_info_title"))}"
+          >${addrIcon}</button>
+          ${
+            siteMenuOpen
+              ? `
+                <div class="menu notif-site-menu" role="dialog" aria-label="${escapeHtml(t("notif.site_info_title"))}">
+                  <div class="notif-site-menu-head">
+                    <strong class="truncate">${escapeHtml(siteHostLabel)}</strong>
+                    <span class="muted">${escapeHtml(t("notif.site_perm_label"))}</span>
+                  </div>
+                  <div class="seg notif-site-seg" role="group" aria-label="${escapeHtml(t("notif.site_perm_label"))}">
+                    <button type="button" data-site-notif-tab="${escapeHtml(siteTab.id)}" data-site-notif-origin="${escapeHtml(siteNotifOrigin)}" data-site-notif-perm="allow" aria-pressed="${currentSitePerm === "allow"}">${escapeHtml(t("notif.perm_allow"))}</button>
+                    <button type="button" data-site-notif-tab="${escapeHtml(siteTab.id)}" data-site-notif-origin="${escapeHtml(siteNotifOrigin)}" data-site-notif-perm="block" aria-pressed="${currentSitePerm === "block"}">${escapeHtml(t("notif.perm_block"))}</button>
+                    <button type="button" data-site-notif-tab="${escapeHtml(siteTab.id)}" data-site-notif-origin="${escapeHtml(siteNotifOrigin)}" data-site-notif-perm="ask" aria-pressed="${currentSitePerm === "ask"}">${escapeHtml(t("notif.perm_ask"))}</button>
+                  </div>
+                </div>
+              `
+              : ""
+          }
+        </div>
+      `
+      : addrIcon;
+
+    const quietChipHtml = isQuietBlocked
+      ? `
+        <button
+          id="top-notif-quiet-chip"
+          type="button"
+          class="chip notif-quiet-chip ${siteMenuOpen ? "active" : ""}"
+          data-site-info-tab="${escapeHtml(siteTab.id)}"
+          title="${escapeHtml(t("notif.quiet_blocked_title"))}"
+        >
+          ${icon("bell-off", "ico-sm")}
+          <span>${escapeHtml(t("notif.quiet_blocked_short"))}</span>
+        </button>
+      `
+      : "";
+
     centerHtml = `
       <div class="addr" data-tier="2">
-        ${addrIcon}
+        ${siteLeadHtml}
         <input
           id="address-input-${escapeHtml(siteTab.id)}"
           class="address-input"
@@ -140,6 +335,7 @@ export function renderTopBar(actions: TopBarActions): void {
           activePromoCodes.length > 0
             ? `
               <div class="suffix codes-pop-anchor">
+                ${quietChipHtml}
                 <button
                   type="button"
                   data-codes-pill-tab="${escapeHtml(siteTab.id)}"
@@ -171,7 +367,7 @@ export function renderTopBar(actions: TopBarActions): void {
                 }
               </div>
             `
-            : `<span class="suffix"><span class="kbd">${escapeHtml(MOD_LABEL.toUpperCase())}+L</span></span>`
+            : `<span class="suffix">${quietChipHtml}<span class="kbd">${escapeHtml(MOD_LABEL.toUpperCase())}+L</span></span>`
         }
       </div>
     `;
@@ -327,11 +523,115 @@ export function renderTopBar(actions: TopBarActions): void {
           ? `<button id="tab-strip-add-btn" class="${topIconBtnCls}" type="button" title="${escapeHtml(t("top.new_tab_title", { mod: MOD_LABEL }))}">${icon("plus")}</button>`
           : ""
       }
-      ${
-        siteTab && state.tabCanFillLogin[siteTab.id]
-          ? `<button class="${topActionBtnCls}" type="button" data-autofill-tab="${escapeHtml(siteTab.id)}" title="${escapeHtml(t("top.fill_login_title", { mod: MOD_LABEL }))}">${icon("lock", "ico-sm")}<span>${escapeHtml(t("top.fill_login"))}</span></button>`
-          : ""
-      }
+      ${(() => {
+        if (!siteTab) return "";
+        const matchInfo = state.tabLoginMatches[siteTab.id];
+        const primary = matchInfo?.primary ?? [];
+        const related = matchInfo?.related ?? [];
+        const totalMatches = primary.length + related.length;
+        const hasPwField = Boolean(state.tabHasPasswordField[siteTab.id]);
+        const isUnlocked = Boolean(state.knowledge.profile?.unlocked);
+        if (!hasPwField && totalMatches === 0 && isUnlocked) return "";
+        if (!isUnlocked && !hasPwField && !state.tabCanFillLogin[siteTab.id]) return "";
+
+        const chooserOpen = Boolean(
+          state.loginChooserOpen && state.loginChooserTabId === siteTab.id
+        );
+        const pillLabel = !isUnlocked
+          ? t("pw.fill.unlock_to_fill")
+          : totalMatches > 0
+            ? tCount("pw.fill.saved_count", totalMatches)
+            : t("top.fill_login");
+        const relDomain = matchInfo?.etld_plus_1 || tabDomain;
+
+        return `
+          <div class="pw-chooser-anchor">
+            <button
+              id="top-fill-v2-btn"
+              class="${topActionBtnCls} ${chooserOpen ? "active on" : ""}"
+              type="button"
+              data-fill-chooser-tab="${escapeHtml(siteTab.id)}"
+              aria-expanded="${chooserOpen ? "true" : "false"}"
+              title="${escapeHtml(t("pw.fill.trigger_title", { mod: MOD_LABEL }))}"
+            >
+              ${icon("lock", "ico-sm")}
+              <span>${escapeHtml(pillLabel)}</span>
+            </button>
+            ${
+              chooserOpen
+                ? `
+                  <div class="menu pw-chooser-pop" role="menu">
+                    ${
+                      !isUnlocked
+                        ? `
+                          <div class="pw-chooser-section">${escapeHtml(t("pw.fill.locked_title"))}</div>
+                          <div class="pw-chooser-empty">${escapeHtml(t("pw.fill.locked_desc"))}</div>
+                          <button class="menu-item" type="button" data-fill-unlock-btn="1">
+                            ${icon("lock", "ico-sm")}
+                            <span>${escapeHtml(t("pw.fill.unlock_btn"))}</span>
+                          </button>
+                        `
+                        : `
+                          ${
+                            primary.length > 0
+                              ? primary
+                                  .map(
+                                    (entry) => `
+                                      <button class="menu-item pw-chooser-item" type="button" data-fill-login-id="${escapeHtml(entry.id)}" data-fill-tab="${escapeHtml(siteTab.id)}">
+                                        <span class="pw-chooser-item-row">
+                                          <strong>${escapeHtml(entry.title || siteTab.title || tabDomain)}</strong>
+                                          <span class="badge soft">${escapeHtml(t("pw.fill.exact_badge"))}</span>
+                                        </span>
+                                        <span class="pw-chooser-sub truncate">${escapeHtml(entry.username || entry.origins[0] || "")}</span>
+                                      </button>
+                                    `
+                                  )
+                                  .join("")
+                              : ""
+                          }
+                          ${
+                            related.length > 0
+                              ? `
+                                <div class="pw-chooser-section">${escapeHtml(t("pw.fill.other_logins_for", { domain: relDomain }))}</div>
+                                ${related
+                                  .map(
+                                    (entry) => `
+                                      <button class="menu-item pw-chooser-item" type="button" data-fill-login-id="${escapeHtml(entry.id)}" data-fill-tab="${escapeHtml(siteTab.id)}">
+                                        <span class="pw-chooser-item-row">
+                                          <strong>${escapeHtml(entry.title || entry.origins[0] || relDomain)}</strong>
+                                          <span class="pw-chooser-sub">${escapeHtml(extractDomain(entry.origins[0] || ""))}</span>
+                                        </span>
+                                        <span class="pw-chooser-sub truncate">${escapeHtml(entry.username || "")}</span>
+                                      </button>
+                                    `
+                                  )
+                                  .join("")}
+                              `
+                              : ""
+                          }
+                          ${
+                            totalMatches === 0
+                              ? `<div class="pw-chooser-empty">${escapeHtml(t("pw.fill.none_for_site"))}</div>`
+                              : ""
+                          }
+                          <div class="pw-chooser-sep" role="separator"></div>
+                          <button class="menu-item" type="button" data-generate-pw-tab="${escapeHtml(siteTab.id)}">
+                            ${icon("auto", "ico-sm")}
+                            <span>${escapeHtml(t("pw.fill.suggest_password"))}</span>
+                          </button>
+                          <button class="menu-item" type="button" data-manage-passwords-btn="1">
+                            ${icon("settings", "ico-sm")}
+                            <span>${escapeHtml(t("pw.fill.manage_passwords"))}</span>
+                          </button>
+                        `
+                    }
+                  </div>
+                `
+                : ""
+            }
+          </div>
+        `;
+      })()}
       ${
         siteTab
           ? (() => {
@@ -481,10 +781,43 @@ export function renderTopBar(actions: TopBarActions): void {
     });
   }
 
-  container.querySelectorAll("[data-autofill-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tabId = (btn as HTMLElement).getAttribute("data-autofill-tab");
-      if (tabId) actions.onAutofillTab(tabId);
+  container.querySelectorAll("[data-fill-chooser-tab]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tabId = (btn as HTMLElement).getAttribute("data-fill-chooser-tab");
+      if (tabId) actions.onToggleFillChooser?.(tabId);
+    });
+  });
+
+  container.querySelectorAll("[data-fill-login-id]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = btn as HTMLElement;
+      const loginId = el.getAttribute("data-fill-login-id") || "";
+      const tabId = el.getAttribute("data-fill-tab") || "";
+      if (tabId && loginId) actions.onAutofillTab(tabId, loginId);
+    });
+  });
+
+  container.querySelectorAll("[data-generate-pw-tab]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tabId = (btn as HTMLElement).getAttribute("data-generate-pw-tab");
+      if (tabId) actions.onGeneratePasswordTab?.(tabId);
+    });
+  });
+
+  container.querySelectorAll("[data-manage-passwords-btn]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      actions.onOpenPasswordsLane?.();
+    });
+  });
+
+  container.querySelectorAll("[data-fill-unlock-btn]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      actions.onUnlockForPasswords?.();
     });
   });
 
@@ -523,6 +856,27 @@ export function renderTopBar(actions: TopBarActions): void {
       e.stopPropagation();
       const tabId = (btn as HTMLElement).getAttribute("data-codes-pill-tab");
       if (tabId) actions.onToggleCodesPopover(tabId);
+    });
+  });
+
+  container.querySelectorAll("[data-site-info-tab]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tabId = (btn as HTMLElement).getAttribute("data-site-info-tab");
+      if (tabId) actions.onToggleSiteNotifMenu?.(tabId);
+    });
+  });
+
+  container.querySelectorAll("[data-site-notif-perm]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = btn as HTMLElement;
+      const tabId = el.getAttribute("data-site-notif-tab") || "";
+      const origin = el.getAttribute("data-site-notif-origin") || "";
+      const perm = el.getAttribute("data-site-notif-perm") as SitePermissionState | null;
+      if (tabId && origin && perm) {
+        actions.onSetSiteNotifPerm?.(tabId, origin, perm);
+      }
     });
   });
 
@@ -651,6 +1005,8 @@ export function renderTabStrip(actions: TabStripActions): void {
 
   const isManualSettingsActive =
     !state.compareMode && state.activeTabId === "settings-manual";
+  const isPasswordsLaneActive =
+    !state.compareMode && state.activeTabId === "passwords-lane";
   const isManualNewsSettingsActive =
     !state.compareMode && state.activeTabId === "news-settings-manual";
   const settingsLaneTabsHtml = isSettingsConv
@@ -659,6 +1015,16 @@ export function renderTabStrip(actions: TabStripActions): void {
         ${icon("settings", "ico-sm")}
         <span>${escapeHtml(t("top.settings_manual"))}</span>
       </button>
+      ${
+        isPasswordsV2Enabled()
+          ? `
+            <button type="button" class="tab tab-pinned ${isPasswordsLaneActive ?"active on" : ""}" aria-selected="${isPasswordsLaneActive ? "true" : "false"}" data-tab-id="passwords-lane">
+              ${icon("lock", "ico-sm")}
+              <span>${escapeHtml(t("top.passwords_lane"))}</span>
+            </button>
+          `
+          : ""
+      }
       <button type="button" class="tab tab-pinned ${isManualNewsSettingsActive ?"active on" : ""}" aria-selected="${isManualNewsSettingsActive ? "true" : "false"}" data-tab-id="news-settings-manual">
         ${icon("news", "ico-sm")}
         <span>${escapeHtml(t("top.news_settings_manual"))}</span>
@@ -742,6 +1108,10 @@ export function renderTabStrip(actions: TabStripActions): void {
 
   container.querySelector('[data-tab-id="settings-manual"]')?.addEventListener("click", () => {
     actions.onSelectTab("settings-manual");
+  });
+
+  container.querySelector('[data-tab-id="passwords-lane"]')?.addEventListener("click", () => {
+    actions.onSelectTab("passwords-lane");
   });
 
   container.querySelector('[data-tab-id="news-settings-manual"]')?.addEventListener("click", () => {
@@ -876,12 +1246,14 @@ export async function syncWebviewsNow(): Promise<void> {
     state.feedbackModalOpen ||
     state.whisperPromptModalOpen ||
     state.recPopoverOpen ||
+    state.loginChooserOpen ||
     state.telemetryOpen ||
     state.showErrorLog ||
     state.chatImagePreview !== null ||
     (!state.compareMode &&
       (state.activeTabId === "chat" ||
         state.activeTabId === "settings-manual" ||
+        state.activeTabId === "passwords-lane" ||
         state.activeTabId === "news-settings-manual" ||
         state.activeTabId.startsWith("lane:") ||
         state.activeTabId.startsWith("news-lane:") ||

@@ -17,11 +17,13 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
       version: ${{ steps.meta.outputs.version }}
@@ -29,10 +31,10 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -118,6 +120,9 @@ jobs:
 
   build-tauri:
     needs: [prepare-release]
+    environment: release
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -130,10 +135,10 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: "npm"
@@ -142,24 +147,24 @@ jobs:
         run: npm ci
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "./src-tauri -> target"
           cache-on-failure: true
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
       - name: Restore staged Python runtime cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: src-tauri/target/staged-resources/python-runtime
-          key: ${{ runner.os }}-pyruntime-${{ hashFiles('sidecar/requirements-runtime.txt') }}-v1
+          key: ${{ runner.os }}-pyruntime-${{ hashFiles('sidecar/requirements-runtime.txt', 'sidecar/requirements-runtime*.lock') }}-v2
 
       - name: Stage sidecar & relocatable Python runtime
         shell: bash
@@ -168,8 +173,20 @@ jobs:
           PY_BIN="$(uv python find 3.12 --managed-python)"
           "$PY_BIN" scripts/prepare_sidecar_bundle.py
 
+      - name: Validate signing key passphrase guard
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SATZ_ALLOW_UNPROTECTED_KEY: ${{ vars.SATZ_ALLOW_UNPROTECTED_KEY }}
+        run: |
+          if [[ -n "${SIGNING_KEY:-}" && -z "${SIGNING_KEY_PASSWORD:-}" && "${SATZ_ALLOW_UNPROTECTED_KEY:-}" != "1" ]]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD is required when TAURI_SIGNING_PRIVATE_KEY is set (set SATZ_ALLOW_UNPROTECTED_KEY=1 only to explicitly allow an unencrypted key)." >&2
+            exit 1
+          fi
+
       - name: Build & upload signed Tauri bundles to draft release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -184,12 +201,14 @@ jobs:
   publish-release:
     needs: [prepare-release, build-tauri]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 

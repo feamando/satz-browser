@@ -190,7 +190,7 @@ const pendingPreviewIds = new Set<string>();
 
 /** Normalize a web link extracted from email HTML/text; rejects unsafe schemes. */
 export function normalizeEmailLinkUrl(rawHref: string, baseUri?: string): string | null {
-  const s = (rawHref || "").trim();
+  const s = (rawHref || "").replace(/[\r\n\t]+/g, "").trim();
   if (!s || s.startsWith("#")) return null;
   if (/^(javascript|data|vbscript|file|blob|about):/i.test(s)) return null;
   if (/^\/\/[a-z0-9.-]+/i.test(s)) {
@@ -253,6 +253,78 @@ function linkifyPlainTextToHtml(text: string): string {
 }
 
 const boundEmailDocs = new WeakSet<Document>();
+const recentEmailLinkOpens = new Map<string, number>();
+
+export function markEmailLinkOpenedRecently(url: string): void {
+  const now = Date.now();
+  for (const [k, ts] of recentEmailLinkOpens.entries()) {
+    if (now - ts > 1000) recentEmailLinkOpens.delete(k);
+  }
+  recentEmailLinkOpens.set(url, now);
+}
+
+export function consumeRecentEmailLinkOpen(url: string): boolean {
+  const ts = recentEmailLinkOpens.get(url);
+  if (typeof ts !== "number") return false;
+  recentEmailLinkOpens.delete(url);
+  return Date.now() - ts < 600;
+}
+
+function extractEmailAnchorLabel(anchor: Element): string {
+  return (
+    anchor.textContent ||
+    anchor.getAttribute("aria-label") ||
+    anchor.getAttribute("title") ||
+    anchor.getAttribute("alt") ||
+    anchor.querySelector("img")?.getAttribute("alt") ||
+    ""
+  )
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+export function findEmailIframeLinkLabel(targetUrl: string): string {
+  if (typeof document === "undefined") return "";
+  let fallback = "";
+  const frames = document.querySelectorAll("iframe.email-frame");
+  for (const el of frames) {
+    let doc: Document | null = null;
+    try {
+      doc = (el as HTMLIFrameElement).contentDocument;
+    } catch {
+      doc = null;
+    }
+    if (!doc) continue;
+    const safeBaseUri =
+      doc.baseURI && /^https?:\/\//i.test(doc.baseURI) ? doc.baseURI : undefined;
+    try {
+      const hovered = doc.querySelector("a:hover[href], area:hover[href]");
+      if (hovered) {
+        const hUrl = normalizeEmailLinkUrl(readEmailAnchorRawHref(hovered), safeBaseUri);
+        if (hUrl === targetUrl) {
+          const lbl = extractEmailAnchorLabel(hovered);
+          if (lbl) return lbl;
+        }
+      }
+    } catch {
+      // ignore :hover selector errors
+    }
+    if (!fallback) {
+      for (const a of doc.querySelectorAll("a[href], area[href], a[xlink\\:href]")) {
+        const u = normalizeEmailLinkUrl(readEmailAnchorRawHref(a), safeBaseUri);
+        if (u === targetUrl) {
+          const lbl = extractEmailAnchorLabel(a);
+          if (lbl) {
+            fallback = lbl;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return fallback;
+}
 
 function readEmailAnchorRawHref(anchor: Element): string {
   return (
@@ -285,6 +357,14 @@ export function bindMailIframeInteractions(
         return;
       }
       if (!doc || !doc.documentElement) return;
+      // Avoid poisoning boundEmailDocs with the transient pre-load about:blank Document before srcdoc parses.
+      if (
+        iframe.hasAttribute("srcdoc") &&
+        (!doc.URL || doc.URL === "about:blank") &&
+        (!doc.body || doc.body.childNodes.length === 0)
+      ) {
+        return;
+      }
       if (boundEmailDocs.has(doc)) return;
       boundEmailDocs.add(doc);
 
@@ -295,6 +375,10 @@ export function bindMailIframeInteractions(
         if (!doc) return;
         doc.querySelectorAll("a[href], area[href], a[xlink\\:href]").forEach((a) => {
           const href = readEmailAnchorRawHref(a);
+          // Prevent sandbox="allow-same-origin" (without allow-popups) from dropping target="_blank" before navigation policy runs on WKWebView.
+          if (a.hasAttribute("target")) {
+            a.removeAttribute("target");
+          }
           const webUrl = normalizeEmailLinkUrl(href, safeBaseUri);
           if (webUrl) {
             a.setAttribute("rel", "noopener noreferrer");
@@ -312,8 +396,15 @@ export function bindMailIframeInteractions(
 
       const handleAnchorActivate = (ev: MouseEvent) => {
         if (ev.type === "auxclick" && ev.button !== 1) return;
-        const target = ev.target as Element | null;
-        const anchor = target?.closest("a[href], area[href], a[xlink\\:href]");
+        const rawTarget = ev.target as (Element & { nodeType?: number; parentElement?: Element | null }) | null;
+        const target =
+          rawTarget && (rawTarget.nodeType === 3 || typeof rawTarget.closest !== "function")
+            ? (rawTarget.parentElement ?? null)
+            : rawTarget;
+        const anchor =
+          target && typeof target.closest === "function"
+            ? target.closest("a[href], area[href], a[xlink\\:href]")
+            : null;
         if (!anchor) return;
         const rawHref = readEmailAnchorRawHref(anchor);
         ev.preventDefault();
@@ -340,17 +431,8 @@ export function bindMailIframeInteractions(
           doc?.baseURI && /^https?:\/\//i.test(doc.baseURI) ? doc.baseURI : safeBaseUri;
         const webUrl = normalizeEmailLinkUrl(rawHref, docBase);
         if (webUrl) {
-          const label = (
-            anchor.textContent ||
-            anchor.getAttribute("aria-label") ||
-            anchor.getAttribute("title") ||
-            anchor.getAttribute("alt") ||
-            anchor.querySelector("img")?.getAttribute("alt") ||
-            ""
-          )
-            .replace(/\s+/g, " ")
-            .trim()
-            .slice(0, 80);
+          const label = extractEmailAnchorLabel(anchor);
+          markEmailLinkOpenedRecently(webUrl);
           opts.onOpenUrl(
             webUrl,
             label,
@@ -363,8 +445,12 @@ export function bindMailIframeInteractions(
         "mousedown",
         (ev) => {
           if (ev.button === 1) {
-            const target = ev.target as Element | null;
-            if (target?.closest("a[href], area[href], a[xlink\\:href]")) {
+            const rawTarget = ev.target as (Element & { nodeType?: number; parentElement?: Element | null }) | null;
+            const target =
+              rawTarget && (rawTarget.nodeType === 3 || typeof rawTarget.closest !== "function")
+                ? (rawTarget.parentElement ?? null)
+                : rawTarget;
+            if (target && typeof target.closest === "function" && target.closest("a[href], area[href], a[xlink\\:href]")) {
               ev.preventDefault();
             }
           }
@@ -454,7 +540,9 @@ export function buildMailIframeSrcdoc(
   </style>`;
 
   if (rawHtml) {
-    const safeHtml = rawHtml.replace(/<meta[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "");
+    const safeHtml = rawHtml
+      .replace(/<meta[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "")
+      .replace(/(<(?:a|area)\b[^>]*?)\s+target\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "$1");
     return `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">${themeMeta}${safeHtml}${themeOverrideCss}`;
   }
   if (!plainFallback) return "";
@@ -3621,11 +3709,23 @@ export function renderEmailTabHeaderHtml(
                 const partId = String(a.part_id ?? "");
                 const attKey = `${mid}:${partId}`;
                 const prev = state.previewedAttachments[attKey];
-                if (!prev || !prev.data_url) return "";
-                if (prev.mime.startsWith("image/")) {
+                if (!prev) return "";
+                const mimeLow = String(prev.mime || "").split(";")[0].trim().toLowerCase();
+                const isRasterImg =
+                  mimeLow === "image/png" ||
+                  mimeLow === "image/jpeg" ||
+                  mimeLow === "image/gif" ||
+                  mimeLow === "image/webp";
+                if (prev.preview_allowed !== false && isRasterImg && prev.data_url.startsWith(`data:${mimeLow};base64,`)) {
                   return `<img class="attach-img" src="${escapeHtml(prev.data_url)}" alt="${escapeHtml(prev.filename)}" />`;
                 }
-                return `<embed class="attach-embed" type="${escapeHtml(prev.mime)}" src="${escapeHtml(prev.data_url)}" />`;
+                if (prev.preview_allowed !== false && mimeLow === "application/pdf" && prev.data_url.startsWith("data:application/pdf;base64,")) {
+                  return `<embed class="attach-embed" type="application/pdf" src="${escapeHtml(prev.data_url)}" />`;
+                }
+                if (prev.preview_allowed !== false && mimeLow === "text/plain") {
+                  return `<pre class="attach-text">${escapeHtml(prev.text_preview ?? "")}</pre>`;
+                }
+                return `<div class="attach-notice">${escapeHtml(t("mail.att_preview_unavailable", { mime: mimeLow || "binary" }))}</div>`;
               })
               .join("")}`
           : ""

@@ -893,7 +893,7 @@ function renderReaderOverlayHtml(): string {
       <div class="reader">
         <h1>${escapeHtml(displayTitle)}</h1>
         ${artAuthor ? `<div class="muted">${escapeHtml(t("news.by_author", { author: artAuthor, age: formatRelativeTime(String(Math.floor(art.published_at))) }))}</div>` : ""}
-        ${art.image_url ? `<img class="attach-img" src="${escapeHtml(art.image_url)}" alt="" />` : ""}
+        ${art.image_url ? `<img class="attach-img" src="${escapeHtml(art.image_url)}" alt="" referrerpolicy="no-referrer" />` : ""}
         <div class="reader-body">${escapeHtml(displayText)}</div>
       </div>
     </div>

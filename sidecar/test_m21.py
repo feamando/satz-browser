@@ -52,6 +52,7 @@ class TestM21CommandBar(unittest.TestCase):
         r_url_q = self.runtime.rank_command_bar_routes(
             "dw.com what are the top stories today?",
             web_enabled=False,
+            selected_model="gemma-4-e4b",
         )
         self.assertGreaterEqual(len(r_url_q), 3)
         self.assertEqual(r_url_q[0]["kind"], "url_and_question")
@@ -65,6 +66,7 @@ class TestM21CommandBar(unittest.TestCase):
         r_q_local = self.runtime.rank_command_bar_routes(
             "what is the capital of Portugal?",
             web_enabled=False,
+            selected_model="gemma-4-e4b",
         )
         self.assertEqual(r_q_local[0]["kind"], "ask_model")
         self.assertEqual(r_q_local[0]["question"], "what is the capital of Portugal?")

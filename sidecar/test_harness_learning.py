@@ -266,7 +266,7 @@ class TestHarnessLearning(unittest.TestCase):
         self.assertFalse(routes_fresh[0].get("escalated", False))
         self.assertFalse(routes_fresh[0]["leaves_machine"])
 
-        # 2b. Record 2 Use Planck instead failures WITHOUT cloud keys -> must escalate to planck3 (web), NOT cloud
+        # 2b. Record 2 Use Planck instead failures WITHOUT cloud keys -> suggest planck3 (web), never auto-flip web/cloud
         for _ in range(2):
             self.runtime.record_harness_signal(
                 prompt="compare solar vs wind storage costs",
@@ -278,20 +278,24 @@ class TestHarnessLearning(unittest.TestCase):
             )
         pol_planck = self.runtime.get_routing_policy()
         rule_cmp = pol_planck["by_query_type"]["comparison_research"]
-        self.assertTrue(rule_cmp["escalated"])
-        self.assertEqual(rule_cmp["recommended_model"], "planck3 (web)")
-        self.assertTrue(rule_cmp["auto_web"])
+        self.assertFalse(rule_cmp["escalated"])
+        self.assertEqual(rule_cmp["suggest_model"], "planck3 (web)")
+        self.assertTrue(rule_cmp["suggest_web"])
+        self.assertFalse(rule_cmp["auto_web"])
 
         routes_planck = self.runtime.rank_command_bar_routes(
             "compare battery chemistries vs LFP",
             web_enabled=False,
             selected_model="gemma-4-e4b",
         )
-        self.assertEqual(routes_planck[0].get("model"), "planck3 (web)")
-        self.assertTrue(routes_planck[0]["leaves_machine"])
-        self.assertTrue(routes_planck[0].get("auto_web"))
+        self.assertFalse(routes_planck[0]["leaves_machine"])
+        self.assertIsNone(routes_planck[0].get("model"))
+        self.assertFalse(routes_planck[0].get("auto_web", False))
+        sug_kinds = [s.get("kind") for s in (routes_planck[0].get("suggestions") or [])]
+        self.assertIn("enable_web", sug_kinds)
+        self.assertIn("switch_model", sug_kinds)
 
-        # 2c. Reset and test Retry escalation when a Cloud key IS configured (OpenAI) + Mail context auto-enable
+        # 2c. Reset and test Retry suggestions when a Cloud key IS configured (OpenAI) + Mail suggestion
         self.runtime.reset_routing_telemetry()
         self.runtime.passwords.save_raw_env("OPENAI_API_KEY=sk-test-local-mock-key-12345")
 
@@ -307,20 +311,23 @@ class TestHarnessLearning(unittest.TestCase):
             )
         pol_cloud = self.runtime.get_routing_policy()
         cmp_cloud = pol_cloud["by_query_type"]["comparison_research"]
-        self.assertTrue(cmp_cloud["escalated"])
-        self.assertTrue(str(cmp_cloud["recommended_model"]).startswith("openai:"))
-        self.assertTrue(cmp_cloud["auto_web"])
+        self.assertFalse(cmp_cloud["escalated"])
+        self.assertTrue(str(cmp_cloud["suggest_model"]).startswith("openai:"))
+        self.assertTrue(cmp_cloud["suggest_cloud"])
+        self.assertTrue(cmp_cloud["suggest_web"])
+        self.assertFalse(cmp_cloud["auto_web"])
 
         routes_cloud = self.runtime.rank_command_bar_routes(
             "compare Q3 vs Q4 specs",
             web_enabled=False,
             selected_model="gemma-4-e4b",
         )
-        self.assertTrue(str(routes_cloud[0].get("model") or "").startswith("openai:"))
-        self.assertTrue(routes_cloud[0]["leaves_machine"])
-        self.assertIn("cloud", routes_cloud[0]["privacy"])
+        self.assertFalse(routes_cloud[0]["leaves_machine"])
+        self.assertEqual(routes_cloud[0]["privacy"], "local only")
+        cloud_sugs = routes_cloud[0].get("suggestions") or []
+        self.assertTrue(any(str(s.get("model") or "").startswith("openai:") for s in cloud_sugs))
 
-        # Repeated Retry on mail queries without mail_enabled must auto-enable mail_enabled!
+        # Repeated Retry on mail queries without mail_enabled suggests mail without auto-enabling
         for _ in range(2):
             self.runtime.record_harness_signal(
                 prompt="where is my Zalando order tracking email?",
@@ -337,16 +344,80 @@ class TestHarnessLearning(unittest.TestCase):
             web_enabled=False,
             mail_enabled=False,
         )
-        self.assertTrue(route_mail["mail_enabled"])
-        self.assertTrue(str(route_mail["model"]).startswith("openai:"))
+        self.assertFalse(route_mail["mail_enabled"])
+        self.assertEqual(route_mail["model"], "gemma-4-e4b")
+        mail_sug_kinds = [s.get("kind") for s in (route_mail.get("suggestions") or [])]
+        self.assertIn("enable_mail", mail_sug_kinds)
+        self.assertIn("switch_model", mail_sug_kinds)
 
-        # Manual override lock must prevent overriding user choice in resolve_chat_route
+        # Manual override lock suppresses model-switch suggestions too
         route_locked = self.runtime.resolve_chat_route(
             prompt="compare Q3 vs Q4 specs",
             selected_model="gemma-4-e4b",
             user_overrode_model=True,
         )
         self.assertEqual(route_locked["model"], "gemma-4-e4b")
+        self.assertFalse(
+            any(s.get("kind") == "switch_model" for s in (route_locked.get("suggestions") or []))
+        )
+
+    def test_2b_untrusted_source_failure_signals_ignored_and_local_routing_preserved(self):
+        self.runtime.reset_routing_telemetry()
+        # 1. Failure signals from turns with untrusted sources must not be logged
+        for sig in ("retry", "use_planck_instead", "citations_flagged", "citation_flagged_click", "error"):
+            res = self.runtime.record_harness_signal(
+                prompt="compare lithium vs sodium batteries",
+                model_id="gemma-4-e4b",
+                source_count=2,
+                outcome_signal=sig,
+                web_enabled=False,
+                sources=[{"id": "web:1", "url": "https://example.org/batteries"}],
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["recorded"])
+            self.assertTrue(res.get("ignored_untrusted"))
+
+        res_flag = self.runtime.record_harness_signal(
+            prompt="compare lithium vs sodium batteries",
+            model_id="gemma-4-e4b",
+            outcome_signal="retry",
+            has_untrusted_sources=True,
+        )
+        self.assertTrue(res_flag["ok"])
+        self.assertFalse(res_flag["recorded"])
+        pol_empty = self.runtime.get_routing_policy()
+        self.assertEqual(pol_empty["total_signals"], 0)
+
+        # 2. Local-to-local model adjustments + effort adjustment remain active for clean local turns
+        self.runtime.record_harness_signal(
+            prompt="analyze local architecture notes",
+            model_id="hertz (reader)",
+            outcome_signal="retry",
+            web_enabled=False,
+        )
+        self.runtime.record_harness_signal(
+            prompt="analyze local architecture notes",
+            model_id="hertz (reader)",
+            outcome_signal="manual_model_override",
+            target_model="gemma-4-e4b",
+            web_enabled=False,
+        )
+        self.runtime.record_harness_signal(
+            prompt="analyze local architecture notes",
+            model_id="hertz (reader)",
+            outcome_signal="retry",
+            web_enabled=False,
+        )
+        local_route = self.runtime.resolve_chat_route(
+            prompt="analyze module dependencies",
+            selected_model="hertz (reader)",
+            web_enabled=False,
+            mail_enabled=False,
+        )
+        self.assertEqual(local_route["model"], "gemma-4-e4b")
+        self.assertTrue(local_route["escalated"])
+        self.assertFalse(local_route["web_enabled"])
+        self.assertFalse(local_route["mail_enabled"])
 
     # ── Part 3: 2-Tier Context Compression + read_source(n) Tool ────────
 

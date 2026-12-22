@@ -162,14 +162,22 @@ class TestNotesV2Assets(unittest.TestCase):
         self.assertTrue(pdf_res["ok"])
         self.assertEqual(pdf_res["asset"]["mime"], "application/pdf")
 
-        # Serve thumbnail over HTTP
+        # Serve thumbnail over HTTP with sandbox CSP + attachment headers
         file_req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/notes/v2/assets/file?note_id={nid}&asset_id={asset['asset_id']}&thumb=1",
             headers={"X-Satz-Token": "test-assets-token"},
         )
         with urllib.request.urlopen(file_req, timeout=10) as fresp:
             self.assertEqual(fresp.headers.get("Content-Type"), "image/jpeg")
+            self.assertEqual(fresp.headers.get("Content-Disposition"), "attachment")
+            self.assertEqual(fresp.headers.get("Content-Security-Policy"), "default-src 'none'; sandbox")
+            self.assertEqual(fresp.headers.get("X-Content-Type-Options"), "nosniff")
             self.assertGreater(len(fresp.read()), 50)
+
+        # Path resolution refuses root-level Notes dir, drive prefixes, and traversal
+        for bad_rel in ("Notes", "Notes/", "../Notes", "D:foo.md", "Notes\\..\\outside.md"):
+            with self.assertRaises(ValueError):
+                self.rt.notes._resolve_note_path(brain_dir, bad_rel)
 
         # Empty / traversal note_id guards never remove the top-level Notes/assets root
         other = self.rt.notes.create_note(title="Keep Media", kind="note", schema_version=2)
@@ -180,7 +188,7 @@ class TestNotesV2Assets(unittest.TestCase):
         )
         self.assertTrue(kept_res["ok"])
         kept_dir = brain_dir / "Notes" / "assets" / other["note_id"]
-        for bad_id in ("", ".", "..", "../Notes"):
+        for bad_id in ("", ".", "..", "../Notes", "a..b", "a/b"):
             self.rt.notes.assets.delete_note_asset_files(brain_dir, bad_id)
         self.assertTrue(kept_dir.is_dir())
 

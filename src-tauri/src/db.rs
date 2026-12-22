@@ -92,6 +92,110 @@ pub struct HistoryEntry {
     pub visited_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationRow {
+    pub id: String,
+    pub created_at: String,
+    pub source_kind: String,
+    pub source_id: String,
+    pub origin: String,
+    pub profile_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub tab_id: Option<String>,
+    pub page_url: String,
+    pub title: String,
+    pub body: String,
+    pub tag: String,
+    pub require_interaction: bool,
+    pub silent: bool,
+    pub read_at: Option<String>,
+    pub dismissed_at: Option<String>,
+    pub clicked_at: Option<String>,
+    pub removed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SitePermissionRow {
+    pub origin: String,
+    pub kind: String,
+    pub state: String,
+    pub updated_at: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dnd_start() -> String {
+    "22:00".to_string()
+}
+
+fn default_dnd_end() -> String {
+    "08:00".to_string()
+}
+
+fn default_retention_days() -> i64 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NotificationSettings {
+    #[serde(default = "default_true")]
+    pub master_enabled: bool,
+    #[serde(default = "default_true")]
+    pub banners_enabled: bool,
+    #[serde(default = "default_true")]
+    pub os_enabled: bool,
+    #[serde(default = "default_true")]
+    pub badge_enabled: bool,
+    pub dnd_enabled: bool,
+    pub dnd_until: Option<String>,
+    pub dnd_schedule_enabled: bool,
+    #[serde(default = "default_dnd_start")]
+    pub dnd_schedule_start: String,
+    #[serde(default = "default_dnd_end")]
+    pub dnd_schedule_end: String,
+    #[serde(default = "default_true")]
+    pub mail_enabled: bool,
+    #[serde(default = "default_true")]
+    pub mail_include_subject: bool,
+    #[serde(default = "default_true")]
+    pub system_enabled: bool,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: i64,
+    pub os_permission_hint_dismissed: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            master_enabled: true,
+            banners_enabled: true,
+            os_enabled: true,
+            badge_enabled: true,
+            dnd_enabled: false,
+            dnd_until: None,
+            dnd_schedule_enabled: false,
+            dnd_schedule_start: default_dnd_start(),
+            dnd_schedule_end: default_dnd_end(),
+            mail_enabled: true,
+            mail_include_subject: true,
+            system_enabled: true,
+            retention_days: 30,
+            os_permission_hint_dismissed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationListResponse {
+    pub items: Vec<NotificationRow>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub unread_count: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationDetail {
     pub conversation: Conversation,
@@ -112,6 +216,96 @@ pub fn now_epoch_secs_str() -> String {
         .unwrap_or_default()
         .as_secs();
     format!("{}", secs)
+}
+
+pub fn now_epoch_micros_monotonic() -> u128 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_MICROS: AtomicU64 = AtomicU64::new(0);
+    let raw = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    let mut prev = LAST_MICROS.load(Ordering::Relaxed);
+    loop {
+        let next = if raw > prev { raw } else { prev.saturating_add(1) };
+        match LAST_MICROS.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next as u128,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+pub fn epoch_micros_to_rfc3339(total_micros: u128) -> String {
+    let secs = (total_micros / 1_000_000) as i64;
+    let micros = (total_micros % 1_000_000) as u32;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = (sod / 3600) as u32;
+    let min = ((sod % 3600) / 60) as u32;
+    let sec = (sod % 60) as u32;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        year, month, day, hour, min, sec, micros
+    )
+}
+
+pub fn now_rfc3339_utc() -> String {
+    epoch_micros_to_rfc3339(now_epoch_micros_monotonic())
+}
+
+pub fn rfc3339_to_epoch_secs(s: &str) -> Option<i64> {
+    let clean = s.trim();
+    if clean.len() < 19 {
+        return None;
+    }
+    let bytes = clean.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let year: i64 = clean[0..4].parse().ok()?;
+    let month: i64 = clean[5..7].parse().ok()?;
+    let day: i64 = clean[8..10].parse().ok()?;
+    let hour: i64 = clean[11..13].parse().ok()?;
+    let min: i64 = clean[14..16].parse().ok()?;
+    let sec: i64 = clean[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+pub fn gen_notification_id() -> String {
+    gen_id("notif")
 }
 
 fn gen_id(prefix: &str) -> String {
@@ -413,6 +607,42 @@ impl DbState {
                 [],
             )?;
         }
+
+        // Additive v0.36 notifications + site permissions schema
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS notifications (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                source_id TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT '',
+                profile_id TEXT,
+                conversation_id TEXT,
+                tab_id TEXT,
+                page_url TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                tag TEXT NOT NULL DEFAULT '',
+                require_interaction INTEGER NOT NULL DEFAULT 0,
+                silent INTEGER NOT NULL DEFAULT 0,
+                read_at TEXT,
+                dismissed_at TEXT,
+                clicked_at TEXT,
+                removed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_notifications_conv ON notifications(conversation_id);
+
+            CREATE TABLE IF NOT EXISTS site_permissions (
+                origin TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                state TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (origin, kind)
+            );
+            ",
+        )?;
 
         Ok(())
     }
@@ -1675,6 +1905,591 @@ impl DbState {
         tx.commit()?;
         Ok(())
     }
+
+    fn row_to_notification(row: &rusqlite::Row<'_>) -> SqlResult<NotificationRow> {
+        Ok(NotificationRow {
+            id: row.get(0)?,
+            created_at: row.get(1)?,
+            source_kind: row.get(2)?,
+            source_id: row.get(3)?,
+            origin: row.get(4)?,
+            profile_id: row.get(5)?,
+            conversation_id: row.get(6)?,
+            tab_id: row.get(7)?,
+            page_url: row.get(8)?,
+            title: row.get(9)?,
+            body: row.get(10)?,
+            tag: row.get(11)?,
+            require_interaction: row.get::<_, i64>(12)? != 0,
+            silent: row.get::<_, i64>(13)? != 0,
+            read_at: row.get(14)?,
+            dismissed_at: row.get(15)?,
+            clicked_at: row.get(16)?,
+            removed_at: row.get(17)?,
+        })
+    }
+
+    pub fn get_notification_settings(&self) -> SqlResult<NotificationSettings> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'notifications_settings_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut settings = raw
+            .and_then(|s| serde_json::from_str::<NotificationSettings>(&s).ok())
+            .unwrap_or_default();
+        if !matches!(settings.retention_days, 7 | 30 | 90) {
+            settings.retention_days = 30;
+        }
+        Ok(settings)
+    }
+
+    pub fn set_notification_settings(
+        &self,
+        settings: &NotificationSettings,
+    ) -> SqlResult<NotificationSettings> {
+        let mut clean = settings.clone();
+        if !matches!(clean.retention_days, 7 | 30 | 90) {
+            clean.retention_days = 30;
+        }
+        let encoded = serde_json::to_string(&clean).unwrap_or_else(|_| "{}".to_string());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('notifications_settings_v1', ?1)",
+            params![encoded],
+        )?;
+        Ok(clean)
+    }
+
+    pub fn get_notification(&self, id: &str) -> SqlResult<Option<NotificationRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, created_at, source_kind, source_id, origin, profile_id,
+                    conversation_id, tab_id, page_url, title, body, tag,
+                    require_interaction, silent, read_at, dismissed_at, clicked_at, removed_at
+             FROM notifications
+             WHERE id = ?1",
+            params![id],
+            Self::row_to_notification,
+        )
+        .optional()
+    }
+
+    /// Inserts `row`, or replaces an existing unread non-removed web row matching `(origin, tag)` in place.
+    /// Returns `(saved_row, was_replaced)`.
+    pub fn insert_or_replace_notification(
+        &self,
+        row: &NotificationRow,
+    ) -> SqlResult<(NotificationRow, bool)> {
+        let conn = self.conn.lock().unwrap();
+        if row.source_kind == "web" && !row.tag.is_empty() && !row.origin.is_empty() {
+            let existing_id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM notifications
+                     WHERE source_kind = 'web'
+                       AND origin = ?1
+                       AND tag = ?2
+                       AND removed_at IS NULL
+                       AND read_at IS NULL
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1",
+                    params![row.origin, row.tag],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(eid) = existing_id {
+                conn.execute(
+                    "UPDATE notifications
+                     SET created_at = ?2,
+                         conversation_id = ?3,
+                         tab_id = ?4,
+                         page_url = ?5,
+                         title = ?6,
+                         body = ?7,
+                         require_interaction = ?8,
+                         silent = ?9,
+                         dismissed_at = NULL,
+                         clicked_at = NULL
+                     WHERE id = ?1",
+                    params![
+                        eid,
+                        row.created_at,
+                        row.conversation_id,
+                        row.tab_id,
+                        row.page_url,
+                        row.title,
+                        row.body,
+                        if row.require_interaction { 1 } else { 0 },
+                        if row.silent { 1 } else { 0 },
+                    ],
+                )?;
+                let mut updated = row.clone();
+                updated.id = eid;
+                updated.read_at = None;
+                updated.dismissed_at = None;
+                updated.clicked_at = None;
+                updated.removed_at = None;
+                return Ok((updated, true));
+            }
+        }
+
+        conn.execute(
+            "INSERT INTO notifications (
+                id, created_at, source_kind, source_id, origin, profile_id,
+                conversation_id, tab_id, page_url, title, body, tag,
+                require_interaction, silent, read_at, dismissed_at, clicked_at, removed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                row.id,
+                row.created_at,
+                row.source_kind,
+                row.source_id,
+                row.origin,
+                row.profile_id,
+                row.conversation_id,
+                row.tab_id,
+                row.page_url,
+                row.title,
+                row.body,
+                row.tag,
+                if row.require_interaction { 1 } else { 0 },
+                if row.silent { 1 } else { 0 },
+                row.read_at,
+                row.dismissed_at,
+                row.clicked_at,
+                row.removed_at,
+            ],
+        )?;
+        Ok((row.clone(), false))
+    }
+
+    pub fn list_notifications(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        filter: &str,
+        unlocked_profile_id: Option<&str>,
+    ) -> SqlResult<(Vec<NotificationRow>, Option<String>, bool)> {
+        let conn = self.conn.lock().unwrap();
+        let cap = limit.clamp(1, 200);
+        let fetch_limit = (cap + 1) as i64;
+        let unread_only = filter.trim().eq_ignore_ascii_case("unread");
+        let (cursor_ts, cursor_id) = match cursor.and_then(|c| c.split_once('|')) {
+            Some((ts, cid)) => (Some(ts.to_string()), Some(cid.to_string())),
+            None => (None, None),
+        };
+        let profile_param = unlocked_profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut sql = String::from(
+            "SELECT id, created_at, source_kind, source_id, origin, profile_id,
+                    conversation_id, tab_id, page_url, title, body, tag,
+                    require_interaction, silent, read_at, dismissed_at, clicked_at, removed_at
+             FROM notifications
+             WHERE removed_at IS NULL
+               AND (profile_id IS NULL OR profile_id = '' OR (?1 IS NOT NULL AND profile_id = ?1))",
+        );
+        if unread_only {
+            sql.push_str(" AND read_at IS NULL");
+        }
+        if cursor_ts.is_some() {
+            sql.push_str(" AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))");
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?4");
+
+        let mut rows: Vec<NotificationRow> = if let (Some(cts), Some(cid)) = (cursor_ts, cursor_id) {
+            let mut stmt = conn.prepare(&sql)?;
+            let out = stmt
+                .query_map(
+                    params![profile_param, cts, cid, fetch_limit],
+                    Self::row_to_notification,
+                )?
+                .collect::<SqlResult<Vec<_>>>()?;
+            out
+        } else {
+            let sql_nc = sql.replace("LIMIT ?4", "LIMIT ?2");
+            let mut stmt = conn.prepare(&sql_nc)?;
+            let out = stmt
+                .query_map(params![profile_param, fetch_limit], Self::row_to_notification)?
+                .collect::<SqlResult<Vec<_>>>()?;
+            out
+        };
+
+        let has_more = rows.len() > cap;
+        if has_more {
+            rows.truncate(cap);
+        }
+        let next_cursor = if has_more {
+            rows.last().map(|r| format!("{}|{}", r.created_at, r.id))
+        } else {
+            None
+        };
+        Ok((rows, next_cursor, has_more))
+    }
+
+    pub fn unread_notification_count(&self, unlocked_profile_id: Option<&str>) -> SqlResult<i64> {
+        let conn = self.conn.lock().unwrap();
+        let profile_param = unlocked_profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        conn.query_row(
+            "SELECT COUNT(*) FROM notifications
+             WHERE removed_at IS NULL
+               AND read_at IS NULL
+               AND (profile_id IS NULL OR profile_id = '' OR (?1 IS NOT NULL AND profile_id = ?1))",
+            params![profile_param],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn mark_notifications_read(
+        &self,
+        ids: Option<&[String]>,
+        all: bool,
+        unlocked_profile_id: Option<&str>,
+    ) -> SqlResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let now_ts = now_rfc3339_utc();
+        let profile_param = unlocked_profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut affected = Vec::new();
+        if all {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM notifications
+                 WHERE removed_at IS NULL
+                   AND read_at IS NULL
+                   AND (profile_id IS NULL OR profile_id = '' OR (?1 IS NOT NULL AND profile_id = ?1))",
+            )?;
+            let id_rows = stmt.query_map(params![profile_param], |r| r.get::<_, String>(0))?;
+            for r in id_rows.flatten() {
+                affected.push(r);
+            }
+            conn.execute(
+                "UPDATE notifications
+                 SET read_at = COALESCE(read_at, ?1)
+                 WHERE removed_at IS NULL
+                   AND read_at IS NULL
+                   AND (profile_id IS NULL OR profile_id = '' OR (?2 IS NOT NULL AND profile_id = ?2))",
+                params![now_ts, profile_param],
+            )?;
+        } else if let Some(list) = ids {
+            for id in list {
+                let changed = conn.execute(
+                    "UPDATE notifications SET read_at = COALESCE(read_at, ?2)
+                     WHERE id = ?1 AND read_at IS NULL",
+                    params![id, now_ts],
+                )?;
+                if changed > 0 {
+                    affected.push(id.clone());
+                }
+            }
+        }
+        Ok(affected)
+    }
+
+    pub fn dismiss_notification(&self, id: &str) -> SqlResult<Option<NotificationRow>> {
+        let now_ts = now_rfc3339_utc();
+        {
+            let conn = self.conn.lock().unwrap();
+            let changed = conn.execute(
+                "UPDATE notifications
+                 SET dismissed_at = COALESCE(dismissed_at, ?2),
+                     read_at = COALESCE(read_at, ?2)
+                 WHERE id = ?1",
+                params![id, now_ts],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+        }
+        self.get_notification(id)
+    }
+
+    pub fn remove_notification(&self, id: &str) -> SqlResult<bool> {
+        let now_ts = now_rfc3339_utc();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE notifications
+             SET removed_at = COALESCE(removed_at, ?2),
+                 read_at = COALESCE(read_at, ?2)
+             WHERE id = ?1 AND removed_at IS NULL",
+            params![id, now_ts],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn restore_notification(&self, id: &str) -> SqlResult<Option<NotificationRow>> {
+        {
+            let conn = self.conn.lock().unwrap();
+            let changed = conn.execute(
+                "UPDATE notifications SET removed_at = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+        }
+        self.get_notification(id)
+    }
+
+    pub fn clear_all_notifications(&self, unlocked_profile_id: Option<&str>) -> SqlResult<Vec<String>> {
+        let now_ts = now_rfc3339_utc();
+        let profile_param = unlocked_profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM notifications
+             WHERE removed_at IS NULL
+               AND (profile_id IS NULL OR profile_id = '' OR (?1 IS NOT NULL AND profile_id = ?1))",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![profile_param], |r| r.get::<_, String>(0))?
+            .collect::<SqlResult<Vec<_>>>()?;
+        conn.execute(
+            "UPDATE notifications
+             SET removed_at = COALESCE(removed_at, ?1),
+                 read_at = COALESCE(read_at, ?1)
+             WHERE removed_at IS NULL
+               AND (profile_id IS NULL OR profile_id = '' OR (?2 IS NOT NULL AND profile_id = ?2))",
+            params![now_ts, profile_param],
+        )?;
+        Ok(ids)
+    }
+
+    pub fn purge_notifications_for_profile(&self, profile_id: &str) -> SqlResult<usize> {
+        let pid = profile_id.trim();
+        if pid.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM notifications WHERE profile_id = ?1",
+            params![pid],
+        )
+    }
+
+    /// Retention purge: keeps at most `retention_days` OR newest `max_rows`, whichever is smaller.
+    pub fn purge_expired_notifications_at(
+        &self,
+        retention_days: i64,
+        max_rows: usize,
+        now_secs: i64,
+    ) -> SqlResult<usize> {
+        let days = retention_days.max(1);
+        let cutoff_secs = now_secs.saturating_sub(days * 86_400).max(0) as u128;
+        let cutoff_rfc = epoch_micros_to_rfc3339(cutoff_secs * 1_000_000);
+        let conn = self.conn.lock().unwrap();
+        let mut deleted = conn.execute(
+            "DELETE FROM notifications WHERE created_at < ?1",
+            params![cutoff_rfc],
+        )?;
+        let cap = max_rows as i64;
+        if cap > 0 {
+            deleted += conn.execute(
+                "DELETE FROM notifications
+                 WHERE id NOT IN (
+                     SELECT id FROM notifications ORDER BY created_at DESC, id DESC LIMIT ?1
+                 )",
+                params![cap],
+            )?;
+        } else {
+            deleted += conn.execute("DELETE FROM notifications", [])?;
+        }
+        Ok(deleted)
+    }
+
+    pub fn purge_expired_notifications(
+        &self,
+        retention_days: i64,
+        max_rows: usize,
+    ) -> SqlResult<usize> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.purge_expired_notifications_at(retention_days, max_rows, now_secs)
+    }
+
+    /// Marks notification clicked/read/dismissed and resolves/reopens its target tab if conversation exists.
+    /// Returns `Some((updated_row, reopened_tab_opt, conversation_missing))`.
+    pub fn activate_notification_db(
+        &self,
+        id: &str,
+    ) -> SqlResult<Option<(NotificationRow, Option<BrowserTab>, bool)>> {
+        let now_ts = now_rfc3339_utc();
+        let (row_after_mark, conv_exists, tab_open_in_conv) = {
+            let conn = self.conn.lock().unwrap();
+            let exists: Option<NotificationRow> = conn
+                .query_row(
+                    "SELECT id, created_at, source_kind, source_id, origin, profile_id,
+                            conversation_id, tab_id, page_url, title, body, tag,
+                            require_interaction, silent, read_at, dismissed_at, clicked_at, removed_at
+                     FROM notifications WHERE id = ?1",
+                    params![id],
+                    Self::row_to_notification,
+                )
+                .optional()?;
+            let Some(mut row) = exists else {
+                return Ok(None);
+            };
+            conn.execute(
+                "UPDATE notifications
+                 SET clicked_at = COALESCE(clicked_at, ?2),
+                     read_at = COALESCE(read_at, ?2),
+                     dismissed_at = COALESCE(dismissed_at, ?2)
+                 WHERE id = ?1",
+                params![id, now_ts],
+            )?;
+            if row.clicked_at.is_none() {
+                row.clicked_at = Some(now_ts.clone());
+            }
+            if row.read_at.is_none() {
+                row.read_at = Some(now_ts.clone());
+            }
+            if row.dismissed_at.is_none() {
+                row.dismissed_at = Some(now_ts);
+            }
+
+            let conv_exists = match row.conversation_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(cid) => {
+                    let c: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM conversations WHERE id = ?1",
+                        params![cid],
+                        |r| r.get(0),
+                    )?;
+                    c > 0
+                }
+                None => false,
+            };
+
+            let tab_open_in_conv = if conv_exists {
+                if let (Some(cid), Some(tid)) = (
+                    row.conversation_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    row.tab_id.as_deref().filter(|s| !s.trim().is_empty()),
+                ) {
+                    let c: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM tabs WHERE id = ?1 AND conversation_id = ?2 AND is_open = 1",
+                        params![tid, cid],
+                        |r| r.get(0),
+                    )?;
+                    c > 0
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            (row, conv_exists, tab_open_in_conv)
+        };
+
+        if !conv_exists {
+            let is_system_internal = row_after_mark.source_kind == "system";
+            return Ok(Some((row_after_mark, None, !is_system_internal)));
+        }
+
+        if tab_open_in_conv {
+            return Ok(Some((row_after_mark, None, false)));
+        }
+
+        // Tab was closed while conversation still exists -> reopen page_url when http(s) or mail message
+        let mut updated_row = row_after_mark;
+        let page_url = updated_row.page_url.trim().to_string();
+        if let Some(cid) = updated_row.conversation_id.clone() {
+            if page_url.starts_with("https://")
+                || page_url.starts_with("http://")
+                || page_url.starts_with("satzmail://")
+            {
+                let (reopened_tab, _) = self.open_tab(&cid, &page_url, Some(&updated_row.title))?;
+                updated_row.tab_id = Some(reopened_tab.id.clone());
+                let conn = self.conn.lock().unwrap();
+                let _ = conn.execute(
+                    "UPDATE notifications SET tab_id = ?2 WHERE id = ?1",
+                    params![updated_row.id, reopened_tab.id],
+                );
+                return Ok(Some((updated_row, Some(reopened_tab), false)));
+            }
+        }
+        Ok(Some((updated_row, None, false)))
+    }
+
+    pub fn get_site_permission(&self, origin: &str, kind: &str) -> SqlResult<String> {
+        let conn = self.conn.lock().unwrap();
+        let res: Option<String> = conn
+            .query_row(
+                "SELECT state FROM site_permissions WHERE origin = ?1 AND kind = ?2",
+                params![origin, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(res.unwrap_or_else(|| "ask".to_string()))
+    }
+
+    pub fn set_site_permission(
+        &self,
+        origin: &str,
+        kind: &str,
+        state: &str,
+    ) -> SqlResult<SitePermissionRow> {
+        let now_ts = now_rfc3339_utc();
+        let clean_state = match state.trim().to_ascii_lowercase().as_str() {
+            "allow" => "allow",
+            "block" => "block",
+            _ => "ask",
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO site_permissions (origin, kind, state, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![origin, kind, clean_state, now_ts],
+        )?;
+        Ok(SitePermissionRow {
+            origin: origin.to_string(),
+            kind: kind.to_string(),
+            state: clean_state.to_string(),
+            updated_at: now_ts,
+        })
+    }
+
+    pub fn remove_site_permission(&self, origin: &str, kind: &str) -> SqlResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM site_permissions WHERE origin = ?1 AND kind = ?2",
+            params![origin, kind],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_site_permissions(&self, kind: &str) -> SqlResult<Vec<SitePermissionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT origin, kind, state, updated_at
+             FROM site_permissions
+             WHERE kind = ?1
+             ORDER BY updated_at DESC, origin ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![kind], |r| {
+                Ok(SitePermissionRow {
+                    origin: r.get(0)?,
+                    kind: r.get(1)?,
+                    state: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -2343,5 +3158,157 @@ mod tests {
         assert_eq!(list[2].origin, "drives");
         assert_eq!(list[3].origin, "notes");
         assert_eq!(list[4].origin, "settings");
+    }
+
+    #[test]
+    fn test_v036_additive_migration_on_existing_satz_db_copy() {
+        let tmp = std::env::temp_dir().join(format!(
+            "satz_mig_v036_test_{}_{}",
+            std::process::id(),
+            now_epoch_micros_monotonic()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let orig_db = tmp.join("satz_pre_v036.db");
+        let copy_db = tmp.join("satz_copy.db");
+
+        // Build a pre-v0.36 v2 database without `notifications` or `site_permissions`.
+        {
+            let conn = Connection::open(&orig_db).unwrap();
+            conn.execute_batch(
+                "
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO meta (key, value) VALUES ('schema_version', '2');
+                INSERT INTO meta (key, value) VALUES ('v05_unseeded_bookmarks', '1');
+                CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                    pinned INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT 'chat',
+                    created_at TEXT NOT NULL, last_active_at TEXT NOT NULL, summary TEXT NULL
+                );
+                CREATE TABLE tabs (
+                    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0,
+                    url TEXT NOT NULL, title TEXT NOT NULL, is_open INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'site',
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+                CREATE TABLE sources (
+                    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, tab_id TEXT NULL,
+                    url TEXT NOT NULL, title TEXT NOT NULL, domain TEXT NOT NULL,
+                    in_context INTEGER NOT NULL DEFAULT 1, added_at TEXT NOT NULL,
+                    captured_at TEXT NULL, text_chars INTEGER NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+                    content TEXT NOT NULL, model TEXT NULL, source_ids_json TEXT NULL, created_at TEXT NOT NULL,
+                    citations_ok INTEGER NULL, citations_flagged INTEGER NULL, citation_check_json TEXT NULL, extras_json TEXT NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+                CREATE TABLE bookmarks (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL,
+                    position INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, favicon_url TEXT NULL
+                );
+                CREATE TABLE history_log (
+                    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, tab_id TEXT NULL,
+                    url TEXT NOT NULL, title TEXT NOT NULL, visited_at TEXT NOT NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+                INSERT INTO conversations (id, title, status, pinned, origin, created_at, last_active_at)
+                VALUES ('conv-existing-1', 'Saved Research', 'active', 1, 'chat', '1700000100', '1700000200');
+                INSERT INTO tabs (id, conversation_id, position, url, title, is_open, created_at, kind)
+                VALUES ('tab-existing-1', 'conv-existing-1', 0, 'https://example.org/doc', 'Doc', 1, '1700000100', 'site');
+                INSERT INTO messages (id, conversation_id, role, content, created_at)
+                VALUES ('msg-1', 'conv-existing-1', 'user', 'Keep my data intact', '1700000150');
+                ",
+            )
+            .unwrap();
+        }
+
+        // Copy the existing DB and run DbState::init on the copy.
+        std::fs::copy(&orig_db, &copy_db).unwrap();
+        let migrated = DbState::init(copy_db.clone()).unwrap();
+
+        let detail = migrated.get_conversation("conv-existing-1").unwrap();
+        assert_eq!(detail.conversation.title, "Saved Research");
+        assert_eq!(detail.tabs.len(), 1);
+        assert_eq!(detail.tabs[0].url, "https://example.org/doc");
+        assert_eq!(detail.messages.len(), 1);
+        assert_eq!(detail.messages[0].content, "Keep my data intact");
+
+        let conn = migrated.conn.lock().unwrap();
+        let has_notif_tbl: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='notifications'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_perm_tbl: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='site_permissions'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_notifications_created', 'idx_notifications_conv')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_notif_tbl, 1);
+        assert_eq!(has_perm_tbl, 1);
+        assert_eq!(idx_count, 2);
+
+        drop(conn);
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_site_permissions_table_and_crud() {
+        let conn = Connection::open_in_memory().unwrap();
+        DbState::init_connection(&conn).unwrap();
+        let state = DbState {
+            conn: Mutex::new(conn),
+            db_path: PathBuf::from(":memory:"),
+        };
+
+        assert_eq!(
+            state.get_site_permission("https://meet.example", "camera").unwrap(),
+            "ask"
+        );
+        let row = state
+            .set_site_permission("https://meet.example", "camera_microphone", "allow")
+            .unwrap();
+        assert_eq!(row.origin, "https://meet.example");
+        assert_eq!(row.kind, "camera_microphone");
+        assert_eq!(row.state, "allow");
+        assert_eq!(
+            state
+                .get_site_permission("https://meet.example", "camera_microphone")
+                .unwrap(),
+            "allow"
+        );
+
+        let listed = state.list_site_permissions("camera_microphone").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].origin, "https://meet.example");
+
+        let upd = state
+            .set_site_permission("https://meet.example", "camera_microphone", "block")
+            .unwrap();
+        assert_eq!(upd.state, "block");
+        assert!(state
+            .remove_site_permission("https://meet.example", "camera_microphone")
+            .unwrap());
+        assert_eq!(
+            state
+                .get_site_permission("https://meet.example", "camera_microphone")
+                .unwrap(),
+            "ask"
+        );
     }
 }

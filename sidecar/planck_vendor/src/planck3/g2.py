@@ -265,7 +265,8 @@ def train(points_path: Path, emb_dir: Path, encoder_name: str, out_dir: Path, se
             continue
         best, bad = acc, 0
         torch.save({"model": model.state_dict(), "dim": E.shape[1], "encoder": encoder_name, "seed": seed}, out_dir / "head.pt")
-    ck = torch.load(out_dir / "head.pt", map_location=device)
+    from .ckpt_io import safe_torch_load
+    ck = safe_torch_load(out_dir / "head.pt", map_location=device)
     model.load_state_dict(ck["model"])
     T = _fit_temperature(model, va, E, index, device)
     ck["temperature"] = T
@@ -367,9 +368,10 @@ class PlanckPolicy(Policy):
     def __init__(self, head_path: str, checkpoint: str | None = None, tokenizer: str | None = None):
         super().__init__()
         import torch
+        from .ckpt_io import safe_torch_load
         from .encoders import make_encoder
         self.torch = torch
-        ck = torch.load(head_path, map_location="cpu", weights_only=False)
+        ck = safe_torch_load(head_path, map_location="cpu")
         self.encoder_name = ck["encoder"]
         self.name = f"planck-g2:{self.encoder_name}"
         self.enc = make_encoder(self.encoder_name, checkpoint=checkpoint, tokenizer=tokenizer)
@@ -519,7 +521,8 @@ def train_v2(points_path: Path, emb_dir: Path, encoder_name: str, out_dir: Path,
             continue
         best, bad = acc, 0
         torch.save({"model": model.state_dict()}, out_dir / "choice.pt")
-    model.load_state_dict(torch.load(out_dir / "choice.pt", map_location=device)["model"])
+    from .ckpt_io import safe_torch_load
+    model.load_state_dict(safe_torch_load(out_dir / "choice.pt", map_location=device)["model"])
     # temperature on validation points with a right candidate
     best_t, best_nll = 1.0, math.inf
     raw = _choice_probs(model, va_pos, E, index, device, 1.0)
@@ -587,7 +590,8 @@ class PlanckPolicyV2(PlanckPolicy):
     def __init__(self, head_path: str, checkpoint: str | None = None, tokenizer: str | None = None):
         super().__init__(head_path, checkpoint, tokenizer)
         import torch
-        ck = torch.load(head_path, map_location="cpu", weights_only=False)
+        from .ckpt_io import safe_torch_load
+        ck = safe_torch_load(head_path, map_location="cpu")
         self.name = f"planck-g2v2:{self.encoder_name}"
         self.tau = float(ck["tau"])
         g = ck["gate"]
@@ -632,8 +636,9 @@ class PlanckPolicyV2(PlanckPolicy):
 
 
 def load_policy(head_path: str, checkpoint=None, tokenizer=None):
-    import torch
-    ck = torch.load(head_path, map_location="cpu", weights_only=False)
+    from .ckpt_io import safe_torch_load
+
+    ck = safe_torch_load(head_path, map_location="cpu")
     cls = PlanckPolicyV2 if ck.get("version") == 2 else PlanckPolicy
     return cls(head_path, checkpoint=checkpoint, tokenizer=tokenizer)
 

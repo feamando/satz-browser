@@ -155,18 +155,18 @@ class TestGoogleOAuthAndXOAuth2(unittest.TestCase):
         redirect_uri = qs["redirect_uri"]
         self.assertTrue(redirect_uri.startswith("http://127.0.0.1:"))
 
-        # 1. Wrong CSRF state gets rejected cleanly over loopback callback
+        # 1. Wrong CSRF state gets rejected cleanly with HTTP 400 WITHOUT aborting the pending session or listener
         bad_cb = f"{redirect_uri}?code=auth-code-123&state=wrong-state"
         try:
             urllib.request.urlopen(bad_cb, timeout=5.0)
             self.fail("Expected HTTP 400 for bad OAuth state")
         except urllib.error.HTTPError as he:
             self.assertEqual(he.code, 400)
+        pending_st = self.rt.google_auth.get_status(session_id=start["session_id"])
+        self.assertEqual(pending_st["session"]["status"], "pending")
 
-        # Restart a fresh loopback session and complete callback as browser tab would
-        start2 = self.rt.google_auth.start_login(connect_gmail=True)
-        qs2 = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(start2["auth_url"]).query))
-        good_cb = f"{qs2['redirect_uri']}?{urllib.parse.urlencode({'code': 'auth-code-456', 'state': qs2['state']})}"
+        # Complete the SAME session right afterward using its valid state
+        good_cb = f"{redirect_uri}?{urllib.parse.urlencode({'code': 'auth-code-456', 'state': qs['state']})}"
         with urllib.request.urlopen(good_cb, timeout=5.0) as resp:
             self.assertEqual(resp.status, 200)
             html_body = resp.read().decode("utf-8")
@@ -179,9 +179,9 @@ class TestGoogleOAuthAndXOAuth2(unittest.TestCase):
             .rstrip(b"=")
             .decode("ascii")
         )
-        self.assertEqual(qs2["code_challenge"], expected_challenge)
+        self.assertEqual(qs["code_challenge"], expected_challenge)
 
-        st = self.rt.google_auth.get_status(session_id=start2["session_id"])
+        st = self.rt.google_auth.get_status(session_id=start["session_id"])
         self.assertTrue(st["signed_in"])
         self.assertEqual(st["email"], "nikita@gmail.com")
         self.assertNotIn("GOCSPX", json.dumps(st))

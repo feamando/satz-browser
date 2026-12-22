@@ -22,7 +22,20 @@ MIN_TRAINING_SAMPLES = 50
 RETRAIN_THRESHOLD = 20
 
 MAX_SEQ_LENGTH = 256
+MAX_MAIL_REGEX_CHARS = 65536
+DEFAULT_MESSAGE_BUDGET_SECONDS = 5.0
 BATCH_SIZE = 16
+
+
+def _cap_mail_regex_input(text: str | None, limit: int = MAX_MAIL_REGEX_CHARS) -> str:
+    """Caps text before regex matching to bound per-message CPU work."""
+    if not text:
+        return ""
+    return text[:limit] if len(text) > limit else text
+
+
+class _MessageBudgetExceeded(TimeoutError):
+    """Internal signal raised when processing a single email exceeds its time budget."""
 LEARNING_RATE = 2e-5
 NUM_EPOCHS = 3
 
@@ -470,7 +483,7 @@ def extract_html_quote_blocks(raw_html: str) -> tuple[str, str]:
     from satz_mail import strip_html_tags
 
     quote_chunks: list[str] = []
-    cleaned = raw_html
+    cleaned = _cap_mail_regex_input(raw_html)
     patterns = [
         re.compile(r'(<div\b[^>]*class=["\'][^"\']*gmail_quote[^"\']*["\'][^>]*>.*)', re.IGNORECASE | re.DOTALL),
         re.compile(r'(<div\b[^>]*id=["\'](?:divRplyFwdMsg|appendonsend)["\'][^>]*>.*)', re.IGNORECASE | re.DOTALL),
@@ -497,16 +510,18 @@ def split_email_parts(
     and Gemma fallback for ambiguous >4,000-character bodies with a second greeting.
     """
     html_quote = ""
-    working_text = (body_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    working_text = _cap_mail_regex_input(body_text).replace("\r\n", "\n").replace("\r", "\n")
 
-    if raw_html and ("gmail_quote" in raw_html or "divRplyFwdMsg" in raw_html or "appendonsend" in raw_html):
-        from satz_mail import strip_html_tags
+    if raw_html:
+        capped_raw_html = _cap_mail_regex_input(raw_html)
+        if "gmail_quote" in capped_raw_html or "divRplyFwdMsg" in capped_raw_html or "appendonsend" in capped_raw_html:
+            from satz_mail import strip_html_tags
 
-        cleaned_html, html_quote = extract_html_quote_blocks(raw_html)
-        if html_quote:
-            stripped_main = strip_html_tags(cleaned_html)
-            if stripped_main:
-                working_text = stripped_main
+            cleaned_html, html_quote = extract_html_quote_blocks(capped_raw_html)
+            if html_quote:
+                stripped_main = strip_html_tags(cleaned_html)
+                if stripped_main:
+                    working_text = _cap_mail_regex_input(stripped_main)
 
     raw_lines = working_text.split("\n")
 
@@ -654,6 +669,7 @@ def extract_signature_metadata(signature_text: str) -> dict[str, str]:
     """
     if not signature_text:
         return {}
+    signature_text = _cap_mail_regex_input(signature_text)
     meta: dict[str, str] = {}
     phone_m = re.search(r"(?:tel\.?|phone|mobil|mobile|fon|t)?[:\s]*(\+?\d[\d\s().\-/]{7,}\d)", signature_text, re.IGNORECASE)
     if phone_m:
@@ -721,7 +737,7 @@ def extract_information_fields(
     `order_number`, `tracking_number`, `tracking_url`, `merchant`, `status`, `total`.
     Calls `reader_fn` (Hertz) if `order_number` or `status` is missing, accepting confidence >= 0.6.
     """
-    combined = f"{subject}\n{new_text}".strip()
+    combined = _cap_mail_regex_input(f"{subject}\n{new_text}".strip())
     out: dict[str, tuple[str, str, float]] = {}
 
     # 1. Order number
@@ -824,7 +840,7 @@ def extract_promotion_fields(
     `voucher_code`, `discount_value`, `expiry`, `company`.
     Calls `reader_fn` (Hertz) if `expiry` is missing, accepting confidence >= 0.6.
     """
-    combined = f"{subject}\n{new_text}".strip()
+    combined = _cap_mail_regex_input(f"{subject}\n{new_text}".strip())
     out: dict[str, tuple[str, str, float]] = {}
 
     for pat in VOUCHER_CODE_PATTERNS:
@@ -882,8 +898,8 @@ def detect_email_action_heuristic(subject: str, new_text: str) -> dict[str, Any]
     """
     Deterministic fallback for `{needs_reply, due_date, ask}` when Gemma is not loaded.
     """
-    combined = f"{subject}\n{new_text}".strip()
-    has_question = "?" in new_text or bool(
+    combined = _cap_mail_regex_input(f"{subject}\n{new_text}".strip())
+    has_question = "?" in combined or bool(
         re.search(
             r"\b(?:can\s+you|could\s+you|please\s+let\s+me\s+know|please\s+confirm|kannst\s+du|können\s+sie|bitte\s+um\s+rückmeldung|bitte\s+bestätigen)\b",
             combined,
@@ -963,8 +979,9 @@ class SatzMailPipeline:
         self.auto_wake = start_worker
 
         self.lock = threading.RLock()
-        self._queue: list[str] = []
+        self._queue: list[Any] = []
         self._translation_queue: list[dict[str, Any]] = []
+        self._sync_batches: dict[str, dict[str, Any]] = {}
         self._wake_event = threading.Event()
         self.processing_done = 0
         self.processing_total = 0
@@ -1035,10 +1052,14 @@ class SatzMailPipeline:
             if not (mdir / "version.txt").exists() or not (mdir / "config.json").exists():
                 return
             try:
+                from satz_local_models import build_safe_from_pretrained_kwargs
                 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-                self._distilbert_tok = AutoTokenizer.from_pretrained(str(mdir))
-                self._distilbert_model = AutoModelForSequenceClassification.from_pretrained(str(mdir))
+                self._distilbert_tok = AutoTokenizer.from_pretrained(str(mdir), trust_remote_code=False)
+                self._distilbert_model = AutoModelForSequenceClassification.from_pretrained(
+                    str(mdir),
+                    **build_safe_from_pretrained_kwargs(mdir),
+                )
                 self._distilbert_model.to("cpu")
                 self._distilbert_model.eval()
                 self._loaded_model_dir = mdir
@@ -1056,6 +1077,183 @@ class SatzMailPipeline:
                 "model_version": self.model_version,
                 "last_retrain_at": self.last_retrain_at,
             }
+
+    def enqueue_sync_batch(
+        self,
+        message_ids: list[str],
+        *,
+        account_id: str = "",
+        profile_id: str | None = None,
+    ) -> str | None:
+        """Queues newly synced messages as a tracked batch so `email`/`ping` alerts fire on completion."""
+        if not message_ids:
+            return None
+        pm = getattr(self.runtime, "passwords", None)
+        bound_profile_id = (
+            profile_id
+            if profile_id is not None
+            else (pm.active_profile_id if pm is not None and pm.unlocked else None)
+        )
+        if not bound_profile_id:
+            self.enqueue_messages(message_ids, profile_id=None)
+            return None
+        with self.mail.db_lock:
+            conn = self.mail._ensure_connection()
+            placeholders = ",".join("?" for _ in message_ids)
+            rows = conn.execute(
+                f"SELECT id, date FROM messages WHERE id IN ({placeholders}) ORDER BY date DESC",
+                tuple(message_ids),
+            ).fetchall()
+            ordered_ids = [r["id"] for r in rows]
+        if not ordered_ids:
+            return None
+
+        import secrets as _sec
+
+        batch_id = f"mbatch_{_sec.token_hex(6)}"
+        with self.lock:
+            existing = {
+                (item["message_id"] if isinstance(item, dict) else str(item))
+                for item in self._queue
+            }
+            added = [
+                {
+                    "message_id": mid,
+                    "profile_id": bound_profile_id,
+                    "sync_batch_id": batch_id,
+                }
+                for mid in ordered_ids
+                if mid not in existing
+            ]
+            if added:
+                self._sync_batches[batch_id] = {
+                    "profile_id": bound_profile_id,
+                    "account_id": account_id,
+                    "remaining": len(added),
+                    "records": [],
+                }
+                self._queue.extend(added)
+                self.processing_total += len(added)
+                self.is_processing = True
+        if self.auto_wake:
+            self._wake_event.set()
+        return batch_id if added else None
+
+    def _record_sync_batch_result(
+        self,
+        batch_id: str | None,
+        res: dict[str, Any] | None,
+    ) -> None:
+        if not batch_id:
+            return
+        done_batch: dict[str, Any] | None = None
+        with self.lock:
+            batch = self._sync_batches.get(batch_id)
+            if not batch:
+                return
+            if isinstance(res, dict):
+                batch["records"].append(res)
+            batch["remaining"] = int(batch.get("remaining", 0)) - 1
+            if batch["remaining"] <= 0:
+                done_batch = self._sync_batches.pop(batch_id, None)
+        if done_batch:
+            self.emit_mail_notifications(
+                done_batch.get("records") or [],
+                profile_id=done_batch.get("profile_id"),
+                batch_id=batch_id,
+            )
+
+    @staticmethod
+    def build_mail_notification_payloads(
+        records: list[dict[str, Any]],
+        *,
+        profile_id: str | None,
+        batch_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """
+        Formats mail notification payloads strictly for `email` and `ping` items in incoming folders.
+        Never emits `promotion` or `information`. Groups batches > 2 items into one summary.
+        """
+        if not profile_id:
+            return []
+        ignored_folders = {"sent", "[gmail]/sent mail", "drafts", "spam", "trash", "junk"}
+        eligible: list[dict[str, Any]] = []
+        for rec in records or []:
+            if not isinstance(rec, dict):
+                continue
+            label = str(rec.get("label") or "").strip().lower()
+            folder = str(rec.get("folder") or "").strip().lower()
+            if label not in {"email", "ping"}:
+                continue
+            if folder in ignored_folders:
+                continue
+            eligible.append(rec)
+
+        if not eligible:
+            return []
+
+        if len(eligible) > 2:
+            subj = str(eligible[0].get("subject") or "").strip()
+            tag_val = f"mail_batch:{batch_id}" if batch_id else f"mail_batch:{eligible[0].get('message_id') or len(eligible)}"
+            return [
+                {
+                    "kind": "mail",
+                    "source_id": tag_val,
+                    "tab_id": "lane:inbox",
+                    "profile_id": profile_id,
+                    "title": f"{len(eligible)} new emails",
+                    "body": subj,
+                    "tag": tag_val,
+                }
+            ]
+
+        out: list[dict[str, Any]] = []
+        for rec in eligible:
+            mid = str(rec.get("message_id") or "").strip()
+            label = str(rec.get("label") or "email").strip().lower()
+            sender = (
+                str(rec.get("from_name") or "").strip()
+                or str(rec.get("from_addr") or "").strip()
+                or "Mail"
+            )
+            subj = str(rec.get("subject") or "").strip()
+            title = f"New ping from {sender}" if label == "ping" else f"New email from {sender}"
+            out.append(
+                {
+                    "kind": "mail",
+                    "source_id": f"mail:{mid}" if mid else "mail",
+                    "tab_id": "lane:pings" if label == "ping" else "lane:inbox",
+                    "profile_id": profile_id,
+                    "title": title,
+                    "body": subj,
+                    "tag": f"mail:{mid}" if mid else "",
+                }
+            )
+        return out
+
+    def emit_mail_notifications(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        profile_id: str | None,
+        batch_id: str = "",
+    ) -> list[dict[str, Any]]:
+        pm = getattr(self.runtime, "passwords", None)
+        if not profile_id or pm is None or not pm.unlocked or pm.active_profile_id != profile_id:
+            return []
+        payloads = self.build_mail_notification_payloads(
+            records, profile_id=profile_id, batch_id=batch_id
+        )
+        if not payloads:
+            return []
+        bridge_fn = getattr(self.runtime, "call_webview_bridge", None)
+        if callable(bridge_fn):
+            for p in payloads:
+                try:
+                    bridge_fn("POST", "/notifications/ingest_internal", p)
+                except Exception:
+                    pass
+        return payloads
 
     def enqueue_messages(self, message_ids: list[str], profile_id: str | None = None) -> None:
         """
@@ -1267,14 +1465,17 @@ class SatzMailPipeline:
                     self.is_processing = False
                     break
             if job is not None:
+                res_obj: dict[str, Any] | None = None
+                batch_id = job.get("sync_batch_id") if isinstance(job, dict) else None
                 try:
                     if isinstance(job, dict):
-                        res = self.process_single_message(job["message_id"], profile_id=job.get("profile_id"))
+                        res_obj = self.process_single_message(job["message_id"], profile_id=job.get("profile_id"))
                     else:
-                        res = self.process_single_message(str(job))
-                    if res is not None:
+                        res_obj = self.process_single_message(str(job))
+                    if res_obj is not None:
                         processed += 1
                 finally:
+                    self._record_sync_batch_result(batch_id, res_obj)
                     with self.lock:
                         self.processing_done += 1
                         if not self._queue and not self._translation_queue:
@@ -1338,11 +1539,14 @@ class SatzMailPipeline:
                 if job is not None:
                     mid = job["message_id"] if isinstance(job, dict) else str(job)
                     pid = job.get("profile_id") if isinstance(job, dict) else None
+                    batch_id = job.get("sync_batch_id") if isinstance(job, dict) else None
+                    res_obj: dict[str, Any] | None = None
                     try:
-                        self.process_single_message(mid, profile_id=pid)
+                        res_obj = self.process_single_message(mid, profile_id=pid)
                     except Exception as exc:
                         self.runtime.record_error("mail_pipeline", f"{mid}: {exc}")
                     finally:
+                        self._record_sync_batch_result(batch_id, res_obj)
                         with self.lock:
                             self.processing_done += 1
                             if not self._queue and not self._translation_queue:
@@ -1426,7 +1630,7 @@ class SatzMailPipeline:
         3) `unsubscribe_body`: unsubscribe / abbestellen / opt-out / marketing preferences text in body
         4) `sender_local_part`: sender local-part in (`newsletter`, `news`, `deals`, `promo`, `marketing`, `angebote`, `offers`, or `noreply` + discount)
         """
-        combined = f"{subject or ''}\n{body_text or ''}"
+        combined = _cap_mail_regex_input(f"{subject or ''}\n{body_text or ''}")
         signals: list[str] = []
 
         # 1. Code pattern: [A-Z0-9]{5,} next to code / gutschein / voucher
@@ -1470,7 +1674,7 @@ class SatzMailPipeline:
             r"\b(?:unsubscribe|abbestellen|newsletter\s+abmelden|abmelden|opt[\s-]?out|marketing\s+preferences|manage\s+preferences|stop\s+receiving\s+marketing)\b",
             re.IGNORECASE,
         )
-        if unsub_re.search(body_text or ""):
+        if unsub_re.search(_cap_mail_regex_input(body_text)):
             signals.append("unsubscribe_body")
 
         # 4. Sender local-part in (`newsletter`, `news`, `deals`, `promo`, `marketing`, `angebote`, `offers`, `noreply` + discount)
@@ -1790,13 +1994,17 @@ class SatzMailPipeline:
             if not os.environ.get("SATZ_FAST_TEST_TRAIN"):
                 try:
                     import torch
+                    from satz_local_models import build_safe_from_pretrained_kwargs
                     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-                    tok = AutoTokenizer.from_pretrained("distilbert-base-uncased", local_files_only=True)
+                    tok = AutoTokenizer.from_pretrained("distilbert-base-uncased", local_files_only=True, trust_remote_code=False)
                     model = AutoModelForSequenceClassification.from_pretrained(
                         "distilbert-base-uncased",
-                        num_labels=4,
-                        local_files_only=True,
+                        **build_safe_from_pretrained_kwargs(
+                            "distilbert-base-uncased",
+                            num_labels=4,
+                            local_files_only=True,
+                        ),
                     )
                     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                     model.to(device)
@@ -1916,10 +2124,73 @@ class SatzMailPipeline:
         except Exception:
             return "", 0.0
 
+    def _get_message_budget_seconds(self) -> float:
+        try:
+            val = float(getattr(self, "_per_message_budget_sec", DEFAULT_MESSAGE_BUDGET_SECONDS))
+            return val if val > 0.0 else DEFAULT_MESSAGE_BUDGET_SECONDS
+        except Exception:
+            return DEFAULT_MESSAGE_BUDGET_SECONDS
+
+    def _persist_budget_fallback_label(self, message_id: str) -> None:
+        try:
+            with self.mail.db_lock:
+                conn = self.mail._ensure_connection()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO labels (message_id, label, confidence, source, model_version, at)
+                    VALUES (?, 'email', 0.0, 'budget_fallback', ?, ?)
+                    """,
+                    (message_id, getattr(self, "model_version", "v1"), time.time()),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
     def process_single_message(
         self,
         message_id: str,
         profile_id: str | None = "__UNSET__",
+    ) -> dict[str, Any] | None:
+        budget_sec = self._get_message_budget_seconds()
+        deadline = time.monotonic() + budget_sec
+        t0 = time.monotonic()
+        try:
+            res_obj = self._process_single_message_impl(
+                message_id,
+                profile_id=profile_id,
+                deadline=deadline,
+                budget_sec=budget_sec,
+            )
+        except _MessageBudgetExceeded as exc:
+            self.runtime.record_error("mail_pipeline_budget", f"{message_id}: {exc}")
+            self._persist_budget_fallback_label(message_id)
+            return {
+                "ok": False,
+                "message_id": message_id,
+                "label": "email",
+                "budget_exceeded": True,
+            }
+        elapsed = time.monotonic() - t0
+        if elapsed > budget_sec:
+            self.runtime.record_error(
+                "mail_pipeline_budget",
+                f"{message_id}: exceeded per-message budget ({elapsed:.2f}s > {budget_sec:.2f}s)",
+            )
+        return res_obj
+
+    def _check_message_deadline(self, message_id: str, stage: str, deadline: float, budget_sec: float) -> None:
+        if time.monotonic() > deadline:
+            raise _MessageBudgetExceeded(
+                f"exceeded per-message budget ({budget_sec:.2f}s) at stage={stage}"
+            )
+
+    def _process_single_message_impl(
+        self,
+        message_id: str,
+        *,
+        profile_id: str | None = "__UNSET__",
+        deadline: float = float("inf"),
+        budget_sec: float = DEFAULT_MESSAGE_BUDGET_SECONDS,
     ) -> dict[str, Any] | None:
         pm = getattr(self.runtime, "passwords", None)
         if profile_id != "__UNSET__":
@@ -1968,6 +2239,7 @@ class SatzMailPipeline:
 
         # 1. Split into `new`, `quote`, `signature`, `footer`
         split_res = split_email_parts(msg["body_text"] or "", raw_html=raw_html)
+        self._check_message_deadline(message_id, "split", deadline, budget_sec)
         new_text = split_res["new"] or (msg["body_text"] or "").strip()
         full_body_for_extract = "\n".join(filter(None, [new_text, split_res.get("footer", "")])).strip() or (msg["body_text"] or "").strip()
         sig_meta = extract_signature_metadata(split_res["signature"])
@@ -1990,6 +2262,7 @@ class SatzMailPipeline:
                 has_calendar_part=has_calendar_part,
                 is_calendar_mime=is_calendar_mime,
             )
+        self._check_message_deadline(message_id, "classify", deadline, budget_sec)
 
         # 3. Extract per label
         extracts_map: dict[str, tuple[str, str, float]] = {}
@@ -2051,6 +2324,7 @@ class SatzMailPipeline:
                 action_data = detect_email_action_heuristic(msg["subject"], new_text)
 
         # 4. Save parts, labels, extracts, actions, and update FTS5 (`new` text only)
+        self._check_message_deadline(message_id, "extract", deadline, budget_sec)
         now = time.time()
         snippet_new = re.sub(r"\s+", " ", new_text).strip()[:220]
         with self.mail.db_lock:
@@ -2113,6 +2387,7 @@ class SatzMailPipeline:
         retrained_in_proc = self.maybe_trigger_training()
 
         # 5. Store and link in Brain & Knowledge Store (Section 4.5.5)
+        self._check_message_deadline(message_id, "brain_link", deadline, budget_sec)
         self._store_and_link_brain_and_passages(
             msg=msg,
             new_text=new_text,
@@ -2144,6 +2419,10 @@ class SatzMailPipeline:
             "label": label,
             "confidence": confidence,
             "retrained": retrained_in_proc,
+            "subject": str(msg.get("subject") or ""),
+            "from_name": str(msg.get("from_name") or ""),
+            "from_addr": str(msg.get("from_addr") or ""),
+            "folder": str(msg.get("folder") or ""),
             "extracts": {k: v[0] for k, v in extracts_map.items()},
         }
 

@@ -523,6 +523,480 @@ class TestMailSummaryM4(unittest.TestCase):
             self.assertFalse(search_done["result_shape"]["no_match"])
             self.assertNotIn("cited_sources", search_done)
 
+    def test_m6_mail_notifications_filtering_grouping_and_profile_gating(self) -> None:
+        from satz_mail_pipeline import SatzMailPipeline
+
+        # 1. Filters strictly to `email` and `ping` in non-sent folders; excludes promotions/information/sent
+        sample_records = [
+            {
+                "message_id": "m1",
+                "label": "email",
+                "folder": "INBOX",
+                "from_name": "Alice",
+                "from_addr": "alice@example.org",
+                "subject": "Contract review",
+            },
+            {
+                "message_id": "m2",
+                "label": "promotion",
+                "folder": "INBOX",
+                "from_name": "Shop",
+                "from_addr": "deals@shop.example",
+                "subject": "50% off sale!",
+            },
+            {
+                "message_id": "m3",
+                "label": "information",
+                "folder": "INBOX",
+                "from_name": "Airline",
+                "from_addr": "updates@air.example",
+                "subject": "Receipt #992",
+            },
+            {
+                "message_id": "m4",
+                "label": "ping",
+                "folder": "INBOX",
+                "from_name": "Google Calendar",
+                "from_addr": "calendar@google.com",
+                "subject": "Standup in 10m",
+            },
+            {
+                "message_id": "m5",
+                "label": "email",
+                "folder": "Sent",
+                "from_name": "Me",
+                "from_addr": "me@example.org",
+                "subject": "Re: Hello",
+            },
+        ]
+        single_pair = SatzMailPipeline.build_mail_notification_payloads(
+            sample_records,
+            profile_id="prof-1",
+            batch_id="b1",
+        )
+        self.assertEqual(len(single_pair), 2)
+        self.assertEqual(single_pair[0]["tab_id"], "lane:inbox")
+        self.assertEqual(single_pair[0]["profile_id"], "prof-1")
+        self.assertEqual(single_pair[0]["body"], "Contract review")
+        self.assertEqual(single_pair[1]["tab_id"], "lane:pings")
+
+        # 2. Batches > 2 eligible (`email`/`ping`) items group into one summary alert
+        many = [
+            {
+                "message_id": f"bulk_{i}",
+                "label": "email" if i < 2 else "ping",
+                "folder": "INBOX",
+                "from_name": f"Sender {i}",
+                "from_addr": f"s{i}@example.org",
+                "subject": f"Subject {i}",
+            }
+            for i in range(4)
+        ] + [
+            {
+                "message_id": "promo_skip",
+                "label": "promotion",
+                "folder": "INBOX",
+                "from_name": "Ad",
+                "from_addr": "ad@example.org",
+                "subject": "Ignored",
+            }
+        ]
+        grouped = SatzMailPipeline.build_mail_notification_payloads(
+            many,
+            profile_id="prof-1",
+            batch_id="b2",
+        )
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual(grouped[0]["title"], "4 new emails")
+        self.assertEqual(grouped[0]["profile_id"], "prof-1")
+
+        # 3. Profile gating blocks emission when profile locked or mismatched
+        bridge_posts: list[tuple[str, dict | None]] = []
+
+        def hook(method: str, path: str, payload: dict | None = None):
+            bridge_posts.append((path, payload))
+            return {"ok": True}
+
+        self.rt.webview_bridge_hook = hook
+        try:
+            active_pid = self.rt.passwords.active_profile_id
+            emitted_ok = self.rt.mail.pipeline.emit_mail_notifications(
+                sample_records[:1],
+                profile_id=active_pid,
+                batch_id="b3",
+            )
+            self.assertEqual(len(emitted_ok), 1)
+            self.assertEqual(len(bridge_posts), 1)
+            self.assertEqual(bridge_posts[0][0], "/notifications/ingest_internal")
+
+            # Wrong profile ID is dropped
+            emitted_wrong = self.rt.mail.pipeline.emit_mail_notifications(
+                sample_records[:1],
+                profile_id="wrong-profile",
+                batch_id="b4",
+            )
+            self.assertEqual(emitted_wrong, [])
+            self.assertEqual(len(bridge_posts), 1)
+
+            # Locked profile is dropped
+            self.rt.passwords.lock_profile()
+            emitted_locked = self.rt.mail.pipeline.emit_mail_notifications(
+                sample_records[:1],
+                profile_id=active_pid,
+                batch_id="b5",
+            )
+            self.assertEqual(emitted_locked, [])
+            self.assertEqual(len(bridge_posts), 1)
+        finally:
+            if hasattr(self.rt, "webview_bridge_hook"):
+                delattr(self.rt, "webview_bridge_hook")
+
+
+class TestEmailSanitizerAndPipelineBudget(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="satz_test_msan_"))
+        self.store_path = self.temp_dir / "planck_store.sqlite"
+        self.rt = SatzSidecarRuntime(sgs_root=SGS_ROOT, store_path=self.store_path)
+        self.rt.mail.pipeline.stop_worker()
+        self.rt.stop_news_sync_worker()
+        self.rt.passwords.create_profile("Sanitizer Tester", "246810")
+        self.rt._refresh_active_profile_brain()
+        self.rt.mail.rebind_profile()
+
+    def tearDown(self) -> None:
+        try:
+            self.rt.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_nh3_strips_active_tags_events_css_urls_and_unsafe_schemes(self) -> None:
+        from satz_mail import sanitize_email_html
+
+        dirty = (
+            "<div style='position:fixed;background:url(https://trk.example/x.png);color:#000000;padding:8px'>"
+            "<script>alert(1)</script>"
+            "<svg onload='alert(2)'><circle/></svg>"
+            "<math><mtext><img src=x onerror=alert(3)></mtext></math>"
+            "<iframe src='https://frame.example'></iframe>"
+            "<form action='https://post.example'><input name='tok'></form>"
+            "<base href='https://evil.example/'><meta http-equiv='refresh' content='0'>"
+            "<p onclick='alert(4)'>Readable <a href='javascript:alert(5)'>bad1</a> "
+            "<a href='java\nscript:alert(6)'>bad2</a> "
+            "<a href='data:text/html,hi'>bad3</a> "
+            "<a href='https://safe.example.org/doc'>good</a></p>"
+            "<img src='cid:logo-1' alt='cid'>"
+            "<img src='data:image/svg+xml;base64,PHN2Zz4=' alt='svgimg'>"
+            "<img src='data:image/png;base64,iVBORw0KGgo=' alt='pngimg'>"
+            "<font color='#000000'>Dark font text</font>"
+            "</div>"
+        )
+        out = sanitize_email_html(dirty, allow_remote_images=False)
+        low = out.lower()
+        for banned in (
+            "<script",
+            "<svg",
+            "<math",
+            "<iframe",
+            "<form",
+            "<input",
+            "<base",
+            "<meta",
+            "onload=",
+            "onerror=",
+            "onclick=",
+            "javascript:",
+            "data:text/html",
+            "data:image/svg+xml",
+            "position:",
+            "background:url",
+            "trk.example",
+        ):
+            self.assertNotIn(banned, low)
+        self.assertIn("readable", low)
+        self.assertIn('href="https://safe.example.org/doc"', out)
+        self.assertIn('src="cid:logo-1"', out)
+        self.assertIn("data:image/png;base64,iVBORw0KGgo=", out)
+        self.assertIn("#e8e8e8", out)
+
+    def test_remote_image_policy_and_translated_html_sanitized(self) -> None:
+        from satz_mail import _EMAIL_REMOTE_PLACEHOLDER_SRC, sanitize_email_html
+
+        raw = "<p>Hi<img src='https://cdn.example.org/pic.png'><img src='http://cleartext.example.org/a.png'></p>"
+        blocked = sanitize_email_html(raw, allow_remote_images=False)
+        self.assertNotIn("https://cdn.example.org/pic.png", blocked)
+        self.assertNotIn("http://cleartext.example.org/a.png", blocked)
+        self.assertIn(_EMAIL_REMOTE_PLACEHOLDER_SRC, blocked)
+
+        allowed = sanitize_email_html(raw, allow_remote_images=True)
+        self.assertIn("https://cdn.example.org/pic.png", allowed)
+        self.assertNotIn("http://cleartext.example.org/a.png", allowed)
+
+        # Stored translated HTML also passes through nh3 sanitization
+        with self.rt.mail.db_lock:
+            conn = self.rt.mail._ensure_connection()
+            conn.execute(
+                """
+                INSERT INTO accounts (
+                    id, email, label, protocol, in_host, in_port, in_security,
+                    smtp_host, smtp_port, smtp_security, vault_prefix, sync_days
+                ) VALUES ('a1', 'me@example.org', 'Work', 'imap', 'imap.invalid', 993, 'ssl', 'smtp.invalid', 587, 'starttls', 'V1', 30)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    id, account_id, folder, uid, thread_id, from_name, from_addr,
+                    subject, snippet, body_text, has_html, date, seen, hidden
+                ) VALUES ('msg-tr-san', 'a1', 'INBOX', 1, 't1', 'Sender', 'sender@example.org',
+                          'Hallo', 'Hallo', 'Hallo Welt', 0, ?, 0, 0)
+                """,
+                (time.time(),),
+            )
+            target_lang = self.rt.mail._primary_translation_target()
+            conn.execute(
+                """
+                INSERT INTO message_translations (message_id, target_lang, source_lang, html_tr, new_text_tr, created_at)
+                VALUES ('msg-tr-san', ?, 'de', '<p onclick=alert(1)>Hello</p><script>bad()</script>', 'Hello', ?)
+                """,
+                (target_lang, time.time()),
+            )
+            conn.commit()
+        res = self.rt.mail.get_sanitized_message_html("msg-tr-san")
+        self.assertTrue(res["ok"])
+        self.assertIn("hello", res["translated_html"].lower())
+        self.assertNotIn("<script", res["translated_html"].lower())
+        self.assertNotIn("onclick=", res["translated_html"].lower())
+
+    def test_strip_html_tags_parser_and_64kb_regex_caps(self) -> None:
+        from satz_mail import MAX_MAIL_REGEX_CHARS as MAIL_CAP, strip_html_tags
+        from satz_mail_pipeline import (
+            MAX_MAIL_REGEX_CHARS as PIPE_CAP,
+            detect_email_action_heuristic,
+            extract_html_quote_blocks,
+            extract_information_fields,
+            extract_promotion_fields,
+            split_email_parts,
+        )
+
+        self.assertEqual(MAIL_CAP, 65536)
+        self.assertEqual(PIPE_CAP, 65536)
+
+        stripped = strip_html_tags(
+            "<head><title>HiddenTitle</title><style>.x{color:red}</style></head>"
+            "<p>Total &lt; 100 and a < 50</p><script>ignoredFn()</script><p>Line two</p>"
+        )
+        self.assertIn("Total < 100 and a < 50", stripped)
+        self.assertIn("Line two", stripped)
+        self.assertNotIn("HiddenTitle", stripped)
+        self.assertNotIn("ignoredFn", stripped)
+
+        padding = "A" * (PIPE_CAP + 4096)
+        t0 = time.monotonic()
+        _, q_txt = extract_html_quote_blocks(f"<p>lead</p>{padding}<div class='gmail_quote'>after_cap</div>")
+        self.assertEqual(q_txt, "")
+        split_res = split_email_parts(f"Hi Alice,\n\nStatus update.\n{padding}\nOn Mon wrote:\n> tail")
+        self.assertIn("Status update.", split_res["new"])
+        info_ext = extract_information_fields("Receipt", "Shop", "shop@example.org", f"{padding}\nOrder #Z999888")
+        self.assertNotIn("order_number", info_ext)
+        promo_ext = extract_promotion_fields("News", "Brand", "news@example.org", f"{padding}\nPromo code: TAIL999")
+        self.assertNotIn("voucher_code", promo_ext)
+        act_res = detect_email_action_heuristic("Update", f"{padding}\nCould you confirm 2027-05-01?")
+        self.assertFalse(act_res["needs_reply"])
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_pipeline_per_message_budget_isolates_slow_message(self) -> None:
+        now = time.time()
+        with self.rt.mail.db_lock:
+            conn = self.rt.mail._ensure_connection()
+            conn.execute(
+                """
+                INSERT INTO accounts (
+                    id, email, label, protocol, in_host, in_port, in_security,
+                    smtp_host, smtp_port, smtp_security, vault_prefix, sync_days
+                ) VALUES ('a1', 'me@example.org', 'Work', 'imap', 'imap.invalid', 993, 'ssl', 'smtp.invalid', 587, 'starttls', 'V1', 30)
+                """
+            )
+            for uid, mid, subj, body in (
+                (1, "msg-slow-1", "Slow one", "First message body"),
+                (2, "msg-fast-2", "Fast two", "Second normal email message?"),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, account_id, folder, uid, thread_id, from_name, from_addr,
+                        subject, snippet, body_text, date, seen, hidden
+                    ) VALUES (?, 'a1', 'INBOX', ?, ?, 'Sender', 'sender@example.org',
+                              ?, ?, ?, ?, 0, 0)
+                    """,
+                    (mid, uid, f"thr-{uid}", subj, body, body, now),
+                )
+            conn.commit()
+
+        pipe = self.rt.mail.pipeline
+        orig_classify = pipe.classify_message
+        pipe._per_message_budget_sec = 0.05
+
+        def slow_first_classify(**kwargs):
+            if "Slow one" in str(kwargs.get("subject") or ""):
+                time.sleep(0.10)
+                pipe._per_message_budget_sec = 5.0
+            return orig_classify(**kwargs)
+
+        with mock.patch.object(pipe, "classify_message", side_effect=slow_first_classify):
+            pipe.enqueue_messages(["msg-slow-1", "msg-fast-2"])
+            pipe.process_all_queued_sync()
+
+        with self.rt.mail.db_lock:
+            conn = self.rt.mail._ensure_connection()
+            r1 = conn.execute("SELECT label, source FROM labels WHERE message_id = 'msg-slow-1'").fetchone()
+            r2 = conn.execute("SELECT label, source FROM labels WHERE message_id = 'msg-fast-2'").fetchone()
+        self.assertIsNotNone(r1)
+        self.assertEqual(r1["label"], "email")
+        self.assertEqual(r1["source"], "budget_fallback")
+        self.assertIsNotNone(r2)
+        self.assertEqual(r2["label"], "email")
+        self.assertNotEqual(r2["source"], "budget_fallback")
+        self.assertTrue(
+            any(
+                err.get("scope") == "mail_pipeline_budget" and "msg-slow-1" in str(err.get("message", ""))
+                for err in self.rt.get_errors()
+            )
+        )
+
+    def test_mail_security_allowlist_sent_folder_trust_and_header_sanitization(self) -> None:
+        # 1. Fail-closed TLS security allowlist across IMAP, POP3, SMTP, test_account, and add_account
+        for bad_sec in ("none", "plain", "insecure", "sslv3"):
+            with self.assertRaises(ValueError):
+                self.rt.mail._open_imap_client("imap.example.com", 993, bad_sec)
+            with self.assertRaises(ValueError):
+                self.rt.mail._open_pop3_client("pop.example.com", 995, bad_sec)
+            with self.assertRaises(ValueError):
+                self.rt.mail._open_smtp_client("smtp.example.com", 587, bad_sec)
+            res_test = self.rt.mail.test_account(
+                {
+                    "email": "user@example.com",
+                    "password": "app-password",
+                    "in_host": "imap.example.com",
+                    "smtp_host": "smtp.example.com",
+                    "in_security": bad_sec,
+                    "smtp_security": "starttls",
+                }
+            )
+            self.assertFalse(res_test["ok"])
+            with self.assertRaises(ValueError):
+                self.rt.mail.add_account(
+                    {
+                        "email": "user@example.com",
+                        "password": "app-password",
+                        "in_host": "imap.example.com",
+                        "smtp_host": "smtp.example.com",
+                        "in_security": "ssl",
+                        "smtp_security": bad_sec,
+                    }
+                )
+
+        # 2. Spoofed From: header in INBOX never promotes recipients into active contacts or suppresses [new]
+        with self.rt.mail.db_lock:
+            conn = self.rt.mail._ensure_connection()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO accounts (
+                    id, email, label, protocol, in_host, in_port, in_security,
+                    smtp_host, smtp_port, smtp_security, vault_prefix, sync_days
+                ) VALUES ('acct-sec', 'me@example.com', 'Me', 'imap', 'imap.example.com', 993, 'ssl',
+                          'smtp.example.com', 587, 'starttls', 'MAIL_SEC', 30)
+                """
+            )
+            conn.commit()
+
+        spoofed_inbox_raw = (
+            b"Message-ID: <spoof-1@attacker.example>\r\n"
+            b"From: me@example.com\r\n"
+            b"To: spoofed-target@example.com\r\n"
+            b"Subject: Forged inbound message\r\n"
+            b"Date: Tue, 01 Dec 2026 10:00:00 +0000\r\n\r\n"
+            b"Hello\r\n"
+        )
+        self.rt.mail._store_parsed_raw_email("acct-sec", "INBOX", "inbox", 10, "", spoofed_inbox_raw, 1, 0, 0)
+        self.assertIsNone(self.rt.mail.contacts.get_contact_by_email("spoofed-target@example.com"))
+
+        prep_spoof = self.rt.mail.prepare_send(
+            {
+                "account_id": "acct-sec",
+                "to": ["spoofed-target@example.com"],
+                "subject": "Check new",
+                "body": "Test",
+            }
+        )
+        self.assertTrue(prep_spoof["ok"])
+        self.assertIn("spoofed-target@example.com", prep_spoof["new_recipients"])
+
+        # Genuine Sent folder record suppresses [new] only for exact email match, not substring superstrings
+        real_sent_raw = (
+            b"Message-ID: <real-sent-1@example.com>\r\n"
+            b"From: me@example.com\r\n"
+            b"To: alice@org.example\r\n"
+            b"Subject: Real sent\r\n"
+            b"Date: Tue, 01 Dec 2026 11:00:00 +0000\r\n\r\n"
+            b"Real sent body\r\n"
+        )
+        self.rt.mail._store_parsed_raw_email("acct-sec", "Sent", "sent", 11, "", real_sent_raw, 1, 0, 0)
+        prep_exact = self.rt.mail.prepare_send(
+            {
+                "account_id": "acct-sec",
+                "to": ["alice@org.example"],
+                "cc": ["alice@org.example.attacker.test", "notalice@org.example"],
+                "subject": "Check substring",
+                "body": "Test",
+            }
+        )
+        self.assertTrue(prep_exact["ok"])
+        self.assertNotIn("alice@org.example", prep_exact["new_recipients"])
+        self.assertIn("alice@org.example.attacker.test", prep_exact["new_recipients"])
+        self.assertIn("notalice@org.example", prep_exact["new_recipients"])
+
+        # 3. SMTP header CRLF sanitization & in-try failure handling
+        self.rt.passwords.upsert_service_credential("MAIL_SEC", username="me@example.com", password="app-password")
+        captured_msgs: list[object] = []
+
+        class _CaptureSMTP:
+            def auth(self, *a, **kw):
+                return (235, b"OK")
+
+            def login(self, u, p):
+                pass
+
+            def send_message(self, msg, from_addr="", to_addrs=None):
+                captured_msgs.append(msg)
+
+            def quit(self):
+                pass
+
+        self.rt.mail.smtp_factory = lambda _h, _p, _s: _CaptureSMTP()
+        prep_hdr = self.rt.mail.prepare_send(
+            {
+                "account_id": "acct-sec",
+                "to": ["alice@org.example"],
+                "subject": "Clean\r\nBcc: evil@attacker.test",
+                "body": "Body text",
+                "in_reply_to": "<msg1@example.com>\r\nBcc: evil@attacker.test",
+                "references": "<ref0@example.com>\nX-Injected: yes",
+            }
+        )
+        send_ok = self.rt.mail.confirm_and_queue_send(
+            prep_hdr["outbox_id"], prep_hdr["confirm_token"], immediate_for_test=True
+        )
+        self.assertTrue(send_ok["ok"], send_ok)
+        self.assertEqual(len(captured_msgs), 1)
+        sent_msg = captured_msgs[0]
+        self.assertIsNone(sent_msg["X-Injected"])
+        self.assertNotIn("\r", str(sent_msg["In-Reply-To"]))
+        self.assertNotIn("\n", str(sent_msg["In-Reply-To"]))
+        self.assertNotIn("\r", str(sent_msg["References"]))
+        self.assertNotIn("\n", str(sent_msg["References"]))
+
+
 
 if __name__ == "__main__":
     unittest.main()
