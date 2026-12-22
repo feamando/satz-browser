@@ -4051,6 +4051,14 @@ unsafe fn register_webview2_audio_listener<F>(
 #[cfg(windows)]
 pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
     let is_main_wv = wv.label() == "main";
+    let tab_id_opt = (!is_main_wv)
+        .then(|| {
+            wv.label()
+                .strip_prefix("tab-")
+                .unwrap_or_default()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
     let app_outer = app.clone();
     let _ = wv.with_webview(move |platform_wv| {
         unsafe {
@@ -4114,14 +4122,6 @@ pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
                         let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(true);
                     }
                 }
-                let tab_id_opt = (!is_main_wv)
-                    .then(|| {
-                        wv.label()
-                            .strip_prefix("tab-")
-                            .unwrap_or_default()
-                            .to_string()
-                    })
-                    .filter(|s| !s.is_empty());
                 register_webview2_permissions(app_outer.clone(), tab_id_opt, &core_wv, is_main_wv);
                 if is_main_wv {
                     let prev_main_fs: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));

@@ -1,0 +1,3 @@
+sidecar/requirements*.txt text eol=lf
+sidecar/requirements*.lock text eol=lf
+scripts/*.sh text eol=lf

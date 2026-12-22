@@ -121,7 +121,8 @@ def verify_runtime_lockfiles(
 
     if not req_file.is_file():
         raise RuntimeError(f"Missing runtime requirements file: {req_file}")
-    expected_sha = hashlib.sha256(req_file.read_bytes()).hexdigest().lower()
+    # Normalize CRLF -> LF so Windows Git checkouts match LF lockfile input hashes.
+    expected_sha = hashlib.sha256(req_file.read_bytes().replace(b"\r\n", b"\n")).hexdigest().lower()
     reqs = _parse_top_level_requirements(req_file)
     report: dict[str, int] = {}
 

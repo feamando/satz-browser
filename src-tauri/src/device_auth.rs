@@ -795,10 +795,11 @@ mod platform {
             pbData: plain.as_ptr() as *mut u8,
         };
         let mut out_blob = CRYPT_INTEGER_BLOB::default();
+        let desc = HSTRING::from("satz-device-wrap");
         unsafe {
             CryptProtectData(
                 &mut in_blob,
-                HSTRING::from("satz-device-wrap"),
+                &desc,
                 None,
                 None,
                 None,

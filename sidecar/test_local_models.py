@@ -727,6 +727,14 @@ class TestLocalModelsPackaging(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 prepare_sidecar_bundle.verify_runtime_lockfiles(req_file=req_copy)
 
+            req_crlf = td / "requirements-runtime-crlf.txt"
+            req_crlf.write_bytes(
+                prepare_sidecar_bundle.REQ_FILE.read_bytes().replace(b"\n", b"\r\n")
+            )
+            res_crlf = prepare_sidecar_bundle.verify_runtime_lockfiles(req_file=req_crlf)
+            self.assertTrue(res_crlf["ok"])
+            self.assertEqual(res_crlf["inputs_sha256"], res["inputs_sha256"])
+
             unhashed_lock = td / "bad.lock"
             unhashed_lock.write_text(
                 f"# inputs-sha256: {res['inputs_sha256']}\nnh3==0.3.8\n",

@@ -1958,7 +1958,7 @@ unsafe fn open_windows_csv_dialog(hwnd_owner: isize, initial_dir: Option<&Path>)
     });
     let mut ofn = OpenFileNameW {
         lStructSize: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwndOwner,
+        hwndOwner: hwnd_owner,
         hInstance: 0,
         lpstrFilter: filter_w.as_ptr(),
         lpstrCustomFilter: std::ptr::null_mut(),
