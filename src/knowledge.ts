@@ -61,6 +61,7 @@ import type {
   ActionProviderSuggestion,
   BrainEntityItem,
   CloudProviderInfo,
+  ProfileAutolockConfig,
   SettingsLane,
 } from "./types";
 
@@ -95,6 +96,14 @@ export interface KnowledgeActions {
   onEnableDeviceUnlock?: (profileId: string, pin: string) => Promise<void>;
   onDisableDeviceUnlock?: (profileId: string) => Promise<void>;
   onLockProfile?: () => void;
+  onUpdateLockSettings?: (patch: Partial<Pick<ProfileAutolockConfig, "autolock_minutes" | "lock_on_sleep" | "keep_unlocked_media">>) => Promise<void> | void;
+  onUpdatePersonalization?: (patch: {
+    learn_from_activity?: boolean;
+    share_interest_summary_cloud?: boolean;
+    search_personalization?: boolean;
+    mail_notes_summary_mode?: "selected_model" | "local_only";
+  }) => Promise<void> | void;
+  onResetLearnedInterests?: () => Promise<void> | void;
   onDeleteProfile?: (profileId: string, pin: string) => void;
   onExportProfile?: (profileId: string, pin?: string) => void | Promise<void>;
   onImportProfileFile?: (bundleB64: string, pin: string, localPin?: string) => void | Promise<void>;
@@ -923,6 +932,61 @@ function renderAppLanguageSectionHtml(): string {
           `
           : ""
       }
+    </div>
+  `;
+}
+
+function renderProfilePersonalizationSectionHtml(isUnlocked: boolean): string {
+  const p = state.personalizationSettings;
+  const confirmOpen = Boolean(state.personalizationResetConfirmOpen);
+  const busyAttr = state.personalizationBusy ? "disabled" : "";
+  const countLabel = tCount("settings.pers_count_meta", p.interest_count ?? 0);
+  return `
+    <div id="kb-personalization-section" class="card inset">
+      <div class="card-h">
+        <b>${escapeHtml(t("settings.pers_section_title"))}</b>
+        ${isUnlocked ? `<span class="badge soft end">${escapeHtml(countLabel)}</span>` : ""}
+      </div>
+      <div class="kb-update-toggles">
+        <label class="kb-tel-toggle">
+          <input id="kb-pers-learn-toggle" type="checkbox" ${p.learn_from_activity ? "checked" : ""} ${busyAttr} />
+          <span>${escapeHtml(t("settings.pers_learn_label"))}</span>
+        </label>
+        <div class="muted">${escapeHtml(t("settings.pers_learn_note"))}</div>
+
+        <label class="kb-tel-toggle">
+          <input id="kb-pers-cloud-toggle" type="checkbox" ${p.share_interest_summary_cloud ? "checked" : ""} ${busyAttr} />
+          <span>${escapeHtml(t("settings.pers_cloud_label"))}</span>
+        </label>
+        <div class="muted">${escapeHtml(t("settings.pers_cloud_warn"))}</div>
+
+        <label class="kb-tel-toggle">
+          <input id="kb-pers-search-toggle" type="checkbox" ${p.search_personalization ? "checked" : ""} ${busyAttr} />
+          <span>${escapeHtml(t("settings.pers_search_label"))}</span>
+        </label>
+        <div class="muted">${escapeHtml(t("settings.pers_search_warn"))}</div>
+      </div>
+
+      <div class="form-row">
+        <label for="kb-pers-summary-mode-select" class="muted">${escapeHtml(t("settings.pers_summary_mode_label"))}</label>
+        <select id="kb-pers-summary-mode-select" class="select" ${busyAttr}>
+          <option value="selected_model" ${p.mail_notes_summary_mode === "selected_model" ? "selected" : ""}>${escapeHtml(t("settings.pers_summary_mode_selected"))}</option>
+          <option value="local_only" ${p.mail_notes_summary_mode === "local_only" ? "selected" : ""}>${escapeHtml(t("settings.pers_summary_mode_local"))}</option>
+        </select>
+      </div>
+      <div class="muted">${escapeHtml(t("settings.pers_summary_mode_warn"))}</div>
+
+      <div class="form-row">
+        ${
+          !confirmOpen
+            ? `<button id="kb-pers-reset-btn" type="button" class="btn btn--danger" ${!isUnlocked || state.personalizationBusy ? "disabled" : ""}>${escapeHtml(t("settings.pers_reset_btn"))}</button>`
+            : `<div class="banner warn" id="kb-pers-reset-confirm-box">
+                <span>${escapeHtml(t("settings.pers_reset_confirm_msg"))}</span>
+                <button id="kb-pers-reset-confirm-btn" type="button" class="btn btn--danger btn--s" ${busyAttr}>${escapeHtml(t("settings.pers_reset_confirm_btn"))}</button>
+                <button id="kb-pers-reset-cancel-btn" type="button" class="btn btn--s" ${busyAttr}>${escapeHtml(t("common.cancel"))}</button>
+              </div>`
+        }
+      </div>
     </div>
   `;
 }
@@ -1842,6 +1906,42 @@ export function renderKnowledgeView(
                     )
                     .join("")
             }
+            <div id="kb-lock-section" class="card inset">
+              <div class="card-h">
+                <b>${escapeHtml(t("settings.lock_section_title"))}</b>
+                ${
+                  isUnlocked
+                    ? `<button id="kb-lock-now-section-btn" type="button" class="btn btn--s end">${escapeHtml(
+                        t("settings.lock_now_btn", {
+                          shortcut: IS_MAC ? "Cmd+Option+L" : "Ctrl+Alt+L",
+                        })
+                      )}</button>`
+                    : ""
+                }
+              </div>
+              <div class="form-row">
+                <label for="kb-autolock-select" class="muted">${escapeHtml(t("settings.lock_timeout_label"))}</label>
+                <select id="kb-autolock-select" class="select">
+                  <option value="5" ${state.lockSettings.autolock_minutes === 5 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_5"))}</option>
+                  <option value="15" ${state.lockSettings.autolock_minutes === 15 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_15"))}</option>
+                  <option value="30" ${state.lockSettings.autolock_minutes === 30 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_30"))}</option>
+                  <option value="60" ${state.lockSettings.autolock_minutes === 60 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_60"))}</option>
+                  <option value="0" ${state.lockSettings.autolock_minutes === 0 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_never"))}</option>
+                </select>
+              </div>
+              <div class="kb-update-toggles">
+                <label class="kb-tel-toggle">
+                  <input id="kb-lock-on-sleep-toggle" type="checkbox" ${state.lockSettings.lock_on_sleep ? "checked" : ""} />
+                  <span>${escapeHtml(t("settings.lock_on_sleep_label"))}</span>
+                </label>
+                <label class="kb-tel-toggle">
+                  <input id="kb-keep-unlocked-media-toggle" type="checkbox" ${state.lockSettings.keep_unlocked_media ? "checked" : ""} />
+                  <span>${escapeHtml(t("settings.keep_unlocked_media_label"))}</span>
+                </label>
+              </div>
+              <div class="muted">${escapeHtml(t("settings.lock_privacy_note"))}</div>
+            </div>
+            ${renderProfilePersonalizationSectionHtml(isUnlocked)}
           </div>`,
         })}
 
@@ -2008,6 +2108,41 @@ export function renderKnowledgeView(
                     )
                     .join("")
             }
+            <div id="kb-lock-section" class="card inset">
+              <div class="card-h">
+                <b>${escapeHtml(t("settings.lock_section_title"))}</b>
+                ${
+                  isUnlocked
+                    ? `<button id="kb-lock-now-section-btn" type="button" class="btn btn--s end">${escapeHtml(
+                        t("settings.lock_now_btn", {
+                          shortcut: IS_MAC ? "Cmd+Option+L" : "Ctrl+Alt+L",
+                        })
+                      )}</button>`
+                    : ""
+                }
+              </div>
+              <div class="form-row">
+                <label for="kb-autolock-select" class="muted">${escapeHtml(t("settings.lock_timeout_label"))}</label>
+                <select id="kb-autolock-select" class="select">
+                  <option value="5" ${state.lockSettings.autolock_minutes === 5 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_5"))}</option>
+                  <option value="15" ${state.lockSettings.autolock_minutes === 15 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_15"))}</option>
+                  <option value="30" ${state.lockSettings.autolock_minutes === 30 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_30"))}</option>
+                  <option value="60" ${state.lockSettings.autolock_minutes === 60 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_60"))}</option>
+                  <option value="0" ${state.lockSettings.autolock_minutes === 0 ? "selected" : ""}>${escapeHtml(t("settings.lock_timeout_never"))}</option>
+                </select>
+              </div>
+              <div class="kb-update-toggles">
+                <label class="kb-tel-toggle">
+                  <input id="kb-lock-on-sleep-toggle" type="checkbox" ${state.lockSettings.lock_on_sleep ? "checked" : ""} />
+                  <span>${escapeHtml(t("settings.lock_on_sleep_label"))}</span>
+                </label>
+                <label class="kb-tel-toggle">
+                  <input id="kb-keep-unlocked-media-toggle" type="checkbox" ${state.lockSettings.keep_unlocked_media ? "checked" : ""} />
+                  <span>${escapeHtml(t("settings.keep_unlocked_media_label"))}</span>
+                </label>
+              </div>
+              <div class="muted">${escapeHtml(t("settings.lock_privacy_note"))}</div>
+            </div>
           </div>`,
               })
         }
@@ -2592,6 +2727,88 @@ export function renderKnowledgeView(
       actions.onLockProfile();
     }
   });
+
+  container.querySelector("#kb-lock-now-section-btn")?.addEventListener("click", () => {
+    if (actions.onLockProfile) {
+      actions.onLockProfile();
+    }
+  });
+
+  container.querySelector("#kb-autolock-select")?.addEventListener("change", (e) => {
+    if (!actions.onUpdateLockSettings) return;
+    const raw = Number((e.currentTarget as HTMLSelectElement).value);
+    if (Number.isFinite(raw)) {
+      void actions.onUpdateLockSettings({ autolock_minutes: raw });
+    }
+  });
+
+  container.querySelector("#kb-lock-on-sleep-toggle")?.addEventListener("change", (e) => {
+    if (!actions.onUpdateLockSettings) return;
+    void actions.onUpdateLockSettings({
+      lock_on_sleep: (e.currentTarget as HTMLInputElement).checked,
+    });
+  });
+
+  container.querySelector("#kb-keep-unlocked-media-toggle")?.addEventListener("change", (e) => {
+    if (!actions.onUpdateLockSettings) return;
+    void actions.onUpdateLockSettings({
+      keep_unlocked_media: (e.currentTarget as HTMLInputElement).checked,
+    });
+  });
+
+  container.querySelector("#kb-pers-learn-toggle")?.addEventListener("change", (e) => {
+    const checked = (e.currentTarget as HTMLInputElement).checked;
+    if (actions.onUpdatePersonalization) {
+      void actions.onUpdatePersonalization({ learn_from_activity: checked });
+    } else {
+      actions.onTogglePauseLearning(!checked);
+    }
+  });
+
+  container.querySelector("#kb-pers-cloud-toggle")?.addEventListener("change", (e) => {
+    if (!actions.onUpdatePersonalization) return;
+    void actions.onUpdatePersonalization({
+      share_interest_summary_cloud: (e.currentTarget as HTMLInputElement).checked,
+    });
+  });
+
+  container.querySelector("#kb-pers-search-toggle")?.addEventListener("change", (e) => {
+    if (!actions.onUpdatePersonalization) return;
+    void actions.onUpdatePersonalization({
+      search_personalization: (e.currentTarget as HTMLInputElement).checked,
+    });
+  });
+
+  container.querySelector("#kb-pers-summary-mode-select")?.addEventListener("change", (e) => {
+    if (!actions.onUpdatePersonalization) return;
+    const raw = (e.currentTarget as HTMLSelectElement).value;
+    void actions.onUpdatePersonalization({
+      mail_notes_summary_mode: raw === "local_only" ? "local_only" : "selected_model",
+    });
+  });
+
+  container.querySelector("#kb-pers-reset-btn")?.addEventListener("click", () => {
+    state.personalizationResetConfirmOpen = true;
+    renderKnowledgeView(container, actions);
+  });
+
+  container.querySelector("#kb-pers-reset-cancel-btn")?.addEventListener("click", () => {
+    state.personalizationResetConfirmOpen = false;
+    renderKnowledgeView(container, actions);
+  });
+
+  container.querySelector("#kb-pers-reset-confirm-btn")?.addEventListener("click", () => {
+    if (!actions.onResetLearnedInterests) return;
+    void actions.onResetLearnedInterests();
+  });
+
+  if (state.settingsScrollTarget) {
+    const scrollEl = container.querySelector(`#${state.settingsScrollTarget}`) as HTMLElement | null;
+    if (scrollEl) {
+      state.settingsScrollTarget = null;
+      scrollEl.scrollIntoView({ behavior: "auto", block: "nearest" });
+    }
+  }
 
   container.querySelectorAll("[data-unlock-profile]").forEach((btn) => {
     btn.addEventListener("click", () => {

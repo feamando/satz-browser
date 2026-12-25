@@ -59,6 +59,7 @@ import type {
   EvalLogsSummaryResponse,
   EvalSuiteRunSummary,
   FeedbackDraftState,
+  FeedV2Sections,
   FindingItem,
   GoogleOAuthStatus,
   HfDownloadJob,
@@ -66,7 +67,10 @@ import type {
   I18nStatusResponse,
   KnowledgeSummary,
   LocalModelId,
+  LockReason,
+  LockState,
   LoginEntryMetadata,
+  ProfileAutolockConfig,
   MailAccountItem,
   MailComposeDraft,
   MailContact,
@@ -302,6 +306,116 @@ export function setNotificationsV1Enabled(enabled: boolean): void {
   } catch {
     // Ignore storage access errors
   }
+}
+
+const SECURITY_LOCK_SCREEN_FLAG_KEY = "security.lock_screen";
+let lockScreenFlagOverride: boolean | null = null;
+
+export function createInitialLockState(): LockState {
+  return {
+    locked: false,
+    reason: null,
+    lockedAt: null,
+    profileId: null,
+    warningUntil: null,
+    biometricOfferedThisLock: false,
+    unlocking: false,
+    error: "",
+    lockoutUntil: null,
+    guestSession: false,
+    selectedProfileId: null,
+  };
+}
+
+export function isLockScreenEnabled(): boolean {
+  if (lockScreenFlagOverride !== null) return lockScreenFlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(SECURITY_LOCK_SCREEN_FLAG_KEY);
+      if (raw === "true" || raw === "1") return true;
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+const FEED_V2_FLAG_KEY = "feed.v2";
+let feedV2FlagOverride: boolean | null = null;
+
+export function isFeedV2Enabled(): boolean {
+  if (feedV2FlagOverride !== null) return feedV2FlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(FEED_V2_FLAG_KEY);
+      if (raw === "true" || raw === "1") return true;
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  // v0.40 M10: unified feed on by default.
+  return true;
+}
+
+export function setFeedV2Enabled(enabled: boolean): void {
+  feedV2FlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(FEED_V2_FLAG_KEY, feedV2FlagOverride ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+const PROFILE_MODEL_FLAG_KEY = "profile.model";
+let profileModelFlagOverride: boolean | null = null;
+
+export function isProfileModelEnabled(): boolean {
+  if (profileModelFlagOverride !== null) return profileModelFlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(PROFILE_MODEL_FLAG_KEY);
+      if (raw === "true" || raw === "1") return true;
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  // v0.40 M10: adaptive profile on by default (learning still honours lock, guest and pause).
+  return true;
+}
+
+export function setProfileModelEnabled(enabled: boolean): void {
+  profileModelFlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(PROFILE_MODEL_FLAG_KEY, profileModelFlagOverride ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function setLockScreenEnabled(enabled: boolean): void {
+  lockScreenFlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(SECURITY_LOCK_SCREEN_FLAG_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function isAppLocked(): boolean {
+  return isLockScreenEnabled() && Boolean(state.lock.locked);
+}
+
+export function isGuestSession(): boolean {
+  return Boolean(state.lock.guestSession && !state.lock.locked);
 }
 
 export function isNotifDndCurrentlyActive(settings?: NotificationSettings | null): boolean {
@@ -690,6 +804,15 @@ export interface AppState {
   sidecar: SidecarHealth;
   doctorRoles: DoctorRoleEntry[];
   digestItems: DigestEntry[];
+  digestSections: FeedV2Sections | null;
+  digestNextCursor: number | null;
+  digestLoadingMore: boolean;
+  digestHiddenIds: Record<string, boolean>;
+  digestDoneIds: Record<string, boolean>;
+  feedLearning: boolean;
+  feedBriefCollapsed: boolean;
+  feedMenuOpenId: string | null;
+  feedWhyOpenId: string | null;
   digestRevision: string | null;
   digestUpdatedAt: number;
   digestRefreshing: boolean;
@@ -915,6 +1038,12 @@ export interface AppState {
   >;
   profilePromptOpen: boolean;
   profilePromptDismissed: boolean;
+  lock: LockState;
+  lockSettings: ProfileAutolockConfig;
+  personalizationSettings: import("./types").ProfilePersonalizationSettings;
+  personalizationResetConfirmOpen: boolean;
+  personalizationBusy: boolean;
+  settingsScrollTarget: string | null;
   onboardingStep: OnboardingStep;
   onboardingMode: OnboardingMode;
   onboardingModelTab: OnboardingModelTab;
@@ -971,6 +1100,7 @@ export interface AppState {
   tabTranslationState: Record<string, TabTranslationState>;
   messageAnswerMeta: Record<string, AnswerMeta>;
   messageCloudDisclosures: Record<string, import("./types").CloudPrivateDisclosure>;
+  messageSearchRewrites: Record<string, import("./types").SearchRewriteEntry[]>;
   messageRoutingSuggestions: Record<string, RoutingSuggestionItem[]>;
   expandedExplainMessages: Record<string, boolean>;
   expandedInDepthMessages: Record<string, boolean>;
@@ -1178,6 +1308,15 @@ export const state: AppState = {
   },
   doctorRoles: [],
   digestItems: [],
+  digestSections: null,
+  digestNextCursor: null,
+  digestLoadingMore: false,
+  digestHiddenIds: {},
+  digestDoneIds: {},
+  feedLearning: false,
+  feedBriefCollapsed: false,
+  feedMenuOpenId: null,
+  feedWhyOpenId: null,
   digestRevision: null,
   digestUpdatedAt: 0,
   digestRefreshing: false,
@@ -1192,6 +1331,24 @@ export const state: AppState = {
   profileStatusMessage: "",
   profilePromptOpen: false,
   profilePromptDismissed: false,
+  lock: createInitialLockState(),
+  lockSettings: {
+    autolock_minutes: 30,
+    lock_on_sleep: true,
+    keep_unlocked_media: true,
+  },
+  personalizationSettings: {
+    learn_from_activity: true,
+    pause_learning: false,
+    share_interest_summary_cloud: true,
+    search_personalization: true,
+    mail_notes_summary_mode: "selected_model",
+    interest_count: 0,
+    profile_age_days: 0,
+  },
+  personalizationResetConfirmOpen: false,
+  personalizationBusy: false,
+  settingsScrollTarget: null,
   onboardingStep: null,
   onboardingMode: "create",
   onboardingModelTab: "cloud",
@@ -1392,6 +1549,7 @@ export const state: AppState = {
   googleOAuthMessage: "",
   messageAnswerMeta: {},
   messageCloudDisclosures: {},
+  messageSearchRewrites: {},
   messageRoutingSuggestions: {},
   expandedExplainMessages: {},
   expandedInDepthMessages: {},
@@ -2306,12 +2464,23 @@ export function rankCommandBarRoutes(
     }
   }
 
-  // 6. Default: Question / prompt to model
-  return [
+  // 6. Default: Question / prompt to model (I9: boost local profile/mail/brain routes on active affinity match)
+  const qLow = trimmed.toLowerCase();
+  const baseRoutes = [
     makeAskRoute(trimmed),
     makeBrainRoute(trimmed),
     makeMailRoute(trimmed),
   ];
+  const hasFeedInterestMatch = (state.digestSections?.for_you ?? [])
+    .slice(0, 12)
+    .some((it) => {
+      const hay = `${it.title} ${it.because || ""} ${it.entity || ""}`.toLowerCase();
+      return qLow.length >= 3 && hay.includes(qLow);
+    });
+  if (hasFeedInterestMatch && !isQuestion && trimmed.split(/\s+/).length <= 3) {
+    return [makeBrainRoute(trimmed), makeAskRoute(trimmed), makeMailRoute(trimmed)];
+  }
+  return baseRoutes;
 }
 
 export function formatRelativeTime(isoOrEpoch: string): string {

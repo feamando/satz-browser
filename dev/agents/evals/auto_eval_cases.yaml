@@ -180,3 +180,45 @@ cases:
   category: policy_or_guard
   check_type: manifest_parity
   count: 1
+- id: auto-err-a90b6ffa
+  captured_at: '2026-12-24T07:00:29Z'
+  source_event: tool_error
+  category: edit_or_path_retry
+  check_type: runtime_regression
+  count: 1
+- id: auto-err-8d3ea0ae
+  captured_at: '2026-12-24T10:30:00Z'
+  source_event: tool_error
+  category: edit_or_path_retry
+  check_type: runtime_regression
+  count: 1
+- id: auto-err-f0ab969c
+  captured_at: '2026-12-24T10:30:00Z'
+  source_event: stop_error
+  category: edit_or_path_retry
+  check_type: runtime_regression
+  count: 1
+- id: auto-err-434e00e3
+  captured_at: '2026-12-24T11:03:54Z'
+  source_event: pre_tool_deny
+  category: policy_or_guard
+  check_type: security_audit
+  count: 1
+- id: auto-err-a0446697
+  captured_at: '2026-12-24T11:03:54Z'
+  source_event: pre_tool_deny
+  category: policy_or_guard
+  check_type: security_audit
+  count: 1
+- id: auto-err-98aa1e4e
+  captured_at: '2026-12-24T11:32:25Z'
+  source_event: stop_error
+  category: runtime_error
+  check_type: runtime_regression
+  count: 1
+- id: auto-err-82f19bcc
+  captured_at: '2026-12-24T12:24:27Z'
+  source_event: stop_error
+  category: quota_or_network
+  check_type: runtime_regression
+  count: 1

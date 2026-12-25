@@ -285,12 +285,29 @@ def _collect_planck_store_snapshot(conn: sqlite3.Connection) -> tuple[dict[str, 
         "satz_watches",
         "satz_domain_recipes",
         "satz_skill_proposals",
+        "satz_behavior_events",
+        "satz_harness_signals",
+        "upm_interests",
+        "upm_contexts",
+        "upm_snapshot",
+        "upm_agenda",
+        "upm_feed_feedback",
+        "upm_ranker_weights",
     )
     for tname in table_names:
         rows = _fetch_table_dicts(conn, tname)
+        if tname == "upm_interests":
+            encoded_rows: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                raw_emb = d.pop("emb_i8", None)
+                if isinstance(raw_emb, (bytes, bytearray, memoryview)):
+                    d["emb_i8_b64"] = base64.b64encode(bytes(raw_emb)).decode("ascii")
+                encoded_rows.append(d)
+            rows = encoded_rows
         snapshot[tname] = rows
         for row in rows:
-            for col in ("updated_at", "changed_at", "last_success_at", "ts", "retrieved_at", "created_at"):
+            for col in ("updated_at", "changed_at", "last_success_at", "ts", "retrieved_at", "created_at", "last_seen", "built_at"):
                 if col in row:
                     max_ts = max(max_ts, _to_epoch(row.get(col)))
     return snapshot, max_ts
@@ -813,7 +830,191 @@ def _merge_planck_store_conn(conn: sqlite3.Connection, snap: dict[str, Any], *, 
     )
 
     _merge_planck_knowledge_tables(conn, snap, is_merge=is_merge)
+    _merge_upm_and_behavior_tables(conn, snap, is_merge=is_merge)
     conn.commit()
+
+
+def _merge_upm_and_behavior_tables(conn: sqlite3.Connection, snap: dict[str, Any], *, is_merge: bool) -> None:
+    """Merges satz_behavior_events, satz_harness_signals, upm_* tables, and upm_agenda across devices."""
+    from satz_profile_model import ensure_profile_model_tables
+    from satz_skills import ensure_skills_tables_on_conn
+
+    ensure_skills_tables_on_conn(conn)
+    ensure_profile_model_tables(conn)
+
+    # 1. satz_behavior_events (append deduplicated by natural key)
+    ev_cols = [c for c in _table_columns(conn, "satz_behavior_events") if c != "id"]
+    inc_evs = snap.get("satz_behavior_events") or []
+    if ev_cols and inc_evs:
+        seen_ev = {
+            (
+                str(r["profile_id"] or ""),
+                str(r["event_type"] or ""),
+                str(r["domain"] or ""),
+                str(r["subject_key"] or ""),
+                round(float(r["ts"] or 0.0), 3),
+            )
+            for r in conn.execute(
+                "SELECT profile_id, event_type, domain, COALESCE(subject_key, '') AS subject_key, ts FROM satz_behavior_events"
+            ).fetchall()
+        }
+        ins_ev = f"INSERT INTO satz_behavior_events ({', '.join(ev_cols)}) VALUES ({', '.join('?' for _ in ev_cols)})"
+        for r in inc_evs:
+            nk = (
+                str(r.get("profile_id") or ""),
+                str(r.get("event_type") or ""),
+                str(r.get("domain") or ""),
+                str(r.get("subject_key") or ""),
+                round(float(r.get("ts") or 0.0), 3),
+            )
+            if nk in seen_ev:
+                continue
+            seen_ev.add(nk)
+            conn.execute(ins_ev, [r.get(c) for c in ev_cols])
+
+    # 2. satz_harness_signals (append deduplicated by natural key)
+    sig_cols = [c for c in _table_columns(conn, "satz_harness_signals") if c != "id"]
+    inc_sigs = snap.get("satz_harness_signals") or []
+    if sig_cols and inc_sigs:
+        seen_sig = {
+            (str(r["query_type"] or ""), str(r["model_id"] or ""), round(float(r["created_at"] or 0.0), 3))
+            for r in conn.execute("SELECT query_type, model_id, created_at FROM satz_harness_signals").fetchall()
+        }
+        ins_sig = f"INSERT INTO satz_harness_signals ({', '.join(sig_cols)}) VALUES ({', '.join('?' for _ in sig_cols)})"
+        for r in inc_sigs:
+            nk = (str(r.get("query_type") or ""), str(r.get("model_id") or ""), round(float(r.get("created_at") or 0.0), 3))
+            if nk in seen_sig:
+                continue
+            seen_sig.add(nk)
+            conn.execute(ins_sig, [r.get(c) for c in sig_cols])
+
+    # 3. upm_interests (merge = combine evidence, add scores smoothly, max last_seen, min first_seen)
+    inc_ints = snap.get("upm_interests") or []
+    if inc_ints:
+        loc_ints = {str(r["key"]): dict(r) for r in conn.execute("SELECT * FROM upm_interests").fetchall()}
+        for raw_r in inc_ints:
+            row = dict(raw_r)
+            ikey = str(row.get("key") or "")
+            if not ikey:
+                continue
+            emb_b64 = row.pop("emb_i8_b64", None)
+            emb_blob = None
+            if isinstance(emb_b64, str) and emb_b64:
+                try:
+                    emb_blob = base64.b64decode(emb_b64.encode("ascii"))
+                except Exception:
+                    emb_blob = None
+            if ikey not in loc_ints:
+                conn.execute(
+                    """
+                    INSERT INTO upm_interests (key, label, kind, short, long, session, evidence_json, first_seen, last_seen, emb_i8, status, sensitive)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ikey,
+                        str(row.get("label") or ikey),
+                        str(row.get("kind") or "topic"),
+                        float(row.get("short") or 0.0),
+                        float(row.get("long") or 0.0),
+                        float(row.get("session") or 0.0),
+                        str(row.get("evidence_json") or "{}"),
+                        float(row.get("first_seen") or 0.0),
+                        float(row.get("last_seen") or 0.0),
+                        emb_blob,
+                        str(row.get("status") or "active"),
+                        int(row.get("sensitive") or 0),
+                    ),
+                )
+            elif is_merge:
+                loc = loc_ints[ikey]
+                try:
+                    lev = json.loads(str(loc.get("evidence_json") or "{}"))
+                except Exception:
+                    lev = {}
+                try:
+                    iev = json.loads(str(row.get("evidence_json") or "{}"))
+                except Exception:
+                    iev = {}
+                merged_days = sorted({*(lev.get("days") or []), *(iev.get("days") or [])})[-45:]
+                ev_cnt = max(int(lev.get("event_count") or 0), int(iev.get("event_count") or 0))
+                if len(merged_days) > len(lev.get("days") or []):
+                    ev_cnt = int(lev.get("event_count") or 0) + int(iev.get("event_count") or 0)
+                has_exp = bool(lev.get("has_explicit") or iev.get("has_explicit"))
+                merged_snips = list(dict.fromkeys([*(lev.get("snippets") or []), *(iev.get("snippets") or [])]))[-2:]
+                merged_ev = {
+                    **lev,
+                    "days": merged_days,
+                    "event_count": ev_cnt,
+                    "has_explicit": has_exp,
+                    "last_positive_ts": max(float(lev.get("last_positive_ts") or 0.0), float(iev.get("last_positive_ts") or 0.0)),
+                    "snippets": merged_snips,
+                }
+                new_short = float(loc.get("short") or 0.0) + float(row.get("short") or 0.0)
+                new_long = float(loc.get("long") or 0.0) + float(row.get("long") or 0.0)
+                new_sess = max(float(loc.get("session") or 0.0), float(row.get("session") or 0.0))
+                new_first = min(float(loc.get("first_seen") or 1e18), float(row.get("first_seen") or 1e18))
+                if new_first > 1e17:
+                    new_first = time.time()
+                new_last = max(float(loc.get("last_seen") or 0.0), float(row.get("last_seen") or 0.0))
+                new_status = "active" if (has_exp or (len(merged_days) >= 2 and ev_cnt >= 2)) else str(loc.get("status") or "candidate")
+                new_sens = 1 if (int(loc.get("sensitive") or 0) or int(row.get("sensitive") or 0)) else 0
+                conn.execute(
+                    """
+                    UPDATE upm_interests
+                    SET short = ?, long = ?, session = ?, evidence_json = ?,
+                        first_seen = ?, last_seen = ?, emb_i8 = COALESCE(emb_i8, ?), status = ?, sensitive = ?
+                    WHERE key = ?
+                    """,
+                    (
+                        round(new_short, 5),
+                        round(new_long, 5),
+                        round(new_sess, 5),
+                        json.dumps(merged_ev, ensure_ascii=False)[:2400],
+                        new_first,
+                        new_last,
+                        emb_blob,
+                        new_status,
+                        new_sens,
+                        ikey,
+                    ),
+                )
+
+    # 4. upm_contexts, upm_agenda, upm_feed_feedback, upm_ranker_weights (when table exists)
+    for tname, pk, ts_c in (
+        ("upm_contexts", "context_id", "updated_at"),
+        ("upm_agenda", "id", "updated_at"),
+        ("upm_feed_feedback", "item_id", "updated_at"),
+        ("upm_ranker_weights", "feature_key", "updated_at"),
+    ):
+        inc_rows = snap.get(tname) or []
+        if not inc_rows or not _table_exists(conn, tname):
+            continue
+        tcols = _table_columns(conn, tname)
+        loc_map = {
+            str(r[pk]): float(r[ts_c] or 0.0)
+            for r in conn.execute(f'SELECT "{pk}", "{ts_c}" FROM "{tname}"').fetchall()
+        }
+        for r in inc_rows:
+            kval = str(r.get(pk) or "")
+            its = float(r.get(ts_c) or 0.0)
+            if kval and (kval not in loc_map or its > loc_map[kval]):
+                _upsert_row_dict(conn, tname, (pk,), r, tcols)
+
+    # 5. upm_snapshot (merge latest up to 10 revisions)
+    inc_snaps = snap.get("upm_snapshot") or []
+    if inc_snaps:
+        existing_built = {
+            round(float(r[0] or 0.0), 3)
+            for r in conn.execute("SELECT built_at FROM upm_snapshot").fetchall()
+        }
+        for s in inc_snaps:
+            bt = round(float(s.get("built_at") or 0.0), 3)
+            js = str(s.get("json") or "")
+            if js and bt not in existing_built:
+                conn.execute("INSERT INTO upm_snapshot (built_at, json) VALUES (?, ?)", (bt, js))
+        conn.execute(
+            "DELETE FROM upm_snapshot WHERE revision NOT IN (SELECT revision FROM upm_snapshot ORDER BY built_at DESC LIMIT 10)"
+        )
 
 
 def _collect_mail_snapshot(conn: sqlite3.Connection, mail_model_dir: Path) -> tuple[dict[str, Any], float]:

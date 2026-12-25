@@ -1,0 +1,66 @@
+{
+  "linkedin_consent": {
+    "url": "https://www.linkedin.com/feed/",
+    "domain": "linkedin.com",
+    "title": "Feed | LinkedIn",
+    "html": "<html><head><title>Feed | LinkedIn</title></head><body><div>LinkedIn respects your privacy. By clicking Continue to join or sign in, you agree to LinkedIn's User Agreement, Privacy Policy, and Cookie Policy. Sign in to view more content. Accept all Reject all</div></body></html>"
+  },
+  "google_consent": {
+    "url": "https://www.google.com/search?q=tauri+webview",
+    "domain": "google.com",
+    "title": "Before you continue to Google Search",
+    "html": "<html><head><title>Before you continue to Google Search</title></head><body><div>Before you continue to Google Search We use cookies and data to deliver and maintain Google services Accept all Reject all More options Privacy Terms</div></body></html>"
+  },
+  "youtube_capture": {
+    "url": "https://www.youtube.com/watch?v=vid888demo",
+    "domain": "youtube.com",
+    "title": "(783) YouTube",
+    "visible_text": "[AUTHENTICATED ACCOUNT] viewer@example.com\n[EXTRACTED PAGE ITEMS & IMAGES]\n[ITEM 1] Tauri 2 Architecture Walkthrough | link: https://www.youtube.com/watch?v=vid111 | image: https://i.ytimg.com/vi/vid111/hqdefault.jpg\n[ITEM 8] Building Faster WebViews (12:40) | link: https://www.youtube.com/watch?v=vid888 | image: https://i.ytimg.com/vi/vid888/hqdefault.jpg\n[KEY LINKS ON PAGE]\n- [Home](https://www.youtube.com/)\n- [Subscriptions](https://www.youtube.com/feed/subscriptions)\n[MAIN VIEWPORT CONTENT]\n(783) YouTube\nSkip navigation\nAccept cookies to continue\nBefore you continue to YouTube\nEuropean Rail Modernization Documentary shows how night train operators rebuilt cross-border signaling systems across Alpine corridors, deployed harmonized traction power controllers, modernized sleeper rolling stock, and coordinated multi-country timetable slots between Zurich, Munich, Milan, and Vienna. Engineers also standardized cab radio handoffs, upgraded station platform chargers, and cut border dwell times below four minutes during peak winter schedules.\nSign in\nAll rights reserved\nhttps://www.youtube.com/watch?v=rawurl12345&ref=ABCDEF0123456789ABCDEF0123456789\n[FULL PAGE VISIBLE TEXT]\n(783) YouTube Home Shorts Subscriptions Library History"
+  },
+  "airbnb_reservations": [
+    {
+      "id": "airbnb-1",
+      "from_name": "Airbnb",
+      "from_addr": "automated@airbnb.example",
+      "to": "nikita@example.com",
+      "subject": "Reservation confirmed - Sea View Hidden Rock Villa",
+      "thread_id": "thr-krabi-villa-1",
+      "headers": {
+        "Auto-Submitted": "auto-generated",
+        "List-Unsubscribe": "<https://www.airbnb.example/unsub?id=xyz>"
+      },
+      "body_text": "Reservation confirmed for Dec 23 to Dec 29 at Sea View Hidden Rock Villa.\nCheck-in: 2026-12-23 15:00.\nView reservation details: https://www.airbnb.example/trips/v2?confirmation=HMV82914&source=email\nNeed help with your reservation?\nQuestions about your trip? Visit our help center."
+    },
+    {
+      "id": "airbnb-2",
+      "from_name": "Airbnb",
+      "from_addr": "automated@airbnb.example",
+      "to": "nikita@example.com",
+      "subject": "Re: Reservation confirmed - Sea View Hidden Rock Villa",
+      "thread_id": "thr-krabi-villa-1",
+      "headers": {
+        "Auto-Submitted": "auto-generated"
+      },
+      "body_text": "Reminder: check-in opens Dec 23 at 15:00 for Confirmation HMV82914.\nMessage your host: https://www.airbnb.example/messaging/qt_thread/1122?check_in=2026-12-23"
+    }
+  ],
+  "wanikani_stripe_receipt": {
+    "id": "wk-stripe-1",
+    "from_name": "WaniKani (via Stripe)",
+    "from_addr": "receipts@stripe.example",
+    "to": "nikita@example.com",
+    "subject": "Your receipt from WaniKani #2918-4410",
+    "body_text": "Your receipt from WaniKani\nAmount paid: $9.00\nDate paid: Dec 20, 2026\nReceipt #2918-4410\nPayment method: Visa 4242\nProcessed by Stripe."
+  },
+  "warp_newsletter": {
+    "id": "warp-news-1",
+    "from_name": "Warp",
+    "from_addr": "newsletter@warp.example",
+    "to": "nikita@example.com",
+    "subject": "Warp Weekly: Terminal workflows and code review speedups",
+    "headers": {
+      "List-Unsubscribe": "<https://app.warp.example/unsub>"
+    },
+    "body_text": "This week in Warp: faster code review workflows right in your shell and AI command suggestions without leaving the terminal while triaging pull requests."
+  }
+}

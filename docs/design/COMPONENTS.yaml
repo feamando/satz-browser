@@ -1694,3 +1694,118 @@ components:
     label: Address bar bell-off quiet indicator and Allow / Block / Ask menu
   - name: settings
     label: Notification preferences grid and allowed/blocked sites management list
+- id: organism.lock_screen
+  layer: organism
+  classes:
+  - .lock-screen
+  - .lock-screen-card
+  - .lock-brand-row
+  - .lock-wordmark
+  - .lock-mark-dot
+  - .lock-time
+  - .lock-profile-row
+  - .lock-avatar
+  - .lock-profile-meta
+  - .lock-profile-name
+  - .lock-reason
+  - .lock-pin-group
+  - .lock-pin-label
+  - .lock-pin
+  - .lock-feedback
+  - .lock-actions
+  - .lock-switch-section
+  - .lock-switch-head
+  - .lock-switch-list
+  - .lock-switch-item
+  - .lock-switch-badge
+  - .lock-startup-links
+  - .lock-link
+  - .is-error
+  - .shake
+  - .is-lockout
+  prototype: docs/design/v2/lock-screen-v1.html#region-lock
+  owner: security
+  status: v2-done
+  states:
+  - name: locked
+    label: Full-window opaque lock screen with PIN input and biometric unlock
+  - name: error
+    label: Inline PIN validation error with shake animation
+  - name: lockout
+    label: Active rate-limit countdown disabling PIN input
+  - name: startup
+    label: Cold start lock with Browse without a profile, Create profile, and Import profile
+- id: molecule.lock_soon_bar
+  layer: molecule
+  classes:
+  - .lock-soon-bar
+  - .lock-soon-msg
+  - .lock-soon-dot
+  - .lock-soon-acts
+  prototype: docs/design/v2/lock-screen-v1.html#proto-warning-bar
+  owner: security
+  status: v2-done
+  states:
+  - name: warning
+    label: 60s countdown warning bar before inactivity lock with Stay unlocked and Lock now actions
+- id: organism.feed_v2
+  layer: organism
+  classes:
+  - .feed-section
+  - .feed-sec-head
+  - .feed-sec-title
+  - .feed-sub
+  - .feed-brief
+  - .feed-brief-head
+  - .feed-brief-title
+  - .feed-brief-acts
+  - .feed-brief-body
+  - .feed-brief-list
+  - .feed-brief-item
+  - .feed-brief-link
+  - .is-collapsed
+  - .feed-needs
+  - .feed-need-card
+  - .feed-need-copy
+  - .feed-need-title
+  - .feed-need-sub
+  - .feed-agenda
+  - .feed-agenda-day
+  - .feed-agenda-day-label
+  - .feed-agenda-card
+  - .feed-agenda-trip
+  - .feed-agenda-main
+  - .feed-agenda-title
+  - .feed-agenda-sub
+  - .feed-agenda-ref
+  - .feed-list
+  - .feed-item
+  - .feed-item-kind
+  - .feed-item-body
+  - .feed-item-top
+  - .feed-item-title
+  - .feed-item-meta
+  - .feed-because
+  - .feed-item-summary
+  - .feed-delta
+  - .feed-also
+  - .feed-item-menu-anchor
+  - .feed-menu-btn
+  - .feed-item-menu
+  - .feed-why
+  - .feed-why-title
+  - .feed-why-list
+  - .feed-empty
+  - .feed-load-more
+  prototype: docs/design/v2/feed-v2.html#feed-stage
+  owner: feed
+  status: v2-done
+  states:
+  - name: active
+    label: Daily brief, Needs you, Coming up, and ranked For you feed with Because reasons and overflow menu
+  - name: learning
+    label: Quiet learning subtitle for profile younger than 3 days
+  - name: empty
+    label: Empty state when no mail, browse, or news signals are available
+  - name: locked
+    label: Hidden on locked profile or guest session

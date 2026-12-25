@@ -4,7 +4,7 @@ import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount } from "./i18n";
 import { isModKey } from "./keys";
 import { normalizeNotifSiteOriginFromUrl } from "./notifications";
-import { escapeHtml, extractDomain, formatClockSecs, getTabOpeningElapsedMs, isMeetingUrl, isNotificationsV1Enabled, isPasswordsV2Enabled, MOD_LABEL, state } from "./state";
+import { escapeHtml, extractDomain, formatClockSecs, getTabOpeningElapsedMs, isAppLocked, isMeetingUrl, isNotificationsV1Enabled, isPasswordsV2Enabled, MOD_LABEL, state } from "./state";
 import type { SitePermissionState, TabBoundsSpec } from "./types";
 
 export interface TopBarActions {
@@ -76,6 +76,7 @@ export function renderPasswordSaveBar(actions: PasswordBarActions): void {
   if (!bar) return;
 
   if (
+    isAppLocked() ||
     !isPasswordsV2Enabled() ||
     state.showKnowledgeView ||
     state.showBrainView ||
@@ -192,7 +193,7 @@ export function renderTopBar(actions: TopBarActions): void {
   if (!container) return;
 
   const detail = state.activeDetail;
-  if (!detail || state.showKnowledgeView || state.showBrainView) {
+  if (isAppLocked() || !detail || state.showKnowledgeView || state.showBrainView) {
     container.classList.add("hidden");
     container.classList.remove("chrome-row");
     container.innerHTML = "";
@@ -913,7 +914,7 @@ export function renderTabStrip(actions: TabStripActions): void {
   if (!container) return;
 
   const detail = state.activeDetail;
-  if (!detail || state.showKnowledgeView || state.showBrainView) {
+  if (isAppLocked() || !detail || state.showKnowledgeView || state.showBrainView) {
     container.classList.add("hidden");
     container.classList.remove("chrome-row");
     container.innerHTML = "";
@@ -1235,6 +1236,7 @@ export function scheduleWebviewLayoutSync(): void {
 export async function syncWebviewsNow(): Promise<void> {
   const detail = state.activeDetail;
   if (
+    isAppLocked() ||
     !detail ||
     state.showKnowledgeView ||
     state.showBrainView ||

@@ -39,6 +39,7 @@ import {
   getUiLayoutPref,
   getUiThemePref,
   IS_MAC,
+  isAppLocked,
   isChatArtifactsEnabled,
   isConvStreaming,
   isEffectiveWebEnabledForConv,
@@ -79,6 +80,18 @@ const SUPPORTED_DIRECT_IMAGE_MIMES = new Set([
   "image/gif",
 ]);
 const CHAT_IMAGE_PREVIEW_OVERLAY_ID = "chat-image-preview-overlay";
+let pendingChatScrollRestore: { convId: string; scrollTop: number } | null = null;
+
+export function setPendingChatScrollRestore(
+  convId: string,
+  scrollTop: number | null | undefined
+): void {
+  if (typeof scrollTop === "number" && Number.isFinite(scrollTop) && scrollTop >= 0) {
+    pendingChatScrollRestore = { convId, scrollTop };
+  } else {
+    pendingChatScrollRestore = null;
+  }
+}
 const LINK_PREVIEW_POPOVER_ID = "chat-link-preview-popover";
 
 interface ResolvedSourcePreview {
@@ -1001,7 +1014,7 @@ export async function addChatImageFiles(
 export function renderChatImagePreviewOverlay(): void {
   const existing = document.getElementById(CHAT_IMAGE_PREVIEW_OVERLAY_ID);
   const img = state.chatImagePreview;
-  if (!img) {
+  if (!img || isAppLocked()) {
     existing?.remove();
     scheduleWebviewLayoutSync();
     return;
@@ -1067,6 +1080,7 @@ export interface ChatActions {
     stagedFiles?: StagedSettingsFile[]
   ) => void;
   onRetryMessage?: (text: string, images?: ChatImageAttachment[], msgId?: string) => void;
+  onRerunNoPersonalization?: (text: string, msgId?: string) => void;
   onClarifyCardChoice?: (
     msgId: string,
     cardId: string,
@@ -1098,6 +1112,7 @@ export interface ChatActions {
   onSettingsCardOpenFeedback?: (kind?: "bug" | "feature" | "support", subject?: string) => void;
   onSettingsCardTelemetrySync?: (msgId: string, cardId: string, action: "refresh" | "sync" | "disable") => Promise<void> | void;
   onSettingsCardUpdateContentTranslation?: (msgId: string, cardId: string, patch: { auto_translate_mail?: boolean; mail_include_promos_pings?: boolean; auto_translate_news?: boolean }) => Promise<void> | void;
+  onSettingsCardOpenLockSettings?: () => void;
   onChangeModel: (model: LocalModelId) => void;
   onUsePlanckInstead?: (text: string, msgId?: string) => void;
   onApplyRoutingSuggestion?: (
@@ -1225,8 +1240,18 @@ export function renderChatPanel(
     !prevListEl ||
     prevListEl.scrollHeight - prevListEl.scrollTop - prevListEl.clientHeight <=
       140;
+  const restoredForConv =
+    pendingChatScrollRestore &&
+    pendingChatScrollRestore.convId === convId &&
+    !state.chatPinToBottom
+      ? pendingChatScrollRestore.scrollTop
+      : null;
+  if (restoredForConv !== null) {
+    pendingChatScrollRestore = null;
+  }
   const shouldStickToBottom =
-    !isSameConv || !prevListEl || isStreamingHere || state.chatPinToBottom || prevWasNearBottom;
+    restoredForConv === null &&
+    (!isSameConv || !prevListEl || isStreamingHere || state.chatPinToBottom || prevWasNearBottom);
   state.chatLastRenderedConvId = convId;
 
   const existingInput = container.querySelector(
@@ -1589,7 +1614,8 @@ export function renderChatPanel(
                       m.result_shape ?? state.messageResultShape[m.id],
                       m.chat_artifacts ?? state.messageArtifacts[m.id],
                       m.cloud_private_disclosure ?? state.messageCloudDisclosures[m.id],
-                      m.routing_suggestions ?? state.messageRoutingSuggestions[m.id]
+                      m.routing_suggestions ?? state.messageRoutingSuggestions[m.id],
+                      m.search_rewrites ?? state.messageSearchRewrites[m.id]
                     )
                   )
                   .join("")
@@ -1794,7 +1820,12 @@ export function renderChatPanel(
     "#chat-messages-list"
   ) as HTMLElement | null;
   if (listEl) {
-    if (shouldStickToBottom) {
+    if (restoredForConv !== null) {
+      listEl.scrollTop = restoredForConv;
+      window.requestAnimationFrame(() => {
+        listEl.scrollTop = restoredForConv;
+      });
+    } else if (shouldStickToBottom) {
       listEl.scrollTop = listEl.scrollHeight;
       window.requestAnimationFrame(() => {
         listEl.scrollTop = listEl.scrollHeight;
@@ -2953,6 +2984,11 @@ function renderSettingsUiCardsHtml(
           <b>${escapeHtml(cardTitle)}</b>
         </div>
         ${cardSub ? `<div class="settings-card-note">${escapeHtml(cardSub)}</div>` : ""}
+        ${
+          c.kind === "settings_status_card" && Boolean(d.open_lock_settings)
+            ? `<div class="clarify-actions"><button type="button" class="btn btn--s" data-sc-open-lock-settings="1">${escapeHtml(t("settings.open_lock_settings_btn"))}</button></div>`
+            : ""
+        }
       </div>
     `;
   };
@@ -3024,7 +3060,8 @@ export function renderMessageBlock(
   resultShape?: ChatResultShape,
   chatArtifacts?: ChatArtifact[],
   cloudDisclosure?: import("./types").CloudPrivateDisclosure,
-  routingSuggestions?: RoutingSuggestionItem[]
+  routingSuggestions?: RoutingSuggestionItem[],
+  searchRewrites?: import("./types").SearchRewriteEntry[]
 ): string {
   let sourceIds: string[] = [];
   if (sourceIdsJson) {
@@ -3036,8 +3073,15 @@ export function renderMessageBlock(
   }
 
   const trimmed = content.trim();
+  const lockStoppedText = t("lock.stream_stopped");
+  const isLockStoppedMsg =
+    role === "assistant" &&
+    (trimmed === lockStoppedText ||
+      trimmed.endsWith(lockStoppedText) ||
+      trimmed.endsWith("Stopped when Satz locked."));
   const isErrorMsg =
     role === "assistant" &&
+    !isLockStoppedMsg &&
     (trimmed === "(no response)" ||
       trimmed.startsWith("[err]") ||
       trimmed.startsWith("[error:") ||
@@ -3165,16 +3209,29 @@ export function renderMessageBlock(
 
   const originNow = state.activeDetail?.conversation.origin ?? "chat";
   const isSettingsConv = originNow === "settings" || originNow === "news_settings";
-  const lastPromptHere =
+  let lastPromptHere =
     state.lastPromptByConv[state.activeDetail?.conversation.id ?? ""] ?? "";
-  const showFlaggedRecovery = !isErrorMsg && (citationsFlagged ?? 0) > 0 && Boolean(lastPromptHere);
+  if (!lastPromptHere && msgId) {
+    const msgsList =
+      state.activeDetail?.messages ?? state.newsPerspectivesDetail?.messages ?? [];
+    const curIdx = msgsList.findIndex((m) => m.id === msgId);
+    const searchEnd = curIdx >= 0 ? curIdx : msgsList.length;
+    for (let i = searchEnd - 1; i >= 0; i -= 1) {
+      if (msgsList[i]?.role === "user" && msgsList[i]?.content.trim()) {
+        lastPromptHere = msgsList[i].content.trim();
+        break;
+      }
+    }
+  }
+  const showFlaggedRecovery =
+    !isErrorMsg && !isLockStoppedMsg && (citationsFlagged ?? 0) > 0 && Boolean(lastPromptHere);
   const retryButtonHtml =
-    isErrorMsg || showFlaggedRecovery
+    isErrorMsg || isLockStoppedMsg || showFlaggedRecovery
       ? `
       <div class="chat-audit-row">
         ${
           lastPromptHere
-            ? `<button type="button" class="btn ${isErrorMsg ?"primary" : ""}" data-retry-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("common.retry"))}</button>
+            ? `<button type="button" class="btn ${isErrorMsg || isLockStoppedMsg ? "primary" : ""}" data-retry-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("common.retry"))}</button>
                ${!isSettingsConv ? `<button type="button" class="btn" data-use-planck-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("chat.use_planck"))}</button>` : ""}`
             : ""
         }
@@ -3599,18 +3656,41 @@ export function renderMessageBlock(
     notes: t("chat.priv_src_notes"),
     drive: t("chat.priv_src_drive"),
     credential: t("chat.priv_src_credential"),
+    profile: t("chat.priv_src_profile"),
   };
-  const cloudDisclosureHtml =
-    role === "assistant" && !isErrorMsg && cloudDisclosure?.host
-      ? `<div class="cloud-disclosure-chip"><span class="badge soft">${escapeHtml(
-          t("chat.cloud_private_disclosure", {
+  const nonProfileKinds = (cloudDisclosure?.source_kinds ?? []).filter((k) => k !== "profile");
+  const hasInterestSummary = Boolean(
+    cloudDisclosure?.interest_disclosure ||
+      (cloudDisclosure?.source_kinds ?? []).includes("profile")
+  );
+  const cloudDisclosureText = cloudDisclosure?.host
+    ? nonProfileKinds.length > 0
+      ? `${t("chat.cloud_private_disclosure", {
+          host: cloudDisclosure.host,
+          sources: nonProfileKinds.map((k) => privKindLabelMap[k] ?? k).join(", "),
+        })}${hasInterestSummary ? ` (${t("chat.cloud_interest_disclosure")})` : ""}`
+      : hasInterestSummary
+        ? `${t("chat.cloud_interest_host", { host: cloudDisclosure.host })} (${t("chat.cloud_interest_disclosure")})`
+        : t("chat.cloud_private_disclosure", {
             host: cloudDisclosure.host,
-            sources:
-              (cloudDisclosure.source_kinds ?? [])
-                .map((k) => privKindLabelMap[k] ?? k)
-                .join(", ") || t("chat.priv_src_mail"),
+            sources: t("chat.priv_src_mail"),
           })
-        )}</span></div>`
+    : "";
+  const cloudDisclosureHtml =
+    role === "assistant" && !isErrorMsg && cloudDisclosureText
+      ? `<div class="cloud-disclosure-chip"><span class="badge soft">${escapeHtml(cloudDisclosureText)}</span></div>`
+      : "";
+
+  const searchRewritesHtml =
+    role === "assistant" && !isErrorMsg && searchRewrites && searchRewrites.length > 0 && regenPrompt
+      ? `<div class="routing-suggestion-row">${searchRewrites
+          .slice(0, 2)
+          .map(
+            (rw) =>
+              `<span class="badge soft">${escapeHtml(rw.chip_text)}</span>` +
+              `<button type="button" class="routing-suggestion-chip" data-rerun-no-pers-prompt="${escapeHtml(regenPrompt)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("chat.rerun_without_personalization"))}</button>`
+          )
+          .join("")}</div>`
       : "";
 
   const routingSuggestHtml =
@@ -3645,6 +3725,7 @@ export function renderMessageBlock(
       </div>
       <div class="asst-body">
         ${cloudDisclosureHtml}
+        ${searchRewritesHtml}
         ${formattedBody.trim() && !hideSummaryEmptyText ? `<div class="msg-text">${formattedBody}</div>` : ""}
         ${routingSuggestHtml}
         ${answerAuditHtml}
@@ -5508,6 +5589,12 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
     });
   });
 
+  container.querySelectorAll("[data-sc-open-lock-settings]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      actions.onSettingsCardOpenLockSettings?.();
+    });
+  });
+
   container.querySelectorAll("[data-sc-tel-action]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const el = btn as HTMLElement;
@@ -5828,6 +5915,18 @@ export function bindChatThreadEvents(
         } else {
           actions.onSendMessage(prompt, retryImages);
         }
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-rerun-no-pers-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (isConvStreaming(activeConvId)) return;
+      const el = btn as HTMLElement;
+      const prompt = el.getAttribute("data-rerun-no-pers-prompt") ?? "";
+      const msgId = el.getAttribute("data-msg-id") ?? undefined;
+      if (prompt) {
+        actions.onRerunNoPersonalization?.(prompt, msgId);
       }
     });
   });

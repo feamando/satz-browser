@@ -602,6 +602,20 @@ class SatzBrain:
                     self._encoder = None
             return self._encoder
 
+    def get_encoder_nonblocking(self) -> Any:
+        """Returns cached/available encoder without blocking if another thread holds `_SHARED_ENCODER_LOCK`."""
+        if self._encoder is not None:
+            return self._encoder
+        if not _SHARED_ENCODER_LOCK.acquire(blocking=False):
+            return None
+        try:
+            return self._get_encoder()
+        finally:
+            try:
+                _SHARED_ENCODER_LOCK.release()
+            except Exception:
+                pass
+
     def get_cached_brain_md(self) -> str:
         if self.locked:
             return ""

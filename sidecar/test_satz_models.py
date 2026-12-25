@@ -118,7 +118,10 @@ class TestSatzSidecar(unittest.TestCase):
         self.assertGreaterEqual(len(kb["top_domains"]), 1)
 
         digest = self.runtime.get_digest()
-        self.assertGreaterEqual(len(digest["items"]), 1)
+        self.assertEqual(
+            [it for it in digest["items"] if it.get("kind") in {"passage", "source_capture", "digest_recent", "digest_adjacent"}],
+            [],
+        )
 
         # Pause learning prevents queue growth
         self.runtime.set_pause_learning(True)
@@ -646,7 +649,15 @@ class TestSatzSidecar(unittest.TestCase):
             fetch_state["https://www.dw.com/en"]["return_304"] = False
             fetch_state["https://www.dw.com/en"]["etag"] = '"etag-dw-v2"'
             fetch_state["https://www.dw.com/en"]["html"] = (
-                "<html><body><article><p>DW World breaking news version two with updated summit agreement details.</p></article></body></html>"
+                "<html><body><article><p>"
+                "DW World breaking news version two with updated summit agreement details. "
+                "European transport ministers finalized a landmark cross-border rail corridor treaty "
+                "in Brussels today, committing shared signaling upgrades, night-train track access "
+                "guarantees, harmonized rolling-stock certification, and coordinated timetable "
+                "modernization across six neighboring railway networks. Rail operators expect "
+                "direct sleeper departures between Paris, Berlin, Zurich, Vienna, and Milan to "
+                "double capacity over the next three budget cycles with standardized ticketing."
+                "</p></article></body></html>"
             )
             self.runtime.run_bookmark_index_pass(now=base_t + 7220)
             self.assertEqual(self.runtime.bookmark_stats["indexed"], 3)

@@ -1,4 +1,4 @@
-import { IS_MAC } from "./state";
+import { IS_MAC, isAppLocked } from "./state";
 
 export interface ShortcutHandlers {
   onOpenHome?: () => void;
@@ -17,6 +17,7 @@ export interface ShortcutHandlers {
   onFindInPage?: () => boolean;
   onFindStep?: (direction: "next" | "prev") => void;
   onToggleVoicePrompt?: () => void;
+  onLockApp?: () => void;
   onEscape: () => void;
 }
 
@@ -36,6 +37,7 @@ export function shouldActivateOnClick(e: MouseEvent): boolean {
 
 export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
   window.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (isAppLocked()) return;
     const mod = isModKey(e);
     const key = e.key.toLowerCase();
 
@@ -48,6 +50,13 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
     if (e.key === "F3" && !mod && !e.altKey && handlers.onFindStep) {
       e.preventDefault();
       handlers.onFindStep(e.shiftKey ? "prev" : "next");
+      return;
+    }
+
+    if (mod && e.altKey && !e.shiftKey && (key === "l" || e.code === "KeyL")) {
+      e.preventDefault();
+      e.stopPropagation();
+      handlers.onLockApp?.();
       return;
     }
 

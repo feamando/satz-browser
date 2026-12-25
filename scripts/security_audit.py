@@ -411,8 +411,12 @@ def _git_files_for_mode(mode: str, repo_root: Path) -> list[str]:
             if not fp.is_file():
                 continue
             rel = fp.relative_to(repo_root).as_posix()
-            # Skip gitignored raw local captures/logs
-            if rel.endswith(("raw_events.sqlite", "worker.log")) or "/__pycache__/" in rel:
+            # Skip gitignored raw local captures/logs (never committed; free-text telemetry is local-only by design)
+            if (
+                rel.endswith(("raw_events.sqlite", "worker.log"))
+                or "/__pycache__/" in rel
+                or rel.startswith("dev/agents/behavior/local/")
+            ):
                 continue
             tracked.add(rel)
     return sorted(tracked)

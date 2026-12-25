@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-12-22T15:37:03Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-25T08:05:48Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -22,12 +22,12 @@ dev-agents-skills-satz-tools-safety-boundary-skill|skill|satz-tools-safety-bound
 dev-agents-skills-satz-ui-design-i18n-skill|skill|satz-ui-design-i18n|active|Use this skill for any edit to src/*.ts, src/design-system/*, CSS components, UI copy, localization strings, or RTL layout in satz-browser.|dev_kind:skill,area:agents/skills,path:dev/agents/skills/satz-ui-design-i18n/SKILL.md,content_hash:ef96080834e3
 dev-docs-architecture|note|Satz Browser Architecture (`v0.5+`)|active|See also: [SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md) · [PLATFORMS.md](PLATFORMS.md) · [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md) · [../agents/IN|dev_kind:doc,area:docs,path:dev/docs/ARCHITECTURE.md,content_hash:e96672ffc1e5
 dev-docs-decision-v0-27-browser-render-capture|note|Decision: Shopping Capture Is Browser Rendering (v0.27)|active|Decided by:** Nikita Gorshkov (owner)|dev_kind:doc,area:docs,path:dev/docs/DECISION_v0.27_browser_render_capture.md,content_hash:b9cb48e43f28
-dev-docs-platforms|note|Satz Platforms: Windows vs macOS|active|Nikita Gorshkov · 2026-11-03 · Living doc · SGS / Satz · Windows 11 (RTX 4090 box) + macOS (M3 Pro, 18 GB)|dev_kind:doc,area:docs,path:dev/docs/PLATFORMS.md,content_hash:f5ebf39b86e0
+dev-docs-platforms|note|Satz Platforms: Windows vs macOS|active|Nikita Gorshkov · 2026-11-03 · Living doc · SGS / Satz · Windows 11 (RTX 4090 box) + macOS (M3 Pro, 18 GB)|dev_kind:doc,area:docs,path:dev/docs/PLATFORMS.md,content_hash:3e844dbf98bf
 dev-docs-release-runbook|note|Release Runbook (Windows & macOS Standalone Previews)|active|Links: [[../agents/INSTRUCTIONS.md]] · [[../plans/v0.10-standalone-packaging/v1.md]] · [PLATFORMS.md](PLATFORMS.md)|dev_kind:doc,area:docs,path:dev/docs/RELEASE_RUNBOOK.md,content_hash:0a3b6cb50ca0
 dev-docs-research-satz-news-reader|note|Research Notes: Satz / Planck 3.0 News & Knowledge Reader|active|Scope: Read-only synthesis of recent Planck 3.0 and Satz work in `../sgs` (`SETUP_092026_planck3.md`, `SETUP_planck_20261008.md`, `SETUP_pla|dev_kind:doc,area:docs,path:dev/docs/RESEARCH_satz_news_reader.md,content_hash:e950adc0b524
 dev-docs-research-shopping-sources|note|Research: Shopping Sources for Chat Product Grids (v0.27 M0 spike)|Spike complete (desk + network check). Decision recorded below.|Status:** Spike complete (desk + network check). Decision recorded below.|dev_kind:doc,area:docs,path:dev/docs/RESEARCH_shopping_sources.md,content_hash:1419387fc399
 dev-docs-review-v0-4-macos|note|Satz v0.4 Review: macOS Field Test and Brain Check|active|Nikita Gorshkov · 2026-11-03 · Status: Input to `docs/PLAN_v0.5.md` · SGS / Satz · Build `4963e38` (debug) on macOS 15, M3 Pro|dev_kind:doc,area:docs,path:dev/docs/REVIEW_v0.4_macos.md,content_hash:cf6c7add64d4
-dev-docs-system-overview|note|Satz Browser High-Level System Overview & Harness Architecture|active|See also: [ARCHITECTURE.md](ARCHITECTURE.md) · [PLATFORMS.md](PLATFORMS.md) · [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md) · [../agents/INSTRUCT|dev_kind:doc,area:docs,path:dev/docs/SYSTEM_OVERVIEW.md,content_hash:fb5ca2750e0e
+dev-docs-system-overview|note|Satz Browser High-Level System Overview & Harness Architecture|active|See also: [ARCHITECTURE.md](ARCHITECTURE.md) · [PLATFORMS.md](PLATFORMS.md) · [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md) · [../agents/INSTRUCT|dev_kind:doc,area:docs,path:dev/docs/SYSTEM_OVERVIEW.md,content_hash:2193c3a9bd96
 dev-plans-readme|project|Development Plans (`dev/plans/`)|active|Every feature initiative or milestone lives in its own subfolder under `dev/plans/<plan-slug>/` containing:|dev_kind:plan,area:plans,path:dev/plans/README.md,content_hash:ef8fbd706c19
 dev-plans-template-v1|project|Plan Template (`<plan-slug>` · v1)|Draft | Approved | In Progress | Complete|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/_template/v1.md,content_hash:e4efd21e16e1
 dev-plans-v-0-30-local-model-eval-capture-v1|project|Local Model Request & Response Capture for Evals (`v.0.30-local-model-eval-capture` · v1)|Implemented (Frontend, Sidecar & Regression Tests Verified)|Owner:** Nikita Gorshkov|dev_kind:plan,area:plans,path:dev/plans/v.0.30-local-model-eval-capture/v1.md,content_hash:e92a9ed60a7f
@@ -128,7 +128,9 @@ dev-plans-v0-34-settings-news-unification-tasks|project|v0.34 Settings & News Un
 dev-plans-v0-35-password-vault-tasks|project|v0.35 Password Vault Tasks|active|../plans/v0.35-password-vault/tasks.md|[x] **M0 - Plan & spec:** Create `dev/plans/v0.35-password-vault/v1.md` and `tasks.md`; De
 dev-plans-v0-36-notifications-tasks|project|v0.36 Notifications System Tasks|active|../plans/v0.36-notifications/tasks.md|[x] **M0a - Plan & spec:** Create `dev/plans/v0.36-notifications/v1.md` and `tasks.md`; De
 dev-plans-v0-38-notes-wysiwyg-tasks|project|v0.38 WYSIWYG Notes Body Editor Tasks|active|../plans/v0.38-notes-wysiwyg/tasks.md|[x] **M0a - Plan & spec:** `dev/plans/v0.38-notes-wysiwyg/v1.md` and `tasks.md`; Dev Brain
+dev-plans-v0-39-locked-state-tasks|project|v0.39 Proper Locked State Tasks|active|../plans/v0.39-locked-state/tasks.md|[x] **M0a - Plan & spec:** `dev/plans/v0.39-locked-state/v1.md` and `tasks.md`; Dev Brain 
 dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Historical Baseline)|../plans/v0.4-core-shell/tasks.md|Status:** Complete (Historical Baseline)
+dev-plans-v0-40-profile-harness-unified-feed-tasks|project|v0.40 Adaptive User Profile Harness & Unified Feed Tasks (tracks v2.md)|active|../plans/v0.40-profile-harness-unified-feed/tasks.md|[x] **M0a - Plan & spec:** `v1.md`, final `v2.md`, `tasks.md`, `EXECUTION_PROMPT.md`; Dev 
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5p-action-providers-tasks|project|Tasks: `v0.5p-action-providers`|Complete (Historical Baseline)|../plans/v0.5p-action-providers/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-6-satz-news-tasks|project|Tasks: `v0.6-satz-news`|Complete (Historical Baseline)|../plans/v0.6-satz-news/tasks.md|Status:** Complete (Historical Baseline)
@@ -144,5 +146,3 @@ dev-versions-snapshots-v0-5-2-6bf9d71-json|decision|v0.5.2_6bf9d71|active|../ver
 dev-versions-snapshots-v0-5-3-bb24519-json|decision|v0.5.3_bb24519|active|../versions/snapshots/v0.5.3_bb24519.json|"captured_at": "2026-11-29T14:58:02Z",
 dev-versions-snapshots-v0-5-4-0f27ce1-json|decision|v0.5.4_0f27ce1|active|../versions/snapshots/v0.5.4_0f27ce1.json|"captured_at": "2026-11-29T22:37:14Z",
 dev-versions-snapshots-v0-5-5-2886a06-json|decision|v0.5.5_2886a06|active|../versions/snapshots/v0.5.5_2886a06.json|"captured_at": "2026-11-30T12:33:02Z",
-dev-versions-snapshots-v0-5-6-fb3ebbf-json|decision|v0.5.6_fb3ebbf|active|../versions/snapshots/v0.5.6_fb3ebbf.json|"captured_at": "2026-11-30T15:02:18Z",
-dev-versions-snapshots-v0-5-7-88a78bc-json|decision|v0.5.7_88a78bc|active|../versions/snapshots/v0.5.7_88a78bc.json|"captured_at": "2026-11-30T17:05:30Z",

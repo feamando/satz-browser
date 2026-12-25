@@ -12,22 +12,41 @@ import {
   getAvailableModelsForPicker,
   getModelPrivacySummary,
   getResolvedTheme,
+  isAppLocked,
+  isFeedV2Enabled,
+  isGuestSession,
+  isLockScreenEnabled,
   MOD_LABEL,
   rankCommandBarRoutes,
   state,
 } from "./state";
-import type { CommandBarRoute, DigestEntry, LocalModelId } from "./types";
+import type { CommandBarRoute, DigestEntry, FeedAgendaItem, FeedDailyBrief, LocalModelId } from "./types";
 
 export interface StartScreenActions {
   onSubmitStartInput: (raw: string) => void;
   onExecuteCommandRoute?: (route: CommandBarRoute, raw: string) => void;
   onSelectConversation: (id: string) => void;
-  onOpenDigestUrl: (url: string, title: string, convId?: string) => void;
+  onOpenDigestUrl: (
+    url: string,
+    title: string,
+    convId?: string,
+    meta?: { kind?: string; domain?: string; id?: string }
+  ) => void;
   onChangeModel: (model: LocalModelId) => void;
   onToggleWeb: () => void;
   onCloseCommandBar?: () => void;
   onGoHome?: () => void;
   onRefreshDigest?: () => void;
+  onRefreshBrief?: () => void;
+  onLoadMoreDigest?: () => void;
+  onFeedFeedback?: (payload: {
+    action: "open" | "dwell" | "hide" | "hide_source" | "done" | "undone";
+    item_id?: string;
+    kind?: string;
+    domain?: string;
+    url?: string;
+    title?: string;
+  }) => void;
   onToggleVoicePrompt?: (target: "command_start" | "command_overlay") => void;
   onUnlockProfile?: (profileId: string, pin: string) => void;
   onUnlockProfileKeychain?: (profileId: string) => void;
@@ -38,23 +57,36 @@ export interface StartScreenActions {
 }
 
 function digestKindMeta(kind?: string): { ico: IconName; label: string } {
-  switch (kind) {
+  const k = (kind || "").toLowerCase();
+  if (k.startsWith("agenda_")) {
+    return { ico: "cal", label: t("feed.agenda_kind") };
+  }
+  switch (k) {
     case "watch_triggered":
+    case "watch_changed":
       return { ico: "watch", label: t("start.digest_watch") };
     case "bookmark_changed":
       return { ico: "star", label: t("start.digest_changed") };
     case "mail_reply":
       return { ico: "reply", label: t("start.digest_reply") };
     case "mail_recent":
-      return { ico: "mail", label: t("common.mail") };
+    case "mail_important":
     case "mail_ping":
-      return { ico: "mail", label: t("start.digest_ping") };
+      return { ico: "mail", label: k === "mail_ping" ? t("start.digest_ping") : t("common.mail") };
     case "mail_order":
+    case "mail_delivery":
       return { ico: "box", label: t("start.digest_order") };
     case "mail_promo":
       return { ico: "spark", label: t("start.digest_promo") };
     case "news_story":
+    case "news_cluster":
       return { ico: "news", label: t("common.news") };
+    case "note_action":
+    case "note_continue":
+    case "note_related":
+      return { ico: "doc", label: t("feed.note_kind") };
+    case "continue_read":
+      return { ico: "globe", label: t("feed.continue_kind") };
     case "brain_entity":
       return { ico: "brain", label: t("start.digest_brain") };
     case "digest_adjacent":
@@ -131,10 +163,455 @@ function renderBannerClass(msg: string): string {
   return msg.toLowerCase().startsWith("error") ? "banner danger" : "banner warn";
 }
 
+function isFeedHiddenForSecurity(): boolean {
+  return (
+    isAppLocked() ||
+    isGuestSession() ||
+    state.knowledge.profile?.unlocked === false
+  );
+}
+
+function feedEntryKey(item: { id?: string; url?: string }): string {
+  return (item.id || item.url || "").trim();
+}
+
+function isDigestEntryVisible(item: DigestEntry): boolean {
+  const k = feedEntryKey(item);
+  if (k && (state.digestHiddenIds[k] || state.digestDoneIds[k])) return false;
+  return true;
+}
+
+function agendaItemUrl(ag: FeedAgendaItem): string {
+  const msgId =
+    ag.refs && typeof ag.refs.message_id === "string"
+      ? ag.refs.message_id.trim()
+      : "";
+  if (msgId) return `satzmail://message/${msgId}`;
+  const tid = ag.source_thread_ids?.[0]?.trim() || "";
+  if (tid) return `satzmail://thread/${tid}`;
+  return "";
+}
+
+function formatAgendaTimeLabel(startSec: number): string {
+  if (!startSec || !Number.isFinite(startSec) || startSec <= 0) return "";
+  try {
+    return new Date(startSec * 1000).toLocaleTimeString(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function agendaRefText(ag: FeedAgendaItem): string {
+  if (!ag.refs) return "";
+  const parts: string[] = [];
+  for (const key of ["confirmation", "code", "order_no", "flight", "seat"]) {
+    const val = ag.refs[key];
+    if (typeof val === "string" && val.trim()) {
+      parts.push(val.trim());
+    }
+  }
+  return parts.slice(0, 2).join(" · ");
+}
+
+function getVisibleV2FeedCounts(): { total: number; forYou: DigestEntry[]; needsYou: DigestEntry[]; comingUp: FeedAgendaItem[] } {
+  const sec = state.digestSections;
+  if (!sec) {
+    return { total: state.digestItems.length, forYou: state.digestItems, needsYou: [], comingUp: [] };
+  }
+  const needsYou = (sec.needs_you ?? []).filter(isDigestEntryVisible);
+  const comingUp = (sec.coming_up ?? []).filter((ag) => !state.digestDoneIds[ag.id]);
+  const forYou = (sec.for_you ?? []).filter(isDigestEntryVisible);
+  return {
+    total: needsYou.length + comingUp.length + forYou.length,
+    forYou,
+    needsYou,
+    comingUp,
+  };
+}
+
+function renderFeedV2BriefHtml(brief: FeedDailyBrief | null): string {
+  if (!brief) return "";
+  const collapsed = Boolean(state.feedBriefCollapsed);
+  const bullets = Array.isArray(brief.bullets) ? brief.bullets : [];
+  return `
+    <article class="feed-brief ${collapsed ? "is-collapsed" : ""}" id="start-feed-brief-card">
+      <div class="feed-brief-head">
+        <div class="feed-brief-title">${escapeHtml(brief.headline || t("feed.daily_brief_title"))}</div>
+        <div class="feed-brief-acts">
+          <button
+            id="start-feed-brief-refresh-btn"
+            class="btn btn--ghost btn--s"
+            type="button"
+            title="${escapeHtml(t("start.refresh_digest_title"))}"
+          >
+            ${icon("reload", "ico-sm")}
+            <span>${escapeHtml(t("common.refresh"))}</span>
+          </button>
+          <button
+            id="start-feed-brief-collapse-btn"
+            class="btn btn--ghost btn--s"
+            type="button"
+            aria-expanded="${collapsed ? "false" : "true"}"
+          >
+            ${escapeHtml(collapsed ? t("feed.expand") : t("feed.collapse"))}
+          </button>
+        </div>
+      </div>
+      <div class="feed-brief-body">
+        ${brief.summary ? `<p class="feed-sub">${escapeHtml(brief.summary)}</p>` : ""}
+        ${
+          bullets.length > 0
+            ? `<ul class="feed-brief-list">
+                ${bullets
+                  .map(
+                    (b) => `
+                  <li class="feed-brief-item">
+                    <button
+                      type="button"
+                      class="feed-brief-link"
+                      data-digest-url="${escapeHtml(b.url)}"
+                      data-digest-title="${escapeHtml(b.text)}"
+                      data-digest-domain="${escapeHtml(b.domain || "")}"
+                    >
+                      ${escapeHtml(b.text)}
+                    </button>
+                  </li>
+                `
+                  )
+                  .join("")}
+              </ul>`
+            : ""
+        }
+      </div>
+    </article>
+  `;
+}
+
+function renderFeedV2NeedsHtml(items: DigestEntry[]): string {
+  if (items.length === 0) return "";
+  return `
+    <section class="feed-section">
+      <div class="feed-sec-head">
+        <h2 class="feed-sec-title">${escapeHtml(t("feed.needs_you_title"))}</h2>
+        <span class="ct">${items.length}</span>
+      </div>
+      <div class="feed-needs">
+        ${items
+          .slice(0, 4)
+          .map((item) => {
+            const key = feedEntryKey(item);
+            const kind = digestKindMeta(item.kind);
+            const rel = formatDigestTime(item.ts);
+            const sub = item.summary || [kind.label, item.domain, rel].filter(Boolean).join(" · ");
+            return `
+              <article
+                class="feed-need-card"
+                data-feed-item-id="${escapeHtml(key)}"
+                data-digest-url="${escapeHtml(item.url)}"
+                data-digest-title="${escapeHtml(item.title)}"
+                data-digest-kind="${escapeHtml(item.kind || "")}"
+                data-digest-domain="${escapeHtml(item.domain || "")}"
+                data-digest-id="${escapeHtml(key)}"
+                ${item.conversation_id ? `data-digest-conv-id="${escapeHtml(item.conversation_id)}"` : ""}
+              >
+                <div class="feed-item-kind" title="${escapeHtml(kind.label)}">
+                  ${icon(kind.ico)}
+                </div>
+                <div class="feed-need-copy">
+                  <div class="feed-need-title">${escapeHtml(item.title)}</div>
+                  ${sub ? `<div class="feed-need-sub">${escapeHtml(sub)}</div>` : ""}
+                </div>
+                <button
+                  type="button"
+                  class="btn btn--secondary btn--s"
+                  data-feed-done="${escapeHtml(key)}"
+                  data-feed-kind="${escapeHtml(item.kind || "")}"
+                  data-feed-domain="${escapeHtml(item.domain || "")}"
+                  data-feed-url="${escapeHtml(item.url)}"
+                  data-feed-title="${escapeHtml(item.title)}"
+                >
+                  ${icon("check", "ico-sm")}
+                  <span>${escapeHtml(t("feed.done"))}</span>
+                </button>
+              </article>
+            `;
+          })
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderFeedV2ComingUpHtml(items: FeedAgendaItem[]): string {
+  if (items.length === 0) return "";
+  const groups = new Map<string, FeedAgendaItem[]>();
+  for (const ag of items.slice(0, 5)) {
+    const dayKey = (ag.day_label || "").trim() || formatHomeDateLine();
+    const list = groups.get(dayKey) ?? [];
+    list.push(ag);
+    groups.set(dayKey, list);
+  }
+  return `
+    <section class="feed-section">
+      <div class="feed-sec-head">
+        <h2 class="feed-sec-title">${escapeHtml(t("feed.coming_up_title"))}</h2>
+        <span class="ct">${items.length}</span>
+      </div>
+      <div class="feed-agenda">
+        ${Array.from(groups.entries())
+          .map(
+            ([dayLabel, groupItems]) => `
+          <div class="feed-agenda-day">
+            <div class="feed-agenda-day-label">${escapeHtml(dayLabel)}</div>
+            ${groupItems
+              .map((ag) => {
+                const isTrip = ag.kind === "trip";
+                const timeStr = formatAgendaTimeLabel(ag.start);
+                const subParts = [timeStr, ag.location || ""].filter(Boolean);
+                const refTxt = agendaRefText(ag);
+                const openUrl = agendaItemUrl(ag);
+                return `
+                  <article
+                    class="feed-agenda-card ${isTrip ? "feed-agenda-trip" : ""}"
+                    data-feed-agenda-id="${escapeHtml(ag.id)}"
+                    ${openUrl ? `data-digest-url="${escapeHtml(openUrl)}"` : ""}
+                    data-digest-title="${escapeHtml(ag.title)}"
+                    data-digest-kind="${escapeHtml(`agenda_${ag.kind}`)}"
+                    data-digest-domain="mail"
+                    data-digest-id="${escapeHtml(ag.id)}"
+                  >
+                    <div class="feed-item-kind">
+                      ${icon("cal")}
+                    </div>
+                    <div class="feed-agenda-main">
+                      <div class="feed-agenda-title">
+                        ${isTrip ? `<span class="chip">${escapeHtml(t("feed.trip_badge"))}</span> ` : ""}
+                        <span>${escapeHtml(ag.title)}</span>
+                      </div>
+                      ${
+                        subParts.length > 0 || refTxt
+                          ? `<div class="feed-agenda-sub">
+                              ${escapeHtml(subParts.join(" · "))}
+                              ${refTxt ? ` <span class="feed-agenda-ref">${escapeHtml(refTxt)}</span>` : ""}
+                            </div>`
+                          : ""
+                      }
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn--ghost btn--s"
+                      data-feed-done="${escapeHtml(ag.id)}"
+                      data-feed-kind="${escapeHtml(`agenda_${ag.kind}`)}"
+                      data-feed-domain="mail"
+                      data-feed-url="${escapeHtml(openUrl)}"
+                      data-feed-title="${escapeHtml(ag.title)}"
+                    >
+                      ${icon("check", "ico-sm")}
+                      <span>${escapeHtml(t("feed.done"))}</span>
+                    </button>
+                  </article>
+                `;
+              })
+              .join("")}
+          </div>
+        `
+          )
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderFeedV2ItemCardHtml(item: DigestEntry): string {
+  const key = feedEntryKey(item);
+  const kind = digestKindMeta(item.kind);
+  const relTime = formatDigestTime(item.ts);
+  const domainText = (item.domain || "").trim();
+  const becauseText = (item.because || item.reason || "").trim();
+  const alsoList = (item.merged_from ?? []).filter(Boolean);
+  const metaParts = [kind.label, domainText, relTime].filter(Boolean);
+  const leadImg = (item.image_url || "").trim();
+  const menuOpen = state.feedMenuOpenId === key;
+  const whyOpen = state.feedWhyOpenId === key;
+  const whyBullets =
+    Array.isArray(item.why) && item.why.length > 0
+      ? item.why
+      : becauseText
+        ? [becauseText]
+        : [t("feed.learning_note")];
+
+  return `
+    <article
+      class="feed-item"
+      data-feed-id="${escapeHtml(key)}"
+      data-digest-url="${escapeHtml(item.url)}"
+      data-digest-title="${escapeHtml(item.title)}"
+      data-digest-kind="${escapeHtml(item.kind || "")}"
+      data-digest-domain="${escapeHtml(domainText)}"
+      data-digest-id="${escapeHtml(key)}"
+      ${item.conversation_id ? `data-digest-conv-id="${escapeHtml(item.conversation_id)}"` : ""}
+    >
+      <div class="feed-item-kind" title="${escapeHtml(kind.label)}">
+        ${icon(kind.ico)}
+      </div>
+      <div class="feed-item-body">
+        <div class="feed-item-top">
+          <div class="feed-item-title">${escapeHtml(item.title)}</div>
+          <div class="feed-item-meta">
+            <span>${escapeHtml(metaParts.join(" · "))}</span>
+            ${becauseText ? `<span class="feed-because">${escapeHtml(t("feed.because_prefix", { reason: becauseText }))}</span>` : ""}
+          </div>
+        </div>
+        ${item.summary ? `<div class="feed-item-summary">${escapeHtml(item.summary)}</div>` : ""}
+        ${item.delta ? `<div class="feed-delta">${escapeHtml(item.delta)}</div>` : ""}
+        ${
+          alsoList.length > 0
+            ? `<div class="feed-also">${escapeHtml(t("feed.also_in", { sources: alsoList.join(", ") }))}</div>`
+            : ""
+        }
+        ${
+          whyOpen
+            ? `
+              <div class="feed-why" id="why-${escapeHtml(key)}">
+                <div class="feed-why-title">${escapeHtml(t("feed.why"))}</div>
+                <ul class="feed-why-list">
+                  ${whyBullets.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}
+                </ul>
+              </div>
+            `
+            : ""
+        }
+      </div>
+      ${
+        leadImg
+          ? `<img class="digest-thumb" src="${escapeHtml(leadImg)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+          : ""
+      }
+      <div class="feed-item-menu-anchor">
+        <button
+          type="button"
+          class="feed-menu-btn"
+          aria-expanded="${menuOpen ? "true" : "false"}"
+          title="${escapeHtml(t("feed.menu_label"))}"
+          data-feed-menu-toggle="${escapeHtml(key)}"
+        >
+          ${icon("more", "ico-sm")}
+        </button>
+        ${
+          menuOpen
+            ? `
+              <div class="feed-item-menu" role="menu">
+                <button
+                  type="button"
+                  class="menu-item"
+                  role="menuitem"
+                  data-feed-hide="${escapeHtml(key)}"
+                  data-feed-kind="${escapeHtml(item.kind || "")}"
+                  data-feed-domain="${escapeHtml(domainText)}"
+                  data-feed-url="${escapeHtml(item.url)}"
+                  data-feed-title="${escapeHtml(item.title)}"
+                >
+                  ${icon("x", "ico-sm")}
+                  <span>${escapeHtml(t("feed.hide"))}</span>
+                </button>
+                ${
+                  domainText
+                    ? `
+                      <button
+                        type="button"
+                        class="menu-item"
+                        role="menuitem"
+                        data-feed-hide-source="${escapeHtml(key)}"
+                        data-feed-kind="${escapeHtml(item.kind || "")}"
+                        data-feed-domain="${escapeHtml(domainText)}"
+                        data-feed-url="${escapeHtml(item.url)}"
+                        data-feed-title="${escapeHtml(item.title)}"
+                      >
+                        ${icon("archive", "ico-sm")}
+                        <span>${escapeHtml(t("feed.hide_source", { source: domainText }))}</span>
+                      </button>
+                    `
+                    : ""
+                }
+                <button
+                  type="button"
+                  class="menu-item"
+                  role="menuitem"
+                  data-feed-why-toggle="${escapeHtml(key)}"
+                >
+                  ${icon("spark", "ico-sm")}
+                  <span>${escapeHtml(t("feed.why"))}</span>
+                </button>
+              </div>
+            `
+            : ""
+        }
+      </div>
+    </article>
+  `;
+}
+
+function renderFeedV2StartHtml(): string {
+  if (isFeedHiddenForSecurity()) return "";
+  const counts = getVisibleV2FeedCounts();
+  const briefHtml = renderFeedV2BriefHtml(state.digestSections?.brief ?? null);
+  const needsHtml = renderFeedV2NeedsHtml(counts.needsYou);
+  const comingHtml = renderFeedV2ComingUpHtml(counts.comingUp);
+  const hasAny =
+    Boolean(state.digestSections?.brief) ||
+    counts.needsYou.length > 0 ||
+    counts.comingUp.length > 0 ||
+    counts.forYou.length > 0;
+  if (!hasAny) {
+    return `<div class="feed-empty">${escapeHtml(t("feed.empty_subtitle"))}</div>`;
+  }
+  const hasMore = state.digestNextCursor !== null;
+  const forYouListHtml =
+    counts.forYou.length > 0
+      ? `
+        <section class="feed-section">
+          <div class="feed-list">
+            ${counts.forYou.map((item) => renderFeedV2ItemCardHtml(item)).join("")}
+          </div>
+          ${
+            hasMore
+              ? `<div class="feed-load-more" id="start-feed-load-more-sentinel">
+                  <button
+                    id="start-feed-load-more-btn"
+                    type="button"
+                    class="btn btn--secondary btn--s"
+                    ${state.digestLoadingMore ? "disabled" : ""}
+                  >
+                    ${escapeHtml(state.digestLoadingMore ? t("feed.loading_more") : t("feed.load_more"))}
+                  </button>
+                </div>`
+              : ""
+          }
+        </section>
+      `
+      : "";
+  return `${briefHtml}${needsHtml}${comingHtml}${forYouListHtml}`;
+}
+
 function renderDigestItemsHtml(
   items: DigestEntry[],
   mode: "start" | "overlay"
 ): string {
+  if (isFeedV2Enabled()) {
+    if (isFeedHiddenForSecurity()) return "";
+    if (mode === "start") {
+      return renderFeedV2StartHtml();
+    }
+    const counts = getVisibleV2FeedCounts();
+    const combined = [...counts.needsYou, ...counts.forYou].slice(0, 6);
+    if (combined.length === 0) {
+      return `<div class="feed-empty">${escapeHtml(t("feed.empty_subtitle"))}</div>`;
+    }
+    items = combined;
+  }
   if (items.length === 0) {
     return `<div class="home-empty">${escapeHtml(t("start.digest_empty"))}</div>`;
   }
@@ -149,19 +626,23 @@ function renderDigestItemsHtml(
           ? item.images.filter((u) => u && u !== leadImg).slice(0, 2)
           : [];
       const snippetText = (item.summary || "").trim();
-      const reasonText = (item.reason || "").trim();
+      const reasonText = (item.because || item.reason || "").trim();
       const metaParts = [
         kind.label,
         item.domain,
         relTime,
         mode === "start" ? reasonText : "",
       ].filter((p) => Boolean(p && p.trim()));
+      const entryId = feedEntryKey(item);
 
       return `
         <div
           class="digest ${mode ==="overlay" ? "compact" : ""}"
           data-digest-url="${escapeHtml(item.url)}"
           data-digest-title="${escapeHtml(item.title)}"
+          ${entryId ? `data-digest-id="${escapeHtml(entryId)}"` : ""}
+          ${item.kind ? `data-digest-kind="${escapeHtml(item.kind)}"` : ""}
+          ${item.domain ? `data-digest-domain="${escapeHtml(item.domain)}"` : ""}
           ${item.conversation_id ? `data-digest-conv-id="${escapeHtml(item.conversation_id)}"` : ""}
         >
           <div class="digest-src" title="${escapeHtml(kind.label)}">
@@ -197,22 +678,41 @@ function renderDigestItemsHtml(
     .join("");
 }
 
+let feedLoadMoreObserver: IntersectionObserver | null = null;
+
 function bindDigestItemEvents(
   root: HTMLElement,
   actions: StartScreenActions,
   closeCommandBarOnClick = false
 ): void {
+  if (feedLoadMoreObserver) {
+    feedLoadMoreObserver.disconnect();
+    feedLoadMoreObserver = null;
+  }
+
   root.querySelectorAll("[data-digest-url]").forEach((el) => {
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target?.closest(
+          "[data-feed-done], [data-feed-menu-toggle], .feed-item-menu, .feed-why, button"
+        ) &&
+        !(el as HTMLElement).classList.contains("feed-brief-link")
+      ) {
+        return;
+      }
       const node = el as HTMLElement;
       const url = node.getAttribute("data-digest-url");
       const title = node.getAttribute("data-digest-title") ?? url ?? "";
       const convId = node.getAttribute("data-digest-conv-id") ?? undefined;
+      const kind = node.getAttribute("data-digest-kind") ?? undefined;
+      const domain = node.getAttribute("data-digest-domain") ?? undefined;
+      const id = node.getAttribute("data-digest-id") ?? undefined;
       state.commandModelMenuOpen = null;
       if (closeCommandBarOnClick) {
         actions.onCloseCommandBar?.();
       }
-      if (url) actions.onOpenDigestUrl(url, title, convId);
+      if (url) actions.onOpenDigestUrl(url, title, convId, { kind, domain, id });
     });
   });
 
@@ -223,30 +723,159 @@ function bindDigestItemEvents(
         imgEl.remove();
       });
     });
+
+  if (closeCommandBarOnClick || !isFeedV2Enabled()) {
+    return;
+  }
+
+  root
+    .querySelector("#start-feed-brief-collapse-btn")
+    ?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      state.feedBriefCollapsed = !state.feedBriefCollapsed;
+      updateStartDigestInPlace(actions);
+    });
+
+  root
+    .querySelector("#start-feed-brief-refresh-btn")
+    ?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      actions.onRefreshBrief?.();
+    });
+
+  root.querySelectorAll("[data-feed-done]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const el = btn as HTMLElement;
+      const itemId = el.getAttribute("data-feed-done") || "";
+      actions.onFeedFeedback?.({
+        action: "done",
+        item_id: itemId,
+        kind: el.getAttribute("data-feed-kind") || "",
+        domain: el.getAttribute("data-feed-domain") || "",
+        url: el.getAttribute("data-feed-url") || "",
+        title: el.getAttribute("data-feed-title") || "",
+      });
+    });
+  });
+
+  root.querySelectorAll("[data-feed-menu-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const key = (btn as HTMLElement).getAttribute("data-feed-menu-toggle") || "";
+      state.feedMenuOpenId = state.feedMenuOpenId === key ? null : key;
+      updateStartDigestInPlace(actions);
+    });
+  });
+
+  root.querySelectorAll("[data-feed-hide]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const el = btn as HTMLElement;
+      const itemId = el.getAttribute("data-feed-hide") || "";
+      actions.onFeedFeedback?.({
+        action: "hide",
+        item_id: itemId,
+        kind: el.getAttribute("data-feed-kind") || "",
+        domain: el.getAttribute("data-feed-domain") || "",
+        url: el.getAttribute("data-feed-url") || "",
+        title: el.getAttribute("data-feed-title") || "",
+      });
+    });
+  });
+
+  root.querySelectorAll("[data-feed-hide-source]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const el = btn as HTMLElement;
+      const itemId = el.getAttribute("data-feed-hide-source") || "";
+      actions.onFeedFeedback?.({
+        action: "hide_source",
+        item_id: itemId,
+        kind: el.getAttribute("data-feed-kind") || "",
+        domain: el.getAttribute("data-feed-domain") || "",
+        url: el.getAttribute("data-feed-url") || "",
+        title: el.getAttribute("data-feed-title") || "",
+      });
+    });
+  });
+
+  root.querySelectorAll("[data-feed-why-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const key = (btn as HTMLElement).getAttribute("data-feed-why-toggle") || "";
+      state.feedWhyOpenId = state.feedWhyOpenId === key ? null : key;
+      state.feedMenuOpenId = null;
+      updateStartDigestInPlace(actions);
+    });
+  });
+
+  root.querySelector("#start-feed-load-more-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    actions.onLoadMoreDigest?.();
+  });
+
+  const sentinel = root.querySelector("#start-feed-load-more-sentinel");
+  if (
+    sentinel &&
+    typeof IntersectionObserver !== "undefined" &&
+    state.digestNextCursor !== null &&
+    !state.digestLoadingMore
+  ) {
+    feedLoadMoreObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && !state.digestLoadingMore && state.digestNextCursor !== null) {
+          actions.onLoadMoreDigest?.();
+        }
+      },
+      { rootMargin: "120px" }
+    );
+    feedLoadMoreObserver.observe(sentinel);
+  }
 }
 
 export function updateStartDigestInPlace(actions: StartScreenActions): boolean {
+  const sec = document.getElementById("start-foryou-section");
   const slot = document.getElementById("start-foryou-slot");
+  if (isFeedV2Enabled() && isFeedHiddenForSecurity()) {
+    if (sec) sec.classList.add("hidden");
+    if (slot) slot.innerHTML = "";
+    return true;
+  }
   if (!slot) return false;
+  if (sec) sec.classList.remove("hidden");
   slot.innerHTML = renderDigestItemsHtml(state.digestItems, "start");
   const meta = document.getElementById("start-foryou-meta");
   if (meta) {
+    const countVal = isFeedV2Enabled() ? getVisibleV2FeedCounts().total : state.digestItems.length;
     const updatedLbl = state.digestUpdatedAt
       ? t("start.updated_rel", { rel: formatRelativeTime(String(Math.floor(state.digestUpdatedAt / 1000))) })
       : "";
-    meta.textContent = `${tCount("start.item_count", state.digestItems.length)}${state.digestRefreshing ? ` · ${t("start.updating")}` : updatedLbl ? ` · ${updatedLbl}` : ""}`;
+    const learningNote = isFeedV2Enabled() && state.feedLearning ? ` · ${t("feed.learning_note")}` : "";
+    meta.textContent = `${tCount("start.item_count", countVal)}${learningNote}${state.digestRefreshing ? ` · ${t("start.updating")}` : updatedLbl ? ` · ${updatedLbl}` : ""}`;
   }
   bindDigestItemEvents(slot, actions, false);
   return true;
 }
 
 export function updateOverlayDigestInPlace(actions: StartScreenActions): boolean {
+  const head = document.getElementById("overlay-foryou-head");
+  const sep = document.getElementById("overlay-foryou-sep");
   const slot = document.getElementById("overlay-foryou-slot");
+  if (isFeedV2Enabled() && isFeedHiddenForSecurity()) {
+    if (head) head.classList.add("hidden");
+    if (sep) sep.classList.add("hidden");
+    if (slot) slot.innerHTML = "";
+    return true;
+  }
   if (!slot) return false;
+  if (head) head.classList.remove("hidden");
+  if (sep) sep.classList.remove("hidden");
   slot.innerHTML = renderDigestItemsHtml(state.digestItems, "overlay");
   const countEl = document.getElementById("overlay-foryou-count");
   if (countEl) {
-    countEl.textContent = `(${state.digestItems.length}${state.digestRefreshing ? ` · ${t("start.updating")}` : ""})`;
+    const countVal = isFeedV2Enabled() ? getVisibleV2FeedCounts().total : state.digestItems.length;
+    countEl.textContent = `(${countVal}${state.digestRefreshing ? ` · ${t("start.updating")}` : ""})`;
   }
   bindDigestItemEvents(slot, actions, true);
   return true;
@@ -420,13 +1049,13 @@ export function renderBigBarHtml(
         </div>
 
         ${
-          mode === "overlay"
+          mode === "overlay" && !(isFeedV2Enabled() && isFeedHiddenForSecurity())
             ? `
-              <div class="sep cmd-sep"></div>
-              <div class="cmd-foryou-head">
+              <div class="sep cmd-sep" id="overlay-foryou-sep"></div>
+              <div class="cmd-foryou-head" id="overlay-foryou-head">
                 <div class="label">
                   <span>${escapeHtml(t("start.foryou"))}</span>
-                  <span class="ct" id="overlay-foryou-count">(${state.digestItems.length}${state.digestRefreshing ? ` · ${escapeHtml(t("start.updating"))}` : ""})</span>
+                  <span class="ct" id="overlay-foryou-count">(${isFeedV2Enabled() ? getVisibleV2FeedCounts().total : state.digestItems.length}${state.digestRefreshing ? ` · ${escapeHtml(t("start.updating"))}` : ""})</span>
                   <button id="overlay-open-home-foryou-btn" class="btn btn--ghost btn--s end" type="button">${escapeHtml(t("start.view_all"))}</button>
           </div>
         </div>
@@ -595,7 +1224,10 @@ export function renderStartScreen(
   const updatedLabel = state.digestUpdatedAt
     ? ` · ${t("start.updated_rel", { rel: formatRelativeTime(String(Math.floor(state.digestUpdatedAt / 1000))) })}`
     : "";
-  const foryouMeta = `${tCount("start.item_count", state.digestItems.length)}${state.digestRefreshing ? ` · ${t("start.updating")}` : updatedLabel}`;
+  const v2Hidden = isFeedV2Enabled() && isFeedHiddenForSecurity();
+  const countVal = isFeedV2Enabled() ? getVisibleV2FeedCounts().total : state.digestItems.length;
+  const learningNote = isFeedV2Enabled() && state.feedLearning ? ` · ${t("feed.learning_note")}` : "";
+  const foryouMeta = `${tCount("start.item_count", countVal)}${learningNote}${state.digestRefreshing ? ` · ${t("start.updating")}` : updatedLabel}`;
 
   container.innerHTML = `
     <div class="home">
@@ -609,14 +1241,14 @@ export function renderStartScreen(
       ${unlockPromptHtml}
 
       <div class="home-cols">
-        <div>
+        <div id="start-foryou-section" class="${v2Hidden ? "hidden" : ""}">
           <div class="label home-section-head">
             <span>${escapeHtml(t("start.foryou"))}</span>
             <span class="ct" id="start-foryou-meta">${escapeHtml(foryouMeta)}</span>
             <button id="start-refresh-digest-btn" class="btn btn--ghost btn--s end" type="button">${escapeHtml(t("common.refresh"))}</button>
           </div>
           <div id="start-foryou-slot">
-            ${renderDigestItemsHtml(state.digestItems, "start")}
+            ${v2Hidden ? "" : renderDigestItemsHtml(state.digestItems, "start")}
           </div>
         </div>
 
@@ -748,7 +1380,7 @@ export function renderCommandBarOverlay(
   autoFocusInput = true
 ): void {
   let overlay = document.getElementById("command-bar-overlay");
-  if (!state.commandBarOpen) {
+  if (!state.commandBarOpen || isAppLocked()) {
     state.commandModelMenuOpen = null;
     if (overlay) {
       overlay.remove();
@@ -1034,7 +1666,7 @@ function syncGlassLoadStepList(listEl: HTMLElement): void {
 
 export function renderPostUnlockGlassOverlay(): void {
   const existing = document.getElementById("post-unlock-glass-overlay");
-  if (!state.postUnlockLoading) {
+  if (!state.postUnlockLoading || isAppLocked()) {
     if (stopPostUnlockDither) {
       stopPostUnlockDither();
       stopPostUnlockDither = null;
@@ -1111,7 +1743,16 @@ export function renderProfileUnlockOverlay(actions: {
     profileInfo?.unlocked && profileInfo?.active_profile
   );
 
-  if (!state.profilePromptOpen || isUnlocked || state.onboardingStep !== null) {
+  const profilesList = profileInfo?.profiles ?? [];
+  const suppressedExistingProfileModal =
+    isLockScreenEnabled() && profilesList.length > 0 && state.onboardingStep === null;
+  if (
+    !state.profilePromptOpen ||
+    isUnlocked ||
+    state.onboardingStep !== null ||
+    isAppLocked() ||
+    suppressedExistingProfileModal
+  ) {
     if (overlay) {
       overlay.remove();
     }
@@ -1127,7 +1768,6 @@ export function renderProfileUnlockOverlay(actions: {
     overlay.className = "modal-backdrop";
   }
 
-  const profilesList = profileInfo?.profiles ?? [];
   const modalUnlockDefaultPid = preferredUnlockProfileId(profilesList);
   const unlockBusy = Boolean(state.profileUnlocking);
   const disabledAttr = unlockBusy ? "disabled" : "";

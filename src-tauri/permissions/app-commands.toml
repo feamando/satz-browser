@@ -18,6 +18,7 @@ commands.allow = [
   "toggle_pin_conversation",
   "archive_conversation",
   "delete_conversation",
+  "delete_ephemeral_conversations",
   "open_tab",
   "close_tab",
   "reorder_tabs",
@@ -84,5 +85,13 @@ commands.allow = [
   "notifications_settings_set",
   "notifications_telemetry_snapshot",
   "notifications_set_feature_enabled",
-  "notifications_resolve_permission_request"
+  "notifications_resolve_permission_request",
+  "lock_app",
+  "lock_monitor_config_get",
+  "lock_monitor_config_set",
+  "lock_monitor_set_recording",
+  "lock_monitor_set_locked",
+  "lock_monitor_stay_unlocked",
+  "lock_monitor_ack_flush",
+  "lock_monitor_power_idle_state"
 ]

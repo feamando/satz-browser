@@ -22,6 +22,7 @@ import {
   escapeHtml,
   extractDomain,
   formatRelativeTime,
+  isAppLocked,
   isNotifDndCurrentlyActive,
   isNotificationsV1Enabled,
   isPasswordsV2Enabled,
@@ -43,6 +44,8 @@ export interface NotificationsUiCallbacks {
   onRefreshActiveDetail: (conversationId: string) => Promise<void> | void;
   onOpenSettings: (section?: "notifications" | "updates" | "models") => Promise<void> | void;
   onFocusTab: (tabId: string) => void;
+  onOpenMailMessage: (messageId: string, title: string) => Promise<void> | void;
+  onOpenMailLane: (lane: "inbox" | "pings") => Promise<void> | void;
   onRenderRail: () => void;
   onToast: (msg: string, variant?: "info" | "danger") => void;
 }
@@ -203,6 +206,7 @@ export function renderNotifBanners(): void {
   const host = document.getElementById("region-notif-banners");
   if (!host) return;
   if (
+    isAppLocked() ||
     !isNotificationsV1Enabled() ||
     state.notifFeedOpen ||
     state.profileMenuOpen ||
@@ -373,6 +377,22 @@ async function applyNotificationNavigation(res: NotificationActivateResult): Pro
       return;
     }
   }
+  if (res.source_kind === "mail") {
+    // Mail notifications point at a message (`mail:<id>`) or a lane (grouped "N new emails").
+    const pageUrl = String(res.page_url || "");
+    const sid = String(res.source_id || "");
+    const mid = pageUrl.startsWith("satzmail://message/")
+      ? pageUrl.slice("satzmail://message/".length).split("/")[0].trim()
+      : sid.startsWith("mail:")
+        ? sid.slice("mail:".length).trim()
+        : "";
+    if (mid) {
+      await cb.onOpenMailMessage(mid, res.item?.body || res.item?.title || "mail");
+      return;
+    }
+    await cb.onOpenMailLane(res.tab_id === "lane:pings" ? "pings" : "inbox");
+    return;
+  }
   if (res.conversation_missing || !res.conversation_id) {
     return;
   }
@@ -465,6 +485,12 @@ export async function openNotifFeed(): Promise<void> {
   syncNotifBellBadgeDom();
   renderNotifBanners();
   await loadInitialNotifFeed(state.notifFeedFilter);
+  // Opening the feed means the user has seen what is in it: the bell counts only unseen items.
+  // Rows keep their "new" dot for this opening (local items are left as loaded).
+  if (state.notifUnreadCount > 0) {
+    state.notifUnreadCount = await apiMarkNotificationsRead({ all: true });
+    syncNotifBellBadgeDom();
+  }
 }
 
 export function closeNotifFeed(): void {
@@ -560,7 +586,7 @@ async function setDndPreset(mode: "1h" | "morning" | "forever" | "off"): Promise
 export function renderNotifFeed(): void {
   const host = document.getElementById("region-notif-feed-host");
   if (!host) return;
-  if (!isNotificationsV1Enabled() || !state.notifFeedOpen) {
+  if (isAppLocked() || !isNotificationsV1Enabled() || !state.notifFeedOpen) {
     host.classList.add("hidden");
     host.innerHTML = "";
     return;
@@ -999,6 +1025,7 @@ export function renderNotifPermBar(callbacks?: {
     : undefined;
 
   if (
+    isAppLocked() ||
     !isNotificationsV1Enabled() ||
     pwBarShowing ||
     state.showKnowledgeView ||

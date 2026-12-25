@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { extractDomain, state } from "./state";
+import { extractDomain, isGuestSession, state } from "./state";
 import { deviceAuthErrorMessage, deviceAuthRemove, devicePromptForPin } from "./device_unlock";
 import type {
   AgentTaskCard,
@@ -38,6 +38,7 @@ import type {
   EvalLogsExportResponse,
   EvalLogsSummaryResponse,
   EvalSuiteRunSummary,
+  FeedV2Response,
   FindingItem,
   GoogleOAuthStatus,
   HarnessSignalPayload,
@@ -49,7 +50,11 @@ import type {
   KnowledgeSummary,
   LocalModelId,
   LocalModelsSnapshot,
+  LockMonitorConfig,
+  LockReason,
   MailAccountItem,
+  PowerIdleState,
+  ProfilePersonalizationSettings,
   MailLaneResponse,
   MailPreset,
   MailStatusSummary,
@@ -81,6 +86,7 @@ import type {
   SitePermissionItem,
   SitePermissionState,
   PageTranslationBlock,
+  ProfileAutolockConfig,
   ProfileStatusSummary,
   ProviderRegistryState,
   RoutingDecisionInfo,
@@ -170,9 +176,14 @@ async function sidecarFetch(
     }
     return resp;
   } catch (err) {
-    sidecarBaseUrl = "";
-    sidecarAuthToken = "";
-    sidecarConfigPromise = null;
+    const callerAborted =
+      Boolean(init.signal?.aborted) ||
+      (Boolean(init.signal) && err instanceof Error && err.name === "AbortError");
+    if (!callerAborted) {
+      sidecarBaseUrl = "";
+      sidecarAuthToken = "";
+      sidecarConfigPromise = null;
+    }
     throw err;
   } finally {
     if (timerId !== null) {
@@ -208,12 +219,17 @@ function mapConversationRow(raw: Record<string, unknown>): Conversation {
       typeof raw.source_count === "number" ? raw.source_count : undefined,
     summary: raw.summary ? String(raw.summary) : null,
     primary_url: raw.primary_url ? String(raw.primary_url) : null,
+    ephemeral: Boolean(raw.ephemeral),
   };
 }
 
-export async function apiListConversations(): Promise<Conversation[]> {
+export async function apiListConversations(
+  scope: "saved" | "guest" = "saved"
+): Promise<Conversation[]> {
   try {
-    const rows = await invoke<Array<Record<string, unknown>>>("list_conversations");
+    const rows = await invoke<Array<Record<string, unknown>>>("list_conversations", {
+      scope,
+    });
     return rows.map(mapConversationRow);
   } catch {
     return [];
@@ -342,6 +358,9 @@ function normalizeConversationDetail(
         typeof parsedExtras.cloud_private_disclosure === "object"
           ? (parsedExtras.cloud_private_disclosure as ChatMessage["cloud_private_disclosure"])
           : undefined,
+      search_rewrites: Array.isArray(parsedExtras?.search_rewrites)
+        ? (parsedExtras.search_rewrites as ChatMessage["search_rewrites"])
+        : undefined,
       routing_suggestions: Array.isArray(parsedExtras?.routing_suggestions)
         ? (parsedExtras.routing_suggestions as ChatMessage["routing_suggestions"])
         : undefined,
@@ -384,13 +403,24 @@ function normalizeConversationDetail(
 
 export async function apiCreateConversation(
   title: string,
-  origin: ConversationOrigin = "chat"
+  origin: ConversationOrigin = "chat",
+  ephemeral: boolean = isGuestSession()
 ): Promise<Conversation> {
   const row = await invoke<Record<string, unknown>>("create_conversation", {
     title,
     origin,
+    ephemeral,
   });
   return mapConversationRow(row);
+}
+
+export async function apiDeleteEphemeralConversations(): Promise<number> {
+  try {
+    const n = await invoke<number>("delete_ephemeral_conversations");
+    return Number(n ?? 0);
+  } catch {
+    return 0;
+  }
 }
 
 export async function apiRenameConversation(
@@ -926,8 +956,13 @@ export async function sidecarFetchHealth(timeoutMs?: number): Promise<SidecarHea
       pause_learning: Boolean(data.pause_learning),
       errors: Array.isArray(data.errors) ? data.errors : [],
       mail: data.mail ?? null,
+      news: data.news ?? null,
+      drives: data.drives ?? null,
+      notes: data.notes ?? null,
+      profile: data.profile ?? null,
       watch_badges: Array.isArray(data.watch_badges) ? data.watch_badges : [],
       model_config: data.model_config,
+      digest_revision: data.digest_revision,
     };
   } catch {
     return {
@@ -976,6 +1011,30 @@ export async function sidecarFetchDigest(): Promise<DigestEntry[]> {
     return data.items ?? [];
   } catch {
     return [];
+  }
+}
+
+export async function sidecarFetchDigestV2(opts?: {
+  cursor?: number;
+  limit?: number;
+  refreshBrief?: boolean;
+  recordImpressions?: boolean;
+}): Promise<FeedV2Response | null> {
+  if (state.lock.locked || isGuestSession()) return null;
+  try {
+    const params = new URLSearchParams();
+    params.set("v2", "1");
+    params.set("cursor", String(Math.max(0, opts?.cursor ?? 0)));
+    params.set("limit", String(Math.max(1, Math.min(48, opts?.limit ?? 8))));
+    if (opts?.refreshBrief) params.set("refresh_brief", "1");
+    if (opts?.recordImpressions) params.set("record_impressions", "1");
+    const res = await sidecarFetch(`/digest?${params.toString()}`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as FeedV2Response;
+    if (!data || !data.sections) return null;
+    return data;
+  } catch {
+    return null;
   }
 }
 
@@ -1334,11 +1393,16 @@ export interface UnlockStreamEvent {
   imported_profile_id?: string;
   imported_profile_uuid?: string;
   imported_profile_name?: string;
+  retry_after_seconds?: number;
+  lockout_until?: number;
 }
 
 export interface ProfileAuthResult {
   ok: boolean;
   error?: string;
+  cancelled?: boolean;
+  retryAfterSeconds?: number;
+  lockoutUntil?: number;
   profile?: ProfileStatusSummary;
   importAction?: "create" | "merge";
   importedProfileId?: string;
@@ -1379,6 +1443,8 @@ async function postProfileAuthWithProgress(
       return {
         ok,
         error: data.error,
+        retryAfterSeconds: typeof data.retry_after_seconds === "number" ? data.retry_after_seconds : undefined,
+        lockoutUntil: typeof data.lockout_until === "number" ? data.lockout_until : undefined,
         profile: ok ? _normalizeProfileSummary(data) : undefined,
         importAction: data.import_action,
         importedProfileId: data.imported_profile_id,
@@ -1391,6 +1457,8 @@ async function postProfileAuthWithProgress(
     return {
       ok,
       error: data.error,
+      retryAfterSeconds: typeof data.retry_after_seconds === "number" ? data.retry_after_seconds : undefined,
+      lockoutUntil: typeof data.lockout_until === "number" ? data.lockout_until : undefined,
       profile: ok ? _normalizeProfileSummary(data) : undefined,
       importAction: data.import_action,
       importedProfileId: data.imported_profile_id,
@@ -1577,7 +1645,11 @@ export async function sidecarUnlockProfileKeychain(
   const prompt = await devicePromptForPin(profileId);
   if (!prompt.ok) {
     if (prompt.code.startsWith("device_auth_not_enrolled")) await deviceAuthRemove(profileId);
-    return { ok: false, error: deviceAuthErrorMessage(prompt.code) };
+    return {
+      ok: false,
+      error: deviceAuthErrorMessage(prompt.code),
+      cancelled: prompt.code === "device_auth_cancelled",
+    };
   }
   const res = await postProfileAuthWithProgress("/profile/unlock", { profile_id: profileId, pin: prompt.pin }, onProgress);
   if (!res.ok && /\b(pin|wrong|invalid|incorrect)\b/i.test(res.error ?? "") && !/locked, retry/i.test(res.error ?? "")) {
@@ -1588,15 +1660,161 @@ export async function sidecarUnlockProfileKeychain(
   return res;
 }
 
-export async function sidecarLockProfile(): Promise<void> {
+export async function sidecarLockProfile(reason?: LockReason): Promise<void> {
   try {
     await sidecarFetch("/profile/lock", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify(reason ? { reason } : {}),
     });
   } catch {
     // Ignore
+  }
+}
+
+export async function sidecarGetAutolockSettings(): Promise<ProfileAutolockConfig | null> {
+  try {
+    const res = await sidecarFetch("/profile/autolock", { method: "GET" });
+    if (!res.ok) return null;
+    const body = (await res.json()) as Partial<ProfileAutolockConfig> & { ok?: boolean };
+    if (body.ok === false) return null;
+    const rawMins = Number(body.autolock_minutes ?? 30);
+    return {
+      autolock_minutes: Number.isFinite(rawMins) ? rawMins : 30,
+      backstop_minutes: typeof body.backstop_minutes === "number" ? body.backstop_minutes : undefined,
+      lock_on_sleep: body.lock_on_sleep !== false,
+      keep_unlocked_media: body.keep_unlocked_media !== false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarUpdateAutolockSettings(
+  patch: Partial<Pick<ProfileAutolockConfig, "autolock_minutes" | "lock_on_sleep" | "keep_unlocked_media">>
+): Promise<{ ok: boolean; error?: string } & Partial<ProfileAutolockConfig>> {
+  try {
+    const res = await sidecarFetch("/profile/autolock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      autolock_minutes?: number;
+      backstop_minutes?: number;
+      lock_on_sleep?: boolean;
+      keep_unlocked_media?: boolean;
+    };
+    if (!res.ok || body.ok === false) {
+      return { ok: false, error: body.error || `HTTP ${res.status}` };
+    }
+    return {
+      ok: true,
+      autolock_minutes: body.autolock_minutes,
+      backstop_minutes: body.backstop_minutes,
+      lock_on_sleep: body.lock_on_sleep,
+      keep_unlocked_media: body.keep_unlocked_media,
+    };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function sidecarGetPersonalizationSettings(): Promise<ProfilePersonalizationSettings | null> {
+  try {
+    const res = await sidecarFetch("/profile/personalization", { method: "GET" });
+    if (!res.ok) return null;
+    const body = (await res.json()) as Partial<ProfilePersonalizationSettings> & { ok?: boolean };
+    if (body.ok === false) return null;
+    return {
+      learn_from_activity: body.learn_from_activity !== false,
+      pause_learning: Boolean(body.pause_learning),
+      share_interest_summary_cloud: body.share_interest_summary_cloud !== false,
+      search_personalization: body.search_personalization !== false,
+      mail_notes_summary_mode:
+        body.mail_notes_summary_mode === "local_only" ? "local_only" : "selected_model",
+      interest_count: Number(body.interest_count ?? 0),
+      profile_age_days: Number(body.profile_age_days ?? 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarUpdatePersonalizationSettings(
+  patch: Partial<
+    Pick<
+      ProfilePersonalizationSettings,
+      | "learn_from_activity"
+      | "share_interest_summary_cloud"
+      | "search_personalization"
+      | "mail_notes_summary_mode"
+    >
+  >
+): Promise<{ ok: boolean; error?: string } & Partial<ProfilePersonalizationSettings>> {
+  try {
+    const res = await sidecarFetch("/profile/personalization", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const body = (await res.json().catch(() => ({}))) as Partial<ProfilePersonalizationSettings> & {
+      ok?: boolean;
+      error?: string;
+    };
+    if (!res.ok || body.ok === false) {
+      return { ok: false, error: body.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, ...body };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function sidecarResetLearnedInterests(): Promise<{
+  ok: boolean;
+  cleared_interests?: number;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/profile/model/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      cleared_interests?: number;
+      error?: string;
+    };
+    if (!res.ok || body.ok === false) {
+      return { ok: false, error: body.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, cleared_interests: Number(body.cleared_interests ?? 0) };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function apiGetPowerIdleState(): Promise<PowerIdleState | null> {
+  try {
+    return await invoke<PowerIdleState>("lock_monitor_power_idle_state");
+  } catch {
+    return null;
+  }
+}
+
+export async function sidecarPostPowerState(st: PowerIdleState): Promise<void> {
+  try {
+    await sidecarFetch("/scheduler/power-state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(st),
+    });
+  } catch {
+    // Non-critical scheduler signal
   }
 }
 
@@ -2109,22 +2327,40 @@ export async function sidecarDeletePassword(
 
 export async function sidecarRunAnswer(
   question: string,
-  conversationId: string
+  conversationId: string,
+  signal?: AbortSignal
 ): Promise<{
   answer: string;
   band: string;
   sources: Array<CitedSourcePreview & { id?: string }>;
   findings?: FindingItem[];
+  aborted?: boolean;
 }> {
-  const res = await sidecarFetch("/answer", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, session: conversationId }),
-  });
-  if (!res.ok) {
-    throw new Error(`planck3 /answer returned ${res.status}`);
+  try {
+    const res = await sidecarFetch("/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, session: conversationId }),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`planck3 /answer returned ${res.status}`);
+    }
+    return await res.json();
+  } catch (err) {
+    const isAborted =
+      Boolean(signal?.aborted) ||
+      (err instanceof Error && err.name === "AbortError");
+    if (isAborted) {
+      return {
+        answer: "",
+        band: "unknown",
+        sources: [],
+        aborted: true,
+      };
+    }
+    throw err;
   }
-  return await res.json();
 }
 
 export async function sidecarRunRead(
@@ -2179,8 +2415,9 @@ export interface OpenTabMeta {
 async function consumeSseStream<T extends Record<string, unknown>>(
   res: Response,
   stallTimeoutMs: number,
-  onEvent: (payload: T) => void
-): Promise<{ stalled: boolean; streamError?: string }> {
+  onEvent: (payload: T) => void,
+  signal?: AbortSignal
+): Promise<{ stalled: boolean; aborted?: boolean; streamError?: string }> {
   if (!res.body) {
     throw new Error("Response has no readable stream body");
   }
@@ -2188,10 +2425,15 @@ async function consumeSseStream<T extends Record<string, unknown>>(
   const decoder = new TextDecoder();
   let buffer = "";
   let stalled = false;
+  let aborted = false;
   let streamError: string | undefined;
 
   const readChunkWithWatchdog = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (signal?.aborted) {
+      throw new Error("__SATZ_ABORTED__");
+    }
     let timerId: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
     try {
       return await Promise.race([
         reader.read(),
@@ -2199,11 +2441,18 @@ async function consumeSseStream<T extends Record<string, unknown>>(
           timerId = setTimeout(() => {
             reject(new Error("__SATZ_STALL_TIMEOUT__"));
           }, stallTimeoutMs);
+          if (signal) {
+            onAbort = () => reject(new Error("__SATZ_ABORTED__"));
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
         }),
       ]);
     } finally {
       if (timerId !== null) {
         clearTimeout(timerId);
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
       }
     }
   };
@@ -2229,7 +2478,17 @@ async function consumeSseStream<T extends Record<string, unknown>>(
       }
     }
   } catch (err) {
-    if (err instanceof Error && err.message === "__SATZ_STALL_TIMEOUT__") {
+    if (
+      Boolean(signal?.aborted) ||
+      (err instanceof Error && (err.message === "__SATZ_ABORTED__" || err.name === "AbortError"))
+    ) {
+      aborted = true;
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+    } else if (err instanceof Error && err.message === "__SATZ_STALL_TIMEOUT__") {
       stalled = true;
       streamError = "model stopped responding after 30 s.";
       try {
@@ -2241,7 +2500,7 @@ async function consumeSseStream<T extends Record<string, unknown>>(
       throw err;
     }
   }
-  return { stalled, streamError };
+  return { stalled, aborted, streamError };
 }
 
 export interface ClientTabCommand {
@@ -2276,10 +2535,11 @@ export async function sidecarStreamChat(
   origin?: ConversationOrigin,
   stagedFiles?: StagedSettingsFile[],
   drives?: boolean,
-  effortOpts?: { effortOverride?: string; minEffort?: string },
+  effortOpts?: { effortOverride?: string; minEffort?: string; noPersonalization?: boolean },
   onArtifacts?: (artifacts: import("./chat_artifacts/types").ChatArtifact[]) => void,
   inTabPanel = false,
-  onClientTabCommands?: (cmds: ClientTabCommand[]) => void
+  onClientTabCommands?: (cmds: ClientTabCommand[]) => void,
+  signal?: AbortSignal
 ): Promise<{
   source_ids: string[];
   cited_sources?: CitedSourcePreview[];
@@ -2301,33 +2561,49 @@ export async function sidecarStreamChat(
   effective_mail?: boolean;
   routing_info?: RoutingDecisionInfo;
   cloud_private_disclosure?: import("./types").CloudPrivateDisclosure;
+  search_rewrites?: import("./types").SearchRewriteEntry[];
   tools_used?: string[];
   tab_list_updated?: boolean;
   client_tab_commands?: ClientTabCommand[];
   error?: string;
   stalled?: boolean;
+  aborted?: boolean;
 }> {
-  const res = await sidecarFetch("/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      messages,
-      sources,
-      web,
-      mail: Boolean(mail),
-      drives: Boolean(drives),
-      summary: summary ?? "",
-      conversation_id: conversationId ?? "",
-      user_overrode_model: Boolean(userOverrodeModel),
-      open_tabs: openTabs ?? [],
-      in_tab_panel: Boolean(inTabPanel),
-      origin: origin ?? "chat",
-      staged_files: stagedFiles ?? [],
-      ...(effortOpts?.effortOverride ? { effort_override: effortOpts.effortOverride } : {}),
-      ...(effortOpts?.minEffort ? { min_effort: effortOpts.minEffort } : {}),
-    }),
-  });
+  let res: Response;
+  try {
+    res = await sidecarFetch("/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        messages,
+        sources,
+        web,
+        mail: Boolean(mail),
+        drives: Boolean(drives),
+        summary: summary ?? "",
+        conversation_id: conversationId ?? "",
+        user_overrode_model: Boolean(userOverrodeModel),
+        open_tabs: openTabs ?? [],
+        in_tab_panel: Boolean(inTabPanel),
+        origin: origin ?? "chat",
+        staged_files: stagedFiles ?? [],
+        ...(effortOpts?.effortOverride ? { effort_override: effortOpts.effortOverride } : {}),
+        ...(effortOpts?.minEffort ? { min_effort: effortOpts.minEffort } : {}),
+        ...(effortOpts?.noPersonalization ? { no_personalization: true } : {}),
+        ephemeral: isGuestSession(),
+      }),
+      signal,
+    });
+  } catch (err) {
+    const isAborted =
+      Boolean(signal?.aborted) ||
+      (err instanceof Error && err.name === "AbortError");
+    if (isAborted) {
+      return { source_ids: [], aborted: true };
+    }
+    throw err;
+  }
   if (!res.ok || !res.body) {
     throw new Error(`/chat returned HTTP ${res.status}`);
   }
@@ -2352,6 +2628,7 @@ export async function sidecarStreamChat(
   let effectiveMail: boolean | undefined;
   let routingInfo: RoutingDecisionInfo | undefined;
   let cloudPrivateDisclosure: import("./types").CloudPrivateDisclosure | undefined;
+  let searchRewrites: import("./types").SearchRewriteEntry[] | undefined;
   let toolsUsed: string[] | undefined;
   let tabListUpdated = false;
   let clientTabCommands: ClientTabCommand[] | undefined;
@@ -2383,12 +2660,13 @@ export async function sidecarStreamChat(
     effective_mail?: boolean;
     routing_info?: RoutingDecisionInfo;
     cloud_private_disclosure?: import("./types").CloudPrivateDisclosure;
+    search_rewrites?: import("./types").SearchRewriteEntry[];
     tools_used?: string[];
     tab_list_updated?: boolean;
     client_tab_commands?: ClientTabCommand[];
   };
 
-  const { stalled, streamError: stallErr } = await consumeSseStream<ChatSseEvent>(
+  const { stalled, aborted, streamError: stallErr } = await consumeSseStream<ChatSseEvent>(
     res,
     stallTimeoutMs,
     (payload) => {
@@ -2471,16 +2749,20 @@ export async function sidecarStreamChat(
         if (payload.cloud_private_disclosure && typeof payload.cloud_private_disclosure === "object") {
           cloudPrivateDisclosure = payload.cloud_private_disclosure;
         }
+        if (Array.isArray(payload.search_rewrites)) {
+          searchRewrites = payload.search_rewrites;
+        }
         if (Array.isArray(payload.tools_used)) {
           toolsUsed = payload.tools_used.map((x) => String(x));
         }
       }
-    }
+    },
+    signal
   );
   if (stalled) {
     streamError = "gemma stopped responding after 30 s.";
     if (onError) onError(streamError);
-  } else if (stallErr && !streamError) {
+  } else if (stallErr && !streamError && !aborted) {
     streamError = stallErr;
   }
 
@@ -2505,11 +2787,13 @@ export async function sidecarStreamChat(
     effective_mail: effectiveMail,
     routing_info: routingInfo,
     cloud_private_disclosure: cloudPrivateDisclosure,
+    search_rewrites: searchRewrites,
     tools_used: toolsUsed,
     tab_list_updated: tabListUpdated,
     client_tab_commands: clientTabCommands,
     error: streamError,
     stalled,
+    aborted,
   };
 }
 
@@ -3808,13 +4092,15 @@ export interface NewsSseResult {
   system_counterfactual?: string;
   error?: string;
   stalled?: boolean;
+  aborted?: boolean;
 }
 
 async function consumeNewsStreamResponse(
   res: Response,
   callbacks: NewsSseCallbacks,
   stallTimeoutMs: number,
-  timeoutMessage: string
+  timeoutMessage: string,
+  signal?: AbortSignal
 ): Promise<NewsSseResult> {
   let ok = false;
   let topic: string | undefined;
@@ -3853,7 +4139,7 @@ async function consumeNewsStreamResponse(
     system_counterfactual?: string;
   };
 
-  const { stalled, streamError: stallErr } = await consumeSseStream<NewsSseEvent>(
+  const { stalled, aborted, streamError: stallErr } = await consumeSseStream<NewsSseEvent>(
     res,
     stallTimeoutMs,
     (payload) => {
@@ -3896,8 +4182,29 @@ async function consumeNewsStreamResponse(
           systemCounterfactual = payload.system_counterfactual;
         }
       }
-    }
+    },
+    signal
   );
+
+  if (aborted) {
+    return {
+      ok: false,
+      topic,
+      cluster_id: clusterId,
+      answer,
+      annotated_text: annotatedText,
+      model,
+      sources: finalSources,
+      source_stats: sourceStats,
+      findings,
+      answer_meta: answerMeta,
+      result_shape: resultShape,
+      blind_spots: blindSpots,
+      system_counterfactual: systemCounterfactual,
+      error: streamError,
+      aborted: true,
+    };
+  }
 
   if (stalled) {
     return {
@@ -3933,6 +4240,7 @@ async function consumeNewsStreamResponse(
     blind_spots: blindSpots,
     system_counterfactual: systemCounterfactual,
     error: streamError,
+    aborted: false,
   };
 }
 
@@ -3941,13 +4249,15 @@ export async function sidecarStreamNewsChat(
   sources: Array<{ id: string; url: string; title: string; domain: string }>,
   roles: Record<string, string> | undefined,
   callbacks: NewsSseCallbacks,
-  stallTimeoutMs = 30000
+  stallTimeoutMs = 30000,
+  signal?: AbortSignal
 ): Promise<NewsSseResult> {
   try {
     const res = await sidecarFetch("/news/chat_answer_stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question, sources, roles }),
+      signal,
     });
     if (res.status === 404) {
       return await sidecarNewsChatAnswer(question, sources, roles);
@@ -3959,9 +4269,23 @@ export async function sidecarStreamNewsChat(
       res,
       callbacks,
       stallTimeoutMs,
-      "News request timed out after 30 s."
+      "News request timed out after 30 s.",
+      signal
     );
   } catch (e) {
+    const isAborted =
+      Boolean(signal?.aborted) ||
+      (e instanceof Error && e.name === "AbortError");
+    if (isAborted) {
+      return {
+        ok: false,
+        answer: "",
+        model: "aborted",
+        sources: [],
+        findings: [],
+        aborted: true,
+      };
+    }
     return {
       ok: false,
       answer: `[error: ${e}]`,
@@ -3982,6 +4306,7 @@ export async function sidecarStreamNewsPerspectives(
     roles?: Record<string, string>;
     messages?: Array<{ role: string; content: string }>;
     stallTimeoutMs?: number;
+    signal?: AbortSignal;
   }
 ): Promise<NewsSseResult> {
   const stallTimeoutMs = opts?.stallTimeoutMs ?? 45000;
@@ -3996,6 +4321,7 @@ export async function sidecarStreamNewsPerspectives(
         roles: opts?.roles,
         messages: opts?.messages ?? [],
       }),
+      signal: opts?.signal,
     });
     if (!res.ok || !res.body) {
       throw new Error(`/news/perspectives_stream returned HTTP ${res.status}`);
@@ -4004,9 +4330,23 @@ export async function sidecarStreamNewsPerspectives(
       res,
       callbacks,
       stallTimeoutMs,
-      "Perspectives request timed out after 45 s."
+      "Perspectives request timed out after 45 s.",
+      opts?.signal
     );
   } catch (e) {
+    const isAborted =
+      Boolean(opts?.signal?.aborted) ||
+      (e instanceof Error && e.name === "AbortError");
+    if (isAborted) {
+      return {
+        ok: false,
+        answer: "",
+        model: "aborted",
+        sources: [],
+        findings: [],
+        aborted: true,
+      };
+    }
     return {
       ok: false,
       answer: `[error: ${e}]`,
@@ -4239,6 +4579,74 @@ export async function sidecarHideNewsCluster(clusterId: string): Promise<boolean
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ cluster_id: clusterId }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function sidecarSetGuestMode(guest: boolean): Promise<void> {
+  try {
+    await sidecarFetch("/profile/guest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ guest: Boolean(guest) }),
+    });
+  } catch {
+    // Best-effort runtime guest sync
+  }
+}
+
+export async function sidecarMarkNewsArticleRead(payload: {
+  article_id?: string;
+  url?: string;
+  cluster_id?: string;
+  title?: string;
+}): Promise<boolean> {
+  if (state.lock.locked || isGuestSession()) return false;
+  const origin = state.activeDetail?.conversation.origin ?? "";
+  if (origin === "settings" || origin === "news_settings") return false;
+  try {
+    const res = await sidecarFetch("/news/article/read", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...payload,
+        origin,
+        guest: isGuestSession(),
+        ephemeral: Boolean(state.activeDetail?.conversation.ephemeral),
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function sidecarSendDigestFeedback(payload: {
+  action: "open" | "dwell" | "hide" | "hide_source" | "done" | "undone";
+  item_id?: string;
+  kind?: string;
+  domain?: string;
+  url?: string;
+  title?: string;
+  dwell_seconds?: number;
+  subject_type?: string;
+}): Promise<boolean> {
+  if (state.lock.locked || isGuestSession()) return false;
+  const origin = state.activeDetail?.conversation.origin ?? "";
+  if (origin === "settings" || origin === "news_settings") return false;
+  try {
+    const res = await sidecarFetch("/digest/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...payload,
+        origin,
+        guest: isGuestSession(),
+        ephemeral: Boolean(state.activeDetail?.conversation.ephemeral),
+      }),
     });
     return res.ok;
   } catch {
@@ -4492,12 +4900,39 @@ export async function sidecarLogBehaviorEvent(payload: {
   url?: string;
   query?: string;
   metadata?: Record<string, unknown>;
+  subject_type?: string;
+  subject_key?: string;
+  weight?: number;
+  provenance?: "user_typed" | "user_action" | "passive";
+  dwell_ms?: number;
+  context?: Record<string, unknown>;
+  origin?: string;
+  guest?: boolean;
+  ephemeral?: boolean;
+  tags?: string[];
 }): Promise<void> {
+  const effOrigin = payload.origin ?? state.activeDetail?.conversation.origin ?? "";
+  const effGuest = Boolean(payload.guest ?? isGuestSession());
+  const effEphemeral = Boolean(payload.ephemeral ?? state.activeDetail?.conversation.ephemeral);
+  if (
+    state.lock.locked ||
+    effGuest ||
+    effEphemeral ||
+    effOrigin === "settings" ||
+    effOrigin === "news_settings"
+  ) {
+    return;
+  }
   try {
     await sidecarFetch("/behavior/log", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        origin: effOrigin,
+        guest: effGuest,
+        ephemeral: effEphemeral,
+      }),
     });
   } catch {
     // Best-effort behavior trace
@@ -7059,6 +7494,65 @@ export async function apiRespondTabMediaPermission(
   try {
     await invoke("respond_tab_media_permission", { requestId, decision });
     return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function apiLockApp(reason: LockReason = "manual"): Promise<boolean> {
+  try {
+    const res = await invoke<boolean>("lock_app", { reason });
+    return Boolean(res);
+  } catch {
+    return false;
+  }
+}
+
+export async function apiLockMonitorConfigGet(): Promise<LockMonitorConfig | null> {
+  try {
+    return await invoke<LockMonitorConfig>("lock_monitor_config_get");
+  } catch {
+    return null;
+  }
+}
+
+export async function apiLockMonitorConfigSet(
+  config: LockMonitorConfig
+): Promise<LockMonitorConfig | null> {
+  try {
+    return await invoke<LockMonitorConfig>("lock_monitor_config_set", { config });
+  } catch {
+    return null;
+  }
+}
+
+export async function apiLockMonitorSetRecording(active: boolean): Promise<void> {
+  try {
+    await invoke("lock_monitor_set_recording", { active });
+  } catch {
+    // Ignore when native Tauri runtime is absent
+  }
+}
+
+export async function apiLockMonitorSetLocked(locked: boolean): Promise<void> {
+  try {
+    await invoke("lock_monitor_set_locked", { locked });
+  } catch {
+    // Ignore when native Tauri runtime is absent
+  }
+}
+
+export async function apiLockMonitorStayUnlocked(): Promise<void> {
+  try {
+    await invoke("lock_monitor_stay_unlocked");
+  } catch {
+    // Ignore when native Tauri runtime is absent
+  }
+}
+
+export async function apiLockMonitorAckFlush(token: string): Promise<boolean> {
+  try {
+    return Boolean(await invoke<boolean>("lock_monitor_ack_flush", { token }));
   } catch {
     return false;
   }

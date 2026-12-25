@@ -727,7 +727,7 @@ def _parse_list_unsubscribe_header(header_val: str) -> dict[str, Any]:
     raw = (header_val or "").strip()
     http_urls: list[str] = []
     mailto_entries: list[dict[str, str]] = []
-    if not raw or raw.lower().startswith("precedence:"):
+    if not raw or raw.lower().startswith(("precedence:", "auto-submitted:")):
         return {"http_urls": http_urls, "mailto_entries": mailto_entries}
 
     tokens = re.findall(r"<([^>]+)>", raw)
@@ -1386,6 +1386,7 @@ class SatzMailManager:
                 has_attachments INTEGER NOT NULL DEFAULT 0,
                 list_unsubscribe TEXT NOT NULL DEFAULT '',
                 list_unsubscribe_post TEXT NOT NULL DEFAULT '',
+                auto_submitted TEXT NOT NULL DEFAULT '',
                 seen INTEGER NOT NULL DEFAULT 0,
                 answered INTEGER NOT NULL DEFAULT 0,
                 flagged INTEGER NOT NULL DEFAULT 0,
@@ -1562,6 +1563,8 @@ class SatzMailManager:
         msg_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
         if "list_unsubscribe_post" not in msg_cols:
             conn.execute("ALTER TABLE messages ADD COLUMN list_unsubscribe_post TEXT NOT NULL DEFAULT ''")
+        if "auto_submitted" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN auto_submitted TEXT NOT NULL DEFAULT ''")
         if "sender_header" not in msg_cols:
             conn.execute("ALTER TABLE messages ADD COLUMN sender_header TEXT NOT NULL DEFAULT ''")
         if "is_calendar" not in msg_cols:
@@ -2931,6 +2934,7 @@ class SatzMailManager:
         subject = decode_mime_header(msg.get("Subject")) or "(no subject)"
         list_unsub = str(msg.get("List-Unsubscribe") or "").strip()
         list_unsub_post = str(msg.get("List-Unsubscribe-Post") or "").strip()
+        auto_submitted = str(msg.get("Auto-Submitted") or "").strip()
         precedence = str(msg.get("Precedence") or "").strip()
         if precedence and not list_unsub and precedence.lower() in ("bulk", "list", "junk"):
             list_unsub = f"Precedence: {precedence}"
@@ -3079,8 +3083,8 @@ class SatzMailManager:
                     id, account_id, folder, uid, pop_uidl, message_id, thread_id,
                     in_reply_to, "references", from_addr, from_name, sender_header, to_json, cc_json,
                     subject, date, snippet, body_text, has_html, has_attachments, is_calendar,
-                    list_unsubscribe, list_unsubscribe_post, seen, answered, flagged, hidden, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hidden FROM messages WHERE id = ?), 0), ?)
+                    list_unsubscribe, list_unsubscribe_post, auto_submitted, seen, answered, flagged, hidden, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hidden FROM messages WHERE id = ?), 0), ?)
                 """,
                 (
                     local_id,
@@ -3106,6 +3110,7 @@ class SatzMailManager:
                     is_calendar_mime,
                     list_unsub,
                     list_unsub_post,
+                    auto_submitted,
                     effective_seen,
                     answered,
                     flagged,
@@ -3285,6 +3290,7 @@ class SatzMailManager:
         cursor: int = 0,
         limit: int = 50,
         account_id: str | None = None,
+        sender_affinities: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """
         Section 4.1, 4.8 & M19 §5: Returns lane rows (50 per page) for `inbox`, `pings`, `orders`, `promos`.
@@ -3355,12 +3361,27 @@ class SatzMailManager:
                     """,
                     (target_lang, *acct_params, page_limit, offset),
                 ).fetchall()
+                rows_list = [dict(r) for r in rows]
+                if offset == 0 and sender_affinities:
+                    def _inbox_sort_key(row_d: dict[str, Any]) -> tuple[int, float, float]:
+                        unseen_prio = 1 if not bool(row_d.get("seen")) else 0
+                        needs_prio = 1 if bool(row_d.get("needs_reply")) else 0
+                        sender_k = str(row_d.get("from_addr") or "").strip().lower()
+                        dom_k = sender_k.split("@")[-1] if "@" in sender_k else ""
+                        aff_val = float(sender_affinities.get(sender_k, 0.0) or sender_affinities.get(dom_k, 0.0) or 0.0)
+                        rec_ts = float(row_d.get("date") or 0.0)
+                        age_h = max(0.0, (time.time() - rec_ts) / 3600.0) if rec_ts > 0 else 48.0
+                        # Bounded boost so sender affinity gently prioritizes engaged correspondents without hiding recent unread mail
+                        eff_score = rec_ts + min(6.0 * 3600.0, max(-3.0 * 3600.0, aff_val * 1200.0)) + (needs_prio * 3600.0 if unseen_prio and age_h <= 72.0 else 0.0)
+                        return (unseen_prio, eff_score, rec_ts)
+
+                    rows_list.sort(key=_inbox_sort_key, reverse=True)
                 return {
                     "unlocked": True,
                     "lane": "inbox",
                     "account_id": eff_acct or "all",
-                    "rows": [dict(r) for r in rows],
-                    "next_cursor": offset + len(rows) if len(rows) == page_limit else None,
+                    "rows": rows_list,
+                    "next_cursor": offset + len(rows_list) if len(rows_list) == page_limit else None,
                     "counts": counts,
                     "classifier": classifier_info,
                     "onboarding_candidates": onboarding_candidates,
@@ -3453,7 +3474,9 @@ class SatzMailManager:
                     key = f"ord::{order_no.lower()}" if order_no else f"thr::{r['thread_id'] or mid}"
                     card = orders_by_key.get(key)
                     msg_status = raw_status or (
-                        "ordered" if (order_no or tracking_no or tracking_url or ext.get("total")) else "notice"
+                        "ordered"
+                        if (tracking_no or tracking_url)
+                        else ("receipt" if ext.get("total") else ("ordered" if order_no else "notice"))
                     )
                     email_entry = {
                         "id": mid,
@@ -4248,7 +4271,7 @@ class SatzMailManager:
         with self.db_lock:
             conn = self._ensure_connection()
             row = conn.execute(
-                "SELECT id, account_id, folder, uid, seen FROM messages WHERE id = ?",
+                "SELECT id, account_id, folder, uid, seen, thread_id, from_addr, subject FROM messages WHERE id = ?",
                 (message_id,),
             ).fetchone()
             if not row:
@@ -4258,8 +4281,28 @@ class SatzMailManager:
             acct_id = row["account_id"]
             folder = row["folder"]
             uid = int(row["uid"] or 0)
+            thread_id = str(row["thread_id"] or message_id)
+            subj_val = str(row["subject"] or "")
+            from_val = str(row["from_addr"] or "")
             acct = conn.execute("SELECT * FROM accounts WHERE id = ?", (acct_id,)).fetchone()
             settings = self.get_mail_settings()
+
+        beh = getattr(self.runtime, "behavior", None)
+        if beh is not None:
+            try:
+                beh.log_event(
+                    "mail_open",
+                    domain="mail",
+                    url=f"satzmail://message/{message_id}",
+                    query=subj_val[:120],
+                    subject_type="mail_thread",
+                    subject_key=thread_id,
+                    weight=1.5,
+                    provenance="user_action",
+                    context={"sender_domain": from_val.split("@", 1)[1].lower() if "@" in from_val else ""},
+                )
+            except Exception:
+                pass
 
         server_marked = False
         if (
@@ -4296,8 +4339,24 @@ class SatzMailManager:
             return {"ok": False, "error": "Profile is locked."}
         with self.db_lock:
             conn = self._ensure_connection()
+            row = conn.execute("SELECT thread_id, subject FROM messages WHERE id = ?", (message_id,)).fetchone()
             conn.execute("UPDATE messages SET hidden = 1 WHERE id = ?", (message_id,))
             conn.commit()
+        beh = getattr(self.runtime, "behavior", None)
+        if beh is not None and row is not None:
+            try:
+                beh.log_event(
+                    "mail_hide",
+                    domain="mail",
+                    url=f"satzmail://message/{message_id}",
+                    query=str(row["subject"] or "")[:120],
+                    subject_type="mail_thread",
+                    subject_key=str(row["thread_id"] or message_id),
+                    weight=-1.0,
+                    provenance="user_action",
+                )
+            except Exception:
+                pass
         return {"ok": True, "message_id": message_id, "hidden": 1}
 
     def save_attachment_to_downloads(self, message_id: str, part_id: str) -> dict[str, Any]:
@@ -6146,6 +6205,24 @@ class SatzMailManager:
                 except Exception as ct_exc:
                     self.runtime.record_error("mail_contacts_outbox", ct_exc)
 
+            beh = getattr(self.runtime, "behavior", None)
+            subj_s = str(ob_dict.get("subject") or "")
+            is_reply_msg = bool(reply_to_message_id or ob_dict.get("in_reply_to") or subj_s.lower().startswith("re:"))
+            if beh is not None and is_reply_msg:
+                try:
+                    beh.log_event(
+                        "mail_reply",
+                        domain="mail",
+                        query=re.sub(r"^(?:re:\s*)+", "", subj_s, flags=re.IGNORECASE)[:120],
+                        subject_type="mail_thread",
+                        subject_key=str(reply_to_message_id or ob_dict.get("in_reply_to") or outbox_id),
+                        weight=3.0,
+                        provenance="user_action",
+                        context={"recipient_count": len(all_rcpts)},
+                    )
+                except Exception:
+                    pass
+
             # Server writes allowed by Section 4.4:
             # 1) Set `\Answered` on the original message on IMAP server
             # 2) `APPEND` to Sent for providers that do not auto-save SMTP sends (not Gmail, not Outlook)
@@ -6761,11 +6838,16 @@ class SatzMailManager:
         t_target = self._primary_translation_target()
         with self.db_lock:
             conn = self._ensure_connection()
-            # 1. Unread `email` + `needs_reply` in last 7 days
-            email_rows = conn.execute(
+            # 1. Unread `email` + human `needs_reply` in last 7 days (deduped by thread)
+            from satz_mail_pipeline import detect_automated_sender, is_valid_extracted_code
+            import satz_text_clean as stc
+
+            raw_email_rows = conn.execute(
                 f"""
                 SELECT m.id, m.account_id, COALESCE(ac.email, '') AS account_email,
-                       m.from_name, m.from_addr, m.subject, m.snippet, m.date, m.seen,
+                       m.from_name, m.from_addr, m.sender_header, m.subject, m.snippet, m.date, m.seen,
+                       m.thread_id, m.answered, m.to_json, m.list_unsubscribe,
+                       COALESCE(m.auto_submitted, '') AS auto_submitted,
                        COALESCE(a.needs_reply, 0) AS needs_reply,
                        a.due_date AS due_date,
                        COALESCE(a.ask, '') AS ask,
@@ -6786,16 +6868,58 @@ class SatzMailManager:
                   AND (m.seen = 0 OR COALESCE(a.needs_reply, 0) = 1)
                   {acct_sql}
                 ORDER BY COALESCE(a.needs_reply, 0) DESC, m.date DESC
-                LIMIT 10
+                LIMIT 30
                 """,
                 (t_target, seven_days_ago, *acct_params),
             ).fetchall()
 
-            # 2. Order (`information`) updates in last 7 days
+            seen_email_threads: set[str] = set()
+            email_rows: list[dict[str, Any]] = []
+            for rr in raw_email_rows:
+                rd = dict(rr)
+                tkey = str(rd.get("thread_id") or "").strip() or str(rd["id"])
+                if tkey in seen_email_threads:
+                    continue
+                acct_em = str(rd.get("account_email") or "").strip().lower()
+                if rd.get("thread_id") and acct_em:
+                    newer_sent = conn.execute(
+                        """
+                        SELECT 1 FROM messages
+                        WHERE thread_id = ? AND hidden = 0 AND date > ?
+                          AND (LOWER(from_addr) = ? OR UPPER(folder) != 'INBOX')
+                        LIMIT 1
+                        """,
+                        (rd["thread_id"], rd["date"], acct_em),
+                    ).fetchone()
+                    if newer_sent:
+                        rd["needs_reply"] = 0
+                if rd.get("needs_reply"):
+                    is_auto = detect_automated_sender(
+                        from_name=str(rd.get("from_name") or ""),
+                        from_addr=str(rd.get("from_addr") or ""),
+                        list_unsubscribe=str(rd.get("list_unsubscribe") or ""),
+                        auto_submitted=str(rd.get("auto_submitted") or ""),
+                        sender_header=str(rd.get("sender_header") or ""),
+                    )
+                    if is_auto or rd.get("answered") or (acct_em and str(rd.get("from_addr") or "").strip().lower() == acct_em):
+                        rd["needs_reply"] = 0
+                        rd["ask"] = ""
+                    else:
+                        rd["ask"] = stc.clean_inline_summary(str(rd.get("ask") or ""), max_len=140)
+                        if not rd["ask"]:
+                            ok_ask, cln_ask, _ = stc.extract_clean_human_ask(str(rd.get("subject") or ""), str(rd.get("new_text") or ""))
+                            rd["needs_reply"] = 1 if ok_ask else 0
+                            rd["ask"] = cln_ask if ok_ask else ""
+                seen_email_threads.add(tkey)
+                email_rows.append(rd)
+                if len(email_rows) >= 10:
+                    break
+
+            # 2. Order (`information`) updates in last 7 days (deduped per order / thread)
             order_rows = conn.execute(
                 f"""
                 SELECT m.id, m.account_id, COALESCE(ac.email, '') AS account_email,
-                       m.from_name, m.from_addr, m.subject, m.snippet, m.date,
+                       m.from_name, m.from_addr, m.subject, m.snippet, m.date, m.thread_id,
                        COALESCE(p.text, m.body_text) AS new_text,
                        COALESCE(mt.subject_tr, '') AS translated_subject,
                        COALESCE(mt.snippet_tr, '') AS translated_snippet
@@ -6806,12 +6930,13 @@ class SatzMailManager:
                 LEFT JOIN message_translations mt ON mt.message_id = m.id AND mt.target_lang = ?
                 WHERE m.hidden = 0 AND m.date >= ? {acct_sql}
                 ORDER BY m.date DESC
-                LIMIT 8
+                LIMIT 16
                 """,
                 (t_target, seven_days_ago, *acct_params),
             ).fetchall()
 
             order_updates: list[dict[str, Any]] = []
+            seen_order_keys: set[str] = set()
             for r in order_rows:
                 mid = r["id"]
                 ext_rows = conn.execute(
@@ -6827,23 +6952,30 @@ class SatzMailManager:
                 # Only treat `information` messages with actual order/tracking/status/total signals as order updates
                 if not (order_no or tracking_no or tracking_url or raw_status or total):
                     continue
+                okey = f"ord::{order_no.lower()}" if order_no else f"thr::{r['thread_id'] or mid}"
+                if okey in seen_order_keys:
+                    continue
+                seen_order_keys.add(okey)
+                eff_status = raw_status or (
+                    "ordered" if (tracking_no or tracking_url) else "receipt"
+                )
                 order_updates.append(
                     {
                         **dict(r),
                         "merchant": ext.get("merchant") or r["from_name"] or r["from_addr"],
                         "order_number": order_no,
-                        "status": raw_status or "ordered",
+                        "status": eff_status,
                         "tracking_number": tracking_no,
                         "tracking_url": tracking_url,
                         "total": total,
                     }
                 )
 
-            # 3. Promo codes expiring in next 7 days (or active codes from recent promos)
+            # 3. Promo codes expiring in next 7 days (requires valid code + explicit expiry)
             promo_rows = conn.execute(
                 f"""
                 SELECT m.id, m.account_id, COALESCE(ac.email, '') AS account_email,
-                       m.from_name, m.from_addr, m.subject, m.snippet, m.date,
+                       m.from_name, m.from_addr, m.subject, m.snippet, m.date, m.thread_id,
                        COALESCE(p.text, m.body_text) AS new_text,
                        COALESCE(mt.subject_tr, '') AS translated_subject,
                        COALESCE(mt.snippet_tr, '') AS translated_snippet
@@ -6860,6 +6992,7 @@ class SatzMailManager:
             ).fetchall()
 
             expiring_promos: list[dict[str, Any]] = []
+            seen_promo_keys: set[str] = set()
             for r in promo_rows:
                 mid = r["id"]
                 ext_rows = conn.execute(
@@ -6869,23 +7002,28 @@ class SatzMailManager:
                 ext = {er["field"]: er["value"] for er in ext_rows}
                 code = ext.get("voucher_code") or ""
                 expiry = ext.get("expiry") or ""
-                if not code:
+                if not code or not is_valid_extracted_code(code):
                     continue
                 is_expiring_soon = bool(
                     expiry
                     and re.match(r"^\d{4}-\d{2}-\d{2}$", expiry)
                     and today_iso <= expiry <= in_7d_iso
                 )
-                if is_expiring_soon or (not expiry and len(expiring_promos) < 4):
-                    expiring_promos.append(
-                        {
-                            **dict(r),
-                            "company": ext.get("company") or r["from_name"] or r["from_addr"],
-                            "voucher_code": code,
-                            "discount_value": ext.get("discount_value") or "",
-                            "expiry": expiry,
-                        }
-                    )
+                if not is_expiring_soon:
+                    continue
+                pkey = f"code::{code.upper()}"
+                if pkey in seen_promo_keys:
+                    continue
+                seen_promo_keys.add(pkey)
+                expiring_promos.append(
+                    {
+                        **dict(r),
+                        "company": ext.get("company") or r["from_name"] or r["from_addr"],
+                        "voucher_code": code,
+                        "discount_value": ext.get("discount_value") or "",
+                        "expiry": expiry,
+                    }
+                )
 
         emails_list = [dict(r) for r in email_rows]
         sources: list[dict[str, Any]] = []
@@ -7491,6 +7629,22 @@ class SatzMailManager:
             )
             conn.commit()
             count = int(cur.rowcount or 0)
+        beh = getattr(self.runtime, "behavior", None)
+        if beh is not None:
+            try:
+                dom_part = addr.split("@", 1)[1] if "@" in addr else ""
+                beh.log_event(
+                    "mail_hide_sender",
+                    domain="mail",
+                    query=addr,
+                    subject_type="sender",
+                    subject_key=addr,
+                    weight=-3.0,
+                    provenance="user_action",
+                    metadata={"sender": addr, "sender_domain": dom_part},
+                )
+            except Exception:
+                pass
         return {"ok": True, "sender": addr, "hidden_count": count}
 
     def execute_unsubscribe_direct(

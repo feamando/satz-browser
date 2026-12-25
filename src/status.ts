@@ -1,6 +1,6 @@
 import { sidecarClearErrors } from "./api";
 import { t, tCount } from "./i18n";
-import { escapeHtml, getActiveTabSources, state } from "./state";
+import { escapeHtml, getActiveTabSources, isAppLocked, state } from "./state";
 import { scheduleWebviewLayoutSync } from "./tabs";
 
 const CONTEXT_CHAR_BUDGET = 24000;
@@ -13,6 +13,11 @@ export function setErrorLogReportHandler(handler: ErrorReportHandler | null): vo
 }
 
 export function renderStatusLine(): void {
+  if (isAppLocked()) {
+    document.getElementById("telemetry-popover")?.remove();
+    renderErrorLogOverlay();
+    return;
+  }
   const activeModel = state.selectedModel;
   const activeTabSources = getActiveTabSources(state.activeDetail);
   const checkedCount = activeTabSources.length;
@@ -126,7 +131,7 @@ export function renderStatusLine(): void {
 export function renderErrorLogOverlay(): void {
   const existing = document.getElementById("region-error-log-overlay");
   const allErrors = [...(state.sidecar.errors ?? []), ...state.uiErrors];
-  if (!state.showErrorLog) {
+  if (!state.showErrorLog || isAppLocked()) {
     existing?.remove();
     return;
   }

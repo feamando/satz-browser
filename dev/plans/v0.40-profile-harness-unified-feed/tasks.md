@@ -1,0 +1,46 @@
+# v0.40 Adaptive User Profile Harness & Unified Feed Tasks (tracks v2.md)
+
+- [x] **M0a - Plan & spec:** `v1.md`, final `v2.md`, `tasks.md`, `EXECUTION_PROMPT.md`; Dev Brain reindex/monitor/eval.
+- [x] **M0b - Prototype:** `docs/design/v2/feed-v2.html` (Brief, Needs you, Coming up with a trip, For you with because / Also in / delta, item menu + Why popover, learning/empty states; light/dark; 390/1200; RTL).
+- [x] **M1 - Content hygiene (unflagged):**
+  - [x] `sidecar/satz_text_clean.py` (`strip_capture_markers`, `strip_boilerplate_lines`, URL/long-token removal, `clean_title`); main-content-only summaries and passages.
+  - [x] Bookmark/watch change thresholds + wall detection; no session-less summaries for authenticated pages.
+  - [x] Human-reply classifier (shared with notifications); orders merchant/status; code validation + expiry.
+  - [x] Thread/order/cluster units; raw passage/source kinds removed from the feed; news as clusters only; cross-source merge.
+  - [x] Screenshot regression fixtures; intentional updates of old prefix tests.
+- [x] **M2 - Signal capture v2:**
+  - [x] `satz_behavior_events` v2 columns incl. `sensitive`; retention + rollup; verbatim query reduction after 30 days.
+  - [x] Rust focused-visible dwell → `/ingest dwell_seconds`; typed vs clicked navigation.
+  - [x] Feed/news (incl. `is_read`), notes, mail, bookmark/watch, search, chat signals; guards; `sidecar/data/sensitive_domains.txt` + refresh script.
+- [x] **M3 - Profile model (`sidecar/satz_profile_model.py`):**
+  - [x] Extraction, Planck13 clustering (≥0.82, cross-lingual), optional local-LLM label pass (budgeted, idle only).
+  - [x] Label rules; session/short/long scores; default weights; provenance rule; anti-binge cap; dormant lifecycle.
+  - [x] `upm_interests`, `upm_contexts`, `upm_snapshot` (10 revisions); bootstrap backfill; implicit trust (bounded).
+  - [x] Bundle export/import + merge; Reset; pause.
+- [x] **M4 - Agenda (`sidecar/satz_agenda.py`):**
+  - [x] JSON-LD reservations/flights/events/deliveries/invoices; top-30 sender templates; date parsing; Gemma for borderline.
+  - [x] `upm_agenda` + cross-thread dedupe + trip grouping; place interests from trips.
+- [x] **M5 - Feed engine (`sidecar/satz_feed.py`):**
+  - [x] Candidates incl. agenda, continue, related notes, since-you-last-looked deltas.
+  - [x] Needs you (≤4) and Coming up (≤5 / 14 days) rules with Done + auto-expire.
+  - [x] Ranker (features incl. session and context), MMR λ=0.7, caps, exploration slot, bounded online weights.
+  - [x] Daily brief (configured model, D6 for mail/notes, validated, cached daily, template fallback).
+  - [x] `because` + `why[]`; summaries; cache; `/digest` v2 sections + cursor, legacy `items` kept.
+- [x] **M6 - Feed UI:**
+  - [x] Brief → Needs you → Coming up → For you; item layout, Also in, delta; Done / Hide / Hide source / Why; open + dwell logging.
+  - [x] Locked/guest/learning/empty states; components registered; `feed.*` strings.
+- [x] **M7 - LLM harness (`sidecar/satz_profile_context.py`):**
+  - [x] Local vs cloud blocks (D2, D5), scrubber + label rules, disclosure text, nonce fences, no private taint.
+  - [x] Wiring: chat, news briefings/perspectives, capture, mail summary, notes assist, feed summaries, brief.
+  - [x] Search rewrite (D7) with "Searched with" chip + rerun-without; capture/notes auto-tagging; command bar + mail-lane affinity ordering.
+  - [x] Answer-quality evals with/without the block.
+- [x] **M8 - Settings & scheduler:**
+  - [x] Settings > Profile & personalization (learn toggle, Reset, cloud summary + warning, search personalization + warning, mail/notes summary model + warning); read-only `settings_get_personalization`.
+  - [x] Background scheduler (idle via `LockMonitor`, AC power preference, battery limits).
+- [x] **M9 - Evaluation & tuning:**
+  - [x] Corpora (300 mails incl. 40 JSON-LD, 120 articles, 60 captures) + 5 personas (1 sensitive); plus 60 hard emails and 5 semantic personas (see NOTES).
+  - [x] All §4.1 targets; §4.2 safety/privacy tests; telemetry no-PII (honest end-to-end evaluation, numbers in NOTES).
+- [x] **M10 - Rollout:**
+  - [x] `design_probe.mjs --check-feed-v2`; all suites, build, i18n, lint, registry, probes, security scan, release gate, Dev Brain.
+  - [x] Flags on; `dev/versions/NOTES_v0.40.md`. Shipped in `0.7.8`.
+  - [ ] Owner 5-day check (§4.4), owner to run.

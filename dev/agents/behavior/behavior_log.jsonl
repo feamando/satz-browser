@@ -587,3 +587,15 @@
 {"ts": "2026-12-21T16:48:44.114743+00:00", "event": "pre_tool_deny", "tool": "edit_file", "category": "api_or_auth_token"}
 {"ts": "2026-12-22T00:54:22.161837+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/versions/CHANGELOG.md"]}
 {"ts": "2026-12-22T10:51:14.468240+00:00", "event": "pre_tool_deny", "tool": "Bash", "category": "policy_guard"}
+{"ts": "2026-12-24T07:25:54.795690+00:00", "event": "manifest_edit_parity_ok", "tool": "edit_file", "version": "0.7.7", "paths": ["src-tauri/Cargo.toml"]}
+{"ts": "2026-12-24T10:15:46.421085+00:00", "event": "post_edit_brain_sync", "tool": "edit_file", "paths": ["dev/docs/PLATFORMS.md"]}
+{"ts": "2026-12-24T10:59:56.767207+00:00", "event": "pre_tool_deny", "tool": "write_file", "category": "url_secret_param"}
+{"ts": "2026-12-24T11:00:29.958661+00:00", "event": "pre_tool_deny", "tool": "write_file", "category": "url_secret_param"}
+{"ts": "2026-12-25T06:34:02.920985+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/docs/PLATFORMS.md"]}
+{"ts": "2026-12-25T06:34:06.172885+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/docs/PLATFORMS.md"]}
+{"ts": "2026-12-25T06:34:09.144785+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/docs/SYSTEM_OVERVIEW.md"]}
+{"ts": "2026-12-25T06:36:38.846376+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-25T06:36:42.720655+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-25T07:01:40.595099+00:00", "event": "manifest_edit_parity_ok", "tool": "Edit", "version": "0.7.7", "paths": ["src-tauri/tauri.conf.json"]}
+{"ts": "2026-12-25T07:55:04.711489+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-25T07:55:08.909013+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}

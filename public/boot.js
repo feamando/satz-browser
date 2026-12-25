@@ -25,3 +25,12 @@ try {
 } catch (_) {
   document.documentElement.setAttribute("data-layout", "floating");
 }
+
+// Prototype-pollution hardening for the Satz app UI only. This used to be Tauri's `freezePrototype`
+// option, but Tauri injects that into every webview, including website tabs, where a frozen
+// Object.prototype breaks real sites. boot.js is loaded only by the app's own index.html.
+try {
+  Object.freeze(Object.prototype);
+} catch (_) {
+  // Never block app start-up on hardening.
+}

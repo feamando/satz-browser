@@ -10,6 +10,7 @@ import {
   sidecarManageNewsFeed,
   sidecarManageNewsTopic,
   sidecarMarkFollowedStoryRead,
+  sidecarMarkNewsArticleRead,
   sidecarMatchNewsTopicFeeds,
   sidecarPinFollowedStory,
   sidecarRefreshFollowedStories,
@@ -1229,7 +1230,10 @@ export function bindNewsStoryCardEvents(
     });
     btn.addEventListener("click", (e) => {
       const { url, title } = readNewsTarget();
-      if (url) opts.onOpenSiteUrl(url, title, shouldActivateOnClick(e as MouseEvent));
+      if (url) {
+        void sidecarMarkNewsArticleRead({ url, title });
+        opts.onOpenSiteUrl(url, title, shouldActivateOnClick(e as MouseEvent));
+      }
     });
     btn.addEventListener("mousedown", (e) => {
       if ((e as MouseEvent).button === 1) e.preventDefault();
@@ -1240,7 +1244,10 @@ export function bindNewsStoryCardEvents(
       me.preventDefault();
       me.stopPropagation();
       const { url, title } = readNewsTarget();
-      if (url) opts.onOpenSiteUrl(url, title, false);
+      if (url) {
+        void sidecarMarkNewsArticleRead({ url, title });
+        opts.onOpenSiteUrl(url, title, false);
+      }
     });
   });
 

@@ -1500,6 +1500,23 @@ def _secure_zero_and_unlink(path: Path) -> None:
         pass
 
 
+AUTOLOCK_ALLOWED_MINUTES = (0, 5, 15, 30, 60)
+DEFAULT_SECURITY_SETTINGS: dict[str, Any] = {
+    "autolock_minutes": 30,
+    "lock_on_sleep": True,
+    "keep_unlocked_media": True,
+}
+ALLOWED_LOCK_REASONS = (
+    "manual",
+    "inactivity",
+    "sleep",
+    "screen_lock",
+    "startup",
+    "backstop",
+    "profile_switch",
+)
+
+
 class ProfilePasswordManager:
     """
     Manages user profiles (Name + 6-digit PIN) and encrypted `vault.enc` credential files.
@@ -1513,7 +1530,9 @@ class ProfilePasswordManager:
         self._lifecycle_lock = threading.RLock()
         self.lock = threading.RLock()
 
-        self.vault_autolock_minutes = float(vault_autolock_minutes)
+        raw_mins = float(vault_autolock_minutes)
+        self._autolock_override_minutes: float | None = raw_mins if raw_mins != 30.0 else None
+        self._security_settings: dict[str, Any] = dict(DEFAULT_SECURITY_SETTINGS)
         self.active_profile_id: str | None = None
         self.unlocked: bool = False
         self._unlock_in_progress: bool = False
@@ -1529,10 +1548,14 @@ class ProfilePasswordManager:
         self._locked_pending_slot: dict[str, Any] | None = None
         self._import_manager: Any = None
         self._last_activity_ts: float = 0.0
+        self.lock_reason: str | None = None
+        self.locked_at: int | None = None
         self.on_profile_change: Any = None
         self.on_progress: Any = None
 
         self._ensure_layout()
+        reg_init = self._load_registry()
+        self._security_settings = self._normalize_security_settings(reg_init.get("security"))
 
         # v0.23: one-time cleanup of legacy quick-unlock secrets (PIN copy + cached vault DEK) from older builds.
         try:
@@ -1761,10 +1784,16 @@ class ProfilePasswordManager:
                         return
                     except Exception:
                         pass
-                self._save_registry({"profiles": [], "last_profile_id": None})
+                self._save_registry(
+                    {"profiles": [], "last_profile_id": None, "security": dict(DEFAULT_SECURITY_SETTINGS)}
+                )
             else:
                 data = self._load_registry()
                 changed = self._ensure_registry_uuids(data)
+                norm_sec = self._normalize_security_settings(data.get("security"))
+                if data.get("security") != norm_sec:
+                    data["security"] = norm_sec
+                    changed = True
                 for p in data.get("profiles", []) or []:
                     pid = str(p.get("id") or "").strip()
                     if not pid:
@@ -1811,16 +1840,105 @@ class ProfilePasswordManager:
         except Exception:
             pass
 
+    @staticmethod
+    def _normalize_security_settings(raw: Any) -> dict[str, Any]:
+        src = raw if isinstance(raw, dict) else {}
+        raw_mins = src.get("autolock_minutes", DEFAULT_SECURITY_SETTINGS["autolock_minutes"])
+        mins = 30
+        if not isinstance(raw_mins, bool):
+            try:
+                cand = int(raw_mins)
+                if cand in AUTOLOCK_ALLOWED_MINUTES:
+                    mins = cand
+            except (TypeError, ValueError):
+                pass
+        return {
+            "autolock_minutes": mins,
+            "lock_on_sleep": bool(src.get("lock_on_sleep", True)),
+            "keep_unlocked_media": bool(src.get("keep_unlocked_media", True)),
+        }
+
+    @property
+    def vault_autolock_minutes(self) -> float:
+        if self._autolock_override_minutes is not None:
+            return self._autolock_override_minutes
+        return float(self._security_settings.get("autolock_minutes", 30))
+
+    @vault_autolock_minutes.setter
+    def vault_autolock_minutes(self, value: float) -> None:
+        self._autolock_override_minutes = float(value)
+
+    def get_autolock_settings(self) -> dict[str, Any]:
+        with self.lock:
+            reg = self._load_registry()
+            self._security_settings = self._normalize_security_settings(reg.get("security"))
+            mins = int(self._security_settings["autolock_minutes"])
+            return {
+                "autolock_minutes": mins,
+                "backstop_minutes": 0 if mins <= 0 else mins + 5,
+                "lock_on_sleep": bool(self._security_settings["lock_on_sleep"]),
+                "keep_unlocked_media": bool(self._security_settings["keep_unlocked_media"]),
+            }
+
+    def update_autolock_settings(
+        self,
+        *,
+        autolock_minutes: Any = None,
+        lock_on_sleep: Any = None,
+        keep_unlocked_media: Any = None,
+    ) -> dict[str, Any]:
+        did_lock = False
+        with self.lock:
+            reg = self._load_registry()
+            sec = self._normalize_security_settings(reg.get("security"))
+            if autolock_minutes is not None:
+                if isinstance(autolock_minutes, bool):
+                    raise ValueError("autolock_minutes must be one of 0, 5, 15, 30, 60.")
+                try:
+                    cand = int(autolock_minutes)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("autolock_minutes must be one of 0, 5, 15, 30, 60.") from exc
+                if cand not in AUTOLOCK_ALLOWED_MINUTES:
+                    raise ValueError("autolock_minutes must be one of 0, 5, 15, 30, 60.")
+                sec["autolock_minutes"] = cand
+            if lock_on_sleep is not None:
+                sec["lock_on_sleep"] = bool(lock_on_sleep)
+            if keep_unlocked_media is not None:
+                sec["keep_unlocked_media"] = bool(keep_unlocked_media)
+            reg["security"] = sec
+            self._security_settings = sec
+            self._autolock_override_minutes = None
+            self._save_registry(reg)
+            did_lock = self._check_autolock_locked()
+            res = {
+                "autolock_minutes": int(sec["autolock_minutes"]),
+                "backstop_minutes": 0 if int(sec["autolock_minutes"]) <= 0 else int(sec["autolock_minutes"]) + 5,
+                "lock_on_sleep": bool(sec["lock_on_sleep"]),
+                "keep_unlocked_media": bool(sec["keep_unlocked_media"]),
+            }
+        if did_lock:
+            self._notify_profile_change()
+        return res
+
     def _check_autolock_locked(self) -> bool:
         if not self.unlocked or not self.active_profile_id:
             return False
-        if self.vault_autolock_minutes <= 0:
-            return False
+        if self._autolock_override_minutes is not None:
+            if self._autolock_override_minutes <= 0:
+                return False
+            threshold_secs = self._autolock_override_minutes * 60.0
+        else:
+            base_mins = int(self._security_settings.get("autolock_minutes", 30))
+            if base_mins <= 0:
+                return False
+            threshold_secs = (base_mins + 5.0) * 60.0
         elapsed = time.time() - self._last_activity_ts
-        if elapsed >= self.vault_autolock_minutes * 60.0:
+        if elapsed >= threshold_secs:
             self.unlocked = False
             self.active_profile_id = None
             self._active_pin = None
+            self.lock_reason = "backstop"
+            self.locked_at = int(time.time() * 1000)
             self._unlocked_env_cache.clear()
             self._unlocked_logins_cache.clear()
             self._unlocked_never_save_cache.clear()
@@ -1890,7 +2008,6 @@ class ProfilePasswordManager:
             self._check_autolock()
             if not self.unlocked or not self._unlocked_env_cache:
                 return {}
-            self.touch_activity()
             return dict(self._unlocked_env_cache)
 
     def get_profile_vault_path(self, profile_id: str | None = None) -> Path | None:
@@ -1947,6 +2064,8 @@ class ProfilePasswordManager:
                 "unlocked": self.unlocked,
                 "unlocking": bool(self._unlock_in_progress),
                 "active_profile": active_profile,
+                "lock_reason": None if self.unlocked else self.lock_reason,
+                "locked_at": None if self.unlocked else self.locked_at,
             }
         if did_lock:
             self._notify_profile_change()
@@ -2474,6 +2593,8 @@ class ProfilePasswordManager:
 
         self.active_profile_id = profile_id
         self.unlocked = True
+        self.lock_reason = None
+        self.locked_at = None
         self._active_pin = clean_pin
         self._unlocked_env_cache = dict(env_map)
         self._unlocked_logins_cache = eff_logins
@@ -2539,12 +2660,17 @@ class ProfilePasswordManager:
             "Quick unlock now uses Touch ID or Windows Hello. Unlock with your PIN, then turn it on in Settings > Profiles."
         )
 
-    def lock_profile(self) -> dict[str, Any]:
+    def lock_profile(self, reason: str = "manual") -> dict[str, Any]:
+        clean_reason = str(reason or "manual").strip().lower()
+        if clean_reason not in ALLOWED_LOCK_REASONS:
+            clean_reason = "manual"
         with self._lifecycle_lock:
             with self.lock:
                 self.unlocked = False
                 self.active_profile_id = None
                 self._active_pin = None
+                self.lock_reason = clean_reason
+                self.locked_at = int(time.time() * 1000)
                 self._unlocked_env_cache.clear()
                 self._unlocked_logins_cache.clear()
                 self._unlocked_never_save_cache.clear()
@@ -3273,7 +3399,6 @@ class ProfilePasswordManager:
                     "services": [],
                     "raw_env": "",
                 }
-            self.touch_activity()
             vault_path = self.get_profile_vault_path(self.active_profile_id)
             return {
                 "unlocked": True,
@@ -3726,7 +3851,6 @@ class ProfilePasswordManager:
                     "primary": [],
                     "related": [],
                 }
-            self.touch_activity()
             if not p_host:
                 return {
                     "ok": True,
@@ -3788,7 +3912,6 @@ class ProfilePasswordManager:
             self._check_autolock()
             if not self.unlocked or not self.active_profile_id:
                 raise PermissionError("Profile is locked.")
-            self.touch_activity()
             q = (query or "").strip().lower()
             orig_filter = (origin or "").strip().lower()
             items: list[dict[str, Any]] = []
@@ -3833,7 +3956,6 @@ class ProfilePasswordManager:
             self._check_autolock()
             if not self.unlocked or not self.active_profile_id:
                 raise PermissionError("Profile is locked.")
-            self.touch_activity()
             lid = (login_id or "").strip()
             entry = next((e for e in self._unlocked_logins_cache if str(e.get("id")) == lid), None)
             if not entry:

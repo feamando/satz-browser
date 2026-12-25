@@ -1889,6 +1889,34 @@ class NotesManager:
 
         self._note_vec_cache.pop(detail["note_id"], None)
         self._register_in_brain(detail, rebuild_index=rebuild_index)
+        beh = getattr(self.runtime, "behavior", None)
+        if beh is not None:
+            try:
+                note_tags = [str(tg).strip() for tg in (detail.get("tags") or []) if str(tg).strip()]
+                wiki_links = [str(wl).strip() for wl in (detail.get("wiki_links") or []) if str(wl).strip()]
+                beh.log_event(
+                    "note_write",
+                    url=str(detail.get("source_url") or ""),
+                    query=str(detail.get("title") or ""),
+                    subject_type="note",
+                    subject_key=str(detail["note_id"]),
+                    weight=3.0,
+                    provenance="user_action",
+                    tags=note_tags,
+                    context={"tags": note_tags[:8], "wiki_links": wiki_links[:8]},
+                )
+                for tg in note_tags[:6]:
+                    beh.log_event(
+                        "note_tag",
+                        query=tg,
+                        subject_type="topic",
+                        subject_key=tg.lower(),
+                        weight=3.0,
+                        provenance="user_action",
+                        tags=[tg],
+                    )
+            except Exception:
+                pass
         detail["abs_path"] = str(abs_path)
         detail["raw_markdown"] = raw_md
         return detail

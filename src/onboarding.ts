@@ -7,6 +7,7 @@ import {
 import {
   escapeHtml,
   hasAnyGenerativeModelConfigured,
+  isAppLocked,
   MOD_LABEL,
   setRailAccordionPref,
   state,
@@ -556,6 +557,7 @@ export function renderOnboardingOverlay(actions: OnboardingActions): void {
   );
 
   const shouldShow =
+    !isAppLocked() &&
     state.profilePromptOpen &&
     state.onboardingStep !== null &&
     !(state.onboardingStep === "welcome" && isUnlocked);
@@ -826,6 +828,7 @@ export function renderOnboardingTourPopover(
 
   const stepIdx = state.onboardingTourStep;
   const blockedByOverlay =
+    isAppLocked() ||
     state.profilePromptOpen ||
     state.postUnlockLoading ||
     state.commandBarOpen ||

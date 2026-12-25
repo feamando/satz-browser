@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import base64
 import html as html_lib
+import satz_text_clean as stc
 import io
 import ipaddress
 import json
@@ -687,6 +688,7 @@ class SatzSidecarRuntime:
         self._unlock_defer_heavy: bool = False
         self._unlock_busy_until: float = 0.0
         self._warmup_gen: int = 0
+        self.last_unlock_to_ready_ms: float | None = None
         self._resolved_cloud_slugs: dict[tuple[str, str], str] = {}
         self._gemini_no_thinking_slugs: set[str] = set()
         self._gemini_thinking_mode: dict[str, str] = {}
@@ -740,6 +742,20 @@ class SatzSidecarRuntime:
         self.whisper = WhisperRuntime(self)
         self.recipes = DomainRecipeStore(self)
         self.behavior = BehaviorMiner(self)
+        from satz_profile_model import UserProfileModel
+        from satz_agenda import AgendaExtractor
+        from satz_feed import FeedEngine
+        from satz_scheduler import SatzBackgroundScheduler
+
+        self.profile_model = UserProfileModel(self)
+        self.agenda = AgendaExtractor(self)
+        self.feed_engine = FeedEngine(self)
+        self.scheduler = SatzBackgroundScheduler(self)
+        if os.environ.get("SATZ_DISABLE_AUTO_NEWS_SYNC", "").strip() != "1":
+            self.scheduler.start()
+        # v0.40 M10: unified feed and adaptive profile on by default.
+        self.feed_v2_enabled: bool = True
+        self.profile_model_enabled: bool = True
         self.skills = SkillRunner(self)
         self.providers = SatzProvidersManager(self)
         self.translator = SatzContentTranslator(self)
@@ -778,6 +794,7 @@ class SatzSidecarRuntime:
         # Background ingest worker & continuous bookmark indexer
         self.ingest_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self.pause_learning = self._load_pause_learning()
+        self.guest_session: bool = False
         self.bookmark_wake_event = threading.Event()
         self.bookmark_pass_lock = threading.Lock()
         self.bookmark_refresh_interval_secs = max(1.0, float(bookmark_interval_minutes) * 60.0)
@@ -1467,7 +1484,8 @@ class SatzSidecarRuntime:
                     content_hash TEXT,
                     changed_at REAL DEFAULT 0.0,
                     error_count INTEGER DEFAULT 0,
-                    backoff_until REAL DEFAULT 0.0
+                    backoff_until REAL DEFAULT 0.0,
+                    clean_text TEXT DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS satz_favicons (
@@ -1499,6 +1517,7 @@ class SatzSidecarRuntime:
                     etag TEXT,
                     last_modified TEXT,
                     content_hash TEXT,
+                    clean_text TEXT DEFAULT '',
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_satz_watches_conv ON satz_watches(conversation_id);
@@ -1540,11 +1559,18 @@ class SatzSidecarRuntime:
                 ("changed_at", "REAL DEFAULT 0.0"),
                 ("error_count", "INTEGER DEFAULT 0"),
                 ("backoff_until", "REAL DEFAULT 0.0"),
+                ("clean_text", "TEXT DEFAULT ''"),
             ):
                 if col_name not in existing_bm_cols:
                     db_conn.execute(
                         f"ALTER TABLE satz_bookmarks ADD COLUMN {col_name} {col_def}"
                     )
+            existing_watch_cols = {
+                r["name"]
+                for r in db_conn.execute("PRAGMA table_info('satz_watches')").fetchall()
+            }
+            if "clean_text" not in existing_watch_cols:
+                db_conn.execute("ALTER TABLE satz_watches ADD COLUMN clean_text TEXT DEFAULT ''")
             existing_src_cols = {
                 r["name"]
                 for r in db_conn.execute("PRAGMA table_info('satz_sources')").fetchall()
@@ -1969,6 +1995,9 @@ class SatzSidecarRuntime:
                 "unlocked": bool(self.passwords.unlocked),
                 "active_profile_id": self.passwords.active_profile_id if self.passwords.unlocked else None,
                 "unlocking": bool(getattr(self.passwords, "_unlock_in_progress", False)),
+                "lock_reason": None if self.passwords.unlocked else getattr(self.passwords, "lock_reason", None),
+                "locked_at": None if self.passwords.unlocked else getattr(self.passwords, "locked_at", None),
+                "unlock_to_ready_ms": self.last_unlock_to_ready_ms,
             },
             "watch_badges": self.get_unread_watch_conversations(),
             "model_config": self.get_model_management_config(),
@@ -1997,6 +2026,21 @@ class SatzSidecarRuntime:
                 ).fetchone()
             except Exception:
                 nt_row = (0, 0)
+            try:
+                upm_row = db.execute("SELECT COALESCE(MAX(revision), 0) FROM upm_snapshot").fetchone()
+                upm_rev = int(upm_row[0]) if upm_row else 0
+            except Exception:
+                upm_rev = 0
+            try:
+                ag_row = db.execute("SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM upm_agenda").fetchone()
+                ag_sig = f"{int(ag_row[0])}/{round(float(ag_row[1] or 0.0), 3)}"
+            except Exception:
+                ag_sig = "0"
+            try:
+                ff_row = db.execute("SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM upm_feed_feedback").fetchone()
+                ff_sig = f"{int(ff_row[0])}/{round(float(ff_row[1] or 0.0), 3)}"
+            except Exception:
+                ff_sig = "0"
         tr_lang_sig = ""
         if getattr(self, "translator", None) is not None:
             try:
@@ -2030,7 +2074,7 @@ class SatzSidecarRuntime:
             f"w{round(float(w_max or 0.0), 3)}:"
             f"cl{int(cl_row[0])}/{round(float(cl_row[1]), 3)}/{int(n.get('articles') or 0)}:"
             f"nt{int(nt_row[0])}/{round(float(nt_row[1]), 3)}/{tr_lang_sig}:"
-            f"m{m_sig}:b{brain_sig}"
+            f"m{m_sig}:b{brain_sig}:p{upm_rev}:ag{ag_sig}:ff{ff_sig}"
         )
 
     # ── Cloud Model Discovery & Role Management (Gemini, Anthropic, OpenAI, Mistral) ──
@@ -3647,12 +3691,20 @@ class SatzSidecarRuntime:
         findings: list[dict[str, Any]] | None = None,
         capture_mode: str | None = None,
         elements: list[dict[str, Any]] | None = None,
+        navigation_source: str = "",
+        origin: str = "",
+        guest: bool = False,
+        ephemeral: bool = False,
     ) -> dict[str, Any]:
+        from satz_skills import can_learn_signal
         from src.planck3.web import domain_of, extract_jsonld, extract_main_text
 
         domain = domain_of(url) if url else ""
         requested_mode = (capture_mode or "").strip().lower()
-        effective_mode = requested_mode if requested_mode in ("dom", "fetch", "timeout") else "dom"
+        effective_mode = requested_mode if requested_mode in ("dom", "fetch", "timeout", "dwell") else "dom"
+        norm_origin = str(origin or "").strip().lower()
+        is_ephemeral_or_guest = bool(guest or ephemeral or getattr(self, "guest_session", False) or norm_origin in ("settings", "news_settings"))
+        learn_allowed = can_learn_signal(self, origin=origin, guest=guest, ephemeral=ephemeral)
         text = ""
         extra_lines: list[str] = []
         extracted_findings: list[dict[str, Any]] = list(findings or [])
@@ -3697,7 +3749,7 @@ class SatzSidecarRuntime:
         # Only fall back to unauthenticated python web.fetch if no DOM html or visible_text was provided
         # AND the caller did not explicitly mark the capture as a live-tab timeout (`capture_mode == "timeout"`).
         if (
-            effective_mode != "timeout"
+            effective_mode not in ("timeout", "dwell")
             and not text
             and not html
             and not clean_visible
@@ -3719,20 +3771,94 @@ class SatzSidecarRuntime:
 
         effective_title = (title or domain or url or "untitled").strip()
         now = time.time()
-        if (
-            capture_mode == "dom"
-            and text
-            and url.startswith(("http://", "https://"))
-            and hasattr(self, "behavior")
-            and self.behavior is not None
-        ):
-            last_t = float(self._last_tab_behavior_log.get(url) or 0.0)
-            if (now - last_t) >= 120.0:
-                self._last_tab_behavior_log[url] = now
-                self.behavior.log_event("tab_capture", domain=domain, url=url, query=effective_title, ts=now)
+        dwell_val = float(dwell_seconds or 0.0)
+        is_dwell_tick = effective_mode == "dwell" or (dwell_val > 0.0 and not text and not html)
+        prev_visit_ts = 0.0
+        if domain and not is_ephemeral_or_guest:
+            try:
+                with self.store_lock:
+                    dv_row = self.store.db.execute(
+                        "SELECT last_visited FROM satz_domain_visits WHERE domain = ?",
+                        (domain,),
+                    ).fetchone()
+                    if dv_row:
+                        prev_visit_ts = float(dv_row["last_visited"] or 0.0)
+            except Exception:
+                prev_visit_ts = 0.0
+
+        if learn_allowed and hasattr(self, "behavior") and self.behavior is not None:
+            if (
+                capture_mode == "dom"
+                and text
+                and url.startswith(("http://", "https://"))
+            ):
+                last_t = float(self._last_tab_behavior_log.get(url) or 0.0)
+                if (now - last_t) >= 120.0:
+                    self._last_tab_behavior_log[url] = now
+                    if prev_visit_ts > 0.0 and 1800.0 <= (now - prev_visit_ts) <= 30.0 * 86400.0:
+                        self.behavior.log_event(
+                            "tab_revisit",
+                            domain=domain,
+                            url=url,
+                            query=effective_title,
+                            ts=now,
+                            subject_type="domain",
+                            subject_key=domain,
+                            weight=2.0,
+                            provenance="user_action",
+                            origin=origin,
+                            guest=guest,
+                            ephemeral=ephemeral,
+                        )
+                    self.behavior.log_event(
+                        "typed_url" if navigation_source == "user_typed" else "tab_capture",
+                        domain=domain,
+                        url=url,
+                        query=effective_title,
+                        ts=now,
+                        subject_type="url" if navigation_source == "user_typed" else "domain",
+                        subject_key=domain or url,
+                        weight=2.5 if navigation_source == "user_typed" else 1.0,
+                        provenance="user_typed" if navigation_source == "user_typed" else "user_action",
+                        origin=origin,
+                        guest=guest,
+                        ephemeral=ephemeral,
+                    )
+            elif navigation_source == "user_typed" and url.startswith(("http://", "https://")):
+                self.behavior.log_event(
+                    "typed_url",
+                    domain=domain,
+                    url=url,
+                    query=effective_title,
+                    ts=now,
+                    subject_type="url",
+                    subject_key=domain or url,
+                    weight=2.5,
+                    provenance="user_typed",
+                    origin=origin,
+                    guest=guest,
+                    ephemeral=ephemeral,
+                )
+
+            if dwell_val >= 15.0 and url.startswith(("http://", "https://")):
+                self.behavior.log_event(
+                    "tab_dwell",
+                    domain=domain,
+                    url=url,
+                    query=effective_title,
+                    ts=now,
+                    subject_type="domain" if domain else "url",
+                    subject_key=domain or url,
+                    weight=2.0 if dwell_val >= 60.0 else 1.2,
+                    provenance="user_action",
+                    dwell_ms=int(dwell_val * 1000.0),
+                    origin=origin,
+                    guest=guest,
+                    ephemeral=ephemeral,
+                )
 
         with self.store_lock:
-            if source_id:
+            if source_id and norm_origin not in ("settings", "news_settings"):
                 # Never overwrite non-empty authenticated DOM text with an empty capture
                 if not text:
                     existing = self.store.db.execute(
@@ -3786,18 +3912,30 @@ class SatzSidecarRuntime:
                         now,
                     ),
                 )
-            if domain:
-                self.store.db.execute(
-                    """
-                    INSERT INTO satz_domain_visits (domain, visits, dwell_seconds, last_visited)
-                    VALUES (?, 1, ?, ?)
-                    ON CONFLICT(domain) DO UPDATE SET
-                        visits = visits + 1,
-                        dwell_seconds = dwell_seconds + excluded.dwell_seconds,
-                        last_visited = excluded.last_visited
-                    """,
-                    (domain, float(dwell_seconds or 0.0), now),
-                )
+            if domain and not is_ephemeral_or_guest and not self.pause_learning:
+                if is_dwell_tick:
+                    self.store.db.execute(
+                        """
+                        INSERT INTO satz_domain_visits (domain, visits, dwell_seconds, last_visited)
+                        VALUES (?, 1, ?, ?)
+                        ON CONFLICT(domain) DO UPDATE SET
+                            dwell_seconds = dwell_seconds + excluded.dwell_seconds,
+                            last_visited = excluded.last_visited
+                        """,
+                        (domain, dwell_val, now),
+                    )
+                else:
+                    self.store.db.execute(
+                        """
+                        INSERT INTO satz_domain_visits (domain, visits, dwell_seconds, last_visited)
+                        VALUES (?, 1, ?, ?)
+                        ON CONFLICT(domain) DO UPDATE SET
+                            visits = visits + 1,
+                            dwell_seconds = dwell_seconds + excluded.dwell_seconds,
+                            last_visited = excluded.last_visited
+                        """,
+                        (domain, dwell_val, now),
+                    )
             self.store.db.commit()
 
         queued = False
@@ -3809,7 +3947,7 @@ class SatzSidecarRuntime:
                 or "Enable JavaScript and cookies to continue" in text[:400]
             )
         )
-        if not self.pause_learning and not is_bot_block and html and getattr(self, "news", None) is not None:
+        if not self.pause_learning and not is_ephemeral_or_guest and not is_bot_block and html and getattr(self, "news", None) is not None:
             try:
                 self.news.capture_feed_links_from_page(
                     url,
@@ -3818,7 +3956,7 @@ class SatzSidecarRuntime:
                 )
             except Exception:
                 pass
-        if not self.pause_learning and text and len(text) >= 20 and not is_bot_block:
+        if not self.pause_learning and not is_ephemeral_or_guest and text and len(text) >= 20 and not is_bot_block:
             self.ingest_queue.put(
                 {
                     "conversation_id": conversation_id or "default",
@@ -3827,6 +3965,9 @@ class SatzSidecarRuntime:
                     "domain": domain,
                     "title": effective_title,
                     "text": text,
+                    "origin": origin,
+                    "guest": bool(guest),
+                    "ephemeral": bool(ephemeral),
                     "profile_id": (
                         self.passwords.active_profile_id if self.passwords.unlocked else None
                     ),
@@ -4386,10 +4527,15 @@ class SatzSidecarRuntime:
                     or re.match(r"^\s*\[bookmark\]", raw_title, flags=re.I)
                 )
                 title = (
-                    re.sub(r"^\s*\[bookmark\]\s*", "", raw_title, flags=re.I).strip()
+                    stc.clean_title(raw_title, domain=domain, url=url)
                     or domain
                     or url
                 )
+                if stc.is_wall_or_consent_page(title, text, url):
+                    continue
+                cleaned_passage_text = stc.clean_capture_for_summary(text)
+                if not cleaned_passage_text:
+                    continue
 
                 # 1. Enrich the Satz Brain knowledge graph (accounts, entities, domains)
                 try:
@@ -4397,7 +4543,7 @@ class SatzSidecarRuntime:
                         url=url,
                         domain=domain,
                         title=title,
-                        text=text,
+                        text=cleaned_passage_text,
                         conversation_id=conv_id,
                     )
                 except Exception as be:
@@ -4415,17 +4561,17 @@ class SatzSidecarRuntime:
                         "domain": domain,
                         "title": title,
                         "trust": trust,
-                        "text": text,
+                        "text": cleaned_passage_text,
                     }
                     passages = rank_passages(query_str, [doc], k=6, per_source=6, min_score=0.1)
-                    if not passages and text:
+                    if not passages and cleaned_passage_text:
                         # Keep lead sentences if rank_passages found no high-IDF query match
                         from src.planck3.candidates import split_sentences
 
-                        sents = [s for s in split_sentences(text) if len(s) >= 25][:6]
+                        sents = [s for s in split_sentences(cleaned_passage_text) if len(s) >= 25][:6]
                         passages = [
                             {
-                                "text": s[:420],
+                                "text": stc.clean_inline_summary(s, max_len=420),
                                 "url": url,
                                 "domain": domain,
                                 "title": title,
@@ -4433,7 +4579,12 @@ class SatzSidecarRuntime:
                                 "score": 0.5,
                             }
                             for s in sents
+                            if stc.clean_inline_summary(s, max_len=420)
                         ]
+                    for p in passages:
+                        p["text"] = stc.clean_inline_summary(str(p.get("text") or ""), max_len=420)
+                        p["title"] = title
+                    passages = [p for p in passages if p.get("text")]
                     if passages:
                         if not is_bookmark:
                             self.store.log_query(title, entity)
@@ -4449,6 +4600,23 @@ class SatzSidecarRuntime:
                                 (conv_id, norm_text(p["text"]), url),
                             )
                         self.store.db.commit()
+                        if hasattr(self, "behavior") and self.behavior is not None and not is_bookmark:
+                            try:
+                                self.behavior.log_event(
+                                    "passive_mention",
+                                    domain=domain,
+                                    url=url,
+                                    query=title,
+                                    subject_type="topic",
+                                    subject_key=title.lower()[:80],
+                                    weight=0.3,
+                                    provenance="passive",
+                                    origin=str(item.get("origin") or ""),
+                                    guest=bool(item.get("guest", False)),
+                                    ephemeral=bool(item.get("ephemeral", False)),
+                                )
+                            except Exception:
+                                pass
             except Exception as e:
                 self.record_error("ingest_worker", e)
             finally:
@@ -4463,7 +4631,11 @@ class SatzSidecarRuntime:
         from src.planck3.web import domain_of
 
         incoming_ids: set[str] = set()
+        new_bookmarks: list[tuple[str, str, str, str]] = []
         with self.store_lock:
+            existing_bids = {
+                str(r[0]) for r in self.store.db.execute("SELECT bookmark_id FROM satz_bookmarks").fetchall()
+            }
             for b in bookmarks or []:
                 bid = str(b.get("id") or "").strip()
                 url = str(b.get("url") or "").strip()
@@ -4474,6 +4646,8 @@ class SatzSidecarRuntime:
                     url = f"https://{url}"
                 incoming_ids.add(bid)
                 dom = domain_of(url) or url
+                if bid not in existing_bids:
+                    new_bookmarks.append((bid, url, dom, title))
                 self.store.db.execute(
                     """
                     INSERT INTO satz_bookmarks (bookmark_id, url, domain, title, last_indexed_at, text_chars, status)
@@ -4497,6 +4671,21 @@ class SatzSidecarRuntime:
 
         if wake:
             self.bookmark_wake_event.set()
+        if new_bookmarks and hasattr(self, "behavior") and self.behavior is not None:
+            for bid, b_url, b_dom, b_title in new_bookmarks[:20]:
+                try:
+                    self.behavior.log_event(
+                        "bookmark_add",
+                        domain=b_dom,
+                        url=b_url,
+                        query=b_title,
+                        subject_type="bookmark",
+                        subject_key=bid,
+                        weight=3.0,
+                        provenance="user_action",
+                    )
+                except Exception:
+                    pass
         return {"ok": True, "bookmarks_count": len(incoming_ids)}
 
     def get_bookmarks_status(self) -> list[dict[str, Any]]:
@@ -5015,7 +5204,8 @@ class SatzSidecarRuntime:
             rows = self.store.db.execute(
                 """
                 SELECT bookmark_id, url, domain, title, last_indexed_at, text_chars, status,
-                       etag, last_modified, content_hash, changed_at, error_count, backoff_until
+                       etag, last_modified, content_hash, changed_at, error_count, backoff_until,
+                       COALESCE(clean_text, '') AS clean_text
                 FROM satz_bookmarks
                 """
             ).fetchall()
@@ -5026,11 +5216,12 @@ class SatzSidecarRuntime:
             bid = r["bookmark_id"]
             url = r["url"]
             dom = r["domain"] or domain_of(url) or url
-            title = r["title"] or dom or url
+            title = stc.clean_title(str(r["title"] or ""), domain=dom, url=url) or dom or url
             last_ts = float(r["last_indexed_at"] or 0.0)
             old_etag = r["etag"]
             old_lm = r["last_modified"]
             old_hash = str(r["content_hash"] or "")
+            old_clean = str(r["clean_text"] or "")
             old_chars = int(r["text_chars"] or 0)
             row_backoff = float(r["backoff_until"] or 0.0)
             dom_state = self.domain_backoff.get(dom, {"errors": float(r["error_count"] or 0), "backoff_until": row_backoff})
@@ -5048,25 +5239,11 @@ class SatzSidecarRuntime:
             extracted_html: str | None = None
             new_etag = old_etag
             new_lm = old_lm
+            used_dom_capture = False
 
             try:
-                # 1. If the active profile is unlocked and has credentials for this bookmark, use them
-                if self.passwords.unlocked:
-                    try:
-                        auth_res = self.passwords.extract_with_profile_credentials(url)
-                        if auth_res:
-                            if auth_res.get("text"):
-                                extracted_text = str(auth_res["text"])
-                            if auth_res.get("html"):
-                                extracted_html = str(auth_res["html"])
-                                main_t = extract_main_text(extracted_html, url)
-                                if main_t:
-                                    extracted_text = f"{extracted_text}\n\n{main_t}".strip() if extracted_text else main_t
-                    except Exception as ae:
-                        self.record_error("bookmark_auth", f"{url}: {ae}")
-
-                # 2. Otherwise fetch with If-None-Match / If-Modified-Since
-                if not extracted_text and url.startswith(("http://", "https://")):
+                # 1. Fetch public/authenticated content via cached live DOM first if authenticated, else fetch
+                if url.startswith(("http://", "https://")):
                     fetch_res = self._fetch_bookmark_url(url, etag=old_etag, last_modified=old_lm)
                     new_etag = fetch_res.get("etag") or old_etag
                     new_lm = fetch_res.get("last_modified") or old_lm
@@ -5089,25 +5266,74 @@ class SatzSidecarRuntime:
                         extracted_html = str(fetch_res["html"])
                         extracted_text = extract_main_text(extracted_html, url) or ""
 
-                # 3. Fallback to cached DOM source text if HTTP returned empty body
-                if not extracted_text:
+                # 2. If session-less HTTP hit a wall or empty text, check live DOM capture ONLY for authenticated pages
+                wall_reason = stc.is_wall_or_consent_page(title, extracted_html or extracted_text, url)
+                if wall_reason or not extracted_text:
                     with self.store_lock:
                         src_row = self.store.db.execute(
                             "SELECT text FROM satz_sources WHERE url = ? AND capture_mode = 'dom' ORDER BY updated_at DESC LIMIT 1",
                             (url,),
                         ).fetchone()
                         if src_row and src_row["text"]:
-                            extracted_text = src_row["text"]
+                            dom_clean = stc.clean_capture_for_summary(str(src_row["text"]))
+                            if dom_clean and not stc.is_wall_or_consent_page(title, dom_clean, url):
+                                extracted_text = dom_clean
+                                extracted_html = None
+                                wall_reason = ""
+                                used_dom_capture = True
 
-                normalized_body = (extracted_text or extracted_html or "").strip()
+                # 3. Detected consent/login/captcha wall -> mark `wall`, never `changed`
+                if wall_reason or stc.is_wall_or_consent_page(title, extracted_text, url):
+                    self.domain_backoff[dom] = {"errors": 0.0, "backoff_until": 0.0}
+                    with self.store_lock:
+                        self.store.db.execute(
+                            """
+                            UPDATE satz_bookmarks
+                            SET last_indexed_at = ?, status = 'wall', changed_at = 0.0,
+                                etag = ?, last_modified = ?, error_count = 0, backoff_until = 0.0
+                            WHERE bookmark_id = ?
+                            """,
+                            (cur_now, new_etag, new_lm, bid),
+                        )
+                        self.store.db.commit()
+                    continue
+
+                cleaned_main = stc.clean_capture_for_summary(extracted_text or "")[:20000]
+                if not cleaned_main and extracted_html and not used_dom_capture:
+                    cleaned_main = stc.clean_capture_for_summary(extract_main_text(extracted_html, url) or "")[:20000]
+
                 new_hash = (
-                    hashlib.sha256(normalized_body.encode("utf-8")).hexdigest()
-                    if normalized_body
+                    hashlib.sha256(cleaned_main.encode("utf-8")).hexdigest()
+                    if cleaned_main
                     else ""
                 )
 
-                # Skip re-ingesting if content hash matches previous content hash
+                # Skip re-ingesting if cleaned main hash matches previous hash
                 if old_hash and new_hash and new_hash == old_hash:
+                    self.bookmark_stats["skipped_hash"] += 1
+                    self.domain_backoff[dom] = {"errors": 0.0, "backoff_until": 0.0}
+                    with self.store_lock:
+                        self.store.db.execute(
+                            """
+                            UPDATE satz_bookmarks
+                            SET last_indexed_at = ?, etag = ?, last_modified = ?, status = 'unchanged',
+                                error_count = 0, backoff_until = 0.0
+                            WHERE bookmark_id = ?
+                            """,
+                            (cur_now, new_etag, new_lm, bid),
+                        )
+                        self.store.db.commit()
+                    continue
+
+                # Require >= 15% and >= 40 non-numeric words changed before firing changed_at
+                diff_info = stc.compute_meaningful_diff(old_clean, cleaned_main) if old_clean else {"meaningful": False}
+                meaningful_change = bool(
+                    old_hash
+                    and new_hash
+                    and new_hash != old_hash
+                    and (diff_info.get("meaningful") if old_clean else False)
+                )
+                if old_hash and new_hash and not meaningful_change and old_clean:
                     self.bookmark_stats["skipped_hash"] += 1
                     self.domain_backoff[dom] = {"errors": 0.0, "backoff_until": 0.0}
                     with self.store_lock:
@@ -5129,11 +5355,11 @@ class SatzSidecarRuntime:
                     url=url,
                     title=title,
                     html=extracted_html,
-                    visible_text=extracted_text or None,
+                    visible_text=cleaned_main or None,
                 )
-                chars = int(res.get("text_chars") or len(extracted_text)) or old_chars
+                chars = int(res.get("text_chars") or len(cleaned_main)) or old_chars
                 status_str = "indexed" if chars > 0 else "empty"
-                new_changed_at = cur_now if (old_hash and new_hash and new_hash != old_hash) else float(r["changed_at"] or 0.0)
+                new_changed_at = cur_now if meaningful_change else float(r["changed_at"] or 0.0)
                 self.bookmark_stats["indexed"] += 1
                 self.domain_backoff[dom] = {"errors": 0.0, "backoff_until": 0.0}
 
@@ -5142,11 +5368,11 @@ class SatzSidecarRuntime:
                         """
                         UPDATE satz_bookmarks
                         SET last_indexed_at = ?, text_chars = ?, status = ?,
-                            etag = ?, last_modified = ?, content_hash = ?, changed_at = ?,
+                            etag = ?, last_modified = ?, content_hash = ?, clean_text = ?, changed_at = ?,
                             error_count = 0, backoff_until = 0.0
                         WHERE bookmark_id = ?
                         """,
-                        (cur_now, chars, status_str, new_etag, new_lm, new_hash, new_changed_at, bid),
+                        (cur_now, chars, status_str, new_etag, new_lm, new_hash, cleaned_main, new_changed_at, bid),
                     )
                     self.store.db.commit()
             except Exception as exc:
@@ -5219,9 +5445,16 @@ class SatzSidecarRuntime:
             self.news_wake_event.set()
         except Exception:
             pass
+        if getattr(self, "scheduler", None) is not None:
+            try:
+                self.scheduler.stop(timeout=0.5)
+            except Exception:
+                pass
         t = getattr(self, "news_thread", None)
         if t is not None and t.is_alive() and threading.current_thread() is not t:
             t.join(timeout=max(0.0, float(timeout)))
+        if getattr(self, "scheduler", None) is not None:
+            self.scheduler.stop(timeout=timeout)
 
     def _news_sync_loop(self):
         if getattr(self, "_news_sync_disabled", False):
@@ -5262,6 +5495,11 @@ class SatzSidecarRuntime:
             self.news_wake_event.set()
         except Exception:
             pass
+        if getattr(self, "scheduler", None) is not None:
+            try:
+                self.scheduler.stop(timeout=0.5)
+            except Exception:
+                pass
         try:
             if getattr(self, "mail", None) is not None:
                 self.mail._close_active_connection()
@@ -6333,10 +6571,11 @@ class SatzSidecarRuntime:
         conversation_summary: str = "",
         image_count: int = 0,
         fence_nonce: str = "",
+        profile_context: str = "",
     ) -> list[dict[str, str]]:
         """
         Section 3.2 (M9):
-        Prompt order: fixed system prompt first, then Brain, then sources, then history, then the message.
+        Prompt order: fixed system prompt first, then Brain, then User Profile (fenced data), then sources, then history, then the message.
         Keeps the system prompt byte-identical between turns.
         """
         from satz_brain import sanitize_untrusted_text, strip_fence_nonce, wrap_untrusted_fence
@@ -6347,6 +6586,8 @@ class SatzSidecarRuntime:
             safe_brain = sanitize_untrusted_text(brain_context, nonce=turn_nonce)
             fenced_brain = wrap_untrusted_fence(safe_brain, "brain", turn_nonce)
             prompt_sections.append(f"SATZ BRAIN KNOWLEDGE BASE:\n{fenced_brain}")
+        if profile_context:
+            prompt_sections.append(profile_context)
         if context_str:
             if "<<<SATZ_DATA:" in context_str:
                 src_payload = context_str
@@ -6741,6 +6982,8 @@ class SatzSidecarRuntime:
         effort_override: str = "",
         min_effort: str = "",
         in_tab_panel: bool = False,
+        ephemeral: bool = False,
+        no_personalization: bool = False,
     ):
         """Generator yielding SSE dicts: {'delta': ...} then {'done': True, 'source_ids': [...], 'ms': ...}."""
         t_wrap = time.perf_counter()
@@ -6771,6 +7014,8 @@ class SatzSidecarRuntime:
                 effort_override=effort_override,
                 min_effort=min_effort,
                 in_tab_panel=in_tab_panel,
+                ephemeral=ephemeral,
+                no_personalization=no_personalization,
                 _eval_ctx=capture_ctx,
             ):
                 if isinstance(ev, dict):
@@ -6854,6 +7099,8 @@ class SatzSidecarRuntime:
         effort_override: str = "",
         min_effort: str = "",
         in_tab_panel: bool = False,
+        ephemeral: bool = False,
+        no_personalization: bool = False,
         _eval_ctx: dict[str, Any] | None = None,
     ):
         """Internal SSE generator implementation for `/chat`."""
@@ -7181,7 +7428,15 @@ class SatzSidecarRuntime:
                 self.store.log_query(user_msg, main_entity(user_msg))
             if hasattr(self, "behavior") and self.behavior is not None:
                 dom0 = str((sources[0] or {}).get("domain") or "") if sources else ""
-                self.behavior.log_event("chat_prompt", domain=dom0, query=user_msg)
+                self.behavior.log_event(
+                    "chat_prompt",
+                    domain=dom0,
+                    query=user_msg,
+                    subject_type="query",
+                    weight=2.0,
+                    provenance="user_typed",
+                    origin=norm_origin,
+                )
 
         combined_sources = list(sources)
         cited_web_sources: list[dict[str, str]] = []
@@ -7545,6 +7800,7 @@ class SatzSidecarRuntime:
             "phase": "context",
         }
 
+        local_web_rewrites: list[dict[str, Any]] = []
         if should_run_web and user_msg and cloud_parsed is None:
             try:
                 search_q = resolved_search_q or user_msg
@@ -7568,8 +7824,28 @@ class SatzSidecarRuntime:
                     cited_web_sources=cited_web_sources,
                     source_stats_list=[],
                     allow_web_tools=True,
+                    conversation_origin=norm_origin or "chat",
+                    ephemeral=bool(ephemeral),
+                    no_personalization=bool(no_personalization),
                 )
                 search_res = local_web_harness.execute_web_search(search_q, max_results=4)
+                if local_web_harness.search_rewrites:
+                    local_web_rewrites.extend(local_web_harness.search_rewrites)
+                    for rw_ev in local_web_harness.search_rewrites:
+                        yield {
+                            "status": rw_ev["chip_text"],
+                            "phase": "web_search",
+                            "search_rewrite": rw_ev,
+                        }
+                if hasattr(self, "behavior") and self.behavior is not None:
+                    self.behavior.log_event(
+                        "web_search",
+                        query=search_q,
+                        subject_type="query",
+                        weight=2.5,
+                        provenance="user_typed",
+                        origin=norm_origin,
+                    )
                 has_any_open_tab = any(bool(cs.get("is_open_tab")) for cs in combined_sources)
                 if not search_res.get("results") and not is_comm_or_site_q and not has_any_open_tab:
                     ans = self.run_answer(search_q, session_id="chat-web")
@@ -7714,6 +7990,8 @@ class SatzSidecarRuntime:
             in_tab_panel=bool(in_tab_panel),
             private_source_kinds=initial_private_kinds,
             fence_nonce=turn_fence_nonce,
+            ephemeral=bool(ephemeral),
+            no_personalization=bool(no_personalization),
         )
 
         should_spec_presearch = bool(
@@ -7846,6 +8124,28 @@ class SatzSidecarRuntime:
             "brain_sources": brain_sources,
         }
 
+        profile_block_str = ""
+        profile_disclosure = ""
+        if not is_any_settings_origin and not bool(no_personalization) and not bool(ephemeral):
+            try:
+                from satz_profile_context import build_profile_context
+
+                p_aud = "cloud" if cloud_parsed is not None else "local"
+                p_res = build_profile_context(
+                    self,
+                    purpose="chat",
+                    audience=p_aud,
+                    budget_chars=500 if p_aud == "cloud" else 1200,
+                    origin=norm_origin or "chat",
+                    fence_nonce=turn_fence_nonce,
+                )
+                if p_res.get("included") and p_res.get("block"):
+                    profile_block_str = str(p_res["block"])
+                    profile_disclosure = str(p_res.get("disclosure") or "")
+            except Exception:
+                profile_block_str = ""
+                profile_disclosure = ""
+
         effective_user_msg = user_msg or (
             "Describe and analyze the attached image(s)." if active_images else ""
         )
@@ -7857,6 +8157,7 @@ class SatzSidecarRuntime:
             conversation_summary=conversation_summary,
             image_count=len(active_images),
             fence_nonce=turn_fence_nonce,
+            profile_context=profile_block_str,
         )
 
         full_raw = ""
@@ -8976,7 +9277,7 @@ class SatzSidecarRuntime:
         )
         thinking_mode_used = str(getattr(session_harness, "thinking_mode_used", "") or "")
         cloud_private_disclosure: dict[str, Any] | None = None
-        if cloud_parsed is not None and getattr(session_harness, "is_private_turn", False):
+        if cloud_parsed is not None and (getattr(session_harness, "is_private_turn", False) or profile_disclosure):
             _prov_id = str(cloud_parsed[0] or "").lower()
             _host_map = {
                 "gemini": "generativelanguage.googleapis.com",
@@ -8984,10 +9285,14 @@ class SatzSidecarRuntime:
                 "openai": "api.openai.com",
                 "mistral": "api.mistral.ai",
             }
+            src_kinds = sorted(getattr(session_harness, "private_source_kinds", set()) or [])
+            if profile_disclosure and "profile" not in src_kinds:
+                src_kinds.append("profile")
             cloud_private_disclosure = {
                 "provider": _prov_id,
                 "host": _host_map.get(_prov_id, _prov_id or "cloud"),
-                "source_kinds": sorted(getattr(session_harness, "private_source_kinds", set()) or ["private"]),
+                "source_kinds": src_kinds or ["profile"],
+                **({"interest_disclosure": profile_disclosure} if profile_disclosure else {}),
             }
 
         routing_info_out = {
@@ -9098,6 +9403,12 @@ class SatzSidecarRuntime:
             done_payload["ui_cards"] = session_harness.ui_cards
         if cloud_private_disclosure:
             done_payload["cloud_private_disclosure"] = cloud_private_disclosure
+        all_search_rewrites = [
+            *local_web_rewrites,
+            *list(getattr(session_harness, "search_rewrites", None) or []),
+        ]
+        if all_search_rewrites:
+            done_payload["search_rewrites"] = all_search_rewrites
         chat_artifacts_out = getattr(session_harness, "chat_artifacts", None)
         if chat_artifacts_out:
             done_payload["chat_artifacts"] = chat_artifacts_out
@@ -9253,14 +9564,7 @@ class SatzSidecarRuntime:
 
     @staticmethod
     def _clean_digest_snippet(raw_text: str, max_len: int = 260) -> str:
-        s = re.sub(r"^\s*[-*•]+\s+", "", str(raw_text or ""), flags=re.M)
-        s = re.sub(r"\s+", " ", s).strip()
-        if not s:
-            return ""
-        if len(s) <= max_len:
-            return s
-        cut = s[:max_len].rsplit(" ", 1)[0].strip()
-        return (cut or s[:max_len].strip()) + "..."
+        return stc.clean_inline_summary(str(raw_text or ""), max_len=max_len)
 
     def _load_digest_visuals_map(self) -> dict[str, dict[str, Any]]:
         """Maps normalized URL -> {image_url, images, text, ts} from captured sources & news."""
@@ -9448,27 +9752,33 @@ class SatzSidecarRuntime:
                     )
                 )
 
-            # Section 3.4 (M10): Include recently changed bookmarks in /digest
+            # Section 3.4 (M10): Include recently changed bookmarks in /digest (excluding walls)
             changed_bm_rows = self.store.db.execute(
                 """
-                SELECT bookmark_id, url, domain, title, changed_at
+                SELECT bookmark_id, url, domain, title, changed_at, COALESCE(clean_text, '') AS clean_text
                 FROM satz_bookmarks
                 WHERE changed_at IS NOT NULL AND changed_at > 0
+                  AND COALESCE(status, '') != 'wall'
                 ORDER BY changed_at DESC
                 LIMIT 2
                 """
             ).fetchall()
             for cbm in changed_bm_rows:
                 bm_title = (
-                    re.sub(r"^\s*\[bookmark\]\s*", "", str(cbm["title"] or ""), flags=re.I).strip()
+                    stc.clean_title(str(cbm["title"] or ""), domain=str(cbm["domain"] or ""), url=str(cbm["url"] or ""))
                     or cbm["domain"]
                     or cbm["url"]
                 )
-                bm_p = self.store.db.execute(
-                    "SELECT text FROM passages WHERE url = ? ORDER BY ts DESC LIMIT 1",
-                    (cbm["url"],),
-                ).fetchone()
-                bm_snip = self._clean_digest_snippet(str(bm_p["text"] or ""), 260) if bm_p else ""
+                bm_raw = str(cbm["clean_text"] or "").strip()
+                if not bm_raw:
+                    bm_p = self.store.db.execute(
+                        "SELECT text FROM passages WHERE url = ? ORDER BY ts DESC LIMIT 1",
+                        (cbm["url"],),
+                    ).fetchone()
+                    bm_raw = str(bm_p["text"] or "") if bm_p else ""
+                if stc.is_wall_or_consent_page(bm_title, bm_raw, str(cbm["url"] or "")):
+                    continue
+                bm_snip = self._clean_digest_snippet(bm_raw, 260) if bm_raw else ""
                 candidates.append(
                     _attach_visuals(
                         {
@@ -9512,7 +9822,7 @@ class SatzSidecarRuntime:
                         mid = str(em["id"])
                         seen_mail_ids.add(mid)
                         sender = str(em.get("from_name") or em.get("from_addr") or "mail")
-                        mail_subj = str(em.get("translated_subject") or em.get("subject") or "(no subject)")
+                        mail_subj = stc.clean_title(str(em.get("translated_subject") or em.get("subject") or "(no subject)"))
                         mail_added += 1
                         candidates.append(
                             {
@@ -9522,6 +9832,7 @@ class SatzSidecarRuntime:
                                 "url": f"satzmail://message/{mid}",
                                 "domain": "mail",
                                 "kind": "mail_reply",
+                                "thread_id": str(em.get("thread_id") or mid),
                                 "summary": _mail_snippet(em),
                                 "ts": float(em.get("date") or 0.0),
                                 "_tr_already": bool(em.get("translated_subject") or em.get("translated_snippet")),
@@ -9532,6 +9843,8 @@ class SatzSidecarRuntime:
                         mid = str(ord_item["id"])
                         seen_mail_ids.add(mid)
                         mail_added += 1
+                        ord_status = str(ord_item.get("status") or "receipt").strip().lower()
+                        ord_merchant = str(ord_item.get("merchant") or "orders").strip()
                         o_parts = [f"Order #{ord_item['order_number']}" if ord_item.get("order_number") else ""]
                         if ord_item.get("total"):
                             o_parts.append(str(ord_item["total"]))
@@ -9544,14 +9857,21 @@ class SatzSidecarRuntime:
                         if ord_snip:
                             o_parts.append(ord_snip)
                         o_snip = self._clean_digest_snippet(" · ".join(p for p in o_parts if p), 260)
+                        ord_title = (
+                            f"receipt: {ord_merchant}"
+                            if ord_status == "receipt"
+                            else f"order {ord_status}: {ord_merchant}"
+                        )
                         candidates.append(
                             {
-                                "entity": ord_item.get("merchant") or "orders",
-                                "reason": f"order {ord_item.get('status') or 'update'}",
-                                "title": f"order {ord_item.get('status') or 'shipped'}: {ord_item.get('merchant')}",
+                                "entity": ord_merchant,
+                                "reason": f"receipt · {ord_merchant}" if ord_status == "receipt" else f"order {ord_status}",
+                                "title": ord_title,
                                 "url": f"satzmail://message/{mid}",
                                 "domain": "mail",
                                 "kind": "mail_order",
+                                "order_number": str(ord_item.get("order_number") or ""),
+                                "thread_id": str(ord_item.get("thread_id") or mid),
                                 "summary": o_snip,
                                 "ts": float(ord_item.get("date") or 0.0),
                                 "_tr_already": bool(ord_item.get("translated_subject") or ord_item.get("translated_snippet")),
@@ -9561,8 +9881,10 @@ class SatzSidecarRuntime:
                     for pr_item in (triage.get("expiring_promos") or [])[:2]:
                         mid = str(pr_item["id"])
                         seen_mail_ids.add(mid)
+                        exp_lbl = str(pr_item.get("expiry") or "").strip()
+                        if not exp_lbl:
+                            continue
                         mail_added += 1
-                        exp_lbl = pr_item.get("expiry") or "soon"
                         val_str = f" ({pr_item['discount_value']})" if pr_item.get("discount_value") else ""
                         pr_subj = str(pr_item.get("translated_subject") or pr_item.get("subject") or "")
                         pr_snip_txt = str(pr_item.get("translated_snippet") or pr_item.get("snippet") or "")
@@ -9578,6 +9900,7 @@ class SatzSidecarRuntime:
                                 "url": f"satzmail://message/{mid}",
                                 "domain": "mail",
                                 "kind": "mail_promo",
+                                "thread_id": str(pr_item.get("thread_id") or mid),
                                 "summary": p_snip,
                                 "ts": float(pr_item.get("date") or 0.0),
                                 "_tr_already": bool(pr_item.get("translated_subject") or pr_item.get("translated_snippet")),
@@ -9699,10 +10022,11 @@ class SatzSidecarRuntime:
                             {
                                 "entity": ", ".join(tags) if tags else art_dom,
                                 "reason": reason_txt,
-                                "title": disp_headline,
+                                "title": stc.clean_title(disp_headline, domain=art_dom, url=art_url) or disp_headline,
                                 "url": art_url,
                                 "domain": art_dom,
                                 "kind": "news_story",
+                                "cluster_id": str(st.get("cluster_id") or ""),
                                 "summary": disp_summary,
                                 "image_url": lead_img,
                                 "images": img_list[:3],
@@ -9764,127 +10088,139 @@ class SatzSidecarRuntime:
                 except Exception as be:
                     self.record_error("digest_brain", be)
 
-            for sec in raw.get("interests", []):
-                ent = str(sec["entity"] or "")
-                if ent.lower() in ("bookmark", "bookmarks"):
-                    continue
-                for p in sec.get("recent", [])[:2]:
-                    clean_t = re.sub(r"^\s*\[bookmark\]\s*", "", str(p.get("title") or ""), flags=re.I).strip()
-                    candidates.append(
-                        _attach_visuals(
-                            {
-                                "entity": ent,
-                                "reason": f"recent ({p.get('domain', 'local')})",
-                                "title": clean_t or str(p.get("text") or "")[:80],
-                                "url": p.get("url", ""),
-                                "domain": p.get("domain", ""),
-                                "kind": "digest_recent",
-                                "summary": self._clean_digest_snippet(str(p.get("text") or ""), 260),
-                                "ts": float(p.get("ts") or 0.0),
-                            }
-                        )
-                    )
-                for adj in sec.get("adjacent", [])[:2]:
-                    ap = adj.get("passage")
-                    adj_ent = str(adj.get("entity") or "")
-                    if ap and adj_ent.lower() not in ("bookmark", "bookmarks"):
-                        clean_t = re.sub(r"^\s*\[bookmark\]\s*", "", str(ap.get("title") or ""), flags=re.I).strip()
-                        candidates.append(
-                            _attach_visuals(
-                                {
-                                    "entity": adj_ent,
-                                    "reason": f"adjacent to {ent}",
-                                    "title": clean_t or str(ap.get("text") or "")[:80],
-                                    "url": ap.get("url", ""),
-                                    "domain": ap.get("domain", ""),
-                                    "kind": "digest_adjacent",
-                                    "summary": self._clean_digest_snippet(str(ap.get("text") or ""), 260),
-                                    "ts": float(ap.get("ts") or 0.0),
-                                }
-                            )
-                        )
+            # Raw `passage` / `source_capture` / `digest_recent` / `digest_adjacent` stay in search/profile only (v0.40 §2.1.8).
 
-            rows = self.store.db.execute(
-                "SELECT id, url, domain, title, text, entity, ts FROM passages ORDER BY ts DESC LIMIT 24"
-            ).fetchall()
-            for r in rows:
-                clean_t = re.sub(r"^\s*\[bookmark\]\s*", "", str(r["title"] or ""), flags=re.I).strip()
-                ent_val = str(r["entity"] or "")
-                if ent_val.lower() in ("bookmark", "bookmarks"):
-                    ent_val = self._extract_clean_entity(clean_t, str(r["domain"] or ""), str(r["url"] or ""))
-                candidates.append(
-                    _attach_visuals(
-                        {
-                            "entity": ent_val or r["domain"] or "recent",
-                            "reason": f"browsed on {r['domain']}",
-                            "title": clean_t or str(r["text"] or "")[:80],
-                            "url": r["url"],
-                            "domain": r["domain"],
-                            "kind": "passage",
-                            "summary": self._clean_digest_snippet(str(r["text"] or ""), 260),
-                            "ts": float(r["ts"] or 0.0),
-                        }
-                    )
-                )
-
-            src_recent_rows = self.store.db.execute(
-                """
-                SELECT url, domain, title, text, updated_at
-                FROM satz_sources
-                WHERE url LIKE 'http%' AND LENGTH(TRIM(COALESCE(text, ''))) >= 40
-                ORDER BY updated_at DESC
-                LIMIT 16
-                """
-            ).fetchall()
-            for sr in src_recent_rows:
-                clean_t = re.sub(r"^\s*\[bookmark\]\s*", "", str(sr["title"] or ""), flags=re.I).strip()
-                dom_s = str(sr["domain"] or domain_of(str(sr["url"] or "")) or "")
-                candidates.append(
-                    _attach_visuals(
-                        {
-                            "entity": self._extract_clean_entity(clean_t, dom_s, str(sr["url"] or "")),
-                            "reason": f"captured ({dom_s})",
-                            "title": clean_t or dom_s or str(sr["url"] or ""),
-                            "url": sr["url"],
-                            "domain": dom_s,
-                            "kind": "source_capture",
-                            "summary": self._clean_digest_snippet(str(sr["text"] or ""), 260),
-                            "ts": float(sr["updated_at"] or 0.0),
-                        }
-                    )
-                )
-
-            # Section 4 (M18): Digest dedupe: at most 1 item per URL per digest build,
-            # at most 2 per domain. `changed:` items replace, not add to, the same URL.
+            # Cross-source merge & near-duplicate dedupe (§2.1.9):
+            # Merge items sharing normalized URL, thread, order, cluster, OR Planck13 cosine >= 0.90 within 72h.
             items: list[dict[str, Any]] = []
             url_to_idx: dict[str, int] = {}
+            unit_to_idx: dict[str, int] = {}
             domain_counts: collections.Counter[str] = collections.Counter()
 
-            for cand in candidates:
+            cand_vecs: list[Any] = [None] * len(candidates)
+            cand_is_semantic_vec = False
+            brain_obj = getattr(self, "brain", None)
+            if candidates and brain_obj is not None:
+                try:
+                    enc = brain_obj.get_encoder_nonblocking() if hasattr(brain_obj, "get_encoder_nonblocking") else None
+                    if enc is not None and "hash" not in type(enc).__name__.lower():
+                        from satz_search import encode_texts_normalized
+
+                        txts = [f"{c.get('title', '')}. {c.get('summary', '')}"[:400] for c in candidates]
+                        vecs = encode_texts_normalized(enc, txts)
+                        if vecs is not None and len(vecs) == len(candidates):
+                            cand_vecs = list(vecs)
+                            cand_is_semantic_vec = True
+                except Exception:
+                    pass
+
+            def _source_label(c_item: dict[str, Any]) -> str:
+                k = str(c_item.get("kind") or "")
+                if k.startswith("mail_"):
+                    return "Mail"
+                if k == "news_story":
+                    return "News"
+                if k == "bookmark_changed":
+                    return "Bookmarks"
+                if k == "watch_triggered":
+                    return "Watches"
+                if k == "brain_entity":
+                    return "Brain"
+                return str(c_item.get("domain") or "Web")
+
+            def _merge_into(target_idx: int, dup_cand: dict[str, Any]) -> None:
+                tgt = items[target_idx]
+                src_lbl = _source_label(dup_cand)
+                merged_list = list(tgt.get("merged_from") or [])
+                if src_lbl and src_lbl not in merged_list:
+                    merged_list.append(src_lbl)
+                tgt["merged_from"] = merged_list
+                if not tgt.get("image_url") and dup_cand.get("image_url"):
+                    tgt["image_url"] = dup_cand["image_url"]
+                if not tgt.get("images") and dup_cand.get("images"):
+                    tgt["images"] = list(dup_cand["images"])
+                if len(str(dup_cand.get("summary") or "")) > len(str(tgt.get("summary") or "")) + 20:
+                    tgt["summary"] = dup_cand["summary"]
+
+            for cand_idx, cand in enumerate(candidates):
+                cand["summary"] = self._clean_digest_snippet(str(cand.get("summary") or ""), 260)
                 norm_u = self._norm_digest_url(str(cand.get("url") or ""))
                 dom = str(cand.get("domain") or domain_of(str(cand.get("url") or "")) or "").lower().removeprefix("www.")
                 is_changed = (
                     str(cand.get("kind") or "") in ("bookmark_changed", "watch_triggered")
                     or str(cand.get("title") or "").startswith(("changed:", "watch:"))
                 )
+                unit_keys: list[str] = []
+                if cand.get("order_number"):
+                    unit_keys.append(f"ord::{str(cand['order_number']).strip().lower()}")
+                if cand.get("thread_id"):
+                    unit_keys.append(f"thr::{str(cand['thread_id']).strip()}")
+                if cand.get("cluster_id"):
+                    unit_keys.append(f"clu::{str(cand['cluster_id']).strip()}")
 
+                matched_idx: int | None = None
                 if norm_u and norm_u in url_to_idx:
-                    existing_idx = url_to_idx[norm_u]
+                    matched_idx = url_to_idx[norm_u]
+                if matched_idx is None:
+                    for uk in unit_keys:
+                        if uk in unit_to_idx:
+                            matched_idx = unit_to_idx[uk]
+                            break
+
+                # Near-duplicate check within 72h (cosine >= 0.90 when semantic encoder available, else strict title-token overlap)
+                if matched_idx is None:
+                    c_ts = float(cand.get("ts") or 0.0)
+                    c_toks = set(re.findall(r"[a-z0-9]{4,}", f"{cand.get('title', '')} {cand.get('summary', '')}".lower()))
+                    c_vec = cand_vecs[cand_idx]
+                    for ex_i, ex in enumerate(items):
+                        ex_ts = float(ex.get("ts") or 0.0)
+                        if c_ts > 0 and ex_ts > 0 and abs(c_ts - ex_ts) > 259200.0:
+                            continue
+                        ex_vec = ex.get("_merge_vec")
+                        if cand_is_semantic_vec and c_vec is not None and ex_vec is not None:
+                            try:
+                                cos = float(sum(float(a) * float(b) for a, b in zip(c_vec, ex_vec)))
+                                if cos >= 0.90:
+                                    matched_idx = ex_i
+                                    break
+                            except Exception:
+                                pass
+                        ex_toks = set(re.findall(r"[a-z0-9]{4,}", f"{ex.get('title', '')} {ex.get('summary', '')}".lower()))
+                        if len(c_toks) >= 4 and len(ex_toks) >= 4:
+                            jacc = len(c_toks & ex_toks) / max(1, len(c_toks | ex_toks))
+                            if jacc >= 0.78:
+                                matched_idx = ex_i
+                                break
+
+                if matched_idx is not None:
                     existing_is_changed = (
-                        str(items[existing_idx].get("kind") or "") in ("bookmark_changed", "watch_triggered")
-                        or str(items[existing_idx].get("title") or "").startswith(("changed:", "watch:"))
+                        str(items[matched_idx].get("kind") or "") in ("bookmark_changed", "watch_triggered")
+                        or str(items[matched_idx].get("title") or "").startswith(("changed:", "watch:"))
                     )
                     if is_changed and not existing_is_changed:
-                        items[existing_idx] = cand
+                        prev_merged = list(items[matched_idx].get("merged_from") or [])
+                        prev_lbl = _source_label(items[matched_idx])
+                        if prev_lbl and prev_lbl not in prev_merged:
+                            prev_merged.append(prev_lbl)
+                        cand["merged_from"] = prev_merged
+                        cand["_merge_vec"] = cand_vecs[cand_idx]
+                        items[matched_idx] = cand
+                    else:
+                        _merge_into(matched_idx, cand)
                     continue
 
                 if dom and dom not in ("mail", "brain") and domain_counts[dom] >= 2:
                     continue
 
+                idx_new = len(items)
                 if norm_u:
-                    url_to_idx[norm_u] = len(items)
+                    url_to_idx[norm_u] = idx_new
+                for uk in unit_keys:
+                    unit_to_idx[uk] = idx_new
                 if dom and dom not in ("mail", "brain"):
                     domain_counts[dom] += 1
+                cand.setdefault("merged_from", [])
+                cand["_merge_vec"] = cand_vecs[cand_idx]
                 items.append(cand)
                 if len(items) >= 12:
                     break
@@ -9895,6 +10231,7 @@ class SatzSidecarRuntime:
             it.pop("_tr_already", None)
             it.pop("_tr_lang", None)
             it.pop("_tr_art_id", None)
+            it.pop("_merge_vec", None)
         return {"items": final_items, "digest": raw}
 
     def _translate_digest_items_if_needed(self, items: list[dict[str, Any]]) -> None:
@@ -13290,13 +13627,16 @@ class SatzSidecarRuntime:
             main_t = extract_main_text(html, target) or ""
             stripped_html = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.I | re.S)
             stripped_html = html_lib.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", stripped_html)).strip())
+            clean_main = stc.clean_capture_for_summary(main_t or stripped_html)[:20000]
+            clean_title_w = stc.clean_title(page_title, url=target) or page_title
+            is_wall = bool(stc.is_wall_or_consent_page(clean_title_w, html or clean_main, target))
             combined_text = f"{main_t}\n{stripped_html}".strip()
             price_m = self._PRICE_EXTRACT_RE.search(combined_text)
             if price_m:
                 val = price_m.group(0).strip()
             else:
-                val = (stripped_html or main_t)[:120].strip()
-            body_norm = (stripped_html or main_t or html).strip()
+                val = (clean_main or stripped_html or main_t)[:120].strip()
+            body_norm = (clean_main or stripped_html or main_t or html).strip()
             content_hash = (
                 hashlib.sha256(body_norm.encode("utf-8")).hexdigest()
                 if body_norm
@@ -13304,7 +13644,9 @@ class SatzSidecarRuntime:
             )
             return {
                 "not_modified": False,
-                "title": page_title,
+                "is_wall": is_wall,
+                "clean_text": clean_main,
+                "title": clean_title_w,
                 "value": val,
                 "content_hash": content_hash,
                 "etag": fetch_res.get("etag") or etag,
@@ -13442,6 +13784,20 @@ class SatzSidecarRuntime:
             self.append_task_step(tid, done_msg, kind="log")
             task_done = self.complete_task(tid, result_md=done_msg)
 
+        if hasattr(self, "behavior") and self.behavior is not None:
+            try:
+                self.behavior.log_event(
+                    "watch_add",
+                    url=target if target.startswith(("http://", "https://")) else "",
+                    query=snap_title or target,
+                    subject_type="watch",
+                    subject_key=watch_id,
+                    weight=3.0,
+                    provenance="user_action",
+                )
+            except Exception:
+                pass
+
         res: dict[str, Any] = {
             "ok": True,
             "watch": {
@@ -13568,16 +13924,37 @@ class SatzSidecarRuntime:
                         self.store.db.commit()
                     continue
 
+                if snap.get("is_wall"):
+                    with self.store_lock:
+                        self.store.db.execute(
+                            "UPDATE satz_watches SET last_checked_at = ? WHERE watch_id = ?",
+                            (cur_now, wid),
+                        )
+                        self.store.db.commit()
+                    continue
+
                 new_val = str(snap.get("value") or "")
                 new_hash = str(snap.get("content_hash") or "")
+                new_clean = str(snap.get("clean_text") or "")
+                old_clean = str(r["clean_text"] or "") if "clean_text" in r.keys() else ""
                 new_etag = snap.get("etag") or old_etag
                 new_lm = snap.get("last_modified") or old_lm
                 new_title = str(snap.get("title") or r["title"] or "")
 
-                value_changed = bool(
-                    (old_val and new_val and new_val != old_val)
-                    or (not old_val and old_hash and new_hash and new_hash != old_hash)
-                )
+                if cond == "price_change":
+                    value_changed = bool(
+                        (old_val and new_val and new_val != old_val)
+                        or (not old_val and old_hash and new_hash and new_hash != old_hash)
+                    )
+                else:
+                    if old_clean and new_clean:
+                        diff_w = stc.compute_meaningful_diff(old_clean, new_clean)
+                        value_changed = bool(diff_w.get("meaningful"))
+                    else:
+                        value_changed = bool(
+                            (old_val and new_val and new_val != old_val)
+                            or (not old_val and old_hash and new_hash and new_hash != old_hash)
+                        )
 
                 with self.store_lock:
                     if value_changed:
@@ -13587,7 +13964,7 @@ class SatzSidecarRuntime:
                             UPDATE satz_watches
                             SET title = ?, previous_value = ?, last_value = ?,
                                 last_checked_at = ?, changed_at = ?, badge_unread = 1,
-                                etag = ?, last_modified = ?, content_hash = ?
+                                etag = ?, last_modified = ?, content_hash = ?, clean_text = ?
                             WHERE watch_id = ?
                             """,
                             (
@@ -13599,6 +13976,7 @@ class SatzSidecarRuntime:
                                 new_etag,
                                 new_lm,
                                 new_hash,
+                                new_clean,
                                 wid,
                             ),
                         )
@@ -13623,7 +14001,8 @@ class SatzSidecarRuntime:
                             """
                             UPDATE satz_watches
                             SET title = ?, last_value = COALESCE(NULLIF(?, ''), last_value),
-                                last_checked_at = ?, etag = ?, last_modified = ?, content_hash = ?
+                                last_checked_at = ?, etag = ?, last_modified = ?, content_hash = ?,
+                                clean_text = CASE WHEN ? != '' THEN ? ELSE clean_text END
                             WHERE watch_id = ?
                             """,
                             (
@@ -13633,6 +14012,8 @@ class SatzSidecarRuntime:
                                 new_etag,
                                 new_lm,
                                 new_hash or old_hash,
+                                new_clean,
+                                new_clean,
                                 wid,
                             ),
                         )
@@ -13718,7 +14099,7 @@ def make_sidecar_server(
         else (os.environ.get("SATZ_SIDECAR_HEALTH_HMAC_KEY") or "").strip()
     )
 
-    native_only_post_routes = frozenset({"/passwords/fill_payload", "/passwords/pending/stage"})
+    native_only_post_routes = frozenset({"/passwords/fill_payload", "/passwords/pending/stage", "/profile/activity"})
     effective_dev_cors = (
         bool(allow_dev_cors)
         if allow_dev_cors is not None
@@ -13914,7 +14295,24 @@ def make_sidecar_server(
                 lang = query_params.get("lang", "en")
                 return self._json(runtime.i18n.export_pack(lang))
             if route_path == "/digest":
+                use_v2 = query_params.get("v2") == "1" or bool(getattr(runtime, "feed_v2_enabled", False))
+                if use_v2 and query_params.get("v2") != "0" and getattr(runtime, "feed_engine", None) is not None:
+                    return self._json(
+                        runtime.feed_engine.get_digest_v2(
+                            cursor=int(query_params.get("cursor", "0") or 0),
+                            limit=int(query_params.get("limit", "12") or 12),
+                            refresh_brief=query_params.get("refresh_brief", "0") in ("1", "true"),
+                            record_impressions=query_params.get("record_impressions", "0") in ("1", "true"),
+                            debug=query_params.get("debug", "0") in ("1", "true"),
+                        )
+                    )
                 return self._json(runtime.get_digest())
+            if route_path == "/profile/personalization":
+                from satz_profile_context import get_personalization_prefs
+
+                return self._json(get_personalization_prefs(runtime))
+            if route_path == "/scheduler/status":
+                return self._json({"ok": True, **runtime.scheduler.get_status()})
             if route_path == "/news/status":
                 return self._json({"ok": True, **runtime.news.get_status()})
             if route_path == "/news/stories":
@@ -13960,7 +14358,6 @@ def make_sidecar_server(
                 self._stream_sse_queue(ev_q, keepalive_secs=1.0)
                 return
             if route_path == "/notes/v2/list":
-                runtime.passwords.touch_activity()
                 q = query_params.get("q", "")
                 mode = query_params.get("mode", "all")
                 kind = query_params.get("kind", "")
@@ -13983,7 +14380,6 @@ def make_sidecar_server(
                     }
                 )
             if route_path == "/notes/v2/search":
-                runtime.passwords.touch_activity()
                 q = query_params.get("q", "")
                 raw_types = query_params.get("types", "")
                 types_list = [t.strip() for t in raw_types.split(",") if t.strip()] if raw_types else None
@@ -14008,7 +14404,6 @@ def make_sidecar_server(
                     )
                 )
             if route_path == "/notes/v2/detail":
-                runtime.passwords.touch_activity()
                 nid = query_params.get("id") or query_params.get("note_id") or query_params.get("slug") or ""
                 if not runtime.notes._is_unlocked():
                     return self._json({"ok": False, "error": "Profile is locked."}, 403)
@@ -14017,13 +14412,11 @@ def make_sidecar_server(
                     return self._json({"ok": False, "error": "Note not found."}, 404)
                 return self._json({"ok": True, "note": detail})
             if route_path == "/notes/v2/versions":
-                runtime.passwords.touch_activity()
                 nid = query_params.get("id") or query_params.get("note_id") or query_params.get("slug") or ""
                 if not runtime.notes._is_unlocked():
                     return self._json({"ok": False, "error": "Profile is locked."}, 403)
                 return self._json({"ok": True, "versions": runtime.notes.list_versions(nid)})
             if route_path == "/notes/v2/connections":
-                runtime.passwords.touch_activity()
                 nid = query_params.get("id") or query_params.get("note_id") or query_params.get("slug") or ""
                 try:
                     return self._json(runtime.notes.get_connections(nid))
@@ -14034,12 +14427,10 @@ def make_sidecar_server(
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
             if route_path == "/notes/v2/assets/usage":
-                runtime.passwords.touch_activity()
                 if not runtime.notes._is_unlocked():
                     return self._json({"ok": False, "error": "Profile is locked."}, 403)
                 return self._json({"ok": True, **runtime.notes.assets.get_usage()})
             if route_path == "/notes/v2/assets/file":
-                runtime.passwords.touch_activity()
                 nid = query_params.get("note_id") or ""
                 aid = query_params.get("asset_id") or ""
                 thumb = query_params.get("thumb", "0") in ("1", "true")
@@ -14090,6 +14481,8 @@ def make_sidecar_server(
                 )
             if route_path == "/profile/status":
                 return self._json(runtime.passwords.list_profiles())
+            if route_path == "/profile/autolock":
+                return self._json({"ok": True, **runtime.passwords.get_autolock_settings()})
             if route_path == "/passwords":
                 return self._json(runtime.passwords.get_active_vault_summary())
             if route_path == "/passwords/logins":
@@ -14121,14 +14514,27 @@ def make_sidecar_server(
                 sid = query_params.get("session_id", "")
                 return self._json(runtime.google_auth.get_status(session_id=sid))
             if route_path == "/mail/accounts":
-                runtime.passwords.touch_activity()
                 return self._json(runtime.mail.list_accounts())
             if route_path == "/mail/lane":
-                runtime.passwords.touch_activity()
                 lane_name = query_params.get("name", "inbox")
                 cursor_val = int(query_params.get("cursor", "0") or 0)
                 acct_id = query_params.get("account_id") or None
-                return self._json(runtime.mail.get_lane(name=lane_name, cursor=cursor_val, account_id=acct_id))
+                aff_map: dict[str, float] | None = None
+                if lane_name.lower() == "inbox":
+                    try:
+                        from satz_profile_context import get_sender_affinity_scores
+
+                        aff_map = get_sender_affinity_scores(runtime) or None
+                    except Exception:
+                        aff_map = None
+                return self._json(
+                    runtime.mail.get_lane(
+                        name=lane_name,
+                        cursor=cursor_val,
+                        account_id=acct_id,
+                        sender_affinities=aff_map,
+                    )
+                )
             if route_path == "/mail/status":
                 return self._json(runtime.mail.get_status())
             if route_path == "/mail/triage":
@@ -14149,7 +14555,6 @@ def make_sidecar_server(
             if route_path == "/mail/style":
                 return self._json(runtime.mail.get_writing_style_status())
             if route_path == "/mail/contacts/suggest":
-                runtime.passwords.touch_activity()
                 if not runtime.passwords.unlocked:
                     return self._json({"ok": True, "contacts": [], "items": []})
                 q = query_params.get("q", "")
@@ -14164,7 +14569,6 @@ def make_sidecar_server(
                 )
                 return self._json({"ok": True, "contacts": items, "items": items})
             if route_path == "/mail/contacts":
-                runtime.passwords.touch_activity()
                 if not runtime.passwords.unlocked:
                     return self._json({"ok": True, "contacts": [], "total": 0, "counts": {}})
                 q = query_params.get("q", "")
@@ -14183,12 +14587,10 @@ def make_sidecar_server(
                     )
                 )
             if route_path == "/mail/contacts/cleanup":
-                runtime.passwords.touch_activity()
                 if not runtime.passwords.unlocked:
                     return self._json({"ok": False, "error": "Profile is locked."}, 403)
                 return self._json(runtime.mail.contacts.analyze_cleanup())
             if route_path == "/mail/contacts/export":
-                runtime.passwords.touch_activity()
                 if not runtime.passwords.unlocked:
                     return self._json({"ok": False, "error": "Profile is locked."}, 403)
                 fmt = str(query_params.get("format", "vcard") or "vcard").strip().lower()
@@ -14636,6 +15038,10 @@ def make_sidecar_server(
                     findings=data.get("findings") if isinstance(data.get("findings"), list) else None,
                     capture_mode=str(data.get("capture_mode") or "") or None,
                     elements=data.get("elements") if isinstance(data.get("elements"), list) else None,
+                    navigation_source=str(data.get("navigation_source") or ""),
+                    origin=str(data.get("origin") or ""),
+                    guest=bool(data.get("guest", False)),
+                    ephemeral=bool(data.get("ephemeral", False)),
                 )
                 return self._json(res)
 
@@ -14951,6 +15357,7 @@ def make_sidecar_server(
                 want_stream = bool(data.get("stream", False))
 
                 def _exec_profile_action():
+                    t_start = time.perf_counter()
                     with runtime._fast_http_unlock_context():
                         if self.path == "/profile/create":
                             res = runtime.passwords.create_profile(
@@ -14968,6 +15375,18 @@ def make_sidecar_server(
                             )
                         if getattr(runtime.passwords, "on_profile_change", None) is None:
                             runtime._refresh_active_profile_brain(defer_heavy=True)
+                    unlock_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                    runtime.last_unlock_to_ready_ms = unlock_ms
+                    try:
+                        runtime.telemetry.record(
+                            "profile",
+                            "unlock_ready",
+                            metrics={"unlock_to_ready_ms": unlock_ms},
+                        )
+                    except Exception:
+                        pass
+                    if isinstance(res, dict):
+                        res["unlock_to_ready_ms"] = unlock_ms
                     return res
 
                 if not want_stream:
@@ -14998,6 +15417,11 @@ def make_sidecar_server(
                 return
 
             if self.path == "/profile/lock":
+                runtime.guest_session = False
+                if getattr(runtime, "profile_model", None) is not None:
+                    runtime.profile_model.clear_ram_cache()
+                if getattr(runtime, "feed_engine", None) is not None:
+                    runtime.feed_engine.invalidate_cache()
                 if getattr(runtime, "google_auth", None) is not None:
                     runtime.google_auth.stop_pending_servers()
                 try:
@@ -15006,8 +15430,82 @@ def make_sidecar_server(
                     clear_ephemeral_settings_state(runtime)
                 except Exception:
                     pass
-                res = runtime.passwords.lock_profile()
+                res = runtime.passwords.lock_profile(reason=str(data.get("reason") or "manual"))
                 return self._json({"ok": True, **res})
+
+            if post_route == "/profile/activity":
+                runtime.passwords.touch_activity()
+                return self._json(
+                    {
+                        "ok": True,
+                        "unlocked": bool(runtime.passwords.unlocked),
+                        "last_activity_ts": float(runtime.passwords._last_activity_ts),
+                    }
+                )
+
+            if post_route == "/profile/autolock":
+                try:
+                    res = runtime.passwords.update_autolock_settings(
+                        autolock_minutes=data.get("autolock_minutes") if "autolock_minutes" in data else None,
+                        lock_on_sleep=data.get("lock_on_sleep") if "lock_on_sleep" in data else None,
+                        keep_unlocked_media=data.get("keep_unlocked_media") if "keep_unlocked_media" in data else None,
+                    )
+                    return self._json({"ok": True, **res})
+                except ValueError as ve:
+                    return self._json({"ok": False, "error": str(ve)}, 400)
+
+            if self.path == "/profile/guest":
+                runtime.guest_session = bool(data.get("guest", False))
+                if runtime.guest_session and getattr(runtime, "profile_model", None) is not None:
+                    runtime.profile_model.clear_ram_cache()
+                if runtime.guest_session and getattr(runtime, "feed_engine", None) is not None:
+                    runtime.feed_engine.invalidate_cache()
+                return self._json({"ok": True, "guest_session": runtime.guest_session})
+
+            if self.path == "/profile/model/reset":
+                if getattr(runtime, "profile_model", None) is None:
+                    return self._json({"ok": False, "error": "Profile model unavailable"}, 500)
+                return self._json(runtime.profile_model.reset_learned_interests())
+
+            if self.path == "/profile/model/rebuild":
+                if getattr(runtime, "profile_model", None) is None:
+                    return self._json({"ok": False, "error": "Profile model unavailable"}, 500)
+                snap = runtime.profile_model.rebuild(bootstrap=bool(data.get("bootstrap", True)))
+                return self._json(snap, 200 if snap.get("ok") else 403)
+
+            if self.path == "/profile/personalization":
+                try:
+                    from satz_profile_context import set_personalization_prefs
+
+                    return self._json(set_personalization_prefs(runtime, data if isinstance(data, dict) else {}))
+                except Exception as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+
+            if self.path == "/scheduler/power-state":
+                if getattr(runtime, "scheduler", None) is None:
+                    return self._json({"ok": False, "error": "Scheduler unavailable"}, 500)
+                st = runtime.scheduler.update_host_power_state(
+                    idle_seconds=data.get("idle_seconds") if isinstance(data, dict) else None,
+                    on_ac_power=data.get("on_ac_power") if isinstance(data, dict) else None,
+                    window_focused=data.get("window_focused") if isinstance(data, dict) else None,
+                    locked=data.get("locked") if isinstance(data, dict) else None,
+                )
+                return self._json({"ok": True, **st})
+
+            if self.path == "/scheduler/run":
+                if getattr(runtime, "scheduler", None) is None:
+                    return self._json({"ok": False, "error": "Scheduler unavailable"}, 500)
+                return self._json(runtime.scheduler.run_once())
+
+            if self.path == "/agenda/sync":
+                if getattr(runtime, "agenda", None) is None:
+                    return self._json({"ok": False, "error": "Agenda unavailable"}, 500)
+                return self._json(runtime.agenda.extract_and_sync_from_mail())
+
+            if self.path == "/agenda/done":
+                if getattr(runtime, "agenda", None) is None:
+                    return self._json({"ok": False, "error": "Agenda unavailable"}, 500)
+                return self._json(runtime.agenda.mark_done(str(data.get("id") or ""), done=bool(data.get("done", True))))
 
             if self.path == "/profile/delete":
                 try:
@@ -15476,7 +15974,6 @@ def make_sidecar_server(
                     return self._json({"ok": False, "error": str(e)}, 400)
 
             if self.path == "/drives/list":
-                runtime.passwords.touch_activity()
                 return self._json(
                     runtime.drives.list_items(
                         folder_key=str(data.get("folder_key") or ""),
@@ -15681,12 +16178,6 @@ def make_sidecar_server(
                 sender = str(data.get("sender") or "")
                 tid = str(data.get("task_id") or "").strip()
                 res = runtime.mail.hide_sender_messages(sender)
-                if res.get("ok") and hasattr(runtime, "behavior"):
-                    runtime.behavior.log_event(
-                        "mail_hide_sender",
-                        query=sender,
-                        metadata={"sender": sender, "hidden_count": int(res.get("hidden_count") or 0)},
-                    )
                 if tid and res.get("ok"):
                     done_txt = f"Archived {res.get('hidden_count', 0)} email(s) from {res.get('sender')} locally."
                     runtime.append_task_step(tid, done_txt, kind="log")
@@ -16015,14 +16506,26 @@ def make_sidecar_server(
 
             if self.path == "/behavior/log":
                 try:
-                    runtime.behavior.log_event(
+                    raw_tags = data.get("tags") if isinstance(data.get("tags"), list) else None
+                    logged = runtime.behavior.log_event(
                         str(data.get("event_type") or ""),
                         domain=str(data.get("domain") or ""),
                         url=str(data.get("url") or ""),
                         query=str(data.get("query") or ""),
                         metadata=data.get("metadata") if isinstance(data.get("metadata"), dict) else None,
+                        subject_type=str(data.get("subject_type") or ""),
+                        subject_key=str(data.get("subject_key") or ""),
+                        weight=float(data["weight"]) if data.get("weight") is not None else None,
+                        provenance=str(data.get("provenance") or ""),
+                        dwell_ms=int(data.get("dwell_ms") or 0),
+                        context=data.get("context") if isinstance(data.get("context"), dict) else None,
+                        sensitive=bool(data["sensitive"]) if "sensitive" in data else None,
+                        origin=str(data.get("origin") or ""),
+                        guest=bool(data.get("guest", False)),
+                        ephemeral=bool(data.get("ephemeral", False)),
+                        tags=[str(x) for x in raw_tags] if raw_tags is not None else None,
                     )
-                    return self._json({"ok": True})
+                    return self._json({"ok": True, "logged": bool(logged)})
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
@@ -16366,11 +16869,90 @@ def make_sidecar_server(
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
+            if self.path == "/news/article/read":
+                return self._json(
+                    runtime.news.mark_article_read(
+                        article_id=str(data.get("article_id") or ""),
+                        url=str(data.get("url") or ""),
+                        cluster_id=str(data.get("cluster_id") or ""),
+                        title=str(data.get("title") or ""),
+                        origin=str(data.get("origin") or ""),
+                        guest=bool(data.get("guest", False)),
+                        ephemeral=bool(data.get("ephemeral", False)),
+                    )
+                )
+
+            if self.path == "/digest/feedback":
+                act = str(data.get("action") or "").strip().lower()
+                item_id = str(data.get("item_id") or data.get("id") or "").strip()
+                dom = str(data.get("domain") or "").strip()
+                u = str(data.get("url") or "").strip()
+                ttl = str(data.get("title") or "").strip()
+                dwell_s = float(data.get("dwell_seconds") or 0.0)
+                orig = str(data.get("origin") or "").strip()
+                is_g = bool(data.get("guest", False))
+                is_eph = bool(data.get("ephemeral", False))
+                ev_map = {
+                    "open": ("feed_open", 1.5),
+                    "dwell": ("feed_dwell", 2.0 if dwell_s >= 20.0 else 1.0),
+                    "done": ("feed_done", 1.0),
+                    "hide": ("feed_hide", -3.0),
+                    "hide_source": ("feed_hide_source", -3.0),
+                }
+                ev_type, ev_w = ev_map.get(act, (f"feed_{act}" if act else "feed_open", 1.0))
+                if act in ("done", "undone") and item_id.startswith(("ag_", "trip_")) and getattr(runtime, "agenda", None) is not None:
+                    runtime.agenda.mark_done(item_id, done=(act == "done"))
+                if act in ("open", "dwell") and u and getattr(runtime, "news", None) is not None:
+                    try:
+                        runtime.news.mark_article_read(url=u, title=ttl, origin=orig, guest=is_g, ephemeral=is_eph)
+                    except Exception:
+                        pass
+                if not (is_g or is_eph or orig.lower() in ("settings", "news_settings")) and getattr(runtime, "feed_engine", None) is not None:
+                    runtime.feed_engine.record_outcome(
+                        action=act,
+                        item_id=item_id,
+                        domain=dom,
+                        url=u,
+                        kind=str(data.get("kind") or ""),
+                        dwell_seconds=dwell_s,
+                    )
+                tel_name = {"open": "feed_open", "hide": "feed_hide", "hide_source": "feed_hide", "done": "needs_you_done"}.get(act)
+                if tel_name and getattr(runtime, "telemetry", None) is not None:
+                    try:
+                        runtime.telemetry.record("feed", tel_name, metrics={"count": 1})
+                    except Exception:
+                        pass
+                logged = runtime.behavior.log_event(
+                    ev_type,
+                    domain=dom,
+                    url=u,
+                    query=ttl,
+                    subject_type=str(data.get("subject_type") or data.get("kind") or "feed_item"),
+                    subject_key=item_id or u or dom,
+                    weight=ev_w,
+                    provenance="user_action",
+                    dwell_ms=int(dwell_s * 1000.0),
+                    origin=orig,
+                    guest=is_g,
+                    ephemeral=is_eph,
+                )
+                return self._json({"ok": True, "logged": bool(logged), "action": act})
+
             if self.path == "/news/cluster/hide":
                 cid = str(data.get("cluster_id") or "")
                 with runtime.store_lock:
+                    cl_row = runtime.store.db.execute("SELECT headline FROM satz_news_clusters WHERE cluster_id = ?", (cid,)).fetchone()
                     runtime.store.db.execute("UPDATE satz_news_clusters SET is_hidden = 1 WHERE cluster_id = ?", (cid,))
                     runtime.store.db.commit()
+                if hasattr(runtime, "behavior") and runtime.behavior is not None:
+                    runtime.behavior.log_event(
+                        "news_hide",
+                        query=str(cl_row["headline"] or "") if cl_row else "",
+                        subject_type="news_cluster",
+                        subject_key=cid,
+                        weight=-3.0,
+                        provenance="user_action",
+                    )
                 return self._json({"ok": True, "cluster_id": cid})
 
             if self.path == "/providers/infer":
@@ -16810,6 +17392,8 @@ def make_sidecar_server(
                 staged_files = data.get("staged_files") if isinstance(data.get("staged_files"), list) else None
                 effort_override = str(data.get("effort_override") or "").strip().lower()
                 min_effort = str(data.get("min_effort") or "").strip().lower()
+                ephemeral_req = bool(data.get("ephemeral", False))
+                no_pers_req = bool(data.get("no_personalization", False))
 
                 self.send_response(200)
                 self._send_cors_headers()
@@ -16836,6 +17420,8 @@ def make_sidecar_server(
                         effort_override=effort_override,
                         min_effort=min_effort,
                         in_tab_panel=in_tab_panel,
+                        ephemeral=ephemeral_req,
+                        no_personalization=no_pers_req,
                     ):
                         line = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                         self.wfile.write(line.encode("utf-8"))

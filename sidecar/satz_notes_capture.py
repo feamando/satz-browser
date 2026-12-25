@@ -198,6 +198,26 @@ class NotesCaptureManager:
         }
 
         target = str(note_id_or_slug or "").strip()
+        suggested_tags: list[str] = []
+        related_projects: list[dict[str, Any]] = []
+        try:
+            from satz_profile_context import suggest_project_notes, suggest_tags_for_text
+
+            rt = self.runtime
+            if rt is not None and not getattr(rt, "guest_session", False):
+                existing_raw = list(tags or [])
+                if target:
+                    ex_det = self.notes.get_note_detail(target)
+                    if ex_det:
+                        existing_raw.extend(ex_det.get("tags") or [])
+                sug_text = f"{clean_title}\n{clean_quote}".strip()
+                suggested_tags = suggest_tags_for_text(rt, sug_text, existing_tags=existing_raw)
+                related_projects = suggest_project_notes(rt, note_id=target, text=sug_text)
+        except Exception:
+            suggested_tags = []
+            related_projects = []
+        eff_tags = list(dict.fromkeys([*(tags or []), *suggested_tags])) if (tags or suggested_tags) else tags
+
         if target:
             existing = self.notes.get_note_detail(target)
             if not existing:
@@ -209,12 +229,12 @@ class NotesCaptureManager:
                 if existing.get("notes_body"):
                     prev_blocks.append({"type": "text", "text": str(existing["notes_body"])})
             new_blocks = [*prev_blocks, block]
-            merged_tags = [*(existing.get("tags") or []), *(tags or [])]
+            merged_tags = [*(existing.get("tags") or []), *(eff_tags or [])]
             detail = self.notes.update_note(
                 existing["note_id"],
                 blocks=new_blocks,
                 schema_version=2,
-                tags=merged_tags if tags else None,
+                tags=merged_tags if eff_tags else None,
                 source_url=existing.get("source_url") or clean_url,
                 source_title=existing.get("source_title") or clean_title,
             )
@@ -226,7 +246,7 @@ class NotesCaptureManager:
                 title=fallback_title,
                 mode="manual",
                 kind=str(kind or "capture").strip() or "capture",
-                tags=tags,
+                tags=eff_tags,
                 blocks=[block],
                 schema_version=2,
                 source_url=clean_url,
@@ -243,6 +263,8 @@ class NotesCaptureManager:
             "blocked_reason": "",
             "note": detail,
             "capture": saved_cap,
+            "suggested_tags": suggested_tags,
+            "related_projects": related_projects,
         }
 
     def clip_active_tab(

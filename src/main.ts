@@ -20,17 +20,36 @@ import {
   refreshNotificationSettingsAndPerms,
   registerNotificationCallbacks,
   renderNotifBanners,
+  renderNotifFeed,
   renderNotifPermBar,
   syncTabNotificationPermission,
 } from "./notifications";
+import {
+  enterGuestSessionFromStartupLock,
+  enterLockedState,
+  exitLockedState,
+  exitStartupLockForOnboarding,
+  flushBeforeLock,
+  paintLockScreenWordmark,
+  registerActiveStreamController,
+  registerLockHooks,
+  renderLockRegion,
+  replayPendingSavesOnUnlock,
+} from "./lock";
+import { renderLockSoonBar } from "./lock_screen";
 import { syncChromeContainer } from "./tabs";
 import {
   type ClientTabCommand,
   apiAddBookmark,
   apiAddMessage,
+  apiLockApp,
+  apiLockMonitorAckFlush,
+  apiLockMonitorConfigSet,
+  apiLockMonitorStayUnlocked,
   apiIngestInternalNotification,
   apiPurgeProfileNotifications,
   apiSetNotificationsActiveProfile,
+  apiMarkNotificationsRead,
   apiArchiveConversation,
   apiApplyTabTranslationSegments,
   apiAutofillTabCredentials,
@@ -40,6 +59,7 @@ import {
   apiControlTab,
   apiCreateConversation,
   apiDeleteConversation,
+  apiDeleteEphemeralConversations,
   apiEnsureMailConversation,
   apiEnsureNewsConversation,
   apiEnsureNewsPerspectivesConversation,
@@ -109,6 +129,7 @@ import {
   sidecarExportProfile,
   sidecarFetchConversationPreviews,
   sidecarFetchDigest,
+  sidecarFetchDigestV2,
   sidecarFetchDoctor,
   sidecarFetchEvalLogsSummary,
   sidecarFetchGoogleOAuthStatus,
@@ -116,6 +137,12 @@ import {
   sidecarFetchKnowledge,
   sidecarFetchRoutingPolicy,
   sidecarFetchTelemetrySummary,
+  sidecarGetAutolockSettings,
+  sidecarGetPersonalizationSettings,
+  sidecarPostPowerState,
+  sidecarResetLearnedInterests,
+  sidecarUpdatePersonalizationSettings,
+  apiGetPowerIdleState,
   sidecarClearEvalLogs,
   sidecarSetEvalLogsConfig,
   sidecarSetTelemetryConfig,
@@ -145,6 +172,7 @@ import {
   sidecarLockProfile,
   sidecarLogBehaviorEvent,
   sidecarLookupDomainRecipe,
+  sidecarSendDigestFeedback,
   sidecarCommitPasswordCsvImport,
   sidecarCreateLogin,
   sidecarDeleteLogin,
@@ -221,6 +249,7 @@ import {
   sidecarUnlockProfile,
   sidecarUnlockProfileKeychain,
   sidecarUpdateAppPreferences,
+  sidecarUpdateAutolockSettings,
   sidecarUpdateModelConfig,
   sidecarUpdateTranslationConfig,
   sidecarUpsertBrainEntity,
@@ -352,8 +381,12 @@ import {
   getUiTabAgentFoldedPref,
   getUiThemePref,
   hasAnyActiveStream,
+  isAppLocked,
   isConvStreaming,
   isEffectiveWebEnabledForConv,
+  isFeedV2Enabled,
+  isGuestSession,
+  isLockScreenEnabled,
   isNotesV2Enabled,
   isNotificationsV1Enabled,
   isPasswordsV2Enabled,
@@ -402,9 +435,14 @@ import type {
   EffortLevel,
   FeedbackKind,
   LocalModelId,
+  LockImminentEvent,
+  LockReason,
   MailComposeDraft,
   NewsLane,
   NewsStoryCluster,
+  ProfileAutolockConfig,
+  ProfilePersonalizationSettings,
+  ProfileLockedEvent,
   StagedSettingsFile,
   TabNewWindowEvent,
   TabPageEvent,
@@ -524,6 +562,9 @@ async function refreshCompletedConversation(
           if (state.messageCloudDisclosures[savedMsgId]) {
             msgObj.cloud_private_disclosure = state.messageCloudDisclosures[savedMsgId];
           }
+          if (state.messageSearchRewrites[savedMsgId]) {
+            msgObj.search_rewrites = state.messageSearchRewrites[savedMsgId];
+          }
           if (state.messageRoutingSuggestions[savedMsgId]) {
             msgObj.routing_suggestions = state.messageRoutingSuggestions[savedMsgId];
           }
@@ -552,8 +593,62 @@ function applyDigestUiUpdate(): void {
   }
 }
 
-async function refreshDigest(revisionSnapshot?: string | null): Promise<void> {
+async function refreshDigest(
+  revisionSnapshot?: string | null,
+  opts?: { cursor?: number; append?: boolean; refreshBrief?: boolean }
+): Promise<void> {
   if (!state.sidecar.online) return;
+  const v2 = isFeedV2Enabled();
+  const lockedOrGuest =
+    state.lock.locked ||
+    isGuestSession() ||
+    (v2 && state.knowledge.profile?.unlocked === false);
+  if (lockedOrGuest) {
+    state.digestItems = [];
+    state.digestSections = null;
+    state.digestNextCursor = null;
+    state.digestLoadingMore = false;
+    state.feedLearning = false;
+    state.feedMenuOpenId = null;
+    state.feedWhyOpenId = null;
+    applyDigestUiUpdate();
+    return;
+  }
+  const append = Boolean(opts?.append);
+  if (append) {
+    if (state.digestLoadingMore || state.digestNextCursor === null) return;
+    state.digestLoadingMore = true;
+    applyDigestUiUpdate();
+    try {
+      const resp = await sidecarFetchDigestV2({
+        cursor: opts?.cursor ?? state.digestNextCursor ?? 0,
+        limit: 12,
+        recordImpressions: false,
+      });
+      if (resp && resp.ok) {
+        const prev = state.digestSections ?? resp.sections;
+        const existingIds = new Set(
+          (prev.for_you ?? []).map((it) => it.id || it.url)
+        );
+        const appended = (resp.sections.for_you ?? []).filter(
+          (it) => !existingIds.has(it.id || it.url)
+        );
+        state.digestSections = {
+          brief: prev.brief ?? resp.sections.brief,
+          needs_you: prev.needs_you,
+          coming_up: prev.coming_up,
+          for_you: [...(prev.for_you ?? []), ...appended],
+        };
+        state.digestItems = [...state.digestItems, ...appended];
+        state.digestNextCursor = resp.next_cursor;
+        state.feedLearning = Boolean(resp.learning);
+      }
+    } finally {
+      state.digestLoadingMore = false;
+      applyDigestUiUpdate();
+    }
+    return;
+  }
   if (digestFetchPromise) {
     await digestFetchPromise;
     return;
@@ -562,8 +657,36 @@ async function refreshDigest(revisionSnapshot?: string | null): Promise<void> {
   applyDigestUiUpdate();
   digestFetchPromise = (async () => {
     try {
+      if (v2) {
+        const resp = await sidecarFetchDigestV2({
+          cursor: 0,
+          limit: 8,
+          refreshBrief: Boolean(opts?.refreshBrief),
+          recordImpressions: true,
+        });
+        if (resp && resp.ok) {
+          state.digestSections = resp.sections;
+          state.digestItems = resp.items ?? resp.sections.for_you ?? [];
+          state.digestNextCursor = resp.next_cursor;
+          state.feedLearning = Boolean(resp.learning);
+          state.digestHiddenIds = {};
+          state.digestDoneIds = {};
+          state.digestUpdatedAt = Date.now();
+          if (revisionSnapshot !== undefined) {
+            state.digestRevision = revisionSnapshot;
+          } else if (resp.revision) {
+            state.digestRevision = resp.revision;
+          } else if (state.sidecar.digest_revision) {
+            state.digestRevision = state.sidecar.digest_revision;
+          }
+          return;
+        }
+      }
       const items = await sidecarFetchDigest();
       state.digestItems = items;
+      state.digestSections = null;
+      state.digestNextCursor = null;
+      state.feedLearning = false;
       state.digestUpdatedAt = Date.now();
       if (revisionSnapshot !== undefined) {
         state.digestRevision = revisionSnapshot;
@@ -995,6 +1118,15 @@ function startOnboardingTourFromHome(): void {
 
 function openProfileGateOrOnboarding(): void {
   const profilesCount = state.knowledge.profile?.profiles.length ?? 0;
+  if (
+    isLockScreenEnabled() &&
+    profilesCount > 0 &&
+    !state.knowledge.profile?.unlocked &&
+    state.onboardingStep === null
+  ) {
+    enterLockedState("startup");
+    return;
+  }
   if (profilesCount === 0 && !state.knowledge.profile?.unlocked) {
     if (state.onboardingStep === null) {
       state.onboardingStep = "welcome";
@@ -1011,6 +1143,14 @@ function openProfileGateOrOnboarding(): void {
 }
 
 function enterOnboardingDemoMode(): void {
+  if (
+    isLockScreenEnabled() &&
+    (state.knowledge.profile?.profiles.length ?? 0) > 0 &&
+    !state.knowledge.profile?.unlocked
+  ) {
+    void startGuestSession();
+    return;
+  }
   state.profileImportDraft = null;
   state.onboardingValidationMsg = "";
   state.onboardingStep = null;
@@ -1181,6 +1321,48 @@ function getOnboardingActions(): OnboardingActions {
   };
 }
 
+async function startGuestSession(): Promise<void> {
+  await apiDeleteEphemeralConversations();
+  stopTaskPolling();
+  state.activeDetail = null;
+  state.activeTabId = "chat";
+  state.compareMode = false;
+  state.compareTabIds = [];
+  state.showKnowledgeView = false;
+  state.showBrainView = false;
+  state.conversations = [];
+  state.notesSelectedId = null;
+  state.notesActiveDetail = null;
+  state.notesList = [];
+  state.mailAccounts = [];
+  state.mailMessageDetails = {};
+  state.mailMessageHtml = {};
+  state.onboardingStep = null;
+  state.profilePromptOpen = false;
+  state.profilePromptDismissed = true;
+  enterGuestSessionFromStartupLock();
+  await refreshLists();
+  renderAllRegions();
+  scheduleWebviewLayoutSync();
+}
+
+function startOnboardingFromStartupLock(mode: "create" | "upload"): void {
+  exitStartupLockForOnboarding();
+  state.conversations = [];
+  state.activeDetail = null;
+  state.showKnowledgeView = false;
+  state.showBrainView = false;
+  state.onboardingStep = "welcome";
+  state.onboardingMode = mode;
+  state.profileImportDraft = null;
+  state.onboardingValidationMsg = "";
+  state.profilePromptOpen = true;
+  state.profilePromptDismissed = false;
+  renderProfilePromptOrOnboarding();
+  renderAllRegions();
+  scheduleWebviewLayoutSync();
+}
+
 async function performProfileUnlockOrCreate(opts: {
   mode: "unlock" | "keychain" | "create" | "import";
   profileId?: string;
@@ -1190,11 +1372,18 @@ async function performProfileUnlockOrCreate(opts: {
   localPin?: string;
   closeModalOnSuccess?: boolean;
   fromOnboarding?: boolean;
-}): Promise<{ ok: boolean; error: string }> {
+}): Promise<{
+  ok: boolean;
+  error: string;
+  cancelled?: boolean;
+  retryAfterSeconds?: number;
+  lockoutUntil?: number;
+}> {
   if (state.profileUnlocking) {
     return { ok: false, error: t("profile.unlocking_progress") };
   }
   const prevPromptOpen = state.profilePromptOpen;
+  const lockedScreenActive = isLockScreenEnabled() && state.lock.locked;
   const matchedProfName =
     opts.mode === "create"
       ? (opts.name ?? "").trim()
@@ -1216,28 +1405,33 @@ async function performProfileUnlockOrCreate(opts: {
           : t("profile.status_verifying_pin");
   state.profileStatusMessage = "";
   state.profilePromptOpen = false;
-  state.postUnlockLoading = true;
-  state.postUnlockTitle = matchedProfName;
-  unlockHeadlineByStep = {};
-  state.unlockSteps = createUnlockSteps(false);
-  updateUnlockStep(
-    "vault_brain",
-    "running",
-    opts.mode === "create"
-      ? t("profile.detail_creating_vault")
-      : opts.mode === "import"
-        ? t("profile.detail_decrypting_bundle")
-        : opts.mode === "keychain"
-          ? t("profile.detail_checking_keychain")
-          : t("profile.detail_verifying_pin"),
-    state.profileUnlockLabel
-  );
+  if (!lockedScreenActive) {
+    state.postUnlockLoading = true;
+    state.postUnlockTitle = matchedProfName;
+    unlockHeadlineByStep = {};
+    state.unlockSteps = createUnlockSteps(false);
+    updateUnlockStep(
+      "vault_brain",
+      "running",
+      opts.mode === "create"
+        ? t("profile.detail_creating_vault")
+        : opts.mode === "import"
+          ? t("profile.detail_decrypting_bundle")
+          : opts.mode === "keychain"
+            ? t("profile.detail_checking_keychain")
+            : t("profile.detail_verifying_pin"),
+      state.profileUnlockLabel
+    );
+  }
   renderProfilePromptOrOnboarding();
   renderPostUnlockGlassOverlay();
   renderAllRegions();
   scheduleWebviewLayoutSync();
   let ok = false;
   let errMsg = "";
+  let cancelled = false;
+  let retryAfterSeconds: number | undefined;
+  let lockoutUntil: number | undefined;
   try {
     const res: ProfileAuthResult =
       opts.mode === "create"
@@ -1253,6 +1447,9 @@ async function performProfileUnlockOrCreate(opts: {
             ? await sidecarUnlockProfileKeychain(opts.profileId ?? "", applySidecarUnlockStreamEvent)
             : await sidecarUnlockProfile(opts.profileId ?? "", opts.pin ?? "", applySidecarUnlockStreamEvent);
     ok = Boolean(res.ok);
+    cancelled = Boolean(res.cancelled);
+    retryAfterSeconds = res.retryAfterSeconds;
+    lockoutUntil = res.lockoutUntil;
     if (ok && res.profile) {
       state.knowledge = { ...state.knowledge, profile: res.profile };
       state.profileImportDraft = null;
@@ -1289,15 +1486,28 @@ async function performProfileUnlockOrCreate(opts: {
               : t("main.profile_unlocked", { id: opts.profileId ?? "" });
       state.profileUnlocking = false;
       state.profileUnlockLabel = "";
+      await apiDeleteEphemeralConversations();
+      if (state.lock.guestSession) {
+        state.lock.guestSession = false;
+      }
+      const unlockedPid =
+        res.profile.active_profile?.id ?? res.profile.active_profile_id ?? null;
+      if (lockedScreenActive) {
+        await replayPendingSavesOnUnlock(unlockedPid);
+      }
       try {
         await syncAfterProfileAuthChange(true);
       } finally {
         clearUnlockOverlayState();
       }
+      if (isLockScreenEnabled() && state.lock.locked) {
+        await exitLockedState(unlockedPid);
+        return { ok, error: errMsg, cancelled, retryAfterSeconds, lockoutUntil };
+      }
     } else {
       clearUnlockOverlayState();
       renderPostUnlockGlassOverlay();
-      if (prevPromptOpen || opts.closeModalOnSuccess) {
+      if (!lockedScreenActive && (prevPromptOpen || opts.closeModalOnSuccess)) {
         state.profilePromptOpen = prevPromptOpen;
       }
       errMsg =
@@ -1313,7 +1523,21 @@ async function performProfileUnlockOrCreate(opts: {
         state.profileImportDraft = { ...state.profileImportDraft, needLocalPin: true };
       }
       state.profileStatusMessage = `${t("common.error_prefix")} ${errMsg}`;
-      await syncAfterProfileAuthChange(false);
+      if (lockedScreenActive) {
+        const freshKb = await sidecarFetchKnowledge();
+        if (freshKb) {
+          state.knowledge = freshKb;
+          const selPid = state.lock.selectedProfileId || opts.profileId || null;
+          const freshProf = freshKb.profile?.profiles.find((p) => p.id === selPid) ?? null;
+          const rem = Number(freshProf?.retry_after_seconds ?? 0);
+          if (rem > 0) {
+            retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, rem);
+            lockoutUntil = Date.now() + retryAfterSeconds * 1000;
+          }
+        }
+      } else {
+        await syncAfterProfileAuthChange(false);
+      }
     }
     recordClientTelemetry("profile", opts.mode, {
       ok,
@@ -1327,7 +1551,7 @@ async function performProfileUnlockOrCreate(opts: {
   renderProfilePromptOrOnboarding();
   renderAllRegions();
   scheduleWebviewLayoutSync();
-  return { ok, error: errMsg };
+  return { ok, error: errMsg, cancelled, retryAfterSeconds, lockoutUntil };
 }
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
@@ -1993,6 +2217,7 @@ function preferredDeviceUnlockProfileId(): string {
 }
 
 function maybeAutoOfferDeviceUnlock(): void {
+  if (isAppLocked()) return;
   const prof = state.knowledge.profile;
   if (!prof || prof.unlocked) {
     deviceAutoOfferedFor = "";
@@ -2009,15 +2234,30 @@ function maybeAutoOfferDeviceUnlock(): void {
   });
 }
 
+// Bumped on every local profile auth change so in-flight polls can detect that their snapshot is stale.
+let profileAuthGeneration = 0;
+
 async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
+  profileAuthGeneration += 1;
   const activeProfileId = unlocked ? (state.knowledge.profile?.active_profile?.id ?? null) : null;
-  void apiSetNotificationsActiveProfile(activeProfileId).then((unread) => {
-    state.notifUnreadCount = unread;
+  void apiSetNotificationsActiveProfile(activeProfileId).then(async () => {
+    // Locking or unlocking starts a fresh session: everything received so far counts as seen,
+    // so the bell shows only notifications that arrive from now on.
+    state.notifUnreadCount = await apiMarkNotificationsRead({ all: true });
     void bootstrapNotificationsState();
   });
   if (unlocked) deviceAutoOfferedFor = "";
   void refreshDeviceAuthStatus();
   state.digestRevision = null;
+  state.digestItems = [];
+  state.digestSections = null;
+  state.digestNextCursor = null;
+  state.digestLoadingMore = false;
+  state.digestHiddenIds = {};
+  state.digestDoneIds = {};
+  state.feedLearning = false;
+  state.feedMenuOpenId = null;
+  state.feedWhyOpenId = null;
   startupSyncKey = "";
   state.mailMessageShowOriginal = {};
   state.newsStoryShowOriginal = {};
@@ -2050,6 +2290,7 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
     state.pendingTaskIds = {};
     state.messageUiCards = {};
     state.messageCloudDisclosures = {};
+    state.messageSearchRewrites = {};
     state.messageProposals = {};
     state.drivesStatus = null;
     state.drivesItems = [];
@@ -2268,6 +2509,13 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
     }
     const syncKey = `unlocked:${state.knowledge.profile?.active_profile?.id ?? "default"}`;
     triggerStartupSyncIfNeeded(syncKey);
+
+    // The lock cleared the notes list; if Notes is the open view, reload it now instead of waiting
+    // for the user to navigate away and back.
+    if (state.activeDetail?.conversation.origin === "notes" && !state.lock.locked) {
+      await refreshNotesWorkspace(true);
+      renderViewportRegion();
+    }
 
     void heavyHydratePromise.then(() => {
       renderRailRegion();
@@ -2883,13 +3131,38 @@ async function handleStartGoogleOAuthInBrowserTab(payload?: {
 async function handleOpenDigestUrl(
   url: string,
   title?: string,
-  convId?: string
+  convId?: string,
+  meta?: { kind?: string; domain?: string; id?: string }
 ): Promise<void> {
+  void sidecarSendDigestFeedback({
+    action: "open",
+    item_id: meta?.id || convId || url,
+    kind: meta?.kind || "",
+    domain: meta?.domain || extractDomain(url),
+    url,
+    title: (title || "").trim(),
+  });
   if (url.startsWith("satzmail://message/")) {
     const mid = url.replace("satzmail://message/", "").split("/")[0].trim();
     if (mid) {
       await openEmailMessageTab(mid, (title || "").trim() || "mail");
     }
+    return;
+  }
+  if (url.startsWith("satzmail://thread/")) {
+    const mailConv =
+      state.conversations.find((c) => c.origin === "mail") ??
+      (await apiEnsureMailConversation());
+    await selectConversation(mailConv.id);
+    return;
+  }
+  if (url.startsWith("satznote://")) {
+    const nid = url.replace("satznote://", "").split("/")[0].trim();
+    await openNotesWorkspace(nid || undefined);
+    return;
+  }
+  if (url.startsWith("satznews://")) {
+    await openNewsHome("stories");
     return;
   }
   if (url.startsWith("satzbrain://entity/")) {
@@ -3272,9 +3545,194 @@ function startAutoUpdateScheduler(): void {
   });
 }
 
+function applyLockSettingsToMonitor(cfg: ProfileAutolockConfig): void {
+  state.lockSettings = {
+    autolock_minutes: Number(cfg.autolock_minutes ?? 30),
+    backstop_minutes: cfg.backstop_minutes,
+    lock_on_sleep: cfg.lock_on_sleep !== false,
+    keep_unlocked_media: cfg.keep_unlocked_media !== false,
+  };
+  void apiLockMonitorConfigSet({
+    enabled: isLockScreenEnabled(),
+    autolock_minutes: state.lockSettings.autolock_minutes,
+    lock_on_sleep: state.lockSettings.lock_on_sleep,
+    keep_unlocked_media: state.lockSettings.keep_unlocked_media,
+  });
+}
+
+async function handleUserUpdateLockSettings(
+  patch: Partial<Pick<ProfileAutolockConfig, "autolock_minutes" | "lock_on_sleep" | "keep_unlocked_media">>
+): Promise<void> {
+  const res = await sidecarUpdateAutolockSettings(patch);
+  if (!res.ok) {
+    showAppToast(`${t("common.error_prefix")} ${res.error ?? "failed"}`, "danger");
+    return;
+  }
+  applyLockSettingsToMonitor({
+    autolock_minutes: Number(res.autolock_minutes ?? state.lockSettings.autolock_minutes),
+    backstop_minutes: res.backstop_minutes,
+    lock_on_sleep: res.lock_on_sleep ?? state.lockSettings.lock_on_sleep,
+    keep_unlocked_media: res.keep_unlocked_media ?? state.lockSettings.keep_unlocked_media,
+  });
+  renderAllRegions();
+  showAppToast(t("settings.lock_saved_toast"));
+}
+
+async function handleUserUpdatePersonalization(
+  patch: Partial<
+    Pick<
+      ProfilePersonalizationSettings,
+      | "learn_from_activity"
+      | "share_interest_summary_cloud"
+      | "search_personalization"
+      | "mail_notes_summary_mode"
+    >
+  >
+): Promise<void> {
+  state.personalizationBusy = true;
+  try {
+    const res = await sidecarUpdatePersonalizationSettings(patch);
+    if (!res.ok) {
+      showAppToast(`${t("common.error_prefix")} ${res.error ?? "failed"}`, "danger");
+      return;
+    }
+    state.personalizationSettings = {
+      learn_from_activity: res.learn_from_activity !== false,
+      pause_learning: Boolean(res.pause_learning),
+      share_interest_summary_cloud: res.share_interest_summary_cloud !== false,
+      search_personalization: res.search_personalization !== false,
+      mail_notes_summary_mode:
+        res.mail_notes_summary_mode === "local_only" ? "local_only" : "selected_model",
+      interest_count: Number(res.interest_count ?? state.personalizationSettings.interest_count),
+      profile_age_days: Number(res.profile_age_days ?? state.personalizationSettings.profile_age_days),
+    };
+    state.knowledge = {
+      ...state.knowledge,
+      pause_learning: state.personalizationSettings.pause_learning,
+    };
+    showAppToast(t("settings.pers_saved_toast"));
+  } finally {
+    state.personalizationBusy = false;
+    renderAllRegions();
+  }
+}
+
+async function handleUserResetLearnedInterests(): Promise<void> {
+  state.personalizationBusy = true;
+  try {
+    const res = await sidecarResetLearnedInterests();
+    if (!res.ok) {
+      showAppToast(`${t("common.error_prefix")} ${res.error ?? "failed"}`, "danger");
+      return;
+    }
+    state.personalizationResetConfirmOpen = false;
+    state.personalizationSettings = {
+      ...state.personalizationSettings,
+      interest_count: 0,
+    };
+    state.digestRevision = null;
+    void refreshDigest(null);
+    showAppToast(t("settings.pers_reset_toast"));
+  } finally {
+    state.personalizationBusy = false;
+    renderAllRegions();
+  }
+}
+
+function clearSensitiveClientStateBeforeLock(): void {
+  state.revealedPasswords = {};
+  state.profileImportDraft = null;
+  clearPasswordManagerSensitiveState();
+}
+
+function dismissLockWarningBar(): void {
+  if (state.lock.warningUntil === null) return;
+  state.lock.warningUntil = null;
+  renderLockSoonBar();
+  scheduleWebviewLayoutSync();
+  void apiLockMonitorStayUnlocked();
+}
+
+async function lockProfileFromUserAction(): Promise<void> {
+  lastManualLockAt = Date.now();
+  state.lock.warningUntil = null;
+  if (isLockScreenEnabled()) {
+    if (await apiLockApp("manual")) {
+      return;
+    }
+    await flushBeforeLock(3000);
+    clearSensitiveClientStateBeforeLock();
+    enterLockedState("manual");
+    await sidecarLockProfile("manual");
+    return;
+  }
+  clearSensitiveClientStateBeforeLock();
+  await sidecarLockProfile("manual");
+  state.profileStatusMessage = t("main.profile_locked");
+  await syncAfterProfileAuthChange(false);
+  renderAllRegions();
+}
+
 async function initApp(): Promise<void> {
   applyUiPreferences();
   mountShellSkeleton();
+  registerLockHooks({
+    onRenderAllRegions: renderAllRegions,
+    onRenderNotifBanners: renderNotifBanners,
+    onRenderNotifFeed: () => renderNotifFeed(),
+    onRenderProfilePromptOrOnboarding: renderProfilePromptOrOnboarding,
+    onStopTaskPolling: stopTaskPolling,
+    onSyncAfterProfileAuthChange: syncAfterProfileAuthChange,
+    onRestoreConversation: async (convId: string) => {
+      try {
+        state.activeDetail = await apiGetConversation(convId);
+      } catch {
+        // Keep current activeDetail if conversation is unavailable
+      }
+    },
+    onRefreshNotesWorkspace: async () => {
+      await refreshNotesWorkspace(true);
+    },
+    onResetToHomeOnDifferentProfile: () => {
+      stopTaskPolling();
+      state.activeDetail = null;
+      state.activeTabId = "chat";
+      state.compareMode = false;
+      state.compareTabIds = [];
+      state.showKnowledgeView = false;
+      state.showBrainView = false;
+      state.inlineChatDrafts = {};
+      state.mailComposeDrafts = {};
+      state.mailComposeModalDraft = null;
+      state.mailComposeModalOpen = false;
+      state.notesSelectedId = null;
+      state.notesActiveDetail = null;
+      state.notesSaveStatus = "";
+      state.commandBarOpen = false;
+      syncConfiguredChatModel(null, true);
+    },
+    onUnlockSubmit: async (opts) =>
+      await performProfileUnlockOrCreate({
+        mode: opts.mode,
+        profileId: opts.profileId,
+        pin: opts.pin,
+        closeModalOnSuccess: true,
+      }),
+    onScheduleWebviewLayoutSync: scheduleWebviewLayoutSync,
+    onStayUnlocked: dismissLockWarningBar,
+    onLockNow: () => {
+      void lockProfileFromUserAction();
+    },
+    onStartupGuest: () => {
+      void startGuestSession();
+    },
+    onStartupCreateProfile: () => {
+      startOnboardingFromStartupLock("create");
+    },
+    onStartupImportProfile: () => {
+      startOnboardingFromStartupLock("upload");
+    },
+  });
   initClientTelemetryListeners(() => {
     renderStatusLine();
   });
@@ -3395,6 +3853,11 @@ async function initApp(): Promise<void> {
       }
       void toggleVoicePromptDictation(target, getAudioUiCallbacks());
     },
+    onLockApp: () => {
+      if (isLockScreenEnabled() && !isAppLocked()) {
+        void lockProfileFromUserAction();
+      }
+    },
     onEscape: () => {
       if (state.whisperPromptModalOpen) {
         closeWhisperSetupModal(getAudioUiCallbacks());
@@ -3431,6 +3894,15 @@ async function initApp(): Promise<void> {
       if (state.profilePromptOpen) {
         if (state.onboardingStep === "models") {
           finishOnboardingModelSetup();
+        } else if (
+          isLockScreenEnabled() &&
+          (state.knowledge.profile?.profiles.length ?? 0) > 0 &&
+          !state.knowledge.profile?.unlocked
+        ) {
+          state.onboardingStep = null;
+          state.profilePromptOpen = false;
+          state.profileImportDraft = null;
+          enterLockedState("startup");
         } else if (state.onboardingStep === "welcome") {
           enterOnboardingDemoMode();
         } else {
@@ -3708,6 +4180,7 @@ async function initApp(): Promise<void> {
   window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener("change", () => {
     if (getUiThemePref() === "system") {
       renderRailRegion();
+      paintLockScreenWordmark();
       paintNewsWordmark();
       if (document.querySelector(".email-frame")) {
         renderViewportRegion();
@@ -3717,6 +4190,7 @@ async function initApp(): Promise<void> {
 
   if (typeof MutationObserver !== "undefined") {
     const themeObserver = new MutationObserver(() => {
+      paintLockScreenWordmark();
       paintNewsWordmark();
       if (document.querySelector(".email-frame")) {
         renderViewportRegion();
@@ -3978,6 +4452,16 @@ async function initApp(): Promise<void> {
     onFocusTab: (tabId) => {
       focusSiteTabSoon(tabId);
     },
+    onOpenMailMessage: async (messageId, title) => {
+      await openEmailMessageTab(messageId, title || "mail");
+    },
+    onOpenMailLane: async (lane) => {
+      const mailConv =
+        state.conversations.find((c) => c.origin === "mail") ?? (await apiEnsureMailConversation());
+      if (mailConv) {
+        await selectConversation(mailConv.id, { targetTabId: `lane:${lane}` });
+      }
+    },
     onRenderRail: () => {
       renderRailRegion();
     },
@@ -4054,7 +4538,50 @@ async function initApp(): Promise<void> {
     }
   });
 
+  await listen<{ seconds?: number }>("lock-warning", (event) => {
+    if (!isLockScreenEnabled() || isAppLocked()) return;
+    const secs = Math.max(1, Number(event.payload?.seconds ?? 60));
+    state.lock.warningUntil = Date.now() + secs * 1000;
+    renderLockSoonBar();
+    scheduleWebviewLayoutSync();
+  });
+
+  await listen("lock-warning-cleared", () => {
+    if (state.lock.warningUntil === null) return;
+    state.lock.warningUntil = null;
+    renderLockSoonBar();
+    scheduleWebviewLayoutSync();
+  });
+
+  await listen<LockImminentEvent>("lock-imminent", async (event) => {
+    if (!isLockScreenEnabled()) return;
+    const reason = (event.payload?.reason ?? "manual") as LockReason;
+    if (reason === "manual") {
+      lastManualLockAt = Date.now();
+    }
+    state.lock.warningUntil = null;
+    await flushBeforeLock(Number(event.payload?.budget_ms ?? 3000));
+    clearSensitiveClientStateBeforeLock();
+    enterLockedState(reason);
+    if (event.payload?.token) {
+      await apiLockMonitorAckFlush(event.payload.token);
+    }
+  });
+
+  await listen<ProfileLockedEvent>("profile-locked", (event) => {
+    if (!isLockScreenEnabled()) return;
+    const reason = (event.payload?.reason ?? "manual") as LockReason;
+    if (!isAppLocked()) {
+      clearSensitiveClientStateBeforeLock();
+      enterLockedState(reason);
+    }
+  });
+
   await apiSetNotificationsFeatureEnabled(isNotificationsV1Enabled());
+  applyLockSettingsToMonitor(state.lockSettings);
+  void sidecarGetAutolockSettings().then((cfg) => {
+    if (cfg) applyLockSettingsToMonitor(cfg);
+  });
   await ensureSystemConversationsAndRefreshLists();
   void initAudioCaptureListeners(getAudioUiCallbacks());
   renderAllRegions();
@@ -4149,6 +4676,11 @@ function handleMenuShortcut(cmd: string): void {
     findStep("prev");
   } else if (cmd === "fill_login") {
     void handleFillShortcutForActiveTab();
+  } else if (cmd === "lock_satz") {
+    if (isLockScreenEnabled() && !isAppLocked()) {
+      void apiFocusWebview(null);
+      void lockProfileFromUserAction();
+    }
   }
 }
 
@@ -4169,9 +4701,15 @@ function getRailSignature(): string {
   ].join("|");
 }
 
+let autolockSettingsSyncedOnce = false;
+let lastPowerPushAt = 0;
+
 async function pollSidecarState(): Promise<void> {
   if (sidecarPollInFlight) return;
   sidecarPollInFlight = true;
+  // A local unlock/lock that completes while this poll is in flight makes its /health snapshot stale;
+  // reconciling a stale "locked" against a fresh "unlocked" would re-run the lock cleanup (empty notes, relock).
+  const authGenAtStart = profileAuthGeneration;
   let modelChanged = false;
   const prevRailSig = getRailSignature();
   try {
@@ -4200,6 +4738,26 @@ async function pollSidecarState(): Promise<void> {
     state.sidecar = await sidecarFetchHealth(healthTimeout);
     if (state.sidecar.online) {
       flushPendingClientTelemetry();
+      if (!autolockSettingsSyncedOnce) {
+        void sidecarGetAutolockSettings().then((cfg) => {
+          if (cfg) {
+            autolockSettingsSyncedOnce = true;
+            applyLockSettingsToMonitor(cfg);
+          }
+        });
+        void sidecarGetPersonalizationSettings().then((p) => {
+          if (p) {
+            state.personalizationSettings = p;
+          }
+        });
+      }
+      const nowPowerPush = Date.now();
+      if (nowPowerPush - lastPowerPushAt >= 15000) {
+        lastPowerPushAt = nowPowerPush;
+        void apiGetPowerIdleState().then((st) => {
+          if (st) void sidecarPostPowerState(st);
+        });
+      }
       if (syncConfiguredChatModel(state.sidecar.model_config ?? null)) {
         modelChanged = true;
       }
@@ -4282,6 +4840,7 @@ async function pollSidecarState(): Promise<void> {
           }
         } else if (
           state.sidecar.profile &&
+          authGenAtStart === profileAuthGeneration &&
           (Boolean(state.sidecar.profile.unlocked) !== Boolean(kb.profile.unlocked) ||
             (state.sidecar.profile.active_profile_id ?? null) !==
               (kb.profile.active_profile_id ?? null))
@@ -4303,10 +4862,35 @@ async function pollSidecarState(): Promise<void> {
             renderPostUnlockGlassOverlay();
             scheduleWebviewLayoutSync();
           }
-          try {
-            await syncAfterProfileAuthChange(backendUnlocked);
-          } finally {
+          if (
+            isLockScreenEnabled() &&
+            !backendUnlocked &&
+            ((kb.profile.profiles?.length ?? 0) > 0 || Boolean(kb.profile.active_profile_id))
+          ) {
+            const backendReason =
+              (state.sidecar.profile.lock_reason as LockReason | undefined) || "backstop";
+            const alreadyLocked = state.lock.locked;
+            if (!alreadyLocked) {
+              await flushBeforeLock(800, kb.profile.active_profile_id);
+            }
+            enterLockedState(backendReason);
             clearUnlockOverlayState();
+            if (alreadyLocked) {
+              await syncAfterProfileAuthChange(false);
+            }
+          } else {
+            const polledPid = state.sidecar.profile.active_profile_id ?? null;
+            if (backendUnlocked && isLockScreenEnabled() && state.lock.locked) {
+              await replayPendingSavesOnUnlock(polledPid);
+            }
+            try {
+              await syncAfterProfileAuthChange(backendUnlocked);
+            } finally {
+              clearUnlockOverlayState();
+            }
+            if (backendUnlocked && isLockScreenEnabled() && state.lock.locked) {
+              await exitLockedState(polledPid);
+            }
           }
           renderAllRegions();
           scheduleWebviewLayoutSync();
@@ -4427,6 +5011,10 @@ function mountAgentPanel(
   bodyId: string,
   isChatBody: boolean
 ): HTMLElement | null {
+  if (isAppLocked()) {
+    clearAgentPanel();
+    return null;
+  }
   const agent = document.getElementById("region-agent");
   if (!agent) return null;
   agent.innerHTML = `
@@ -4600,6 +5188,7 @@ function mountShellSkeleton(): void {
     <div class="shell agent-folded app" id="region-shell">
       <aside class="side" id="region-rail"></aside>
       <main class="main">
+        <div id="region-lock-soon" class="lock-soon-bar hidden" role="region" aria-live="polite"></div>
         <div id="region-chrome">
           <header class="top hidden" id="region-top"></header>
           <div class="tabs hidden" id="region-tab-strip"></div>
@@ -4629,6 +5218,7 @@ function mountShellSkeleton(): void {
         aria-label="${escapeHtml(agentResizeLabel)}"
       ></div>
     </div>
+    <div id="region-lock" class="hidden"></div>
   `;
   const shell = document.getElementById("region-shell");
   if (shell) {
@@ -4775,23 +5365,30 @@ async function ensureBookmarkFaviconsResolved(): Promise<void> {
 }
 
 async function ensureSystemConversationsAndRefreshLists(): Promise<void> {
-  try {
-    await apiEnsureMailConversation();
-    await apiEnsureNewsConversation();
-    await apiEnsureDrivesConversation();
-    await apiEnsureNotesConversation();
-    await apiEnsureSettingsConversation();
-    await apiEnsureNewsSettingsConversation();
-    await apiEnsureNewsPerspectivesConversation();
-  } catch {
-    // Non-fatal if DB call fails in browser-only Vite dev preview
+  if (!isGuestSession()) {
+    try {
+      await apiEnsureMailConversation();
+      await apiEnsureNewsConversation();
+      await apiEnsureDrivesConversation();
+      await apiEnsureNotesConversation();
+      await apiEnsureSettingsConversation();
+      await apiEnsureNewsSettingsConversation();
+      await apiEnsureNewsPerspectivesConversation();
+    } catch {
+      // Non-fatal if DB call fails in browser-only Vite dev preview
+    }
   }
   await refreshLists();
 }
 
 async function refreshLists(): Promise<void> {
+  if (isGuestSession()) {
+    state.conversations = await apiListConversations("guest");
+    state.bookmarks = [];
+    return;
+  }
   const [convs, bookmarks] = await Promise.all([
-    apiListConversations(),
+    apiListConversations("saved"),
     apiListBookmarks(),
   ]);
   state.conversations = convs;
@@ -5089,6 +5686,7 @@ function showAppToast(
   variant: "info" | "danger" = "info",
   durationMs = 2600
 ): void {
+  if (isAppLocked()) return;
   const host = document.getElementById("region-toast");
   const clean = message.trim();
   if (!host || !clean) return;
@@ -5177,6 +5775,7 @@ function openFeedbackDialog(opts?: {
 }
 
 function renderAllRegions(): void {
+  renderLockRegion();
   renderRailRegion();
   renderWorkspaceRegions();
   renderStatusLine();
@@ -5287,8 +5886,8 @@ function getPasswordsLaneActions(): PasswordsLaneActions {
       renderViewportRegion();
     },
     onUnlockProfile: () => {
-      state.profilePromptOpen = true;
       state.profilePromptDismissed = false;
+      openProfileGateOrOnboarding();
       renderAllRegions();
     },
     onOpenOriginUrl: (url, title) => {
@@ -5569,8 +6168,8 @@ function renderPasswordBarRegion(): void {
       })();
     },
     onUnlock: () => {
-      state.profilePromptOpen = true;
       state.profilePromptDismissed = false;
+      openProfileGateOrOnboarding();
       renderAllRegions();
     },
   });
@@ -5717,6 +6316,11 @@ function renderRailRegion(): void {
     },
     onOpenProfileUnlock: () => {
       state.profilePromptDismissed = false;
+      state.onboardingStep = null;
+      if (isGuestSession()) {
+        enterLockedState("startup");
+        return;
+      }
       openProfileGateOrOnboarding();
       renderRailRegion();
     },
@@ -5738,13 +6342,7 @@ function renderRailRegion(): void {
       renderStatusLine();
     },
     onLockProfile: async () => {
-      state.revealedPasswords = {};
-      clearPasswordManagerSensitiveState();
-      lastManualLockAt = Date.now();
-      await sidecarLockProfile();
-      state.profileStatusMessage = t("main.profile_locked");
-      await syncAfterProfileAuthChange(false);
-      renderAllRegions();
+      await lockProfileFromUserAction();
     },
   });
 }
@@ -6086,8 +6684,8 @@ async function handleFillShortcutForActiveTab(): Promise<void> {
     return;
   }
   if (!state.knowledge.profile?.unlocked) {
-    state.profilePromptOpen = true;
     state.profilePromptDismissed = false;
+    openProfileGateOrOnboarding();
     renderAllRegions();
     return;
   }
@@ -6115,6 +6713,16 @@ function renderTopBarRegion(): void {
         const targetUrl = normalizeUrl(rawVal);
         recordClientTelemetry("nav", "address_bar", {
           metrics: { domain: extractDomain(targetUrl) },
+        });
+        void sidecarLogBehaviorEvent({
+          event_type: "typed_url",
+          domain: extractDomain(targetUrl),
+          url: targetUrl,
+          query: rawVal.trim().slice(0, 200),
+          subject_type: "url",
+          subject_key: extractDomain(targetUrl) || targetUrl,
+          weight: 2.5,
+          provenance: "user_typed",
         });
         await apiNavigateTab(tabId, targetUrl);
         state.activeDetail = await apiGetConversation(
@@ -6201,8 +6809,8 @@ function renderTopBarRegion(): void {
     onUnlockForPasswords: () => {
       state.loginChooserOpen = false;
       state.loginChooserTabId = null;
-      state.profilePromptOpen = true;
       state.profilePromptDismissed = false;
+      openProfileGateOrOnboarding();
       renderAllRegions();
     },
     onToggleCodesPopover: (tabId) => {
@@ -6337,7 +6945,7 @@ async function refreshTelemetrySummaryState(): Promise<void> {
 async function loadSettingsPanelData(forceModelSync = false): Promise<void> {
   const today = getLocalDateString();
   const tzOffsetMin = getLocalTzOffsetMinutes();
-  const [kb, docRoles, mCfg, gStatus, dStatus, pol, provReg, trCfg, telSum, evalSum] = await Promise.all([
+  const [kb, docRoles, mCfg, gStatus, dStatus, pol, provReg, trCfg, telSum, evalSum, lockCfg, persCfg] = await Promise.all([
     sidecarFetchKnowledge(),
     sidecarFetchDoctor(),
     sidecarGetModelConfig(),
@@ -6352,7 +6960,11 @@ async function loadSettingsPanelData(forceModelSync = false): Promise<void> {
       endDate: today,
       tzOffsetMin,
     }),
+    sidecarGetAutolockSettings(),
+    sidecarGetPersonalizationSettings(),
   ]);
+  if (lockCfg) applyLockSettingsToMonitor(lockCfg);
+  if (persCfg) state.personalizationSettings = persCfg;
   if (kb) state.knowledge = kb;
   state.doctorRoles = docRoles;
   if (mCfg) {
@@ -6608,6 +7220,8 @@ async function handleSendPerspectivesTopic(
     }
   };
 
+  const perspAbortCtrl = new AbortController();
+  const unregisterPerspStream = registerActiveStreamController(pConvId, perspAbortCtrl);
   try {
     const history = (state.newsPerspectivesDetail?.messages ?? [])
       .slice(-6)
@@ -6645,11 +7259,29 @@ async function handleSendPerspectivesTopic(
         followedStoryId,
         roles: state.modelConfig?.roles,
         messages: history,
+        signal: perspAbortCtrl.signal,
       }
     );
 
     const streamedText = state.newsPerspectivesStream?.text ?? "";
     state.newsPerspectivesStream = null;
+
+    if (res.aborted) {
+      const stopMarker = t("lock.stream_stopped");
+      const stoppedText = streamedText.trim()
+        ? `${streamedText.trimEnd()}\n\n${stopMarker}`
+        : stopMarker;
+      await apiAddMessage(
+        pConvId,
+        "assistant",
+        stoppedText,
+        state.selectedModel,
+        JSON.stringify([])
+      );
+      state.newsPerspectivesDetail = await apiGetConversation(pConvId);
+      renderViewportRegion();
+      return;
+    }
 
     let finalText = res.ok
       ? res.annotated_text || res.answer || streamedText
@@ -6699,7 +7331,27 @@ async function handleSendPerspectivesTopic(
     state.newsPerspectivesDetail = await apiGetConversation(pConvId);
     renderViewportRegion();
   } catch (err) {
+    const partial = state.newsPerspectivesStream?.text ?? "";
     state.newsPerspectivesStream = null;
+    if (
+      perspAbortCtrl.signal.aborted ||
+      (err instanceof Error && err.name === "AbortError")
+    ) {
+      const stopMarker = t("lock.stream_stopped");
+      const stoppedText = partial.trim()
+        ? `${partial.trimEnd()}\n\n${stopMarker}`
+        : stopMarker;
+      await apiAddMessage(
+        pConvId,
+        "assistant",
+        stoppedText,
+        state.selectedModel,
+        JSON.stringify([])
+      );
+      state.newsPerspectivesDetail = await apiGetConversation(pConvId);
+      renderViewportRegion();
+      return;
+    }
     await apiAddMessage(
       pConvId,
       "assistant",
@@ -6709,6 +7361,8 @@ async function handleSendPerspectivesTopic(
     );
     state.newsPerspectivesDetail = await apiGetConversation(pConvId);
     renderViewportRegion();
+  } finally {
+    unregisterPerspStream();
   }
 }
 
@@ -7247,16 +7901,15 @@ function getKnowledgeActions(): KnowledgeActions {
         showAppToast(state.profileStatusMessage, res.ok ? "info" : "danger");
       },
       onLockProfile: async () => {
-        state.revealedPasswords = {};
-        state.profileImportDraft = null;
-        clearPasswordManagerSensitiveState();
-        lastManualLockAt = Date.now();
-      await sidecarLockProfile();
-        state.profileStatusMessage = t("main.profile_locked");
-        await syncAfterProfileAuthChange(false);
-        renderAllRegions();
-        showAppToast(state.profileStatusMessage);
+        const wasUnlocked = Boolean(state.knowledge.profile?.unlocked);
+        await lockProfileFromUserAction();
+        if (!isLockScreenEnabled() && wasUnlocked) {
+          showAppToast(state.profileStatusMessage);
+        }
       },
+      onUpdateLockSettings: handleUserUpdateLockSettings,
+      onUpdatePersonalization: handleUserUpdatePersonalization,
+      onResetLearnedInterests: handleUserResetLearnedInterests,
       onEnableDeviceUnlock: async (profileId: string, pin: string) => {
         const method = deviceUnlockLabel();
         if (!/^\d{6}$/.test(pin)) {
@@ -8026,6 +8679,10 @@ function getKnowledgeActions(): KnowledgeActions {
 
 function renderViewportRegion(): void {
   renderViewportRegionInner();
+  if (isAppLocked()) {
+    closeFindBar();
+    return;
+  }
   // v0.24 F1: keep the find bar docked above the re-rendered webview slot (or close it on tab switch).
   syncFindBarAfterRender();
 }
@@ -8033,6 +8690,16 @@ function renderViewportRegion(): void {
 function renderViewportRegionInner(): void {
   const viewport = document.getElementById("region-viewport");
   if (!viewport) return;
+
+  if (isAppLocked()) {
+    destroyNotesBodyEditorIfActive();
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+    }
+    clearAgentPanel();
+    viewport.innerHTML = "";
+    return;
+  }
 
   if (
     state.activeTabId !== "chat" ||
@@ -8620,6 +9287,16 @@ function bindToolbarEvents(viewport: HTMLElement): void {
         const tabId = el.getAttribute("data-address-tab");
         if (tabId && state.activeDetail) {
           const targetUrl = normalizeUrl(el.value);
+          void sidecarLogBehaviorEvent({
+            event_type: "typed_url",
+            domain: extractDomain(targetUrl),
+            url: targetUrl,
+            query: el.value.trim().slice(0, 200),
+            subject_type: "url",
+            subject_key: extractDomain(targetUrl) || targetUrl,
+            weight: 2.5,
+            provenance: "user_typed",
+          });
           await apiNavigateTab(tabId, targetUrl);
           state.activeDetail = await apiGetConversation(
             state.activeDetail.conversation.id
@@ -8780,6 +9457,9 @@ function getChatActions() {
         hasUntrustedSources: ctx.hasUntrustedSources,
       });
       void handleSendChatMessage(text, images, { minEffort: nextEffort });
+    },
+    onRerunNoPersonalization: (text: string) => {
+      void handleSendChatMessage(text, undefined, { noPersonalization: true });
     },
     onChangeModel: (model: LocalModelId) => {
       const prevModel = state.selectedModel;
@@ -9711,6 +10391,11 @@ function getChatActions() {
     onSettingsCardOpenFeedback: (kind?: "bug" | "feature" | "support", subject?: string) => {
       openFeedbackDialog({ kind: kind ?? "bug", subject, includeTelemetry: (kind ?? "bug") === "bug" });
     },
+    onSettingsCardOpenLockSettings: () => {
+      state.settingsAccordionOpen.profiles = true;
+      state.settingsScrollTarget = "kb-lock-section";
+      void openSettingsConversation("settings-manual");
+    },
     onSettingsCardTelemetrySync: async (_msgId: string, _cardId: string, action: "refresh" | "sync" | "disable") => {
       if (state.telemetryBusy) return;
       state.telemetryBusy = true;
@@ -10306,6 +10991,9 @@ async function hydrateConversationPreviews(
     if (m.cloud_private_disclosure && !state.messageCloudDisclosures[m.id]) {
       state.messageCloudDisclosures[m.id] = m.cloud_private_disclosure;
     }
+    if (m.search_rewrites && m.search_rewrites.length > 0 && !state.messageSearchRewrites[m.id]) {
+      state.messageSearchRewrites[m.id] = m.search_rewrites;
+    }
     if (m.routing_suggestions && m.routing_suggestions.length > 0 && !state.messageRoutingSuggestions[m.id]) {
       state.messageRoutingSuggestions[m.id] = m.routing_suggestions;
     }
@@ -10479,6 +11167,9 @@ async function selectConversation(
       }
       if (m.cloud_private_disclosure && !state.messageCloudDisclosures[m.id]) {
         state.messageCloudDisclosures[m.id] = m.cloud_private_disclosure;
+      }
+      if (m.search_rewrites && m.search_rewrites.length > 0 && !state.messageSearchRewrites[m.id]) {
+        state.messageSearchRewrites[m.id] = m.search_rewrites;
       }
       if (m.ui_cards && !state.messageUiCards[m.id]) {
         state.messageUiCards[m.id] = m.ui_cards;
@@ -10664,8 +11355,8 @@ function getStartScreenActions() {
     onSelectConversation: (id: string) => {
       void selectConversation(id);
     },
-    onOpenDigestUrl: (url: string, title: string, convId?: string) => {
-      void handleOpenDigestUrl(url, title, convId);
+    onOpenDigestUrl: (url: string, title: string, convId?: string, meta?: { kind?: string; domain?: string; id?: string }) => {
+      void handleOpenDigestUrl(url, title, convId, meta);
     },
     onChangeModel: (model: LocalModelId) => {
       state.userOverrodeModelInSession = true;
@@ -10687,6 +11378,57 @@ function getStartScreenActions() {
     },
     onRefreshDigest: () => {
       void refreshLiveDigestSources();
+    },
+    onRefreshBrief: () => {
+      void refreshDigest(undefined, { refreshBrief: true });
+    },
+    onLoadMoreDigest: () => {
+      if (state.digestNextCursor !== null && !state.digestLoadingMore) {
+        void refreshDigest(undefined, {
+          cursor: state.digestNextCursor,
+          append: true,
+        });
+      }
+    },
+    onFeedFeedback: (payload: {
+      action: "open" | "dwell" | "hide" | "hide_source" | "done" | "undone";
+      item_id?: string;
+      kind?: string;
+      domain?: string;
+      url?: string;
+      title?: string;
+    }) => {
+      const targetKey = (payload.item_id || payload.url || "").trim();
+      if (payload.action === "done" && targetKey) {
+        state.digestDoneIds = { ...state.digestDoneIds, [targetKey]: true };
+      } else if (payload.action === "hide" && targetKey) {
+        state.digestHiddenIds = { ...state.digestHiddenIds, [targetKey]: true };
+      } else if (payload.action === "hide_source") {
+        const dom = (payload.domain || "").trim().toLowerCase();
+        const nextHidden = { ...state.digestHiddenIds };
+        if (targetKey) nextHidden[targetKey] = true;
+        if (dom) {
+          for (const it of state.digestItems) {
+            if ((it.domain || "").trim().toLowerCase() === dom) {
+              const k = (it.id || it.url || "").trim();
+              if (k) nextHidden[k] = true;
+            }
+          }
+          if (state.digestSections) {
+            for (const it of [...(state.digestSections.needs_you ?? []), ...(state.digestSections.for_you ?? [])]) {
+              if ((it.domain || "").trim().toLowerCase() === dom) {
+                const k = (it.id || it.url || "").trim();
+                if (k) nextHidden[k] = true;
+              }
+            }
+          }
+        }
+        state.digestHiddenIds = nextHidden;
+      }
+      if (state.feedMenuOpenId === targetKey) state.feedMenuOpenId = null;
+      if (state.feedWhyOpenId === targetKey) state.feedWhyOpenId = null;
+      applyDigestUiUpdate();
+      void sidecarSendDigestFeedback(payload);
     },
     onToggleVoicePrompt: (target: "command_start" | "command_overlay") => {
       void toggleVoicePromptDictation(target, getAudioUiCallbacks());
@@ -10755,12 +11497,7 @@ async function handleExecuteCommandRoute(
       return;
     }
     if (cid === "lock") {
-      state.revealedPasswords = {};
-      lastManualLockAt = Date.now();
-      await sidecarLockProfile();
-      state.profileStatusMessage = t("main.profile_locked");
-      await syncAfterProfileAuthChange(false);
-      renderAllRegions();
+      await lockProfileFromUserAction();
       return;
     }
     if (cid === "brain") {
@@ -10778,6 +11515,16 @@ async function handleExecuteCommandRoute(
   }
 
   if (route.kind === "open_url" && route.url) {
+    void sidecarLogBehaviorEvent({
+      event_type: "typed_url",
+      domain: extractDomain(route.url),
+      url: route.url,
+      query: raw.trim().slice(0, 200),
+      subject_type: "url",
+      subject_key: extractDomain(route.url) || route.url,
+      weight: 2.5,
+      provenance: "user_typed",
+    });
     await startDirectBrowsing(route.url);
     return;
   }
@@ -10804,6 +11551,15 @@ async function handleExecuteCommandRoute(
 
   if (route.kind === "search_brain") {
     const q = (route.query ?? raw).trim();
+    if (q) {
+      void sidecarLogBehaviorEvent({
+        event_type: "typed_search",
+        query: q,
+        subject_type: "query",
+        weight: 3.0,
+        provenance: "user_typed",
+      });
+    }
     state.showBrainView = true;
     state.showKnowledgeView = false;
     state.brainSearchQuery = q;
@@ -10816,6 +11572,15 @@ async function handleExecuteCommandRoute(
 
   if (route.kind === "search_news") {
     const q = (route.query ?? "").trim();
+    if (q) {
+      void sidecarLogBehaviorEvent({
+        event_type: "typed_search",
+        query: q,
+        subject_type: "query",
+        weight: 3.0,
+        provenance: "user_typed",
+      });
+    }
     const newsConv =
       state.conversations.find((c) => c.origin === "news") ??
       (await apiEnsureNewsConversation());
@@ -10891,6 +11656,16 @@ async function handleExecuteCommandRoute(
 async function handleStartSubmission(raw: string): Promise<void> {
   const parsed = classifyStartInput(raw);
   if (parsed.kind === "url_only" && parsed.url) {
+    void sidecarLogBehaviorEvent({
+      event_type: "typed_url",
+      domain: extractDomain(parsed.url),
+      url: parsed.url,
+      query: raw.trim().slice(0, 200),
+      subject_type: "url",
+      subject_key: extractDomain(parsed.url) || parsed.url,
+      weight: 2.5,
+      provenance: "user_typed",
+    });
     await startDirectBrowsing(parsed.url);
     return;
   }
@@ -11728,6 +12503,7 @@ async function handleSendChatMessage(
     preopenedUrl?: string;
     effortOverride?: EffortLevel | string;
     minEffort?: EffortLevel | string;
+    noPersonalization?: boolean;
   }
 ): Promise<void> {
   const detailSnap = state.activeDetail;
@@ -11940,6 +12716,8 @@ async function handleSendChatMessage(
     renderViewportRegion();
   }
 
+  const streamAbortCtrl = new AbortController();
+  const unregisterStream = registerActiveStreamController(convId, streamAbortCtrl);
   try {
     if (navTabId && navUrl) {
       updateStreamingStatus(
@@ -11948,6 +12726,9 @@ async function handleSendChatMessage(
         "capturing"
       );
       await apiNavigateAndCaptureTab(navTabId, navUrl, 2200);
+      if (streamAbortCtrl.signal.aborted) {
+        throw new DOMException("Locked during request", "AbortError");
+      }
       workDetail = await apiGetConversation(convId);
       if (state.activeDetail?.conversation.id === convId) {
         state.activeDetail = workDetail;
@@ -11968,6 +12749,9 @@ async function handleSendChatMessage(
     if (shouldCaptureTabs) {
       updateStreamingStatus(convId, t("main.stream_capturing"), "capturing");
       await apiCaptureOpenTabs(convId);
+      if (streamAbortCtrl.signal.aborted) {
+        throw new DOMException("Locked during request", "AbortError");
+      }
       workDetail = await apiGetConversation(convId);
       if (state.activeDetail?.conversation.id === convId) {
         state.activeDetail = workDetail;
@@ -12012,9 +12796,26 @@ async function handleSendChatMessage(
               state.sourceStats[st.id] = st;
             }
           },
-        }
+        },
+        30000,
+        streamAbortCtrl.signal
       );
       const streamedNewsSoFar = stopStreamingProgress(convId);
+      if (res.aborted) {
+        const stopMarker = t("lock.stream_stopped");
+        const stoppedText = streamedNewsSoFar.trim()
+          ? `${streamedNewsSoFar.trimEnd()}\n\n${stopMarker}`
+          : stopMarker;
+        const savedMsg = await apiAddMessage(
+          convId,
+          "assistant",
+          stoppedText,
+          chosenModel,
+          JSON.stringify([])
+        );
+        await refreshCompletedConversation(convId, savedMsg.id);
+        return;
+      }
       if (res.source_stats) {
         for (const st of res.source_stats) {
           state.sourceStats[st.id] = st;
@@ -12070,8 +12871,23 @@ async function handleSendChatMessage(
         t("main.stream_web_search"),
         "web_search"
       );
-      const result = await sidecarRunAnswer(promptForModel, convId);
-      stopStreamingProgress(convId);
+      const result = await sidecarRunAnswer(promptForModel, convId, streamAbortCtrl.signal);
+      const partialAnswer = stopStreamingProgress(convId);
+      if (result.aborted) {
+        const stopMarker = t("lock.stream_stopped");
+        const stoppedText = partialAnswer.trim()
+          ? `${partialAnswer.trimEnd()}\n\n${stopMarker}`
+          : stopMarker;
+        const savedMsg = await apiAddMessage(
+          convId,
+          "assistant",
+          stoppedText,
+          chosenModel,
+          JSON.stringify([])
+        );
+        await refreshCompletedConversation(convId, savedMsg.id);
+        return;
+      }
       const extrasObj = {
         cited_sources: result.sources ?? [],
         findings: result.findings ?? [],
@@ -12274,6 +13090,7 @@ async function handleSendChatMessage(
       {
         effortOverride: sendOpts?.effortOverride,
         minEffort: sendOpts?.minEffort,
+        noPersonalization: sendOpts?.noPersonalization,
       },
       (artifacts) => {
         updateStreamingArtifacts(convId, artifacts);
@@ -12281,8 +13098,26 @@ async function handleSendChatMessage(
       inTabPanelNow,
       (cmds) => {
         void executeClientTabCommands(convId, cmds, executedClientCmdIdxs);
-      }
+      },
+      streamAbortCtrl.signal
     );
+
+    if (streamRes.aborted) {
+      const streamedSoFar = stopStreamingProgress(convId);
+      const stopMarker = t("lock.stream_stopped");
+      const stoppedText = streamedSoFar.trim()
+        ? `${streamedSoFar.trimEnd()}\n\n${stopMarker}`
+        : stopMarker;
+      const savedMsg = await apiAddMessage(
+        convId,
+        "assistant",
+        stoppedText,
+        streamRes.effective_model || chosenModel,
+        JSON.stringify(streamRes.source_ids ?? [])
+      );
+      await refreshCompletedConversation(convId, savedMsg.id);
+      return;
+    }
 
     if (streamRes.routing_info?.effort_level) {
       state.lastEffortByConv[convId] = streamRes.routing_info.effort_level;
@@ -12354,6 +13189,9 @@ async function handleSendChatMessage(
     if (streamRes.cloud_private_disclosure) {
       extrasPayload.cloud_private_disclosure = streamRes.cloud_private_disclosure;
     }
+    if (streamRes.search_rewrites && streamRes.search_rewrites.length > 0) {
+      extrasPayload.search_rewrites = streamRes.search_rewrites;
+    }
     const routingSugs = streamRes.routing_info?.suggestions;
     if (routingSugs && routingSugs.length > 0) {
       extrasPayload.routing_suggestions = routingSugs;
@@ -12403,6 +13241,9 @@ async function handleSendChatMessage(
     }
     if (streamRes.cloud_private_disclosure) {
       state.messageCloudDisclosures[savedMsg.id] = streamRes.cloud_private_disclosure;
+    }
+    if (streamRes.search_rewrites && streamRes.search_rewrites.length > 0) {
+      state.messageSearchRewrites[savedMsg.id] = streamRes.search_rewrites;
     }
     if (routingSugs && routingSugs.length > 0) {
       state.messageRoutingSuggestions[savedMsg.id] = routingSugs;
@@ -12506,7 +13347,25 @@ async function handleSendChatMessage(
       })();
     }
   } catch (err) {
-    stopStreamingProgress(convId);
+    const partial = stopStreamingProgress(convId);
+    if (
+      streamAbortCtrl.signal.aborted ||
+      (err instanceof Error && err.name === "AbortError")
+    ) {
+      const stopMarker = t("lock.stream_stopped");
+      const stoppedText = partial.trim()
+        ? `${partial.trimEnd()}\n\n${stopMarker}`
+        : stopMarker;
+      const savedMsg = await apiAddMessage(
+        convId,
+        "assistant",
+        stoppedText,
+        chosenModel,
+        JSON.stringify([])
+      );
+      await refreshCompletedConversation(convId, savedMsg.id);
+      return;
+    }
     pushClientUiError("chat_turn", String(err));
     await apiAddMessage(
       convId,
@@ -12516,6 +13375,8 @@ async function handleSendChatMessage(
       JSON.stringify([])
     );
     await refreshCompletedConversation(convId);
+  } finally {
+    unregisterStream();
   }
 }
 
@@ -12562,6 +13423,9 @@ async function openEmailMessageTab(
     }
     if (m.cloud_private_disclosure && !state.messageCloudDisclosures[m.id]) {
       state.messageCloudDisclosures[m.id] = m.cloud_private_disclosure;
+    }
+    if (m.search_rewrites && m.search_rewrites.length > 0 && !state.messageSearchRewrites[m.id]) {
+      state.messageSearchRewrites[m.id] = m.search_rewrites;
     }
     if (m.routing_suggestions && m.routing_suggestions.length > 0 && !state.messageRoutingSuggestions[m.id]) {
       state.messageRoutingSuggestions[m.id] = m.routing_suggestions;

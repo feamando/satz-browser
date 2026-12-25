@@ -1,6 +1,7 @@
 pub mod audio_capture;
 pub mod db;
 pub mod device_auth;
+pub mod lock_monitor;
 pub mod notifications;
 pub mod webview_manager;
 
@@ -30,8 +31,8 @@ use webview_manager::{
     control_tab_webview_impl, extract_tab_translation_dom_impl, focus_webview_impl,
     get_audio_state_snapshot, navigate_and_capture_tab_impl, navigate_tab_webview_impl,
     resync_fullscreen_webview_bounds, run_tab_action_impl, run_tab_unsubscribe_actor_impl,
-    start_webview_bridge, sync_tab_webviews_impl, AudioStateChangedPayload, TabActionPayload,
-    TabBoundsSpec, WebviewManagerState,
+    start_dwell_tracker_loop, start_webview_bridge, sync_tab_webviews_impl,
+    AudioStateChangedPayload, TabActionPayload, TabBoundsSpec, WebviewManagerState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,14 +251,77 @@ fn notifications_set_active_profile(
     app: AppHandle,
     db: State<'_, DbState>,
     hub: State<'_, NotificationHub>,
+    mon: State<'_, lock_monitor::LockMonitor>,
     profile_id: Option<String>,
 ) -> Result<i64, String> {
-    hub.set_active_profile(profile_id);
+    let clean_pid = profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if clean_pid.is_some() {
+        mon.set_locked(&app, false);
+    }
+    hub.set_active_profile(clean_pid);
     let unread = hub.unread_count(&db)?;
     let settings = db.get_notification_settings().map_err(|e| e.to_string())?;
     let sink = TauriNotificationSink { app };
     notifications::NotificationEventSink::update_app_badge(&sink, unread, &settings);
     Ok(unread)
+}
+
+#[tauri::command]
+fn lock_app(
+    app: AppHandle,
+    mon: State<'_, lock_monitor::LockMonitor>,
+    reason: Option<String>,
+) -> bool {
+    mon.trigger_lock(&app, reason.as_deref());
+    true
+}
+
+#[tauri::command]
+fn lock_monitor_config_get(mon: State<'_, lock_monitor::LockMonitor>) -> lock_monitor::LockConfig {
+    mon.config()
+}
+
+#[tauri::command]
+fn lock_monitor_config_set(
+    mon: State<'_, lock_monitor::LockMonitor>,
+    config: lock_monitor::LockConfig,
+) -> lock_monitor::LockConfig {
+    mon.set_config(config)
+}
+
+#[tauri::command]
+fn lock_monitor_set_recording(mon: State<'_, lock_monitor::LockMonitor>, active: bool) {
+    mon.set_recording(active);
+}
+
+#[tauri::command]
+fn lock_monitor_set_locked(
+    app: AppHandle,
+    mon: State<'_, lock_monitor::LockMonitor>,
+    locked: bool,
+) {
+    mon.set_locked(&app, locked);
+}
+
+#[tauri::command]
+fn lock_monitor_stay_unlocked(app: AppHandle, mon: State<'_, lock_monitor::LockMonitor>) {
+    mon.stay_unlocked(&app);
+}
+
+#[tauri::command]
+fn lock_monitor_ack_flush(mon: State<'_, lock_monitor::LockMonitor>, token: String) -> bool {
+    mon.ack_flush(token.trim())
+}
+
+#[tauri::command]
+fn lock_monitor_power_idle_state(
+    mon: State<'_, lock_monitor::LockMonitor>,
+) -> lock_monitor::PowerIdleSnapshot {
+    lock_monitor::get_power_idle_snapshot(&mon)
 }
 
 #[tauri::command]
@@ -549,8 +613,9 @@ fn audio_stop_capture(audio: State<'_, AudioCaptureState>) -> Result<(), String>
 }
 
 #[tauri::command]
-fn list_conversations(db: State<'_, DbState>) -> Result<Vec<Conversation>, String> {
-    db.list_conversations().map_err(|e| e.to_string())
+fn list_conversations(db: State<'_, DbState>, scope: Option<String>) -> Result<Vec<Conversation>, String> {
+    db.list_conversations_scoped(scope.as_deref().unwrap_or("saved"))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -576,8 +641,19 @@ fn create_conversation(
     db: State<'_, DbState>,
     title: String,
     origin: Option<String>,
+    ephemeral: Option<bool>,
 ) -> Result<Conversation, String> {
-    db.create_conversation(&title, origin.as_deref().unwrap_or("chat"))
+    db.create_conversation_with_ephemeral(
+        &title,
+        origin.as_deref().unwrap_or("chat"),
+        ephemeral.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_ephemeral_conversations(db: State<'_, DbState>) -> Result<usize, String> {
+    db.delete_ephemeral_conversations()
         .map_err(|e| e.to_string())
 }
 
@@ -3032,6 +3108,7 @@ fn setup_app_menu_accelerators(app: &tauri::App) -> tauri::Result<()> {
         ("find_in_page", "Find in Page", "CmdOrCtrl+F"),
         ("find_next", "Find Next", "CmdOrCtrl+G"),
         ("find_previous", "Find Previous", "CmdOrCtrl+Shift+G"),
+        ("lock_satz", "Lock Satz", "CmdOrCtrl+Alt+L"),
     ];
 
     let mut app_submenu_builder = SubmenuBuilder::new(app, "satz");
@@ -3073,7 +3150,11 @@ fn setup_app_menu_accelerators(app: &tauri::App) -> tauri::Result<()> {
             if webview_manager::should_focus_main_for_shortcut(ev_id) {
                 let _ = focus_webview_impl(app_handle, None);
             }
-            let _ = app_handle.emit("menu-shortcut", ev_id);
+            if ev_id == "lock_satz" {
+                lock_monitor::trigger_lock_from_shortcut(app_handle);
+            } else {
+                let _ = app_handle.emit("menu-shortcut", ev_id);
+            }
         }
     });
 
@@ -3453,6 +3534,7 @@ fn app_ipc_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         toggle_pin_conversation,
         archive_conversation,
         delete_conversation,
+        delete_ephemeral_conversations,
         open_tab,
         close_tab,
         reorder_tabs,
@@ -3520,6 +3602,14 @@ fn app_ipc_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         notifications_telemetry_snapshot,
         notifications_set_feature_enabled,
         notifications_resolve_permission_request,
+        lock_app,
+        lock_monitor_config_get,
+        lock_monitor_config_set,
+        lock_monitor_set_recording,
+        lock_monitor_set_locked,
+        lock_monitor_stay_unlocked,
+        lock_monitor_ack_flush,
+        lock_monitor_power_idle_state,
     ];
     handler(invoke)
 }
@@ -3657,6 +3747,11 @@ pub fn run() {
             });
             app.manage(AudioCaptureState::default());
             app.manage(DropAllowlistState::default());
+            let lock_monitor = lock_monitor::LockMonitor::new();
+            lock_monitor.start(app.handle().clone());
+            lock_monitor.start_os_observers(app.handle().clone());
+            app.manage(lock_monitor);
+            start_dwell_tracker_loop(app.handle().clone());
 
             // Hourly notification retention purge (30 days / 1,000 rows default)
             let app_handle_retention = app.handle().clone();
@@ -3756,6 +3851,9 @@ pub fn run() {
                 if let Some(hub) = app_handle.try_state::<NotificationHub>() {
                     hub.set_window_focused(focused);
                 }
+                if let Some(mon) = app_handle.try_state::<lock_monitor::LockMonitor>() {
+                    mon.set_window_focused(focused);
+                }
             }
             RunEvent::WindowEvent {
                 ref label,
@@ -3779,6 +3877,9 @@ pub fn run() {
                 _ => {}
             }
             RunEvent::Exit => {
+                if let Some(db) = app_handle.try_state::<DbState>() {
+                    let _ = db.delete_ephemeral_conversations();
+                }
                 if let Some(audio) = app_handle.try_state::<AudioCaptureState>() {
                     let _ = audio.stop_capture();
                 }
@@ -4268,7 +4369,12 @@ mod tests {
         )
         .unwrap();
         let sec = conf_json.get("app").and_then(|a| a.get("security")).unwrap();
-        assert_eq!(sec.get("freezePrototype"), Some(&serde_json::json!(true)));
+        // Tauri injects its freezePrototype script into every webview, including website tabs, where a frozen
+        // Object.prototype breaks real sites (YouTube, video.js players). The freeze lives in the app UI's
+        // `public/boot.js` instead, so it applies to the main Satz window only.
+        assert_eq!(sec.get("freezePrototype"), Some(&serde_json::json!(false)));
+        let boot_js = std::fs::read_to_string(manifest_dir.join("../public/boot.js")).unwrap();
+        assert!(boot_js.contains("Object.freeze(Object.prototype)"));
         let csp = sec.get("csp").and_then(|v| v.as_str()).unwrap_or("");
         assert!(csp.contains("object-src 'none'"));
         assert!(csp.contains("base-uri 'none'"));

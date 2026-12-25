@@ -48,9 +48,19 @@ jobs:
           node-version: 22
           cache: "npm"
 
-      - name: Install frontend dependencies & verify TypeScript/Vite/i18n
+      - name: Install frontend dependencies (retry transient npm crashes)
+        shell: bash
         run: |
-          npm ci
+          for attempt in 1 2 3; do
+            if npm ci --no-audit --no-fund; then exit 0; fi
+            echo "npm ci failed on attempt ${attempt}; retrying in 20s"
+            rm -rf node_modules
+            sleep 20
+          done
+          exit 1
+
+      - name: Verify TypeScript/Vite/i18n
+        run: |
           npm run build
           node scripts/i18n_extract.mjs --check
           node scripts/shop_capture_check.mjs

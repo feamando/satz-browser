@@ -5,6 +5,7 @@ import {
   apiAudioStartCapture,
   apiAudioStopCapture,
   apiIngestInternalNotification,
+  apiLockMonitorSetRecording,
   sidecarAudioPauseSession,
   sidecarAudioResumeSession,
   sidecarAudioStartSession,
@@ -16,8 +17,9 @@ import {
 import { icon } from "./design-system/icons";
 import { t } from "./i18n";
 import { appendLiveSegmentToNotesDom, refreshNotesWorkspace } from "./notes";
-import { escapeHtml, formatClockSecs, isNotificationsV1Enabled, state } from "./state";
-import type { AudioLevelEvent, AudioRecordingMode, NoteDetail } from "./types";
+import { escapeHtml, formatClockSecs, isAppLocked, isNotificationsV1Enabled, state } from "./state";
+import type { AudioLevelEvent, AudioRecordingMode, NoteDetail, NoteTranscriptSegment } from "./types";
+import type { PendingNoteSaveSnapshot } from "./notes_v2";
 
 export interface AudioUiCallbacks {
   onRenderAll: () => void;
@@ -37,6 +39,7 @@ let audioClockTimer: number | null = null;
 let whisperPollTimer: number | null = null;
 let whisperPendingStartFn: (() => void) | null = null;
 let levelUnlisten: UnlistenFn | null = null;
+let activeRecordingSegments: NoteTranscriptSegment[] = [];
 
 export async function initAudioCaptureListeners(cb: AudioUiCallbacks): Promise<void> {
   if (!levelUnlisten) {
@@ -67,6 +70,7 @@ export async function initAudioCaptureListeners(cb: AudioUiCallbacks): Promise<v
     state.whisperStatus = st;
     if (st.active_session && (st.active_session.state === "recording" || st.active_session.state === "paused")) {
       state.audioRecording = st.active_session;
+      void apiLockMonitorSetRecording(true);
       ensureAudioClockRunning();
       cb.onRenderChrome();
     }
@@ -174,7 +178,7 @@ export function closeWhisperSetupModal(cb: AudioUiCallbacks): void {
 
 export function renderWhisperSetupModal(cb: AudioUiCallbacks): void {
   const existing = document.getElementById("whisper-setup-overlay");
-  if (!state.whisperPromptModalOpen) {
+  if (!state.whisperPromptModalOpen || isAppLocked()) {
     existing?.remove();
     return;
   }
@@ -369,6 +373,7 @@ export async function startRecordingFlow(
 
       const sess = started.session;
       state.audioRecording = sess;
+      void apiLockMonitorSetRecording(true);
       state.audioMicRms = 0;
       state.audioSystemRms = 0;
       if (opts?.voiceTarget) {
@@ -391,10 +396,12 @@ export async function startRecordingFlow(
       audioStreamAbort?.abort();
       const ac = new AbortController();
       audioStreamAbort = ac;
+      activeRecordingSegments = [];
       void sidecarStreamAudioSession(
         sess.session_id,
         (ev) => {
           if (ev.type === "segment" && ev.segment) {
+            activeRecordingSegments.push(ev.segment);
             if (sess.note_id) {
               appendLiveSegmentToNotesDom(sess.note_id, ev.segment);
             }
@@ -424,6 +431,7 @@ export async function startRecordingFlow(
         audioStreamAbort = null;
         await sidecarAudioStopSession(sess.session_id, false);
         state.audioRecording = null;
+        void apiLockMonitorSetRecording(false);
         state.audioVoiceTarget = null;
         cb.onToast(String(capErr || t("voice.start_failed")), "danger");
         cb.onRenderAll();
@@ -471,8 +479,10 @@ export async function stopRecordingFlow(cb: AudioUiCallbacks): Promise<void> {
 
   audioStreamAbort?.abort();
   audioStreamAbort = null;
+  activeRecordingSegments = [];
   stopAudioClock();
   state.audioRecording = null;
+  void apiLockMonitorSetRecording(false);
   state.audioMicRms = 0;
   state.audioSystemRms = 0;
   state.audioVoiceTarget = null;
@@ -500,6 +510,91 @@ export async function stopRecordingFlow(cb: AudioUiCallbacks): Promise<void> {
     return;
   }
   cb.onRenderAll();
+}
+
+export async function captureAndFinalizeRecordingBeforeLock(
+  budgetMs: number
+): Promise<{
+  pendingNoteFallback?: PendingNoteSaveSnapshot;
+  voiceDraftFallback?: { target: "chat" | "command_start" | "command_overlay"; text: string };
+} | null> {
+  const rec = state.audioRecording;
+  if (!rec) return null;
+
+  const sid = rec.session_id;
+  const isNoteRec = rec.mode === "meeting" || rec.mode === "thought";
+  const voiceTgt = state.audioVoiceTarget ? { ...state.audioVoiceTarget } : null;
+  const segments = [...activeRecordingSegments];
+  const segmentLines = segments.map((s) => s.text.trim()).filter(Boolean);
+
+  audioStreamAbort?.abort();
+  audioStreamAbort = null;
+  activeRecordingSegments = [];
+  stopAudioClock();
+  state.audioRecording = null;
+  void apiLockMonitorSetRecording(false);
+  state.audioMicRms = 0;
+  state.audioSystemRms = 0;
+  state.audioVoiceTarget = null;
+
+  await apiAudioStopCapture().catch(() => {});
+
+  if (isNoteRec) {
+    try {
+      const stopResult = await Promise.race([
+        sidecarAudioStopSession(sid, true),
+        new Promise<{ ok: false; timedOut: true }>((resolve) => {
+          window.setTimeout(() => resolve({ ok: false, timedOut: true }), Math.max(100, budgetMs));
+        }),
+      ]);
+      if ("ok" in stopResult && stopResult.ok && stopResult.note) {
+        state.notesSelectedId = stopResult.note.note_id;
+        state.notesActiveDetail = stopResult.note;
+        return {};
+      }
+    } catch {
+      // Fall through to pending-note queue snapshot
+    }
+    const bodyText = segmentLines.join("\n");
+    const activeDetail =
+      state.notesActiveDetail && state.notesActiveDetail.note_id === rec.note_id
+        ? state.notesActiveDetail
+        : null;
+    const combinedBody = [activeDetail?.notes_body ?? "", bodyText]
+      .filter((part) => Boolean(part.trim()))
+      .join("\n\n");
+    return {
+      pendingNoteFallback: {
+        note_id: rec.note_id || activeDetail?.note_id || "",
+        title: activeDetail?.title || rec.note_slug || t("notes.untitled"),
+        notes_body: combinedBody,
+        blocks: combinedBody ? [{ type: "text", text: combinedBody }] : [],
+        tags: [...(activeDetail?.tags ?? [])],
+        kind: rec.mode === "meeting" ? "meeting" : "voice",
+        schema_version: 2,
+        transcript: segments,
+      },
+    };
+  }
+
+  let dictated = voiceTgt?.partialText?.trim() || "";
+  try {
+    const stopResult = await Promise.race([
+      sidecarAudioStopSession(sid, false),
+      new Promise<{ ok: false }>((resolve) => {
+        window.setTimeout(() => resolve({ ok: false }), Math.max(100, Math.min(budgetMs, 400)));
+      }),
+    ]);
+    if ("ok" in stopResult && stopResult.ok && "transcript_text" in stopResult && stopResult.transcript_text) {
+      dictated = stopResult.transcript_text.trim() || dictated;
+    }
+  } catch {
+    // Keep partial text
+  }
+  if (voiceTgt && dictated) {
+    return { voiceDraftFallback: { target: voiceTgt.target, text: dictated } };
+  }
+  return {};
 }
 
 export async function toggleVoicePromptDictation(

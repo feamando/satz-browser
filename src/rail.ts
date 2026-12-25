@@ -14,7 +14,9 @@ import {
   extractDomain,
   formatRelativeTime,
   getResolvedTheme,
+  isAppLocked,
   isConvStreaming,
+  isGuestSession,
   isNotifDndCurrentlyActive,
   isNotificationsV1Enabled,
   MOD_LABEL,
@@ -131,9 +133,17 @@ function paintWordmark(): void {
 export function renderRail(actions: RailActions): void {
   const container = document.getElementById("region-rail");
   if (!container) return;
+  if (isAppLocked()) {
+    container.innerHTML = "";
+    return;
+  }
 
   const q = state.railFilter.trim().toLowerCase();
+  const guestActive = isGuestSession();
   const visibleConvs = state.conversations.filter((c) => {
+    if (guestActive && !c.ephemeral) {
+      return false;
+    }
     // Settings & sub-workspaces are opened from dedicated buttons rather than duplicating in the rail.
     if (
       c.origin === "settings" ||
@@ -176,14 +186,18 @@ export function renderRail(actions: RailActions): void {
   const isUnlocked = Boolean(profile?.unlocked && profile?.active_profile);
   const profileName = isUnlocked
     ? profile?.active_profile?.name || t("rail.profile_title", { name: "" }).trim()
-    : !hasProfiles
-      ? t("onboard.demo_rail_label")
-      : t("rail.locked");
+    : guestActive
+      ? t("rail.guest_badge")
+      : !hasProfiles
+        ? t("onboard.demo_rail_label")
+        : t("rail.locked");
   const avatarInitial = isUnlocked
     ? (profileName.trim()[0] || "S").toUpperCase()
-    : !hasProfiles
-      ? "D"
-      : "L";
+    : guestActive
+      ? "G"
+      : !hasProfiles
+        ? "D"
+        : "L";
 
   const totalMailUnread =
     state.mailAccounts.length > 0
@@ -425,7 +439,10 @@ export function renderRail(actions: RailActions): void {
           </div>
         </section>
 
-        <section class="sec-block disc ${acc.sources ? "is-open" : ""}" data-acc="sources">
+        ${
+          guestActive
+            ? ""
+            : `<section class="sec-block disc ${acc.sources ? "is-open" : ""}" data-acc="sources">
           <div class="sec-head-row">
             <button class="disc-trigger" type="button" data-acc-toggle="sources" data-onboard-anchor="bookmarks" aria-expanded="${acc.sources ? "true" : "false"}" title="${escapeHtml(t("rail.bookmarks_title"))}">
               <span class="sec-label">${escapeHtml(t("rail.saved"))}</span>
@@ -454,7 +471,8 @@ export function renderRail(actions: RailActions): void {
               </div>
             </div>
           </div>
-        </section>
+        </section>`
+        }
 
         <section class="sec-block disc ${acc.conversations ? "is-open" : ""}" data-acc="conversations">
           <div class="sec-head-row">
@@ -623,6 +641,11 @@ export function renderRail(actions: RailActions): void {
             ${icon("feedback")}
           </button>
         </div>
+        ${
+          guestActive
+            ? `<button id="rail-guest-signin-btn" class="btn btn--s btn--secondary" type="button">${escapeHtml(t("rail.guest_signin"))}</button>`
+            : ""
+        }
         <button
           id="rail-profile-btn"
           class="prof ${state.profileUnlocking ? "unlocking" : ""}"
@@ -928,6 +951,14 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
       state.notifFeedMenuOpen = false;
       actions.onOpenFeedbackModal?.();
       scheduleWebviewLayoutSync();
+    });
+
+  container
+    .querySelector("#rail-guest-signin-btn")
+    ?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.profileMenuOpen = false;
+      actions.onOpenProfileUnlock?.();
     });
 
   container

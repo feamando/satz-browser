@@ -272,6 +272,7 @@ impl NotificationRateLimiter {
 pub struct NotificationHub {
     feature_enabled: AtomicBool,
     window_focused: AtomicBool,
+    app_locked: AtomicBool,
     os_hint_emitted: AtomicBool,
     active_profile_id: Mutex<Option<String>>,
     rate_limiter: Mutex<NotificationRateLimiter>,
@@ -839,6 +840,7 @@ impl NotificationHub {
         Self {
             feature_enabled: AtomicBool::new(true),
             window_focused: AtomicBool::new(true),
+            app_locked: AtomicBool::new(false),
             os_hint_emitted: AtomicBool::new(false),
             active_profile_id: Mutex::new(None),
             rate_limiter: Mutex::new(NotificationRateLimiter::default()),
@@ -856,6 +858,37 @@ impl NotificationHub {
 
     pub fn is_window_focused(&self) -> bool {
         self.window_focused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_app_locked(&self, locked: bool) {
+        self.app_locked.store(locked, Ordering::Relaxed);
+    }
+
+    pub fn is_app_locked(&self) -> bool {
+        self.app_locked.load(Ordering::Relaxed)
+    }
+
+    pub fn redact_row_for_locked_os(row: &NotificationRow) -> NotificationRow {
+        NotificationRow {
+            id: row.id.clone(),
+            created_at: row.created_at.clone(),
+            source_kind: "system".to_string(),
+            source_id: "satz".to_string(),
+            origin: String::new(),
+            profile_id: row.profile_id.clone(),
+            conversation_id: None,
+            tab_id: None,
+            page_url: String::new(),
+            title: "Satz: new notification".to_string(),
+            body: String::new(),
+            tag: row.tag.clone(),
+            require_interaction: row.require_interaction,
+            silent: row.silent,
+            read_at: row.read_at.clone(),
+            dismissed_at: row.dismissed_at.clone(),
+            clicked_at: row.clicked_at.clone(),
+            removed_at: row.removed_at.clone(),
+        }
     }
 
     pub fn mark_os_hint_emitted(&self) -> bool {
@@ -1176,9 +1209,13 @@ impl NotificationHub {
             .unread_notification_count(active_prof.as_deref())
             .map_err(|e| e.to_string())?;
 
+        let app_locked = self.is_app_locked();
         let dnd_active = is_dnd_active(&settings, now_secs);
-        let show_banner =
-            settings.master_enabled && settings.banners_enabled && !dnd_active && !input.is_tab_fullscreen;
+        let show_banner = !app_locked
+            && settings.master_enabled
+            && settings.banners_enabled
+            && !dnd_active
+            && !input.is_tab_fullscreen;
         let show_os = should_show_os_notification(
             &settings,
             input.is_window_focused,
@@ -1196,7 +1233,12 @@ impl NotificationHub {
         });
         sink.update_app_badge(unread_count, &settings);
         if show_os {
-            sink.show_os(&saved_row, &settings);
+            let os_item = if app_locked {
+                Self::redact_row_for_locked_os(&saved_row)
+            } else {
+                saved_row.clone()
+            };
+            sink.show_os(&os_item, &settings);
         }
 
         // Note: `activator.navigate_to_notification` is intentionally NEVER called here.
@@ -2185,5 +2227,99 @@ mod tests {
         let t2 = build_win_toast_tag("notif-1234567890-abcdef");
         assert_eq!(t1, t2);
         assert_eq!(t1.len(), 16);
+    }
+
+    #[test]
+    fn test_locked_state_redacts_os_notification_and_suppresses_banner() {
+        let dir = std::env::temp_dir().join(format!(
+            "satz-notif-lock-redact-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = DbState::init(dir.join("satz.db")).expect("db init");
+        let mut settings = db.get_notification_settings().unwrap();
+        settings.os_enabled = true;
+        settings.banners_enabled = true;
+        db.set_notification_settings(&settings).unwrap();
+
+        #[derive(Default)]
+        struct CaptureSink {
+            shown_os: Mutex<Vec<NotificationRow>>,
+            emitted: Mutex<Vec<NotificationAddedPayload>>,
+        }
+        impl NotificationEventSink for CaptureSink {
+            fn emit_added(&self, payload: &NotificationAddedPayload) {
+                self.emitted.lock().unwrap().push(payload.clone());
+            }
+            fn show_os(&self, item: &NotificationRow, _s: &NotificationSettings) {
+                self.shown_os.lock().unwrap().push(item.clone());
+            }
+            fn withdraw_os(&self, _ids: &[String]) {}
+            fn update_app_badge(&self, _unread_count: i64, _s: &NotificationSettings) {}
+        }
+        struct NoopActivator;
+        impl NotificationActivator for NoopActivator {
+            fn navigate_to_notification(&self, _res: &NotificationActivateResult) {}
+            fn notify_page_event(&self, _tab_id: &str, _notif_id: &str, _event_name: &str) {}
+        }
+
+        let hub = NotificationHub::new();
+        hub.set_window_focused(false);
+        hub.set_app_locked(true);
+        let sink = CaptureSink::default();
+        let activator = NoopActivator;
+
+        let input = NotificationIngestInput {
+            source_kind: "mail".to_string(),
+            source_id: "acct-1".to_string(),
+            native_origin: Some("https://mail.private.example".to_string()),
+            profile_id: None,
+            conversation_id: Some("sys-mail".to_string()),
+            tab_id: Some("tab-1".to_string()),
+            page_url: "https://mail.private.example/msg/42".to_string(),
+            title: "Secret M&A Closing Subject".to_string(),
+            body: "Confidential body details here".to_string(),
+            tag: "mail-secret-1".to_string(),
+            require_interaction: false,
+            silent: false,
+            is_same_origin_frame: true,
+            page_notif_id: None,
+            is_window_focused: false,
+            is_tab_fullscreen: false,
+        };
+        let out = hub
+            .ingest_with_clock_and_adapters(&db, input, Some(1_700_000_000_000), &sink, &activator)
+            .expect("ingest succeeds");
+        match out {
+            IngestOutcome::Accepted {
+                show_banner,
+                show_os,
+                item,
+                ..
+            } => {
+                assert!(!show_banner, "banners must be suppressed while locked");
+                assert!(show_os);
+                assert_eq!(item.title, "Secret M&A Closing Subject");
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+
+        // Full item preserved in DB for feed after unlock
+        let (items, _cursor, _more) = db.list_notifications(None, 10, "all", None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Secret M&A Closing Subject");
+
+        // OS notification sink received strictly redacted text
+        let os_calls = sink.shown_os.lock().unwrap();
+        assert_eq!(os_calls.len(), 1);
+        assert_eq!(os_calls[0].title, "Satz: new notification");
+        assert!(os_calls[0].body.is_empty());
+        assert!(os_calls[0].origin.is_empty());
+        assert!(os_calls[0].page_url.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

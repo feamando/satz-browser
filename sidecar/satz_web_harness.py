@@ -1969,9 +1969,14 @@ class WebSearchSessionHarness:
         in_tab_panel: bool = False,
         private_source_kinds: set[str] | list[str] | tuple[str, ...] | None = None,
         fence_nonce: str = "",
+        ephemeral: bool = False,
+        no_personalization: bool = False,
     ) -> None:
         self.runtime = runtime
         self.turn_fence_nonce: str = re.sub(r"[^A-Za-z0-9_-]", "", str(fence_nonce or "")) or secrets.token_hex(8)
+        self.ephemeral = bool(ephemeral)
+        self.no_personalization = bool(no_personalization)
+        self.search_rewrites: list[dict[str, Any]] = []
         self.combined_sources = combined_sources
         self.hydrated_sources = hydrated_sources
         self.used_source_ids = used_source_ids
@@ -2868,11 +2873,36 @@ class WebSearchSessionHarness:
             return {"ok": False, "error": "Empty search query.", "results": []}
 
         scrubbed_q = self.runtime.brain.scrub_pii_for_external_query(raw_q).strip() or raw_q
+        rw_meta: dict[str, Any] = {"was_rewritten": False, "original_query": scrubbed_q, "rewritten_query": scrubbed_q, "appended_terms": [], "chip_text": ""}
+        try:
+            from satz_profile_context import search_rewrite
+
+            rw_meta = search_rewrite(
+                self.runtime,
+                scrubbed_q,
+                origin=getattr(self, "conversation_origin", "chat"),
+                ephemeral=bool(getattr(self, "ephemeral", False)),
+                guest=bool(getattr(self.runtime, "guest_session", False)),
+                no_personalization=bool(getattr(self, "no_personalization", False)),
+            )
+            if rw_meta.get("was_rewritten"):
+                scrubbed_q = str(rw_meta["rewritten_query"])
+                self.search_rewrites.append(
+                    {
+                        "original": str(rw_meta["original_query"]),
+                        "rewritten": scrubbed_q,
+                        "terms": list(rw_meta.get("appended_terms") or []),
+                        "chip_text": str(rw_meta["chip_text"]),
+                    }
+                )
+        except Exception:
+            pass
         try:
             limit = max(1, min(int(float(max_results or DEFAULT_WEB_SEARCH_RESULTS)), MAX_WEB_SEARCH_RESULTS))
         except (TypeError, ValueError):
             limit = DEFAULT_WEB_SEARCH_RESULTS
-        self._emit_status(f"searching web for '{scrubbed_q[:52]}'...", "web_search")
+        status_txt = str(rw_meta["chip_text"]) if rw_meta.get("was_rewritten") else f"searching web for '{scrubbed_q[:52]}'..."
+        self._emit_status(status_txt, "web_search")
 
         web_obj = self.runtime.web
         web_lock = getattr(self.runtime, "web_lock", None) or nullcontext()
@@ -3159,6 +3189,10 @@ class WebSearchSessionHarness:
         out_dict: dict[str, Any] = {
             "ok": True,
             "query_used": scrubbed_q,
+            "original_query": str(rw_meta.get("original_query") or raw_q),
+            "rewritten": bool(rw_meta.get("was_rewritten")),
+            "appended_terms": list(rw_meta.get("appended_terms") or []),
+            "chip_text": str(rw_meta.get("chip_text") or ""),
             "search_backend": backend_used or "ddgs",
             "result_count": len(out_results),
             "results": out_results,

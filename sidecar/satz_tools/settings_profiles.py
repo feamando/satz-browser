@@ -228,3 +228,107 @@ def settings_prepare_unlock_or_switch_profile(
         },
         "ui_cards": [card],
     }
+
+
+@satz_tool(
+    name="settings_get_lock_settings",
+    domain="settings",
+    mode="read",
+    mcp_safe=True,
+    description=(
+        "Read the current global auto-lock and screen-lock settings (autolock_minutes, lock_on_sleep, "
+        "keep_unlocked_media, and backstop_minutes). Read-only: lock settings can only be changed directly by the user "
+        "in Settings > Profiles & Security."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {},
+        "required": [],
+    },
+)
+def settings_get_lock_settings(runtime: Any, session: Any = None) -> dict[str, Any]:
+    cfg = runtime.passwords.get_autolock_settings()
+    mins = int(cfg.get("autolock_minutes", 30))
+    timeout_label = "Never" if mins <= 0 else f"{mins} min"
+    sleep_label = "On" if cfg.get("lock_on_sleep", True) else "Off"
+    media_label = "On" if cfg.get("keep_unlocked_media", True) else "Off"
+    card = {
+        "id": f"card_{secrets.token_hex(4)}",
+        "kind": "settings_status_card",
+        "title": "Lock settings",
+        "subtitle": (
+            f"Auto-lock: {timeout_label} · Sleep & screen lock: {sleep_label} · "
+            f"Keep unlocked for visible media: {media_label}"
+        ),
+        "data": {
+            "section": "profiles",
+            "open_lock_settings": True,
+            "lock_settings": cfg,
+            "user_controlled_only": True,
+        },
+    }
+    return {
+        "model_payload": {
+            "ok": True,
+            "lock_settings": cfg,
+            "user_controlled_only": True,
+            "note": "Lock settings are user-controlled only in Settings > Profiles & Security -> Lock.",
+            "ui_card_emitted": "settings_status_card",
+        },
+        "ui_cards": [card],
+    }
+
+
+@satz_tool(
+    name="settings_get_personalization",
+    domain="settings",
+    mode="read",
+    mcp_safe=True,
+    description=(
+        "Read the current Profile & personalization settings (learn_from_activity, share_interest_summary_cloud, "
+        "search_personalization, mail_notes_summary_mode, interest_count). Read-only: personalization settings "
+        "and learned interests reset can only be changed directly by the user in Settings > Profiles & Security."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {},
+        "required": [],
+    },
+)
+def settings_get_personalization(runtime: Any, session: Any = None) -> dict[str, Any]:
+    from satz_profile_context import get_personalization_prefs
+
+    prefs = get_personalization_prefs(runtime)
+    learn_label = "On" if prefs.get("learn_from_activity", True) else "Paused"
+    cloud_label = "On" if prefs.get("share_interest_summary_cloud", True) else "Off"
+    search_label = "On" if prefs.get("search_personalization", True) else "Off"
+    mode_label = (
+        "Local only"
+        if prefs.get("mail_notes_summary_mode") == "local_only"
+        else "Use selected model (may be cloud)"
+    )
+    card = {
+        "id": f"card_{secrets.token_hex(4)}",
+        "kind": "settings_status_card",
+        "title": "Profile & personalization",
+        "subtitle": (
+            f"Learn from activity: {learn_label} · Cloud interest summary: {cloud_label} · "
+            f"Search personalization: {search_label} · Mail/Notes summaries: {mode_label}"
+        ),
+        "data": {
+            "section": "profiles",
+            "open_personalization_settings": True,
+            "personalization": prefs,
+            "user_controlled_only": True,
+        },
+    }
+    return {
+        "model_payload": {
+            "ok": True,
+            "personalization": prefs,
+            "user_controlled_only": True,
+            "note": "Profile & personalization controls are user-controlled only in Settings > Profile & personalization.",
+            "ui_card_emitted": "settings_status_card",
+        },
+        "ui_cards": [card],
+    }

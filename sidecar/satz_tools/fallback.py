@@ -205,6 +205,40 @@ def maybe_fallback_settings_cards(
             )
         return list(getattr(session, "ui_cards", []) or [])
 
+    if re.search(r"\b(lock\s+settings?|auto[\s_-]*lock|inactivity\s+timeout|lock\s+on\s+sleep|screen\s+lock)\b", low):
+        lk_res = _fb_dispatch("settings_get_lock_settings", {}, runtime=runtime, session=session)
+        cfg = lk_res.get("lock_settings") if isinstance(lk_res, dict) else {}
+        if session is not None and isinstance(cfg, dict):
+            mins = int(cfg.get("autolock_minutes", 30))
+            timeout_label = "Never" if mins <= 0 else f"{mins} minutes"
+            sleep_label = "on" if cfg.get("lock_on_sleep", True) else "off"
+            media_label = "on" if cfg.get("keep_unlocked_media", True) else "off"
+            session.fallback_reply_text = (
+                f"Lock settings: auto-lock after **{timeout_label}**, lock on sleep/screen lock is **{sleep_label}**, "
+                f"and keep unlocked for visible media is **{media_label}**.\n\n"
+                "For security, lock settings are changed only by you in **Settings > Profiles & Security -> Lock**."
+            )
+        return list(getattr(session, "ui_cards", []) or [])
+
+    if re.search(
+        r"\b(personalization|interest\s+summary|learned\s+interests|reset\s+(?:learned\s+)?interests|"
+        r"search\s+personalization|learn\s+from\s+(?:my\s+)?activity|mail\s+and\s+notes\s+summar)\b",
+        low,
+    ):
+        p_res = _fb_dispatch("settings_get_personalization", {}, runtime=runtime, session=session)
+        pers = p_res.get("personalization") if isinstance(p_res, dict) else {}
+        if session is not None and isinstance(pers, dict):
+            l_lbl = "on" if pers.get("learn_from_activity", True) else "paused"
+            c_lbl = "on" if pers.get("share_interest_summary_cloud", True) else "off"
+            s_lbl = "on" if pers.get("search_personalization", True) else "off"
+            m_lbl = "local only" if pers.get("mail_notes_summary_mode") == "local_only" else "selected model"
+            session.fallback_reply_text = (
+                f"Profile & personalization: learn from activity is **{l_lbl}**, cloud interest summary is **{c_lbl}**, "
+                f"search personalization is **{s_lbl}**, and feed mail/notes summaries use **{m_lbl}**.\n\n"
+                "Personalization controls and interest reset are changed only by you in **Settings > Profiles & Security -> Profile & personalization**."
+            )
+        return list(getattr(session, "ui_cards", []) or [])
+
     if re.search(
         r"\b(auto[\s_-]*updates?|auto[\s_-]*check|background\s+(?:update|download)|app\s+updates?|check\s+for\s+updates?|install\s+update|update\s+(?:satz|browser|app))\b",
         low,

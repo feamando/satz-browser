@@ -2,6 +2,22 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.8] - 2026-12-25
+First published release since `0.7.6`: it also contains everything listed under `0.7.7`, which was tagged but never published (its release build failed on a transient CI error).
+
+### Added
+- **Proper Locked State (`v0.39`, see [`NOTES_v0.39.md`](NOTES_v0.39.md)):** Full-window lock screen that appears whenever Satz locks (manual, inactivity, sleep, screen lock, startup), with the PIN field focused, Touch ID / Windows Hello offered when you return, switch profile, and restore of your exact view and unsent drafts after unlock. Native inactivity detection (input while focused, visible media, recordings) with a 60 s "Locking soon" bar, a Settings Lock section (5 / 15 / 30 / 60 min / Never, lock on sleep, keep unlocked while media plays), `Cmd+Option+L` / `Ctrl+Alt+L` and a macOS "Lock Satz" menu item, redacted OS notifications while locked, and temporary guest sessions at startup that never show saved conversations.
+- **Adaptive Profile & Unified Feed (`v0.40`, see [`NOTES_v0.40.md`](NOTES_v0.40.md)):** The start feed becomes Brief, Needs you, Coming up and a ranked For you stream with a reason on every item, "Also in" merging and "Why am I seeing this?". Satz learns a private per-profile interest model from your own actions (dwell, typed searches, notes, mail replies, follows, feed opens and hides), turns reservation and delivery mail into an agenda with trips, and uses one fenced profile summary to guide local models and, scrubbed and disclosed, cloud models. Settings > Profile & personalization holds the learning toggle, Reset learned interests, and the cloud, search and summary choices with their warnings.
+
+### Fixed
+- **Websites in tabs (YouTube, video players such as video.js on Corridor Digital):** pages no longer run with a frozen `Object.prototype`. Tauri's `freezePrototype` option is applied to every webview, including website tabs, where it broke YouTube's app shell and stopped video.js from loading. The freeze now lives in the app UI's `public/boot.js`, so Satz's own window keeps the hardening (`src-tauri/tauri.conf.json`, `public/boot.js`).
+- **Notes after unlock:** the notes library is reloaded as soon as you unlock while on Notes, instead of showing 0 notes until you navigate away and back; an in-flight background poll can no longer re-apply a stale "locked" state after a successful unlock (`src/lock.ts`, `src/main.ts`).
+- **Notification count:** the bell counts only notifications you have not seen yet; opening the feed marks them seen, and locking or unlocking the profile clears the count (`src/notifications.ts`, `src/main.ts`).
+- **Notification clicks:** clicking an email notification opens that email; grouped "N new emails" notifications open the matching Mail lane (`src/notifications.ts`, `src/main.ts`).
+- **Feed content quality (`sidecar/satz_text_clean.py`, `sidecar/satz_mail_pipeline.py`, `sidecar/satz_mail.py`):** summaries no longer show consent banners, capture markers, tracking URLs or notification counters; "reply waiting" only for real asks from people (one per thread, never a URL as the ask, quoted text and reply subjects ignored); receipts name the actual merchant instead of the payment processor; promo codes need a real code and an explicit expiry.
+- **Triggered watches in the feed** keep their `watch_triggered` kind and show the actual change (for example `EUR 129.00 -> EUR 99.00`) in the title.
+- **CI & Release Reliability (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):** `npm ci` retries transient Windows runner crashes (`Exit handler never called!`) up to 3 times.
+
 ## [0.7.7] - 2026-12-22
 ### Added
 - **WYSIWYG Notes Body Editor (`v0.38`, see [`NOTES_v0.38.md`](NOTES_v0.38.md)):** Replaced the plain `<textarea>` body editor with a lazy-loaded Tiptap/ProseMirror rich Markdown editor (`src/notes_editor/`, `179.44 kB` gzipped lazy chunk via local shims in `vite.config.ts`) enabled by default via `notes.wysiwyg` (`isNotesWysiwygEnabled()` in `src/state.ts`), using `markdown-it` (`html: false, linkify: false, typographer: false`) and `prosemirror-markdown` with structural hashing and byte-exact single-block edit locality (`97/97` fixtures, `25` Python tag/wikilink parity cases).

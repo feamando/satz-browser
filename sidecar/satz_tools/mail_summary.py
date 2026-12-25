@@ -496,7 +496,27 @@ def _run_bounded_topic_llm(
         "- 'sentences': list of 1 to 2 objects, each with 'text' and 'message_ids' (non-empty list of exact message_id strings from the input)\n"
         "Never invent facts, senders, dates, or message_ids not present in the input."
     )
+    profile_prefix = ""
+    try:
+        from satz_profile_context import build_profile_context
+
+        is_cloud_mail = ":" in str(model_id or "")
+        p_mail = build_profile_context(
+            runtime,
+            purpose="mail_summary",
+            audience="cloud" if is_cloud_mail else "local",
+            budget_chars=450,
+            origin="mail",
+        )
+        if p_mail.get("local_only_blocked"):
+            return None
+        if p_mail.get("included") and p_mail.get("block"):
+            profile_prefix = f"{p_mail['block']}\n\n"
+    except Exception:
+        profile_prefix = ""
+
     user_prompt = (
+        f"{profile_prefix}"
         f"Summarize actionable topics from the last {window_days} days across these {len(prompt_items)} threads:\n"
         f"{json.dumps(prompt_items, ensure_ascii=False)}"
     )

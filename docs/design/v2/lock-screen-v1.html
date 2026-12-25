@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="en" data-theme="light" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Satz Lock Screen v0.39 Prototype</title>
+<style>
+:root {
+  --white: #fffefe;
+  --ink: #1a1a20;
+  --muted: #5a5a66;
+  --faint: #8c8c98;
+  --line: rgba(20, 20, 30, .09);
+  --ground: #e6e6ea;
+  --dot: rgba(40, 40, 52, .16);
+  --solid: #f8f8fa;
+  --field: rgba(20, 20, 30, .05);
+  --accent: #4d4173;
+  --accent-ink: #fffefe;
+  --accent-soft: rgba(77, 65, 115, .1);
+  --hover: #e9e4f4;
+  --good: #2f8a5b;
+  --warn: #a86f14;
+  --danger: #c04848;
+  --glass-fill: rgba(255, 255, 255, .64);
+  --glass-blur: blur(24px) saturate(160%);
+  --glass-inner: rgba(255, 255, 255, .55);
+  --glass-shadow: rgba(20, 20, 30, .16);
+  --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
+
+  --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Besley", "Clarendon", Georgia, serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --fs-micro: 10.5px;
+  --fs-xs: 11.5px;
+  --fs-sm: 12.5px;
+  --fs-base: 13px;
+  --fs-lg: 15px;
+  --fs-xl: 20px;
+
+  --sp-1: 4px;
+  --sp-2: 6px;
+  --sp-3: 8px;
+  --sp-4: 10px;
+  --sp-5: 12px;
+  --sp-6: 14px;
+  --sp-7: 18px;
+  --sp-8: 22px;
+
+  --r-6: 6px;
+  --r-8: 8px;
+  --r-10: 10px;
+  --r-12: 12px;
+  --r-16: 16px;
+  --r-18: 18px;
+  --dur-1: 180ms;
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+}
+
+:root[data-theme="dark"] {
+  --ink: #ececf0;
+  --muted: #a2a2ad;
+  --faint: #6c6c78;
+  --line: rgba(255, 255, 255, .08);
+  --ground: #0b0b0e;
+  --dot: rgba(255, 255, 255, .1);
+  --solid: #151519;
+  --field: rgba(255, 255, 255, .06);
+  --accent: #5a4a8a;
+  --accent-ink: #f6f4fb;
+  --accent-soft: rgba(157, 144, 196, .14);
+  --hover: rgba(122, 104, 170, .24);
+  --good: #5fc28d;
+  --warn: #e0a94a;
+  --danger: #ef7d7d;
+  --glass-fill: rgba(21, 21, 25, .82);
+  --glass-inner: rgba(255, 255, 255, .05);
+  --glass-shadow: rgba(0, 0, 0, .55);
+  color-scheme: dark;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur-1: 0ms; }
+}
+:root[data-motion="reduce"] { --dur-1: 0ms; }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; width: 100%; max-width: 100%; overflow-x: hidden; }
+body {
+  background-color: var(--ground);
+  background-image: radial-gradient(var(--dot) 1px, transparent 1.25px);
+  background-size: 16px 16px;
+  color: var(--ink);
+  font: 400 var(--fs-base)/1.45 var(--font-ui);
+}
+button, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.proto-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-5);
+  background: var(--glass-fill);
+  backdrop-filter: var(--glass-blur);
+  border-bottom: 1px solid var(--line);
+}
+.proto-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: var(--r-8);
+}
+.proto-btn {
+  border: 0;
+  background: transparent;
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-6);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  cursor: pointer;
+}
+.proto-btn[aria-pressed="true"] {
+  background: var(--solid);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.lock-soon-bar {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-6);
+  background: var(--solid);
+  border-bottom: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+}
+.lock-soon-bar.hidden { display: none; }
+.lock-soon-msg {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  font-size: var(--fs-sm);
+  color: var(--ink);
+}
+.lock-soon-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex: none;
+}
+.lock-soon-acts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.lock-screen {
+  min-height: calc(100vh - 52px);
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-7) var(--sp-5);
+  background-color: var(--ground);
+  background-image: radial-gradient(var(--dot) 1px, transparent 1.25px);
+  background-size: 16px 16px;
+}
+
+.lock-screen-card {
+  width: 100%;
+  max-width: 400px;
+  background: var(--solid);
+  border: 1px solid var(--line);
+  border-radius: var(--r-16);
+  padding: var(--sp-8);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+  transition: transform var(--dur-1) var(--ease-out);
+}
+
+@keyframes lockShake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-6px); }
+  75% { transform: translateX(6px); }
+}
+.lock-screen-card.is-shake {
+  animation: lockShake var(--dur-1) var(--ease-out) 2;
+}
+@media (prefers-reduced-motion: reduce) {
+  .lock-screen-card.is-shake { animation: none; }
+}
+:root[data-motion="reduce"] .lock-screen-card.is-shake { animation: none; }
+
+.lock-brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.lock-wordmark {
+  font-family: var(--font-display);
+  font-size: var(--fs-xl);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.lock-mark-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  display: inline-block;
+}
+.lock-time {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--faint);
+}
+
+.lock-profile-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+}
+.lock-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: var(--fs-lg);
+  flex: none;
+}
+.lock-profile-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lock-profile-name {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lock-reason {
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+.lock-pin-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.lock-pin-label {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.lock-pin {
+  width: 100%;
+  padding: var(--sp-4) var(--sp-5);
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: var(--r-10);
+  font-family: var(--font-mono);
+  font-size: var(--fs-lg);
+  letter-spacing: 0.35em;
+  text-align: center;
+  color: var(--ink);
+}
+.lock-pin.is-error {
+  border-color: var(--danger);
+}
+.lock-pin:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.lock-feedback {
+  min-height: 18px;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.lock-feedback.is-error { color: var(--danger); }
+.lock-feedback.is-warn { color: var(--warn); }
+
+.lock-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-height: 36px;
+  padding: var(--sp-2) var(--sp-5);
+  border-radius: var(--r-10);
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--ink);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+.btn:hover { background: var(--hover); }
+.btn--primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.btn--primary:hover { opacity: 0.92; background: var(--accent); }
+.btn--ghost {
+  background: transparent;
+  border-color: transparent;
+}
+.btn--sm {
+  min-height: 30px;
+  padding: var(--sp-1) var(--sp-4);
+  font-size: var(--fs-xs);
+}
+
+.lock-switch-section {
+  border-top: 1px solid var(--line);
+  padding-top: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.lock-switch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.lock-switch-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.lock-switch-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-8);
+  background: transparent;
+  text-align: start;
+  cursor: pointer;
+}
+.lock-switch-item:hover { background: var(--hover); }
+.lock-switch-item[aria-current="true"] {
+  background: var(--accent-soft);
+  border-color: var(--line);
+}
+.lock-switch-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--field);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  flex: none;
+}
+
+.lock-startup-links {
+  border-top: 1px solid var(--line);
+  padding-top: var(--sp-4);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.lock-link {
+  border: 0;
+  background: transparent;
+  padding: var(--sp-1) var(--sp-2);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  border-radius: var(--r-6);
+}
+.lock-link:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+@media (max-width: 440px) {
+  .lock-screen { padding: var(--sp-4); }
+  .lock-screen-card { padding: var(--sp-6); }
+}
+</style>
+</head>
+<body>
+  <div class="proto-bar" aria-label="Prototype controls">
+    <div class="proto-group" role="group" aria-label="Theme">
+      <button class="proto-btn" type="button" data-theme="light" aria-pressed="true">Light</button>
+      <button class="proto-btn" type="button" data-theme="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="proto-group" role="group" aria-label="Direction">
+      <button class="proto-btn" type="button" data-dir="ltr" aria-pressed="true">LTR</button>
+      <button class="proto-btn" type="button" data-dir="rtl" aria-pressed="false">RTL</button>
+    </div>
+    <div class="proto-group" role="group" aria-label="Motion">
+      <button class="proto-btn" type="button" data-motion="normal" aria-pressed="true">Motion</button>
+      <button class="proto-btn" type="button" data-motion="reduce" aria-pressed="false">Reduced</button>
+    </div>
+    <div class="proto-group" role="group" aria-label="Reason">
+      <button class="proto-btn" type="button" data-reason="inactivity" aria-pressed="true">Inactivity</button>
+      <button class="proto-btn" type="button" data-reason="sleep" aria-pressed="false">Sleep</button>
+      <button class="proto-btn" type="button" data-reason="screen_lock" aria-pressed="false">Screen Lock</button>
+      <button class="proto-btn" type="button" data-reason="manual" aria-pressed="false">Manual</button>
+      <button class="proto-btn" type="button" data-reason="startup" aria-pressed="false">Startup</button>
+      <button class="proto-btn" type="button" data-reason="backstop" aria-pressed="false">Backstop</button>
+    </div>
+    <div class="proto-group" role="group" aria-label="State">
+      <button class="proto-btn" type="button" data-state="default" aria-pressed="true">Default</button>
+      <button class="proto-btn" type="button" data-state="wrong" aria-pressed="false">Wrong PIN</button>
+      <button class="proto-btn" type="button" data-state="lockout" aria-pressed="false">Lockout</button>
+      <button class="proto-btn" type="button" data-state="warning" aria-pressed="false">Locking soon</button>
+    </div>
+  </div>
+
+  <div id="proto-warning-bar" class="lock-soon-bar" role="status" aria-live="polite">
+    <div class="lock-soon-msg">
+      <span class="lock-soon-dot" aria-hidden="true"></span>
+      <span>Satz will lock in 60 s due to inactivity</span>
+    </div>
+    <div class="lock-soon-acts">
+      <button class="btn btn--sm btn--ghost" type="button" id="proto-stay-btn">Stay unlocked</button>
+      <button class="btn btn--sm btn--primary" type="button" id="proto-lock-now-btn">Lock now</button>
+    </div>
+  </div>
+
+  <main class="lock-screen" id="region-lock" role="dialog" aria-modal="true" aria-labelledby="lock-title">
+    <section class="lock-screen-card" id="lock-card">
+      <div class="lock-brand-row">
+        <span class="lock-wordmark"><span class="lock-mark-dot" aria-hidden="true"></span><span>Satz</span></span>
+        <span class="lock-time" id="lock-time">Locked at 13:45</span>
+      </div>
+
+      <div class="lock-profile-row">
+        <div class="lock-avatar" aria-hidden="true" id="lock-avatar">A</div>
+        <div class="lock-profile-meta">
+          <div class="lock-profile-name" id="lock-title">Alex Mercer</div>
+          <div class="lock-reason" id="lock-reason" aria-live="polite">Locked after 30 minutes of inactivity</div>
+        </div>
+      </div>
+
+      <div class="lock-pin-group">
+        <label class="lock-pin-label" for="lock-pin-input">6-digit PIN</label>
+        <input id="lock-pin-input" class="lock-pin" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password" placeholder="••••••" />
+        <div class="lock-feedback" id="lock-feedback" aria-live="polite">Enter your PIN or use Touch ID to return where you left off.</div>
+      </div>
+
+      <div class="lock-actions">
+        <button class="btn btn--primary" type="button" id="lock-bio-btn">Unlock with Touch ID</button>
+      </div>
+
+      <div class="lock-switch-section">
+        <div class="lock-switch-head">
+          <span>Switch profile</span>
+          <span>2 profiles</span>
+        </div>
+        <div class="lock-switch-list" role="list">
+          <button class="lock-switch-item" type="button" aria-current="true">
+            <span class="lock-switch-badge" aria-hidden="true">A</span>
+            <span>Alex Mercer</span>
+          </button>
+          <button class="lock-switch-item" type="button" aria-current="false">
+            <span class="lock-switch-badge" aria-hidden="true">W</span>
+            <span>Work Sandbox</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="lock-startup-links" id="lock-startup-links">
+        <button class="lock-link" type="button">Browse without a profile</button>
+        <button class="lock-link" type="button">Create profile</button>
+        <button class="lock-link" type="button">Import profile</button>
+      </div>
+    </section>
+  </main>
+
+<script>
+(() => {
+  const root = document.documentElement;
+  const card = document.getElementById("lock-card");
+  const reasonEl = document.getElementById("lock-reason");
+  const timeEl = document.getElementById("lock-time");
+  const pinEl = document.getElementById("lock-pin-input");
+  const feedbackEl = document.getElementById("lock-feedback");
+  const startupLinksEl = document.getElementById("lock-startup-links");
+  const warnBarEl = document.getElementById("proto-warning-bar");
+
+  const REASONS = {
+    inactivity: "Locked after 30 minutes of inactivity",
+    sleep: "Locked when your Mac went to sleep",
+    screen_lock: "Locked when the screen locked",
+    manual: "Locked",
+    startup: "Welcome back",
+    backstop: "Locked after inactivity",
+  };
+
+  function setPressed(attr, val) {
+    document.querySelectorAll(`[${attr}]`).forEach((b) => {
+      b.setAttribute("aria-pressed", b.getAttribute(attr) === val ? "true" : "false");
+    });
+  }
+
+  document.querySelectorAll("[data-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-theme");
+      root.setAttribute("data-theme", val);
+      setPressed("data-theme", val);
+    });
+  });
+
+  document.querySelectorAll("[data-dir]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-dir");
+      root.setAttribute("dir", val);
+      setPressed("data-dir", val);
+    });
+  });
+
+  document.querySelectorAll("[data-motion]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-motion");
+      root.setAttribute("data-motion", val);
+      setPressed("data-motion", val);
+    });
+  });
+
+  document.querySelectorAll("[data-reason]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-reason");
+      reasonEl.textContent = REASONS[val] || "Locked";
+      timeEl.textContent = val === "startup" ? "Session locked" : "Locked at 13:45";
+      startupLinksEl.style.display = val === "startup" ? "flex" : "none";
+      setPressed("data-reason", val);
+    });
+  });
+
+  document.querySelectorAll("[data-state]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-state");
+      setPressed("data-state", val);
+      card.classList.remove("is-shake");
+      pinEl.classList.remove("is-error");
+      pinEl.disabled = false;
+      feedbackEl.className = "lock-feedback";
+      if (val === "wrong") {
+        void card.offsetWidth;
+        card.classList.add("is-shake");
+        pinEl.classList.add("is-error");
+        feedbackEl.className = "lock-feedback is-error";
+        feedbackEl.textContent = "Incorrect PIN. Try again.";
+      } else if (val === "lockout") {
+        pinEl.disabled = true;
+        feedbackEl.className = "lock-feedback is-warn";
+        feedbackEl.textContent = "Too many attempts. Try again in 0:28";
+      } else {
+        feedbackEl.textContent = "Enter your PIN or use Touch ID to return where you left off.";
+      }
+      warnBarEl.classList.toggle("hidden", val !== "warning");
+    });
+  });
+
+  document.getElementById("proto-stay-btn").addEventListener("click", () => {
+    warnBarEl.classList.add("hidden");
+  });
+  startupLinksEl.style.display = "flex";
+  warnBarEl.classList.add("hidden");
+})();
+</script>
+</body>
+</html>

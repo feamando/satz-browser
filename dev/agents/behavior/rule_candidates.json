@@ -82,5 +82,19 @@
     "source": "pre_tool_deny",
     "category": "policy_or_guard",
     "count": 1
+  },
+  {
+    "sig": "3b8b0eb0d799",
+    "ts": "2026-12-24T11:03:54Z",
+    "source": "pre_tool_deny",
+    "category": "policy_or_guard",
+    "count": 1
+  },
+  {
+    "sig": "57eff150fe8a",
+    "ts": "2026-12-24T11:03:54Z",
+    "source": "pre_tool_deny",
+    "category": "policy_or_guard",
+    "count": 1
   }
 ]

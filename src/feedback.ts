@@ -11,7 +11,7 @@ import {
 import { icon } from "./design-system/icons";
 import { t, tCount } from "./i18n";
 import { startOutboxStatusWatcher, type OutboxStatusWatcher } from "./mail";
-import { escapeHtml, state } from "./state";
+import { escapeHtml, isAppLocked, state } from "./state";
 import { scheduleWebviewLayoutSync } from "./tabs";
 import {
   assembleCompleteExternalEmailText,
@@ -310,7 +310,7 @@ export function closeFeedbackModal(): void {
 
 export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void {
   let overlay = document.getElementById("feedback-modal-overlay");
-  if (!state.feedbackModalOpen) {
+  if (!state.feedbackModalOpen || isAppLocked()) {
     if (overlay) {
       overlay.remove();
     }

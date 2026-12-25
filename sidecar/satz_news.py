@@ -4903,7 +4903,23 @@ class SatzNewsEngine:
                     "\"blind_spot\": \"what perspective or primary document is missing\"}. "
                     "Every number and proper noun must come from the provided sources."
                 )
-                usr_p = f"STORY: {cr['headline']}\nSOURCES:\n" + "\n".join(src_lines)
+                p_block = ""
+                try:
+                    from satz_profile_context import build_profile_context
+
+                    aud = "cloud" if self.runtime._parse_cloud_model_id(analyzer_model) else "local"
+                    p_res = build_profile_context(
+                        self.runtime,
+                        purpose="news_perspectives",
+                        audience=aud,
+                        budget_chars=450,
+                        origin="news_perspectives",
+                    )
+                    if p_res.get("included") and p_res.get("block"):
+                        p_block = f"{p_res['block']}\n\n"
+                except Exception:
+                    p_block = ""
+                usr_p = f"{p_block}STORY: {cr['headline']}\nSOURCES:\n" + "\n".join(src_lines)
                 raw = self.runtime._complete_role_prompt(
                     analyzer_model, sys_p, usr_p, temperature=0.1, max_tokens=700
                 )
@@ -5392,7 +5408,24 @@ class SatzNewsEngine:
                 "Cite every claim inline as [1], [2], etc. Never invent sources, facts, quotes, or numbers outside SOURCES. "
                 f"Respond in the user's preferred language ({t_target}), translating foreign excerpts cleanly."
             )
+            p_block_st = ""
+            try:
+                from satz_profile_context import build_profile_context
+
+                aud_st = "cloud" if self.runtime._parse_cloud_model_id(analyzer_m) else "local"
+                p_res_st = build_profile_context(
+                    self.runtime,
+                    purpose="news_perspectives",
+                    audience=aud_st,
+                    budget_chars=450,
+                    origin="news_perspectives",
+                )
+                if p_res_st.get("included") and p_res_st.get("block"):
+                    p_block_st = f"{p_res_st['block']}\n\n"
+            except Exception:
+                p_block_st = ""
             usr_p = (
+                f"{p_block_st}"
                 f"TOPIC: {topic_label}\n"
                 f"BLIND SPOTS DETECTED: {'; '.join(blind_spots) or 'none'}\n"
                 f"TRUST CHECK: {counterfactual}\n\n"
@@ -6652,10 +6685,25 @@ class SatzNewsEngine:
             "Answer in the language of the request, translating any non-English source headlines or facts accurately. "
             "For each bullet, link the headline or source as [Title](url) [n] and keep every statistic and entity strictly from SOURCES."
         )
+        briefing_profile = ""
+        try:
+            from satz_profile_context import build_profile_context
+
+            p_res_nb = build_profile_context(
+                self.runtime,
+                purpose="news_briefing",
+                audience="cloud" if is_cloud_analyzer else "local",
+                budget_chars=450,
+                origin="news",
+            )
+            if p_res_nb.get("included") and p_res_nb.get("block"):
+                briefing_profile = f"{p_res_nb['block']}\n\n"
+        except Exception:
+            briefing_profile = ""
         return {
             "skip_llm": False,
             "sys_p": sys_p,
-            "usr_p": f"QUERY: {raw_q}\n\n{briefing_brain}SOURCES:\n{src_ctx}",
+            "usr_p": f"QUERY: {raw_q}\n\n{briefing_profile}{briefing_brain}SOURCES:\n{src_ctx}",
             "max_tokens": 560,
             "max_words": 260,
             "answer_type": "text",
@@ -8076,6 +8124,19 @@ class SatzNewsEngine:
                     (tid, name, now_ts),
                 )
                 self.runtime.store.db.commit()
+            beh = getattr(self.runtime, "behavior", None)
+            if beh is not None:
+                try:
+                    beh.log_event(
+                        "news_suppress_topic",
+                        query=name,
+                        subject_type="topic",
+                        subject_key=name.lower(),
+                        weight=-3.0,
+                        provenance="user_action",
+                    )
+                except Exception:
+                    pass
             if data.get("recluster", True):
                 self.recluster_and_rank()
             return {"ok": True, "suppressed": name}
@@ -8113,6 +8174,21 @@ class SatzNewsEngine:
                 (tid, name, json.dumps(kws, ensure_ascii=False), watch_id, now_ts),
             )
             self.runtime.store.db.commit()
+
+        beh = getattr(self.runtime, "behavior", None)
+        if beh is not None:
+            try:
+                beh.log_event(
+                    "news_track_topic",
+                    query=name,
+                    subject_type="topic",
+                    subject_key=name.lower(),
+                    weight=4.0,
+                    provenance="user_action",
+                    tags=[name],
+                )
+            except Exception:
+                pass
 
         if not self.runtime.brain.locked:
             try:
@@ -8522,6 +8598,22 @@ class SatzNewsEngine:
         self.sync_followed_stories(synthesize_new=True, force_story_id=story_id, allow_llm_in_bg=False)
         stories = self.list_followed_stories()["stories"]
         found = next((s for s in stories if s["story_id"] == story_id), None)
+        beh = getattr(self.runtime, "behavior", None)
+        if beh is not None:
+            try:
+                beh.log_event(
+                    "news_follow",
+                    domain=anchor_domain,
+                    url=raw_url,
+                    query=best_title,
+                    subject_type="story",
+                    subject_key=story_id,
+                    weight=4.0,
+                    provenance="user_action",
+                    tags=kws[:6],
+                )
+            except Exception:
+                pass
         return {"ok": True, "already_pinned": False, "story": found}
 
     def unpin_followed_story(self, story_id: str) -> dict[str, Any]:
@@ -8541,8 +8633,126 @@ class SatzNewsEngine:
         with self.runtime.store_lock:
             self.runtime.store.db.execute("UPDATE satz_news_followed_story_updates SET is_new = 0 WHERE story_id = ?", (sid,))
             self.runtime.store.db.execute("UPDATE satz_news_followed_stories SET unread_updates = 0 WHERE story_id = ?", (sid,))
+            row = self.runtime.store.db.execute("SELECT title, anchor_domain FROM satz_news_followed_stories WHERE story_id = ?", (sid,)).fetchone()
             self.runtime.store.db.commit()
+        beh = getattr(self.runtime, "behavior", None)
+        if beh is not None:
+            try:
+                beh.log_event(
+                    "followed_story_read",
+                    domain=str(row["anchor_domain"] or "") if row else "",
+                    query=str(row["title"] or "") if row else "",
+                    subject_type="story",
+                    subject_key=sid,
+                    weight=1.5,
+                    provenance="user_action",
+                )
+            except Exception:
+                pass
         return {"ok": True, "story_id": sid}
+
+    def mark_article_read(
+        self,
+        *,
+        article_id: str = "",
+        url: str = "",
+        cluster_id: str = "",
+        title: str = "",
+        origin: str = "",
+        guest: bool = False,
+        ephemeral: bool = False,
+    ) -> dict[str, Any]:
+        aid = str(article_id or "").strip()
+        u = str(url or "").strip()
+        cid = str(cluster_id or "").strip()
+        if not (aid or u or cid):
+            return {"ok": False, "error": "article_id, url, or cluster_id required"}
+        pm = getattr(self.runtime, "passwords", None)
+        if pm is None or not getattr(pm, "unlocked", False) or getattr(self.runtime, "guest_session", False) or guest or ephemeral:
+            return {"ok": True, "updated": 0, "skipped_guard": True}
+        if str(origin or "").strip().lower() in {"settings", "news_settings"}:
+            return {"ok": True, "updated": 0, "skipped_guard": True}
+        updated = 0
+        art_dom = ""
+        art_title = str(title or "").strip()
+        art_key = aid or u or cid
+        with self.runtime.store_lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if aid:
+                clauses.append("a.article_id = ?")
+                params.append(aid)
+            if u:
+                clauses.append("a.url = ?")
+                params.append(u)
+            if cid:
+                clauses.append("a.cluster_id = ?")
+                params.append(cid)
+            where_sql = " OR ".join(clauses)
+            row = self.runtime.store.db.execute(
+                f"""
+                SELECT a.article_id, a.url, a.domain, a.title, a.cluster_id,
+                       COALESCE(c.topic_tags_json, '[]') AS topic_tags_json
+                FROM satz_news_articles a
+                LEFT JOIN satz_news_clusters c ON c.cluster_id = a.cluster_id
+                WHERE {where_sql}
+                LIMIT 1
+                """,
+                tuple(params),
+            ).fetchone()
+            target_cid = cid or (str(row["cluster_id"] or "") if row is not None else "")
+            art_cols = {
+                str(r[1]).lower()
+                for r in self.runtime.store.db.execute("PRAGMA table_info(satz_news_articles)").fetchall()
+            }
+            if "is_read" not in art_cols:
+                self.runtime.store.db.execute(
+                    "ALTER TABLE satz_news_articles ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0"
+                )
+            art_where = where_sql.replace("a.", "")
+            cur = self.runtime.store.db.execute(
+                f"UPDATE satz_news_articles SET is_read = 1 WHERE ({art_where}) AND COALESCE(is_read, 0) = 0",
+                tuple(params),
+            )
+            updated = int(cur.rowcount or 0)
+            if target_cid:
+                c_cur = self.runtime.store.db.execute(
+                    "UPDATE satz_news_clusters SET is_read = 1 WHERE cluster_id = ? AND is_read = 0",
+                    (target_cid,),
+                )
+                updated = max(updated, int(c_cur.rowcount or 0))
+            self.runtime.store.db.commit()
+            tags_val: list[str] = []
+            if row is not None:
+                art_dom = str(row["domain"] or "")
+                art_title = art_title or str(row["title"] or "")
+                art_key = str(row["article_id"] or u or cid)
+                try:
+                    raw_t = json.loads(str(row["topic_tags_json"] or "[]"))
+                    if isinstance(raw_t, list):
+                        tags_val = [str(x).strip() for x in raw_t if str(x).strip()][:8]
+                except Exception:
+                    tags_val = []
+        beh = getattr(self.runtime, "behavior", None)
+        if beh is not None:
+            try:
+                beh.log_event(
+                    "news_open",
+                    domain=art_dom,
+                    url=u or (str(row["url"] or "") if row is not None else ""),
+                    query=art_title,
+                    subject_type="news_article",
+                    subject_key=art_key,
+                    weight=1.5,
+                    provenance="user_action",
+                    tags=tags_val,
+                    origin=origin,
+                    guest=guest,
+                    ephemeral=ephemeral,
+                )
+            except Exception:
+                pass
+        return {"ok": True, "updated": updated, "article_id": art_key}
 
     def sync_followed_stories(
         self,

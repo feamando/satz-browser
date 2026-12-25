@@ -69,6 +69,7 @@ def settings_get_summary(runtime: Any, session: Any = None, section: str = "all"
 
     if sec in ("all", "profiles"):
         out["profiles"] = runtime.passwords.list_profiles()
+        out["lock_settings"] = runtime.passwords.get_autolock_settings()
 
     if sec in ("all", "models"):
         mcfg = runtime.get_model_management_config()

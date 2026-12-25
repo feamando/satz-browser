@@ -50,6 +50,7 @@ import {
   getDefaultComposeModelId,
   getModelPrivacySummary,
   getResolvedTheme,
+  isAppLocked,
   isContentLanguageAllowed,
   MOD_LABEL,
   state,
@@ -5013,7 +5014,7 @@ export function renderMailComposeModalOverlay(actions: {
 }): void {
   let overlay = document.getElementById("mail-compose-overlay");
   const draft = state.mailComposeModalDraft;
-  if (!state.mailComposeModalOpen || !draft) {
+  if (isAppLocked() || !state.mailComposeModalOpen || !draft) {
     if (overlay) {
       overlay.remove();
     }

@@ -367,9 +367,24 @@ class NotesAssistManager:
         outgoing_text: str,
     ) -> tuple[str, str]:
         """Executes text-only generation with ZERO tools exposed."""
+        eff_user = outgoing_text
+        try:
+            from satz_profile_context import build_profile_context
+
+            p_notes = build_profile_context(
+                self.runtime,
+                purpose="notes_assist",
+                audience="cloud" if is_cloud else "local",
+                budget_chars=450 if is_cloud else 700,
+                origin="notes",
+            )
+            if p_notes.get("included") and p_notes.get("block"):
+                eff_user = f"{p_notes['block']}\n\n{outgoing_text}"
+        except Exception:
+            pass
         msgs = [
             {"role": "system", "content": _DATA_ONLY_SYSTEM_PROMPT},
-            {"role": "user", "content": outgoing_text},
+            {"role": "user", "content": eff_user},
         ]
         if is_cloud:
             raw = self.runtime._generate_with_cloud_provider(

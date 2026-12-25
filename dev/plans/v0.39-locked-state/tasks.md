@@ -1,0 +1,36 @@
+# v0.39 Proper Locked State Tasks
+
+- [x] **M0a - Plan & spec:** `dev/plans/v0.39-locked-state/v1.md` and `tasks.md`; Dev Brain reindex/monitor/eval.
+- [x] **M0b - Prototype:** `docs/design/v2/lock-screen-v1.html` (each lock reason, PIN error, lockout countdown, biometric button, switch profile, startup guest links, "Locking soon" bar; light/dark; 390 px + 1200 px; RTL).
+- [x] **M1 - Frontend lock state (`src/state.ts`, `src/types.ts`, `src/lock.ts`, `src/main.ts`, `src/tabs.ts`, region renderers):**
+  - [x] `security.lock_screen` flag + `isLockScreenEnabled()`; `state.lock` + `isAppLocked()`.
+  - [x] `enterLockedState(reason)` / `exitLockedState(profileId)`; every region renders empty while locked; `inert` on `#region-shell`; hide list includes `isAppLocked()`.
+  - [x] Suppress notification banners and the feed; cancel in-flight streams with "Stopped when Satz locked" + Retry.
+  - [x] Route manual lock (`onLockProfile`) and backstop detection (`pollSidecarState`) through `enterLockedState`.
+- [x] **M2 - Lock screen (`src/lock_screen.ts`, `#region-lock`, `components.css`, `COMPONENTS.yaml`, `catalog.ts`):**
+  - [x] Avatar, name, reason line, lock time; PIN field with focus and auto-submit; wrong-PIN error; lockout countdown.
+  - [x] Biometric button + auto-prompt once on first focus/input after lock (`biometricOfferedThisLock`).
+  - [x] Switch profile list; no Skip; Esc no-op; focus trap; `role="dialog"`; RTL; reduced motion.
+  - [x] Existing unlock modal limited to onboarding/first-run; existing-profile cases use the lock screen.
+- [x] **M3 - Session snapshot & no data loss:**
+  - [x] RAM-only snapshot (view, Compare, lanes, scroll, chat and compose drafts).
+  - [x] Pending note/settings save queue + replay with "Saved after unlock"; recording finalisation into the queue.
+  - [x] Same-profile restore vs different-profile Home path.
+- [x] **M4 - Rust `LockMonitor` (`src-tauri/src/lock_monitor.rs`, `lib.rs`, `webview_manager.rs`, `Cargo.toml`, `permissions/app-commands.toml`):**
+  - [x] Activity: focus + OS idle (macOS `CGEventSourceSecondsSinceLastEventType`, Windows `GetLastInputInfo`), audible/fullscreen visible tab, recording flag.
+  - [x] Timer + `lock-warning` at T-60 + cancel on activity; planned lock with `lock-imminent` + flush ack (3 s).
+  - [x] Sleep and screen-lock hooks: macOS workspace + distributed notifications; Windows `WTSRegisterSessionNotification` + `PBT_APMSUSPEND` (message-only window); immediate lock (800 ms budget).
+  - [x] `Cmd+Option+L` (macOS) / `Ctrl+Alt+L` (Windows) native menu accelerator (works with focus inside a tab) + macOS menu "Lock Satz"; `lock_app` and config/recording/ack commands added to the ACL manifest; heartbeat `POST /profile/activity` at most 60 s.
+  - [x] Close native popups on lock; redact OS notifications while locked.
+- [x] **M5 - Sidecar & Settings (`sidecar/satz_passwords.py`, `sidecar/satz_models.py`, `sidecar/satz_tools/`, `src/knowledge.ts`):**
+  - [x] Persisted global autolock setting + `/profile/autolock`; `/profile/activity`; backstop `timeout + 5 min`; `lock_reason` / `locked_at` in status.
+  - [x] Remove activity touches from read and poll paths; keep them on unlock and reauth.
+  - [x] Fast re-unlock: keep profile-agnostic caches; defer rebinds; record `unlock_to_ready_ms`.
+  - [x] Settings Lock section (only the user changes these); read-only `settings_get_lock_settings` with a deep-link card; registry test that no tool writes lock settings.
+- [x] **M6 - Startup lock & guest session (`src-tauri/src/db.rs`, `src/rail.ts`, `src/main.ts`):**
+  - [x] Additive `conversations.ephemeral`; `list_conversations(scope)`; cleanup on lock/quit/unlock.
+  - [x] Cold start with profiles shows the lock screen; "Browse without a profile" guest session; zero-profile users unchanged.
+- [x] **M7 - Verification & rollout:**
+  - [x] `cargo test` (decision table, events, heartbeat, flush ack, migration); sidecar tests; `design_probe.mjs --check-lock-screen`.
+  - [x] All existing suites/probes, build, i18n, design lint, registry, security scan, release gate, Dev Brain.
+  - [x] Performance numbers recorded; flag on; `dev/versions/NOTES_v0.39.md`; owner manual checks (section 4.2).

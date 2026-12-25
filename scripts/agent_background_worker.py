@@ -84,10 +84,20 @@ def _slugify(text: str, max_len: int = 36) -> str:
 
 
 def _tokenize(text: str) -> set[str]:
+    # Path-like tokens are dropped: they leak local directories into tracked proposals and say nothing
+    # about the task (touched files are collected separately and limited to the repo).
     return {
         tok for tok in re.findall(r"[a-z0-9_/-]{3,}", text.lower())
-        if tok not in STOP_WORDS
+        if tok not in STOP_WORDS and "/" not in tok
     }
+
+
+# Harness-generated turns (background task notices, system reminders, sub-agent hand-backs) are not
+# developer prompts and must never seed synthesized skills.
+_MACHINE_PROMPT_RE = re.compile(
+    r"<task-notification|\[SYSTEM NOTIFICATION|<agent-message|<system-reminder|<local-command|\[Subagent hand-back\]",
+    re.IGNORECASE,
+)
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:
@@ -135,7 +145,13 @@ def _cluster_prompts(
 ) -> list[dict[str, Any]]:
     """Cluster recurring prompt tasks across distinct conversations along with observed touched paths."""
     git_root = repo_root if (repo_root is not None and (repo_root / ".git").exists()) else REPO_ROOT
-    prompts = [e for e in events if e.get("event_type") == "prompt" and len(str(e.get("prompt_text") or "")) >= 10]
+    prompts = [
+        e
+        for e in events
+        if e.get("event_type") == "prompt"
+        and len(str(e.get("prompt_text") or "")) >= 10
+        and not _MACHINE_PROMPT_RE.search(str(e.get("prompt_text") or ""))
+    ]
     tools_by_conv: dict[str, list[dict[str, Any]]] = {}
     for ev in events:
         if ev.get("event_type") in ("tool_use", "tool_error"):

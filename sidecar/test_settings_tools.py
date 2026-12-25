@@ -1534,6 +1534,179 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
         self.assertTrue(conf.get("ok"), conf)
         self.assertEqual(self.rt.telemetry.get_app_preferences().get("ui_theme"), "light")
 
+    def test_v039_lock_settings_read_only_and_zero_write_tools(self) -> None:
+        from satz_tools.fallback import maybe_fallback_settings_cards
+
+        self.rt.passwords.create_profile("LockTools", "123456")
+        self.rt.passwords.update_autolock_settings(
+            autolock_minutes=15,
+            lock_on_sleep=False,
+            keep_unlocked_media=True,
+        )
+
+        # 1. Read-only settings_get_lock_settings returns values + deep-link card
+        h_set = self._make_harness(origin="settings")
+        specs = {s["name"]: s for s in h_set._active_tools_spec(allow_web_tools=False)}
+        self.assertIn("settings_get_lock_settings", specs)
+        lock_spec = specs["settings_get_lock_settings"]
+        self.assertEqual(lock_spec.get("mode", "read"), "read")
+
+        tool_def = SATZ_TOOL_REGISTRY.get("settings_get_lock_settings")
+        self.assertIsNotNone(tool_def)
+        assert tool_def is not None
+        self.assertEqual(tool_def.mode, "read")
+        self.assertTrue(tool_def.mcp_safe)
+
+        res = h_set._dispatch_tool_call("settings_get_lock_settings", {})
+        self.assertTrue(res.get("ok"))
+        self.assertTrue(res.get("user_controlled_only"))
+        self.assertEqual(res["lock_settings"]["autolock_minutes"], 15)
+        self.assertFalse(res["lock_settings"]["lock_on_sleep"])
+        card = h_set.ui_cards[-1]
+        self.assertEqual(card["kind"], "settings_status_card")
+        self.assertTrue(card["data"].get("open_lock_settings"))
+        self.assertEqual(card["data"].get("section"), "profiles")
+
+        # 2. Fallback read query uses read-only tool and states lock settings are user-controlled only
+        sess_fb = self._make_harness(origin="settings")
+        fb_cards = maybe_fallback_settings_cards(
+            self.rt,
+            sess_fb,
+            user_msg="change auto-lock timeout to 5 minutes",
+        )
+        self.assertTrue(fb_cards and fb_cards[0]["kind"] == "settings_status_card")
+        self.assertIn("only by you", sess_fb.fallback_reply_text.lower())
+        # Confirm fallback did NOT mutate autolock_minutes
+        self.assertEqual(self.rt.passwords.get_autolock_settings()["autolock_minutes"], 15)
+
+        # 3. Registry invariant (D9): NO tool across the entire registry writes lock settings
+        forbidden_tokens = (
+            "autolock",
+            "auto_lock",
+            "lock_on_sleep",
+            "keep_unlocked_media",
+            "lock_screen",
+            "lock_settings",
+            "lock_app",
+        )
+        for td in SATZ_TOOL_REGISTRY.list_tools():
+            if td.name == "settings_get_lock_settings":
+                self.assertEqual(td.mode, "read")
+                continue
+            blob = json.dumps(
+                {
+                    "name": td.name,
+                    "mode": td.mode,
+                    "desc": td.description,
+                    "params": td.parameters,
+                }
+            ).lower()
+            if td.mode != "read":
+                for tok in forbidden_tokens:
+                    self.assertNotIn(
+                        tok,
+                        blob,
+                        f"Non-read tool {td.name} must never touch lock setting token {tok!r}",
+                    )
+
+    def test_m8_personalization_read_only_tool_and_scheduler_budget(self) -> None:
+        from satz_profile_context import get_personalization_prefs, set_personalization_prefs
+        from satz_scheduler import BATTERY_MIN_INTERVAL_SECONDS, SatzBackgroundScheduler
+
+        self.rt.passwords.create_profile("Pers Tester", "246810")
+        self.rt._refresh_active_profile_brain()
+        set_personalization_prefs(
+            self.rt,
+            {
+                "share_interest_summary_cloud": False,
+                "search_personalization": True,
+                "mail_notes_summary_mode": "local_only",
+            },
+        )
+
+        h_set = self._make_harness(origin="settings")
+        specs = {s["name"]: s for s in h_set._active_tools_spec(allow_web_tools=False)}
+        self.assertIn("settings_get_personalization", specs)
+        self.assertEqual(specs["settings_get_personalization"].get("mode", "read"), "read")
+
+        res = h_set._dispatch_tool_call("settings_get_personalization", {})
+        self.assertTrue(res.get("ok"))
+        self.assertTrue(res.get("user_controlled_only"))
+        self.assertFalse(res["personalization"]["share_interest_summary_cloud"])
+        self.assertEqual(res["personalization"]["mail_notes_summary_mode"], "local_only")
+        card = h_set.ui_cards[-1]
+        self.assertEqual(card["kind"], "settings_status_card")
+        self.assertTrue(card["data"].get("open_personalization_settings"))
+
+        # Fallback chat must never mutate personalization or reset learned interests
+        sess_fb = self._make_harness(origin="settings")
+        fb_cards = maybe_fallback_settings_cards(
+            self.rt,
+            sess_fb,
+            user_msg="turn on share interest summary and reset learned interests",
+        )
+        self.assertTrue(fb_cards and fb_cards[0]["kind"] == "settings_status_card")
+        self.assertIn("only by you", sess_fb.fallback_reply_text.lower())
+        self.assertFalse(get_personalization_prefs(self.rt)["share_interest_summary_cloud"])
+
+        # Registry invariant: NO non-read tool touches personalization toggles or reset
+        pers_forbidden = (
+            "share_interest_summary_cloud",
+            "search_personalization",
+            "mail_notes_summary_mode",
+            "reset_learned_interests",
+            "personalization",
+            "profile_model",
+        )
+        for td in SATZ_TOOL_REGISTRY.list_tools():
+            if td.name == "settings_get_personalization":
+                self.assertEqual(td.mode, "read")
+                continue
+            blob = json.dumps(
+                {
+                    "name": td.name,
+                    "mode": td.mode,
+                    "desc": td.description,
+                    "params": td.parameters,
+                }
+            ).lower()
+            if td.mode != "read":
+                for tok in pers_forbidden:
+                    self.assertNotIn(
+                        tok,
+                        blob,
+                        f"Non-read tool {td.name} must never touch personalization token {tok!r}",
+                    )
+
+        # Scheduler M8: idle < 30s skipped, locked/guest skipped, battery capped <= 1 job / 10min & 0 LLM passes, AC permits LLM
+        cur_pstate = {"idle_seconds": 5.0, "on_ac_power": True, "window_focused": True, "locked": False}
+        sched = SatzBackgroundScheduler(self.rt, power_state_provider=lambda: cur_pstate)
+        t0 = 1_760_000_000.0
+        r_active = sched.run_once(now=t0)
+        self.assertEqual(r_active["skipped"], "not_idle")
+
+        # Idle on AC -> full batch with allow_llm=True
+        cur_pstate["idle_seconds"] = 45.0
+        r_ac = sched.run_once(now=t0)
+        self.assertTrue(r_ac["allow_llm"])
+        self.assertGreaterEqual(len(r_ac["ran"]), 2)
+
+        # Switch to battery -> respects 10 min interval AND allows max 1 non-LLM job with allow_llm=False
+        cur_pstate["on_ac_power"] = False
+        r_bat_cool = sched.run_once(now=t0 + 120.0)
+        self.assertEqual(r_bat_cool["skipped"], "battery_cooldown")
+
+        r_bat_ok = sched.run_once(now=t0 + BATTERY_MIN_INTERVAL_SECONDS + 5.0)
+        self.assertFalse(r_bat_ok["allow_llm"])
+        self.assertEqual(len(r_bat_ok["ran"]), 1)
+
+        # Guest & locked never execute jobs
+        self.rt.guest_session = True
+        self.assertEqual(sched.run_once(now=t0 + 2000.0)["skipped"], "guest")
+        self.rt.guest_session = False
+        self.rt.passwords.lock_profile()
+        self.assertEqual(sched.run_once(now=t0 + 3000.0)["skipped"], "locked")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,6 +111,7 @@ export interface Conversation {
   source_count?: number;
   summary?: string | null;
   primary_url?: string | null;
+  ephemeral?: boolean;
 }
 
 export interface BrowserTab {
@@ -389,6 +390,14 @@ export interface CloudPrivateDisclosure {
   provider: string;
   host: string;
   source_kinds: string[];
+  interest_disclosure?: string;
+}
+
+export interface SearchRewriteEntry {
+  original: string;
+  rewritten: string;
+  terms: string[];
+  chip_text: string;
 }
 
 export interface RoutingSuggestionItem {
@@ -421,6 +430,7 @@ export interface ChatMessage {
   email_draft?: MailComposeDraft;
   answer_meta?: AnswerMeta;
   cloud_private_disclosure?: CloudPrivateDisclosure;
+  search_rewrites?: SearchRewriteEntry[];
   routing_suggestions?: RoutingSuggestionItem[];
   tools_used?: string[];
   images?: ChatImageAttachment[];
@@ -923,6 +933,9 @@ export interface SidecarHealth {
     unlocked?: boolean;
     active_profile_id?: string | null;
     unlocking?: boolean;
+    lock_reason?: LockReason | null;
+    locked_at?: number | null;
+    unlock_to_ready_ms?: number | null;
   } | null;
   watch_badges?: string[];
   model_config?: ModelManagementConfig;
@@ -1023,7 +1036,34 @@ export interface MailLaneResponse {
   onboarding_candidates?: Array<Record<string, unknown>>;
 }
 
+export interface FeedAgendaItem {
+  id: string;
+  kind: string;
+  title: string;
+  start: number;
+  end: number;
+  day_label?: string;
+  location?: string;
+  refs?: Record<string, unknown>;
+  source_thread_ids?: string[];
+  status?: string;
+}
+
+export interface FeedDailyBrief {
+  day_key: string;
+  headline: string;
+  summary: string;
+  needs_you_count: number;
+  next_agenda?: FeedAgendaItem | null;
+  continue_item?: { id: string; title: string; url: string } | null;
+  bullets: Array<{ text: string; url: string; domain?: string; citation?: number }>;
+  model_id?: string;
+  validated?: boolean;
+  generated_at?: number;
+}
+
 export interface DigestEntry {
+  id?: string;
   title: string;
   url: string;
   domain: string;
@@ -1031,11 +1071,39 @@ export interface DigestEntry {
   kind: string;
   entity?: string;
   reason?: string;
+  because?: string;
+  why?: string[];
+  merged_from?: string[];
+  source_ids?: string[];
+  actions?: string[];
+  agenda?: FeedAgendaItem | null;
+  delta?: string;
+  sensitive?: boolean;
+  score_debug?: Record<string, unknown>;
   image_url?: string;
   images?: string[];
   ts?: number;
   watch_id?: string;
   conversation_id?: string;
+}
+
+export interface FeedV2Sections {
+  brief: FeedDailyBrief | null;
+  needs_you: DigestEntry[];
+  coming_up: FeedAgendaItem[];
+  for_you: DigestEntry[];
+}
+
+export interface FeedV2Response {
+  ok: boolean;
+  locked?: boolean;
+  revision?: string;
+  learning: boolean;
+  profile_age_days: number;
+  cursor: number;
+  next_cursor: number | null;
+  sections: FeedV2Sections;
+  items: DigestEntry[];
 }
 
 export interface BrainEntityItem {
@@ -1092,11 +1160,79 @@ export interface UserProfileItem {
   retry_after_seconds?: number;
 }
 
+export type LockReason =
+  | "manual"
+  | "inactivity"
+  | "sleep"
+  | "screen_lock"
+  | "startup"
+  | "backstop"
+  | "profile_switch";
+
+export interface LockState {
+  locked: boolean;
+  reason: LockReason | null;
+  lockedAt: number | null;
+  profileId: string | null;
+  warningUntil: number | null;
+  biometricOfferedThisLock: boolean;
+  unlocking: boolean;
+  error: string;
+  lockoutUntil: number | null;
+  guestSession: boolean;
+  selectedProfileId: string | null;
+}
+
+export interface LockMonitorConfig {
+  enabled: boolean;
+  autolock_minutes: number;
+  lock_on_sleep: boolean;
+  keep_unlocked_media: boolean;
+}
+
+export interface ProfileAutolockConfig {
+  autolock_minutes: number;
+  backstop_minutes?: number;
+  lock_on_sleep: boolean;
+  keep_unlocked_media: boolean;
+}
+
+export interface ProfilePersonalizationSettings {
+  learn_from_activity: boolean;
+  pause_learning: boolean;
+  share_interest_summary_cloud: boolean;
+  search_personalization: boolean;
+  mail_notes_summary_mode: "selected_model" | "local_only";
+  interest_count: number;
+  profile_age_days: number;
+}
+
+export interface PowerIdleState {
+  idle_seconds: number;
+  window_focused: boolean;
+  locked: boolean;
+  on_ac_power: boolean;
+}
+
+export interface LockImminentEvent {
+  reason: LockReason;
+  token: string;
+  budget_ms: number;
+}
+
+export interface ProfileLockedEvent {
+  reason: LockReason;
+  acked: boolean;
+  waited_ms: number;
+}
+
 export interface ProfileStatusSummary {
   profiles: UserProfileItem[];
   active_profile_id: string | null;
   unlocked: boolean;
   active_profile: UserProfileItem | null;
+  lock_reason?: LockReason | null;
+  locked_at?: number | null;
 }
 
 export interface ProfileVaultService {

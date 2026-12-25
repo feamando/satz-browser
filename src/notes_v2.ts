@@ -63,6 +63,62 @@ type MountedNotesEditorHandle = import("./notes_editor").MountedNotesEditorHandl
 
 let v2EditorModule: NotesEditorModule | null = null;
 let v2EditorHandle: MountedNotesEditorHandle | null = null;
+
+export interface PendingNoteSaveSnapshot {
+  note_id: string;
+  title: string;
+  notes_body: string;
+  blocks: NoteBlock[];
+  tags: string[];
+  kind?: NoteKind;
+  schema_version: number;
+  transcript?: NoteTranscriptSegment[];
+}
+
+let v2PendingPayload: PendingNoteSaveSnapshot | null = null;
+
+export function updateNotesSaveStatusPill(label: string, isErr = false): void {
+  updateV2SaveStatus(label, isErr);
+}
+
+export function capturePendingNoteSave(): PendingNoteSaveSnapshot | null {
+  if (v2AutosaveTimer !== null) {
+    window.clearTimeout(v2AutosaveTimer);
+    v2AutosaveTimer = null;
+  }
+  const pendingId = v2PendingSaveId;
+  v2PendingSaveId = "";
+  const captured = v2PendingPayload;
+  v2PendingPayload = null;
+  if (!captured && !pendingId) {
+    return null;
+  }
+  const active = state.notesActiveDetail;
+  const titleEl = document.getElementById("notes-title-input") as HTMLInputElement | null;
+  const bodyEl = document.getElementById("notes-body-editor") as HTMLTextAreaElement | null;
+  const targetId = captured?.note_id || pendingId || active?.note_id || "";
+  if (!targetId) return null;
+  const liveTitle = titleEl?.value.trim() || captured?.title || active?.title || t("notes.untitled");
+  const liveBody =
+    typeof bodyEl?.value === "string"
+      ? bodyEl.value
+      : captured?.notes_body ?? active?.notes_body ?? "";
+  if (active && active.note_id === targetId) {
+    active.title = liveTitle;
+    active.notes_body = liveBody;
+  }
+  return {
+    note_id: targetId,
+    title: liveTitle,
+    notes_body: liveBody,
+    blocks:
+      captured?.blocks ??
+      (active ? buildUpdatedBlocksFromDetail(active, { notes_body: liveBody }) : []),
+    tags: captured?.tags ?? [...(active?.tags ?? [])],
+    kind: captured?.kind ?? active?.kind ?? "note",
+    schema_version: 2,
+  };
+}
 let v2EditorLoading = false;
 let v2EditorLoadFailed = false;
 let v2EditorHasMdBlocks = false;
@@ -562,6 +618,17 @@ function scheduleV2Save(
     window.clearTimeout(v2AutosaveTimer);
   }
   v2PendingSaveId = detail.note_id;
+  const draftBody = overrides.notes_body ?? detail.notes_body;
+  const draftTitle = overrides.title ?? detail.title;
+  v2PendingPayload = {
+    note_id: detail.note_id,
+    title: draftTitle,
+    notes_body: draftBody,
+    blocks: buildUpdatedBlocksFromDetail(detail, { notes_body: draftBody }),
+    tags: [...(detail.tags ?? [])],
+    kind: detail.kind,
+    schema_version: 2,
+  };
   updateV2SaveStatus(t("notes.status_saving"));
   v2AutosaveTimer = window.setTimeout(() => {
     v2AutosaveTimer = null;
@@ -569,15 +636,23 @@ function scheduleV2Save(
     if (!latest || latest.note_id !== v2PendingSaveId) return;
     const newBody = overrides.notes_body ?? latest.notes_body;
     const newBlocks = buildUpdatedBlocksFromDetail(latest, { notes_body: newBody });
-    void sidecarSaveNoteV2({
+    const payload: PendingNoteSaveSnapshot = {
       note_id: latest.note_id,
       title: overrides.title ?? latest.title,
       notes_body: newBody,
       blocks: newBlocks,
-      tags: latest.tags ?? [],
+      tags: [...(latest.tags ?? [])],
       kind: latest.kind,
       schema_version: 2,
-    }).then((res) => {
+    };
+    v2PendingPayload = payload;
+    void sidecarSaveNoteV2(payload).then((res) => {
+      if (v2PendingPayload === payload) {
+        v2PendingPayload = null;
+        if (v2PendingSaveId === latest.note_id) {
+          v2PendingSaveId = "";
+        }
+      }
       if (res.ok && res.note) {
         if (state.notesActiveDetail?.note_id === res.note.note_id) {
           state.notesActiveDetail = res.note;

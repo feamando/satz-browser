@@ -424,6 +424,15 @@ class TestM18BrainIntegrity(unittest.TestCase):
             rt.ingest_queue.join()
             rev_after_page = rt.get_health()["digest_revision"]
             self.assertNotEqual(rev_after_page, rev_initial)
+            rt.sync_bookmarks(
+                [{"id": "bm-rail-1", "url": "https://example.org/rail-report", "title": "European High-Speed Rail Report 2026"}]
+            )
+            with rt.store_lock:
+                rt.store.db.execute(
+                    "UPDATE satz_bookmarks SET status = 'indexed', changed_at = ? WHERE url = ?",
+                    (time.time(), "https://example.org/rail-report"),
+                )
+                rt.store.db.commit()
 
             # 2. Deliver an unread inbox email without reply-needed phrasing -> appears in For you with snippet & bumps revision
             with rt.mail.db_lock:

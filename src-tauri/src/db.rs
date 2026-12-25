@@ -19,6 +19,8 @@ pub struct Conversation {
     pub summary: Option<String>,
     #[serde(default)]
     pub primary_url: Option<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 fn default_tab_kind() -> String {
@@ -383,6 +385,7 @@ impl DbState {
             conn: Mutex::new(conn),
             db_path,
         };
+        let _ = state.delete_ephemeral_conversations();
         let _ = state.ensure_mail_conversation();
         let _ = state.ensure_news_conversation();
         let _ = state.ensure_drives_conversation();
@@ -452,7 +455,8 @@ impl DbState {
                 origin TEXT NOT NULL DEFAULT 'chat',
                 created_at TEXT NOT NULL,
                 last_active_at TEXT NOT NULL,
-                summary TEXT NULL
+                summary TEXT NULL,
+                ephemeral INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS tabs (
@@ -528,6 +532,23 @@ impl DbState {
             .unwrap_or(false);
         if !has_summary_col {
             conn.execute("ALTER TABLE conversations ADD COLUMN summary TEXT NULL", [])?;
+        }
+
+        let has_ephemeral_col: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = 'ephemeral'",
+                [],
+                |r| {
+                    let c: i64 = r.get(0)?;
+                    Ok(c > 0)
+                },
+            )
+            .unwrap_or(false);
+        if !has_ephemeral_col {
+            conn.execute(
+                "ALTER TABLE conversations ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
 
         let has_tab_kind_col: bool = conn
@@ -786,6 +807,7 @@ impl DbState {
              SET status = 'archived'
              WHERE origin = 'direct'
                AND status = 'active'
+               AND COALESCE(ephemeral, 0) = 0
                AND CAST(last_active_at AS INTEGER) > 0
                AND CAST(last_active_at AS INTEGER) < ?1
                AND (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = conversations.id) = 0",
@@ -795,7 +817,14 @@ impl DbState {
     }
 
     pub fn list_conversations(&self) -> SqlResult<Vec<Conversation>> {
-        let _ = self.auto_archive_stale_direct_conversations();
+        self.list_conversations_scoped("saved")
+    }
+
+    pub fn list_conversations_scoped(&self, scope: &str) -> SqlResult<Vec<Conversation>> {
+        let ephem_flag: i32 = if scope == "guest" { 1 } else { 0 };
+        if ephem_flag == 0 {
+            let _ = self.auto_archive_stale_direct_conversations();
+        }
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.title, c.status, c.pinned, c.origin, c.created_at, c.last_active_at,
@@ -804,8 +833,10 @@ impl DbState {
                     COALESCE(
                         (SELECT t.url FROM tabs t WHERE t.conversation_id = c.id AND t.kind = 'site' AND t.url LIKE 'http%' ORDER BY t.is_open DESC, t.position ASC, t.created_at DESC LIMIT 1),
                         (SELECT s.url FROM sources s WHERE s.conversation_id = c.id AND s.url LIKE 'http%' ORDER BY s.added_at DESC, s.id DESC LIMIT 1)
-                    ) AS primary_url
+                    ) AS primary_url,
+                    COALESCE(c.ephemeral, 0) AS is_ephemeral
              FROM conversations c
+             WHERE COALESCE(c.ephemeral, 0) = ?1
              ORDER BY CASE c.origin
                         WHEN 'mail' THEN 7
                         WHEN 'news' THEN 6
@@ -820,8 +851,9 @@ impl DbState {
                       c.last_active_at DESC,
                       c.created_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![ephem_flag], |row| {
             let pinned_int: i32 = row.get(3)?;
+            let ephem_int: i32 = row.get(10)?;
             Ok(Conversation {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -833,6 +865,7 @@ impl DbState {
                 source_count: row.get(7)?,
                 summary: row.get(8)?,
                 primary_url: row.get(9)?,
+                ephemeral: ephem_int != 0,
             })
         })?;
         rows.collect()
@@ -917,12 +950,14 @@ impl DbState {
                     COALESCE(
                         (SELECT t.url FROM tabs t WHERE t.conversation_id = c.id AND t.kind = 'site' AND t.url LIKE 'http%' ORDER BY t.is_open DESC, t.position ASC, t.created_at DESC LIMIT 1),
                         (SELECT s.url FROM sources s WHERE s.conversation_id = c.id AND s.url LIKE 'http%' ORDER BY s.added_at DESC, s.id DESC LIMIT 1)
-                    ) AS primary_url
+                    ) AS primary_url,
+                    COALESCE(c.ephemeral, 0) AS is_ephemeral
              FROM conversations c
              WHERE c.id = ?1",
             params![conversation_id],
             |row| {
                 let pinned_int: i32 = row.get(3)?;
+                let ephem_int: i32 = row.get(10)?;
                 Ok(Conversation {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -934,6 +969,7 @@ impl DbState {
                     source_count: row.get(7)?,
                     summary: row.get(8)?,
                     primary_url: row.get(9)?,
+                    ephemeral: ephem_int != 0,
                 })
             },
         )?;
@@ -1039,14 +1075,24 @@ impl DbState {
     }
 
     pub fn create_conversation(&self, title: &str, origin: &str) -> SqlResult<Conversation> {
+        self.create_conversation_with_ephemeral(title, origin, false)
+    }
+
+    pub fn create_conversation_with_ephemeral(
+        &self,
+        title: &str,
+        origin: &str,
+        ephemeral: bool,
+    ) -> SqlResult<Conversation> {
         let conn = self.conn.lock().unwrap();
         let id = gen_id("conv");
         let ts = now_epoch_secs_str();
         let normalized_origin = if origin == "direct" { "direct" } else { "chat" };
+        let ephem_flag: i32 = if ephemeral { 1 } else { 0 };
         conn.execute(
-            "INSERT INTO conversations (id, title, status, pinned, origin, created_at, last_active_at)
-             VALUES (?1, ?2, 'active', 0, ?3, ?4, ?4)",
-            params![id, title, normalized_origin, ts],
+            "INSERT INTO conversations (id, title, status, pinned, origin, created_at, last_active_at, ephemeral)
+             VALUES (?1, ?2, 'active', 0, ?3, ?4, ?4, ?5)",
+            params![id, title, normalized_origin, ts, ephem_flag],
         )?;
         Ok(Conversation {
             id,
@@ -1059,7 +1105,16 @@ impl DbState {
             source_count: 0,
             summary: None,
             primary_url: None,
+            ephemeral,
         })
+    }
+
+    pub fn delete_ephemeral_conversations(&self) -> SqlResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM conversations WHERE COALESCE(ephemeral, 0) = 1",
+            [],
+        )
     }
 
     pub fn set_conversation_summary(
@@ -3310,5 +3365,91 @@ mod tests {
                 .unwrap(),
             "ask"
         );
+    }
+
+    #[test]
+    fn test_v039_ephemeral_column_migration_and_guest_scoping() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate pre-v0.39 SQLite copy without `conversations.ephemeral`
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO meta (key, value) VALUES ('schema_version', '2');
+            CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                origin TEXT NOT NULL DEFAULT 'chat',
+                created_at TEXT NOT NULL,
+                last_active_at TEXT NOT NULL,
+                summary TEXT NULL
+            );
+            CREATE TABLE tabs (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                is_open INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'site',
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+            INSERT INTO conversations (id, title, status, pinned, origin, created_at, last_active_at)
+            VALUES ('conv-saved-1', 'Saved Thread', 'active', 0, 'chat', '1700000000', '1700000000');
+            INSERT INTO tabs (id, conversation_id, position, url, title, is_open, created_at, kind)
+            VALUES ('tab-saved-1', 'conv-saved-1', 0, 'https://saved.example', 'Saved', 1, '1700000000', 'site');
+            ",
+        )
+        .unwrap();
+
+        DbState::init_connection(&conn).unwrap();
+        let state = DbState {
+            conn: Mutex::new(conn),
+            db_path: PathBuf::from(":memory:"),
+        };
+
+        // 1. Pre-existing conversation gets ephemeral = false and appears only in "saved" scope
+        let saved_before = state.list_conversations_scoped("saved").unwrap();
+        assert_eq!(saved_before.len(), 1);
+        assert_eq!(saved_before[0].id, "conv-saved-1");
+        assert!(!saved_before[0].ephemeral);
+        assert!(
+            state.list_conversations_scoped("guest").unwrap().is_empty(),
+            "Guest scope must never expose saved conversations"
+        );
+
+        // 2. Guest session creates ephemeral conversations + tabs + messages visible only to guest
+        let guest_conv = state
+            .create_conversation_with_ephemeral("Guest Browse", "chat", true)
+            .unwrap();
+        assert!(guest_conv.ephemeral);
+        state
+            .open_tab(&guest_conv.id, "https://guest.example", Some("Guest Tab"))
+            .unwrap();
+        state
+            .add_message(&guest_conv.id, "user", "Guest query", None, None)
+            .unwrap();
+
+        let guest_listed = state.list_conversations_scoped("guest").unwrap();
+        assert_eq!(guest_listed.len(), 1);
+        assert_eq!(guest_listed[0].id, guest_conv.id);
+
+        // Saved scope must ignore ephemeral rows
+        let saved_mid = state.list_conversations_scoped("saved").unwrap();
+        assert_eq!(saved_mid.len(), 1);
+        assert_eq!(saved_mid[0].id, "conv-saved-1");
+
+        // 3. Cleanup on lock/quit/unlock deletes all ephemeral conversations and cascades child rows
+        let deleted = state.delete_ephemeral_conversations().unwrap();
+        assert_eq!(deleted, 1);
+        assert!(state.list_conversations_scoped("guest").unwrap().is_empty());
+        assert!(state.get_conversation(&guest_conv.id).is_err());
+
+        let saved_after = state.list_conversations_scoped("saved").unwrap();
+        assert_eq!(saved_after.len(), 1);
+        assert_eq!(saved_after[0].id, "conv-saved-1");
     }
 }

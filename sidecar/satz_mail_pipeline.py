@@ -124,9 +124,6 @@ TRACKING_URL_PATTERNS = [
 MERCHANTS = [
     "Amazon",
     "eBay",
-    "Shopify",
-    "Stripe",
-    "PayPal",
     "Apple",
     "Uber",
     "DoorDash",
@@ -143,7 +140,22 @@ MERCHANTS = [
     "FedEx",
     "Hermes",
     "DPD",
+    "Shopify",
+    "Stripe",
+    "PayPal",
 ]
+
+_PAYMENT_PROCESSORS = {
+    "stripe",
+    "paypal",
+    "adyen",
+    "klarna",
+    "square",
+    "paddle",
+    "fastspring",
+    "braintree",
+    "shopify",
+}
 
 STATUS_RULES: list[tuple[str, list[str]]] = [
     ("delivered", ["delivered", "zugestellt"]),
@@ -158,6 +170,19 @@ STATUS_RULES: list[tuple[str, list[str]]] = [
             "bestellbestätigung",
             "thank you for your order",
             "vielen dank für ihre bestellung",
+        ],
+    ),
+    (
+        "receipt",
+        [
+            "your receipt",
+            "receipt from",
+            "payment receipt",
+            "amount paid",
+            "payment received",
+            "invoice #",
+            "rechnungsbeleg",
+            "zahlung erhalten",
         ],
     ),
 ]
@@ -226,6 +251,26 @@ REJECTED_CODES = {
     "FROM",
     "SHOP",
     "FREE",
+    "REVIEW",
+    "EDITOR",
+    "BEFORE",
+    "SYSTEM",
+    "DOCKER",
+    "PYTHON",
+    "ONLINE",
+    "ORDERS",
+    "SHIPPING",
+    "ACCOUNT",
+    "SUPPORT",
+    "CHANGE",
+    "UPDATE",
+    "POLICY",
+    "PRIVACY",
+    "SERVER",
+    "ACCESS",
+    "SOURCE",
+    "SAMPLE",
+    "VERIFY",
 }
 
 # Appendix A.4: Free-mail domains (no organisation entity)
@@ -263,13 +308,83 @@ AUTOMATED_LOCAL_PARTS = (
     "mailer-daemon",
     "postmaster",
     "bounce",
+    "automated",
+    "booking",
+    "bookings",
+    "reservation",
+    "reservations",
+    "receipt",
+    "receipts",
+    "billing",
+    "newsletter",
+    "digest",
 )
+
+_AUTOMATED_PLATFORM_DOMAIN_STEMS = (
+    "airbnb",
+    "booking",
+    "stripe",
+    "paypal",
+    "linkedin",
+    "github",
+    "gitlab",
+    "linear",
+    "slack",
+    "figma",
+    "notion",
+    "jira",
+    "atlassian",
+    "trello",
+    "asana",
+    "facebookmail",
+    "mailchimp",
+    "sendgrid",
+)
+
+
+def detect_automated_sender(
+    from_name: str,
+    from_addr: str,
+    list_unsubscribe: str = "",
+    auto_submitted: str = "",
+    sender_header: str = "",
+) -> bool:
+    """Checks sender address, automation headers, List-Unsubscribe, and known platform domains."""
+    unsub = str(list_unsubscribe or "").strip()
+    if unsub:
+        return True
+    auto_hdr = str(auto_submitted or "").strip().lower()
+    if auto_hdr and auto_hdr != "no":
+        return True
+    addr = str(from_addr or "").strip().lower()
+    snd = str(sender_header or "").strip().lower()
+    for check_addr in (addr, snd):
+        if not check_addr:
+            continue
+        local = check_addr.split("@", 1)[0].strip("<> ")
+        if local in AUTOMATED_LOCAL_PARTS or any(
+            local.startswith(p + "+") or local.startswith(p + ".") or local.startswith(p + "-")
+            for p in AUTOMATED_LOCAL_PARTS
+        ):
+            return True
+        dom = check_addr.split("@", 1)[1].strip("<> ") if "@" in check_addr else ""
+        if dom:
+            if match_ping_platform(check_addr):
+                return True
+            dom_labels = set(dom.split("."))
+            if any(stem in dom_labels for stem in _AUTOMATED_PLATFORM_DOMAIN_STEMS):
+                return True
+    name_low = str(from_name or "").strip().lower()
+    if any(tok in name_low for tok in ("no-reply", "noreply", "do not reply", "automated")):
+        return True
+    return False
 
 
 def is_valid_extracted_code(code: str) -> bool:
     """
-    Appendix A.3: Code patterns must reject common words (`ORDER`, `CODE`, `HTTPS`)
-    and require at least one digit or a length of 6+.
+    Validates extracted voucher, order, or tracking codes:
+    - Rejects common dictionary words and HTML/URL words.
+    - Requires at least one digit OR an explicit multi-segment hyphenated code (`SAVE-NOW`).
     """
     c = (code or "").strip().strip(".,;:!?)(")
     if len(c) < 4:
@@ -278,9 +393,12 @@ def is_valid_extracted_code(code: str) -> bool:
     if c_up in REJECTED_CODES:
         return False
     has_digit = any(ch.isdigit() for ch in c)
-    if not has_digit and len(c) < 6:
-        return False
-    return True
+    if has_digit:
+        return True
+    if "-" in c:
+        parts = [p for p in c.split("-") if p]
+        return len(parts) >= 2 and all(len(p) >= 2 for p in parts)
+    return False
 
 
 def match_ping_platform(from_addr: str) -> str | None:
@@ -780,12 +898,55 @@ def extract_information_fields(
             out["tracking_url"] = (m.group(1).rstrip(").,;\"'>"), "rule", 1.0)
             break
 
-    # 4. Merchant
+    # 4. Merchant (explicit seller phrase -> cleaned sender display name -> non-processor MERCHANTS -> domain -> processor fallback)
     haystack_merchant = f"{from_name} {from_addr} {subject} {new_text[:600]}"
-    for merch in MERCHANTS:
-        if re.search(rf"\b{re.escape(merch)}\b", haystack_merchant, re.IGNORECASE):
-            out["merchant"] = (merch, "rule", 1.0)
-            break
+    explicit_seller_m = re.search(
+        r"(?:your\s+receipt\s+from|receipt\s+from|payment\s+to|statement\s+from)\s+([A-Z][A-Za-z0-9.&' -]{1,40}?)(?:\s+#|\s*$|\s*\(|\n|\.|,|!)",
+        f"{subject}\n{new_text[:400]}",
+    )
+    if explicit_seller_m:
+        cand_seller = explicit_seller_m.group(1).strip()
+        if cand_seller and cand_seller.lower() not in _PAYMENT_PROCESSORS:
+            out["merchant"] = (cand_seller, "rule", 1.0)
+
+    if "merchant" not in out and from_name:
+        cleaned_sender_name = re.sub(
+            r"\s*\((?:via\s+[^)]+|powered\s+by\s+[^)]+)\)\s*",
+            "",
+            from_name.strip(),
+            flags=re.IGNORECASE,
+        )
+        cleaned_sender_name = re.sub(
+            r"\s+(?:via\s+(?:Stripe|PayPal|Shopify|Adyen|Klarna|Square))\s*$",
+            "",
+            cleaned_sender_name,
+            flags=re.IGNORECASE,
+        ).strip()
+        if cleaned_sender_name and cleaned_sender_name.lower() not in _PAYMENT_PROCESSORS and not any(
+            tok in cleaned_sender_name.lower() for tok in ("receipts", "noreply", "no-reply")
+        ):
+            out["merchant"] = (cleaned_sender_name, "rule", 0.95)
+
+    if "merchant" not in out:
+        for merch in MERCHANTS:
+            if merch.lower() in _PAYMENT_PROCESSORS:
+                continue
+            if re.search(rf"\b{re.escape(merch)}\b", haystack_merchant, re.IGNORECASE):
+                out["merchant"] = (merch, "rule", 1.0)
+                break
+
+    if "merchant" not in out and "@" in str(from_addr or ""):
+        addr_dom = str(from_addr).strip().lower().split("@")[-1].strip("<> ")
+        if addr_dom and addr_dom not in FREE_MAIL_DOMAINS:
+            dom_stem = addr_dom.split(".", 1)[0]
+            if dom_stem and dom_stem not in _PAYMENT_PROCESSORS and len(dom_stem) >= 2:
+                out["merchant"] = (dom_stem.capitalize(), "rule", 0.8)
+
+    if "merchant" not in out:
+        for merch in MERCHANTS:
+            if re.search(rf"\b{re.escape(merch)}\b", haystack_merchant, re.IGNORECASE):
+                out["merchant"] = (merch, "rule", 0.85)
+                break
     if "merchant" not in out and from_name:
         out["merchant"] = (from_name.strip(), "rule", 0.8)
 
@@ -802,6 +963,9 @@ def extract_information_fields(
         if m:
             out["total"] = (m.group(1).strip(), "rule", 1.0)
             break
+
+    if "status" not in out and "total" in out and "tracking_number" not in out and "tracking_url" not in out:
+        out["status"] = ("receipt", "rule", 0.9)
 
     # 7. Hertz fallback for missing order_number or status (confidence >= 0.6)
     if reader_fn is not None and new_text.strip():
@@ -846,6 +1010,8 @@ def extract_promotion_fields(
     for pat in VOUCHER_CODE_PATTERNS:
         for m in pat.finditer(combined):
             cand = m.group(1).strip().strip(".,;:!?)(")
+            if cand == cand.lower():
+                continue
             if is_valid_extracted_code(cand):
                 out["voucher_code"] = (cand.upper(), "rule", 1.0)
                 break
@@ -894,37 +1060,39 @@ def extract_promotion_fields(
     return out
 
 
-def detect_email_action_heuristic(subject: str, new_text: str) -> dict[str, Any]:
+def detect_email_action_heuristic(
+    subject: str,
+    new_text: str,
+    *,
+    borderline_fn: Callable[[str, str], bool] | None = None,
+) -> dict[str, Any]:
     """
     Deterministic fallback for `{needs_reply, due_date, ask}` when Gemma is not loaded.
+    Ignores URLs (`https://...`), rhetorical/footer questions, and returns a cleaned ask.
+    Calls `borderline_fn` (when a local LLM is already loaded) on borderline imperatives only.
     """
-    combined = _cap_mail_regex_input(f"{subject}\n{new_text}".strip())
-    has_question = "?" in combined or bool(
-        re.search(
-            r"\b(?:can\s+you|could\s+you|please\s+let\s+me\s+know|please\s+confirm|kannst\s+du|können\s+sie|bitte\s+um\s+rückmeldung|bitte\s+bestätigen)\b",
-            combined,
-            re.IGNORECASE,
-        )
-    )
+    import satz_text_clean as stc
+
+    capped_new_text = _cap_mail_regex_input(new_text)
+    combined = _cap_mail_regex_input(f"{subject}\n{capped_new_text}".strip())
+    needs_reply, ask_line, is_borderline = stc.extract_clean_human_ask(subject, capped_new_text)
+    if needs_reply and is_borderline and borderline_fn is not None:
+        try:
+            if not bool(borderline_fn(subject, new_text)):
+                needs_reply = False
+                ask_line = ""
+        except Exception:
+            pass
+
     due_date: str | None = None
-    iso_m = re.search(r"\b(202\d-\d{2}-\d{2})\b", combined)
+    iso_m = re.search(r"\b(202\d-\d{2}-\d{2})\b", stc.strip_urls_for_action_check(combined))
     if iso_m:
         due_date = iso_m.group(1)
 
-    ask_line = ""
-    if has_question:
-        for ln in new_text.splitlines():
-            s = ln.strip()
-            if "?" in s or re.search(r"\b(?:please|bitte|confirm|bestätigen)\b", s, re.IGNORECASE):
-                ask_line = s[:140]
-                break
-        if not ask_line:
-            ask_line = subject[:140]
-
     return {
-        "needs_reply": bool(has_question),
+        "needs_reply": bool(needs_reply),
         "due_date": due_date,
-        "ask": ask_line,
+        "ask": ask_line if needs_reply else "",
     }
 
 
@@ -2299,12 +2467,21 @@ class SatzMailPipeline:
                 reader_fn=None,
             )
         elif label == "email":
-            # Check if from last 14 days, user is in To, and user hasn't replied yet
+            # Check if from last 14 days, user is in To, not an automated sender, and user hasn't replied yet
             age_days = (time.time() - float(msg["date"] or time.time())) / 86400.0
             to_list = json.loads(msg["to_json"] or "[]")
             to_emails = {str(x.get("email") or "").lower() for x in to_list if isinstance(x, dict)}
             user_in_to = not account_email or account_email in to_emails or not to_emails
-            already_replied = bool(msg["answered"])
+            is_automated = detect_automated_sender(
+                from_name=str(msg.get("from_name") or ""),
+                from_addr=str(msg.get("from_addr") or ""),
+                list_unsubscribe=str(msg.get("list_unsubscribe") or ""),
+                auto_submitted=str(msg.get("auto_submitted") or ""),
+                sender_header=sender_header,
+            )
+            already_replied = bool(msg["answered"]) or (
+                bool(account_email) and str(msg.get("from_addr") or "").strip().lower() == account_email
+            )
             if not already_replied and msg["thread_id"]:
                 with self.mail.db_lock:
                     conn = self.mail._ensure_connection()
@@ -2320,7 +2497,7 @@ class SatzMailPipeline:
                     if sent_reply:
                         already_replied = True
 
-            if age_days <= 14.0 and user_in_to and not already_replied:
+            if not is_automated and age_days <= 14.0 and user_in_to and not already_replied:
                 action_data = detect_email_action_heuristic(msg["subject"], new_text)
 
         # 4. Save parts, labels, extracts, actions, and update FTS5 (`new` text only)

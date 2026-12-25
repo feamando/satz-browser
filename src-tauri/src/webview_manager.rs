@@ -526,6 +526,92 @@ pub fn can_insert_tab_scoped_entry(
     current_for_tab < max_per_tab && total_entries < max_global
 }
 
+#[derive(Debug, Clone)]
+pub struct DwellFlushPayload {
+    pub tab_id: String,
+    pub url: String,
+    pub dwell_seconds: f64,
+}
+
+#[derive(Debug, Default)]
+pub struct DwellTrackerState {
+    pub active_tab_id: Option<String>,
+    pub active_url: String,
+    pub accumulated_secs: f64,
+    pub posted_secs: f64,
+}
+
+impl DwellTrackerState {
+    /// Advances focused-visible dwell timer and emits a delta payload when threshold (>=15s) or switch/blur occurs.
+    pub fn step(
+        &mut self,
+        tab_id: Option<&str>,
+        url: Option<&str>,
+        focused_and_visible: bool,
+        elapsed_secs: f64,
+    ) -> Option<DwellFlushPayload> {
+        let cur_tid = tab_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let cur_url = url.map(|s| s.trim()).unwrap_or("");
+        let is_http = cur_url.starts_with("http://") || cur_url.starts_with("https://");
+        let same_target = cur_tid.is_some()
+            && is_http
+            && self.active_tab_id.as_deref() == cur_tid
+            && self.active_url == cur_url;
+
+        if !same_target {
+            let mut flush: Option<DwellFlushPayload> = None;
+            if let Some(prev_tid) = self.active_tab_id.take() {
+                let unposted = self.accumulated_secs - self.posted_secs;
+                if self.accumulated_secs >= 15.0 && unposted >= 1.0 {
+                    flush = Some(DwellFlushPayload {
+                        tab_id: prev_tid,
+                        url: self.active_url.clone(),
+                        dwell_seconds: unposted,
+                    });
+                }
+            }
+            self.active_url.clear();
+            self.accumulated_secs = 0.0;
+            self.posted_secs = 0.0;
+            if let Some(tid) = cur_tid {
+                if is_http && focused_and_visible {
+                    self.active_tab_id = Some(tid.to_string());
+                    self.active_url = cur_url.to_string();
+                }
+            }
+            return flush;
+        }
+
+        if focused_and_visible && elapsed_secs > 0.0 && elapsed_secs.is_finite() {
+            self.accumulated_secs += elapsed_secs.min(60.0);
+            let unposted = self.accumulated_secs - self.posted_secs;
+            let hit_initial = self.posted_secs < 15.0 && self.accumulated_secs >= 15.0;
+            let hit_periodic = self.posted_secs >= 15.0 && unposted >= 30.0;
+            if (hit_initial || hit_periodic) && unposted >= 1.0 {
+                self.posted_secs = self.accumulated_secs;
+                return Some(DwellFlushPayload {
+                    tab_id: cur_tid.unwrap().to_string(),
+                    url: cur_url.to_string(),
+                    dwell_seconds: unposted,
+                });
+            }
+        } else if !focused_and_visible {
+            let unposted = self.accumulated_secs - self.posted_secs;
+            if self.accumulated_secs >= 15.0 && unposted >= 1.0 {
+                if let Some(tid) = self.active_tab_id.clone() {
+                    self.posted_secs = self.accumulated_secs;
+                    return Some(DwellFlushPayload {
+                        tab_id: tid,
+                        url: cur_url.to_string(),
+                        dwell_seconds: unposted,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
 pub struct WebviewManagerState {
     pub max_live_tabs: usize,
     pub tab_urls: Mutex<HashMap<String, String>>,
@@ -544,6 +630,7 @@ pub struct WebviewManagerState {
     pub pending_media_prompts: Mutex<HashMap<String, PendingMediaPromptGroup>>,
     pub cred_rate_limiter: Mutex<HashMap<String, Vec<Instant>>>,
     pub recent_username_hints: Mutex<HashMap<(String, String), (String, Instant)>>,
+    pub dwell_tracker: Mutex<DwellTrackerState>,
     #[cfg(target_os = "macos")]
     pub audible_frames: Mutex<HashMap<String, HashSet<String>>>,
 }
@@ -568,6 +655,7 @@ impl Default for WebviewManagerState {
             pending_media_prompts: Mutex::new(HashMap::new()),
             cred_rate_limiter: Mutex::new(HashMap::new()),
             recent_username_hints: Mutex::new(HashMap::new()),
+            dwell_tracker: Mutex::new(DwellTrackerState::default()),
             #[cfg(target_os = "macos")]
             audible_frames: Mutex::new(HashMap::new()),
         }
@@ -697,6 +785,21 @@ impl WebviewManagerState {
 
     pub fn active_fullscreen_tab(&self) -> Option<(String, bool)> {
         self.fullscreen_tab.lock().unwrap().clone()
+    }
+
+    pub fn has_visible_audible_tab(&self) -> bool {
+        let vis = self.visible_tabs.lock().unwrap();
+        let aud = self.audible_tabs.lock().unwrap();
+        aud.keys().any(|tid| vis.contains(tid))
+    }
+
+    pub fn has_visible_fullscreen_tab(&self) -> bool {
+        let vis = self.visible_tabs.lock().unwrap();
+        if let Some((tid, _)) = self.fullscreen_tab.lock().unwrap().as_ref() {
+            vis.contains(tid)
+        } else {
+            false
+        }
     }
 
     pub fn audio_snapshot(&self) -> AudioStateChangedPayload {
@@ -1543,7 +1646,128 @@ pub fn sync_tab_webviews_impl(
         }
     }
 
+    flush_dwell_transition(app, state, 0.0);
     Ok(())
+}
+
+fn post_dwell_ingest(app: &AppHandle, flush: &DwellFlushPayload) {
+    let Some(db) = app.try_state::<DbState>() else {
+        return;
+    };
+    let Some(src) = db.get_latest_source_for_tab(&flush.tab_id).ok().flatten() else {
+        return;
+    };
+    if let Ok(detail) = db.get_conversation(&src.conversation_id) {
+        let orig = detail.conversation.origin.trim().to_ascii_lowercase();
+        if detail.conversation.ephemeral || orig == "settings" || orig == "news_settings" {
+            return;
+        }
+        let payload = serde_json::json!({
+            "conversation_id": src.conversation_id,
+            "source_id": src.id,
+            "url": flush.url,
+            "title": src.title,
+            "dwell_seconds": (flush.dwell_seconds * 10.0).round() / 10.0,
+            "capture_mode": "dwell",
+            "origin": detail.conversation.origin,
+            "ephemeral": detail.conversation.ephemeral,
+        });
+        let (port, token) = sidecar_port_and_token(app);
+        if port == 0 || token.is_empty() {
+            return;
+        }
+        let addr_str = format!("127.0.0.1:{}", port);
+        if let Ok(sock_addr) = addr_str.parse() {
+            let body_bytes = payload.to_string().into_bytes();
+            if let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(600)) {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let req = format!(
+                    "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Satz-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    port,
+                    token,
+                    body_bytes.len()
+                );
+                let _ = stream.write_all(req.as_bytes());
+                let _ = stream.write_all(&body_bytes);
+                let mut resp = Vec::new();
+                let _ = stream.read_to_end(&mut resp);
+            }
+        }
+    }
+}
+
+fn flush_dwell_transition(app: &AppHandle, state: &WebviewManagerState, elapsed_secs: f64) {
+    let locked_or_blur = app
+        .try_state::<crate::lock_monitor::LockMonitor>()
+        .map(|mon| (mon.is_locked(), mon.is_window_focused(), mon.os_idle_secs()))
+        .unwrap_or((true, false, 999.0));
+    let is_locked = locked_or_blur.0;
+    let win_focused = locked_or_blur.1;
+    let os_idle = locked_or_blur.2;
+
+    let vis_tab_id = if !is_locked {
+        let vis = state.visible_tabs.lock().unwrap();
+        if vis.len() == 1 {
+            vis.iter().next().cloned()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let tab_url = vis_tab_id.as_ref().and_then(|tid| {
+        state
+            .tab_urls
+            .lock()
+            .unwrap()
+            .get(tid)
+            .cloned()
+    });
+    let focused_and_visible = !is_locked
+        && win_focused
+        && os_idle < 60.0
+        && vis_tab_id.is_some()
+        && tab_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
+
+    let maybe_flush = {
+        let mut tracker = state.dwell_tracker.lock().unwrap();
+        tracker.step(
+            vis_tab_id.as_deref(),
+            tab_url.as_deref(),
+            focused_and_visible,
+            elapsed_secs,
+        )
+    };
+    if let Some(flush) = maybe_flush {
+        let app_c = app.clone();
+        std::thread::spawn(move || {
+            post_dwell_ingest(&app_c, &flush);
+        });
+    }
+}
+
+/// Starts the per-tab focused-visible dwell background sampler (posts `/ingest dwell_seconds` >= 15s).
+pub fn start_dwell_tracker_loop(app: AppHandle) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("satz-dwell-tracker".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if crate::SIDE_SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if let Some(st) = app.try_state::<WebviewManagerState>() {
+                flush_dwell_transition(&app, &st, 5.0);
+            }
+        })
+        .ok();
 }
 
 fn canonical_origin_from_parts(scheme: &str, host: &str, port: Option<u16>) -> Option<String> {
@@ -3567,6 +3791,9 @@ fn build_child_tab_webview_builder_with_mode(
 pub fn webview2_shortcut_for(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
     const VK_F3: u32 = 0x72;
     if alt {
+        if ctrl && !shift && key == 0x4C {
+            return Some("lock_satz"); // Ctrl+Alt+L
+        }
         return None;
     }
     if !ctrl {
@@ -3615,7 +3842,94 @@ pub fn should_focus_main_for_shortcut(action: &str) -> bool {
             | "open_home"
             | "toggle_brain"
             | "tab_chat"
+            | "lock_satz"
     )
+}
+
+pub fn hide_all_tab_webviews(app: &AppHandle) {
+    if let Some(st) = app.try_state::<WebviewManagerState>() {
+        let fs_opt = st.fullscreen_tab.lock().unwrap().take();
+        if let Some((fs_tid, prev_fs)) = fs_opt {
+            if let Some(window) = app.get_window("main") {
+                if let Some(fs_wv) = app.get_webview(&tab_webview_label(&fs_tid)) {
+                    let _ = fs_wv.eval(
+                        "if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }",
+                    );
+                }
+                restore_window_fullscreen_and_emit(app, &window, &fs_tid, prev_fs);
+            }
+        }
+        st.visible_tabs.lock().unwrap().clear();
+    }
+    if let Some(window) = app.get_window("main") {
+        for wv in window.webviews() {
+            if wv.label().starts_with("tab-") {
+                let _ = wv.hide();
+            }
+        }
+    }
+    if let Some(main_wv) = app.get_webview("main") {
+        let _ = main_wv.set_focus();
+    }
+    if let Some(st) = app.try_state::<WebviewManagerState>() {
+        flush_dwell_transition(app, &st, 0.0);
+    }
+}
+
+pub fn close_all_native_popups(app: &AppHandle) -> usize {
+    let mut closed = 0usize;
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("satz-popup-") && win.close().is_ok() {
+            closed += 1;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let main_ptr_val = app
+            .get_window("main")
+            .and_then(|w| w.ns_window().ok())
+            .map(|p| p as usize)
+            .unwrap_or(0);
+        let _ = app.run_on_main_thread(move || unsafe {
+            use objc2::runtime::{AnyClass, AnyObject, Bool};
+            use objc2::msg_send;
+            let Some(ns_app_cls) = AnyClass::get(c"NSApplication") else {
+                return;
+            };
+            let shared_app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+            if shared_app.is_null() {
+                return;
+            }
+            let wins: *mut AnyObject = msg_send![shared_app, windows];
+            if wins.is_null() {
+                return;
+            }
+            let panel_cls = AnyClass::get(c"NSPanel");
+            let count: usize = msg_send![wins, count];
+            let mut to_close: Vec<*mut AnyObject> = Vec::new();
+            for i in 0..count {
+                let w: *mut AnyObject = msg_send![wins, objectAtIndex: i];
+                if w.is_null() || (main_ptr_val != 0 && (w as usize) == main_ptr_val) {
+                    continue;
+                }
+                if let Some(p_cls) = panel_cls {
+                    let is_panel: Bool = msg_send![w, isKindOfClass: p_cls];
+                    if is_panel.as_bool() {
+                        continue;
+                    }
+                }
+                let is_vis: Bool = msg_send![w, isVisible];
+                let can_main: Bool = msg_send![w, canBecomeMainWindow];
+                if is_vis.as_bool() && can_main.as_bool() {
+                    to_close.push(w);
+                }
+            }
+            for w in to_close {
+                let _: () = msg_send![w, close];
+            }
+        });
+    }
+    closed
 }
 
 pub fn focus_webview_impl(app: &AppHandle, target: Option<&str>) -> Result<(), String> {
@@ -4101,7 +4415,11 @@ pub(crate) fn attach_webview_accelerators(app: AppHandle, wv: &tauri::Webview) {
                                             let _ = main_wv.set_focus();
                                         }
                                     }
-                                    let _ = app_key.emit("menu-shortcut", action);
+                                    if action == "lock_satz" {
+                                        crate::lock_monitor::trigger_lock_from_shortcut(&app_key);
+                                    } else {
+                                        let _ = app_key.emit("menu-shortcut", action);
+                                    }
                                 } else {
                                     let _ = args.SetHandled(false);
                                 }
@@ -10008,5 +10326,52 @@ mod tests {
                 .unwrap_or(true);
         assert!(eph);
         assert!(!reuse);
+    }
+
+    #[test]
+    fn test_ctrl_alt_l_accelerator_and_audible_fullscreen_visibility() {
+        assert_eq!(webview2_shortcut_for(0x4C, true, false, true), Some("lock_satz"));
+        assert_eq!(webview2_shortcut_for(0x4C, true, true, true), None);
+        assert_eq!(webview2_shortcut_for(0x4C, false, false, true), None);
+        assert_eq!(webview2_shortcut_for(0x4D, true, false, true), None);
+        assert!(should_focus_main_for_shortcut("lock_satz"));
+
+        let st = WebviewManagerState::default();
+        assert!(!st.has_visible_audible_tab());
+        assert!(!st.has_visible_fullscreen_tab());
+
+        st.update_audible_tab("tab-aud", Some("conv-1"), true);
+        assert!(!st.has_visible_audible_tab()); // not visible yet
+        st.visible_tabs.lock().unwrap().insert("tab-aud".to_string());
+        assert!(st.has_visible_audible_tab());
+
+        st.begin_tab_fullscreen("tab-fs", false);
+        assert!(!st.has_visible_fullscreen_tab());
+        st.visible_tabs.lock().unwrap().insert("tab-fs".to_string());
+        assert!(st.has_visible_fullscreen_tab());
+    }
+
+    #[test]
+    fn test_v040_dwell_tracker_threshold_focus_and_switch() {
+        let mut dt = DwellTrackerState::default();
+        assert!(dt.step(Some("t1"), Some("https://example.org/a"), true, 5.0).is_none());
+        assert!(dt.step(Some("t1"), Some("https://example.org/a"), true, 5.0).is_none());
+        assert!(dt.step(Some("t1"), Some("https://example.org/a"), true, 5.0).is_none());
+        // Total 15.0s accumulated on 4th 5s step after target initialization
+        let first = dt.step(Some("t1"), Some("https://example.org/a"), true, 5.0);
+        let f1 = first.expect("expected dwell flush at 15s threshold");
+        assert_eq!(f1.tab_id, "t1");
+        assert!((f1.dwell_seconds - 15.0).abs() < 0.01);
+
+        // Further 10s without focus does not accumulate or re-emit
+        assert!(dt.step(Some("t1"), Some("https://example.org/a"), false, 10.0).is_none());
+        // Re-focus 10s, then switch tab before periodic 30s -> flushes remaining 10s
+        assert!(dt.step(Some("t1"), Some("https://example.org/a"), true, 10.0).is_none());
+        let sw = dt
+            .step(Some("t2"), Some("https://example.com/b"), true, 0.0)
+            .expect("expected unposted delta flush on tab switch");
+        assert_eq!(sw.tab_id, "t1");
+        assert!((sw.dwell_seconds - 10.0).abs() < 0.01);
+        assert_eq!(dt.active_tab_id.as_deref(), Some("t2"));
     }
 }

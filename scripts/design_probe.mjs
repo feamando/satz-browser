@@ -70,6 +70,8 @@ function parseArgs(argv) {
     else if (a === "--bench-glass") opts.benchGlass = true;
     else if (a === "--check-all-screens") opts.checkAllScreens = true;
     else if (a === "--check-hardening") opts.checkHardening = true;
+    else if (a === "--check-lock-screen") opts.checkLockScreen = true;
+    else if (a === "--check-feed-v2") opts.checkFeedV2 = true;
     else if (a === "--vp") { const v = argv[++i]; opts.viewports = opts.viewports.filter((x) => x.name === v); }
     else if (a === "--theme") { const th = argv[++i]; opts.themes = opts.themes.filter((x) => x === th); }
   }
@@ -208,7 +210,7 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
           json(res, { ok: true });
           return;
         }
-        if (reqUrl === "/profile/unlock") {
+        if (reqUrl === "/profile/unlock" || reqUrl === "/profile/create") {
           res.writeHead(200, {
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-cache",
@@ -218,7 +220,8 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
           res.write(`data: ${JSON.stringify({ step: "load_brain", label: "Loading Brain index", status: "running", detail: "2 entities" })}\n\n`);
           setTimeout(() => {
             mockState.unlocked = true;
-            res.write(`data: ${JSON.stringify({ done: true, ok: true, profile: { id: "prof-1", name: "Default", unlocked: true } })}\n\n`);
+            const prof = { id: "prof-1", name: "Default", is_active: true, credential_services_count: 2 };
+            res.write(`data: ${JSON.stringify({ done: true, ok: true, unlocked: true, active_profile_id: "prof-1", active_profile: prof, profiles: [prof] })}\n\n`);
             res.end();
           }, mockState.slowUnlockMs);
           return;
@@ -891,7 +894,7 @@ function tauriStubScript(baseUrl, { allScreens = false, hardening = false } = {}
       id: "notif-seed-" + (i + 1),
       created_at: new Date(Date.now() - i * 3_600_000).toISOString(),
       source_kind: (i + 1) % 5 === 0 ? "mail" : (i + 1) % 7 === 0 ? "system" : "web",
-      source_id: (i + 1) % 5 === 0 ? "mail:m" + i : (i + 1) % 7 === 0 ? "update" : "https://app.example",
+      source_id: (i + 1) % 5 === 0 ? "mail:mail-1" : (i + 1) % 7 === 0 ? "update" : "https://app.example",
       origin: (i + 1) % 5 === 0 || (i + 1) % 7 === 0 ? "" : "https://app.example",
       profile_id: null,
       conversation_id: (i + 1) % 5 === 0 ? "sys-mail" : "conv-2",
@@ -1254,6 +1257,7 @@ class CdpClient {
     this.ws = new WebSocket(wsUrl);
     this.nextId = 1;
     this.pending = new Map();
+    this.eventWaiters = new Map();
     this.ready = new Promise((resolve, reject) => {
       this.ws.addEventListener("open", resolve, { once: true });
       this.ws.addEventListener("error", reject, { once: true });
@@ -1265,8 +1269,49 @@ class CdpClient {
         this.pending.delete(msg.id);
         if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
         else resolve(msg.result);
+      } else if (msg.method && this.eventWaiters.has(msg.method)) {
+        const waiters = this.eventWaiters.get(msg.method);
+        this.eventWaiters.delete(msg.method);
+        for (const resolve of waiters) resolve(msg.params ?? {});
       }
     });
+  }
+
+  onceEvent(method, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const arr = this.eventWaiters.get(method) || [];
+      arr.push(done);
+      this.eventWaiters.set(method, arr);
+      timer = setTimeout(() => {
+        const cur = this.eventWaiters.get(method);
+        if (cur) {
+          const filtered = cur.filter((fn) => fn !== done);
+          if (filtered.length > 0) this.eventWaiters.set(method, filtered);
+          else this.eventWaiters.delete(method);
+        }
+        done(null);
+      }, timeoutMs);
+    });
+  }
+
+  async navigateAndWait(url, timeoutMs = 8000) {
+    const loaded = this.onceEvent("Page.loadEventFired", timeoutMs);
+    await this.send("Page.navigate", { url });
+    await loaded;
+  }
+
+  async reloadAndWait(ignoreCache = true, timeoutMs = 8000) {
+    const loaded = this.onceEvent("Page.loadEventFired", timeoutMs);
+    await this.send("Page.reload", { ignoreCache });
+    await loaded;
   }
 
   async send(method, params = {}) {
@@ -1324,6 +1369,24 @@ async function run() {
     throw new Error("dist/index.html missing; run `npm run build` first");
   }
   const chromeBin = findChrome();
+  if (opts.checkLockScreen) {
+    const lockReport = await runLockScreenProbe({ chromeBin, opts });
+    if (opts.out) {
+      fs.writeFileSync(opts.out, JSON.stringify(lockReport, null, 2) + "\n", "utf-8");
+    }
+    console.log(JSON.stringify(lockReport, null, 2));
+    if (!lockReport.ok) process.exitCode = 1;
+    return;
+  }
+  if (opts.checkFeedV2) {
+    const feedReport = await runFeedV2Probe({ chromeBin, opts });
+    if (opts.out) {
+      fs.writeFileSync(opts.out, JSON.stringify(feedReport, null, 2) + "\n", "utf-8");
+    }
+    console.log(JSON.stringify(feedReport, null, 2));
+    if (!feedReport.ok) process.exitCode = 1;
+    return;
+  }
   const useMockShell = Boolean(opts.checkAllScreens || opts.checkPasswords || opts.checkNotifications || opts.checkHardening || opts.checkNotesEditor);
   const { server, baseUrl } = await startStaticServer(DIST_DIR, {
     allScreens: useMockShell,
@@ -1390,8 +1453,8 @@ async function run() {
           ],
         });
 
-        await client.send("Page.navigate", { url: `${baseUrl}/` });
-        await new Promise((r) => setTimeout(r, 350));
+        await client.navigateAndWait(`${baseUrl}/`);
+        await new Promise((r) => setTimeout(r, 200));
 
         // Seed storage cleanly for deterministic theme & layout, then reload
         await client.send("Runtime.evaluate", {
@@ -1404,7 +1467,7 @@ async function run() {
             ${opts.checkNotesEditor ? 'localStorage.setItem("notes.wysiwyg", "true");' : ""}
           `,
         });
-        await client.send("Page.reload", { ignoreCache: true });
+        await client.reloadAndWait(true);
 
         // Wait for shell mount & fonts
         await client.send("Runtime.evaluate", {
@@ -2096,8 +2159,8 @@ async function run() {
 
         if (opts.checkNotifications) {
           // Clean reload so prior probes (e.g., archiving conv-2 or opening Passwords) leave zero state contamination.
-          await client.send("Page.reload", { ignoreCache: true });
-          await new Promise((r) => setTimeout(r, 350));
+          await client.reloadAndWait(true);
+          await new Promise((r) => setTimeout(r, 200));
           await client.send("Runtime.evaluate", {
             awaitPromise: true,
             expression: `(async () => {
@@ -2237,6 +2300,9 @@ async function run() {
                 if (document.querySelectorAll("#notif-feed-popover .notif-row").length >= 50) break;
                 await new Promise(r => setTimeout(r, 50));
               }
+              await new Promise(r => setTimeout(r, 150));
+              // Opening the feed marks everything seen: the bell badge must clear.
+              const badgeClearedOnOpen = !document.querySelector("#rail-notifications-btn .notif-badge-count");
               const initialFeedCount = document.querySelectorAll("#notif-feed-popover .notif-row").length;
               const popEl = document.getElementById("notif-feed-popover");
               const popCs = popEl ? getComputedStyle(popEl) : null;
@@ -2245,6 +2311,28 @@ async function run() {
               const bgParts = rgbaMatch ? rgbaMatch[1].split(",").map((v) => Number(v.trim())) : [];
               const bgAlpha = bgParts.length === 4 ? bgParts[3] : (bgParts.length === 3 ? 1 : 0);
               const feedOpaqueOk = Boolean(popEl && !popEl.classList.contains("glass") && bgAlpha >= 0.99 && (popCs?.backdropFilter || "none") === "none");
+              // Nothing from the sidebar may paint over the open feed (header, filters, day labels, rows).
+              let feedOccludedBy = [];
+              // Only meaningful where the rail (and its bell) is actually on screen; on phone widths the rail is collapsed.
+              const bellEl = document.getElementById("rail-notifications-btn");
+              const br = bellEl ? bellEl.getBoundingClientRect() : null;
+              const bellHit = br && br.width > 0 ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2) : null;
+              const railVisible = Boolean(bellEl && bellHit && bellEl.contains(bellHit));
+              if (popEl && railVisible) {
+                const pr = popEl.getBoundingClientRect();
+                for (let fy = 0.04; fy < 1; fy += 0.08) {
+                  for (const fx of [0.12, 0.5, 0.88]) {
+                    const px = pr.left + pr.width * fx;
+                    const py = pr.top + pr.height * fy;
+                    if (px < 0 || py < 0 || px >= window.innerWidth || py >= window.innerHeight) continue;
+                    const topEl = document.elementFromPoint(px, py);
+                    if (topEl && !popEl.contains(topEl)) {
+                      feedOccludedBy.push((topEl.className && String(topEl.className).slice(0, 40)) || topEl.tagName);
+                    }
+                  }
+                }
+              }
+              const feedNotOccludedOk = feedOccludedBy.length === 0;
               const scrollEl = document.getElementById("notif-feed-scroll-list");
               if (scrollEl) {
                 scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -2261,6 +2349,26 @@ async function run() {
               const jumpedConv = document.querySelector("#region-rail .conv-row.on")?.getAttribute("data-conv-id") || "";
               const activatedOk = window.__probeNotifDebug.notifCalls.activated.includes("notif-seed-1");
 
+              // Clicking a mail notification must open that email, not just a lane.
+              const fetchedUrls = [];
+              const origFetch = window.fetch;
+              window.fetch = function (input, init) {
+                try { fetchedUrls.push(String((input && input.url) || input)); } catch (_) {}
+                return origFetch.apply(this, arguments);
+              };
+              document.getElementById("rail-notifications-btn")?.click();
+              for (let i = 0; i < 20; i++) {
+                if (document.querySelector('#notif-feed-popover [data-notif-row-id="notif-seed-5"]')) break;
+                await new Promise(r => setTimeout(r, 50));
+              }
+              document.querySelector('#notif-feed-popover [data-notif-row-id="notif-seed-5"]')?.click();
+              for (let i = 0; i < 30; i++) {
+                if (fetchedUrls.some((u) => u.includes("/mail/message/mail-1"))) break;
+                await new Promise(r => setTimeout(r, 50));
+              }
+              window.fetch = origFetch;
+              const mailNotifOpensMessage = fetchedUrls.some((u) => u.includes("/mail/message/mail-1"));
+
               document.documentElement.dir = "rtl";
               await new Promise(r => setTimeout(r, 80));
               const rtlOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
@@ -2275,10 +2383,14 @@ async function run() {
                 pagedFeedCount,
                 feedBg: bgStr,
                 feedOpaqueOk,
+                feedNotOccludedOk,
+                feedOccludedBy: feedOccludedBy.slice(0, 6),
                 feedPaged: initialFeedCount >= 50 && pagedFeedCount > initialFeedCount,
                 jumpedConv,
                 activatedOk,
                 jumpedToTarget: jumpedConv === "conv-2" && activatedOk,
+                badgeClearedOnOpen,
+                mailNotifOpensMessage,
                 rtlOverflow,
               };
             })()`,
@@ -2297,8 +2409,11 @@ async function run() {
                 rightClickOk &&
                 s3?.stackCapped &&
                 s3?.feedOpaqueOk &&
+                s3?.feedNotOccludedOk &&
                 s3?.feedPaged &&
                 s3?.jumpedToTarget &&
+                s3?.badgeClearedOnOpen &&
+                s3?.mailNotifOpensMessage &&
                 (s3?.rtlOverflow ?? 1) <= 0
             ),
             ...s1,
@@ -2722,17 +2837,41 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   await waitForSel('[data-prof-action="toggle-lock"]');
   await clickSel('[data-prof-action="toggle-lock"]');
   await sleep(220);
-  await clickSel("#rail-profile-btn");
-  await waitForSel('[data-prof-action="toggle-lock"]');
-  await clickSel('[data-prof-action="toggle-lock"]');
-  screens.push(await auditScreen("12_profile_modals", "Profile unlock and create modals", ".profile-modal"));
-
-  // Trigger SSE unlock from profile modal -> captures 18 Post-unlock overlay live during slow SSE
-  await evalJs(`(() => {
-    const pin = document.getElementById("profile-modal-pin");
-    if (pin) { pin.value = "1234"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
-    document.getElementById("profile-modal-unlock-btn")?.click();
-  })()`);
+  const lockCardShown = await waitForSel("#region-lock .lock-screen-card", 400);
+  if (lockCardShown) {
+    screens.push(await auditScreen("12_profile_modals", "Lock screen surface", "#region-lock .lock-screen-card"));
+    await evalJs(`(() => {
+      const pin = document.getElementById("lock-pin-input");
+      if (pin) { pin.value = "123456"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
+    })()`);
+    await waitForSel("#region-lock.hidden", 1500);
+    if (!(await waitForSel('[data-tab-id="settings-manual"]', 200))) {
+      await clickSel("#rail-open-knowledge-btn");
+      await waitForSel('[data-tab-id="settings-manual"]');
+    }
+    await clickSel('[data-tab-id="settings-manual"]');
+    if (!(await waitForSel("#kb-create-profile-btn", 300))) {
+      await clickSel('[data-settings-accordion="profiles"]');
+      await waitForSel("#kb-create-profile-btn", 800);
+    }
+    await evalJs(`(() => {
+      const nameEl = document.getElementById("kb-new-profile-name");
+      const pinEl = document.getElementById("kb-new-profile-pin");
+      if (nameEl) { nameEl.value = "Work"; nameEl.dispatchEvent(new Event("input", { bubbles: true })); }
+      if (pinEl) { pinEl.value = "123456"; pinEl.dispatchEvent(new Event("input", { bubbles: true })); }
+      document.getElementById("kb-create-profile-btn")?.click();
+    })()`);
+  } else {
+    await clickSel("#rail-profile-btn");
+    await waitForSel('[data-prof-action="toggle-lock"]');
+    await clickSel('[data-prof-action="toggle-lock"]');
+    screens.push(await auditScreen("12_profile_modals", "Profile unlock and create modals", ".profile-modal"));
+    await evalJs(`(() => {
+      const pin = document.getElementById("profile-modal-pin");
+      if (pin) { pin.value = "1234"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
+      document.getElementById("profile-modal-unlock-btn")?.click();
+    })()`);
+  }
   const unlockShown = await waitForSel("#post-unlock-glass-overlay .glass-load-panel", 1500);
   screens.push(
     unlockShown
@@ -2747,7 +2886,7 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   // 11 Onboarding (clean empty-profiles session)
   await setMockConfig({ unlocked: false, profilesEmpty: true, slowUnlockMs: 650 });
   await evalJs(`localStorage.removeItem("satz.onboard_dismissed")`);
-  await client.send("Page.reload", { ignoreCache: true });
+  await client.reloadAndWait(true);
   await waitForSel(".shell");
   await sleep(260);
   if (!(await waitForSel(".onboard-modal", 400))) {
@@ -3626,7 +3765,7 @@ async function runNotesEditorProbe({ baseUrl, client, vp, theme }) {
     client.ws.addEventListener("message", (evt) => {
       try { reqHandler(JSON.parse(String(evt.data))); } catch {}
     });
-    await client.send("Page.reload", { ignoreCache: true });
+    await client.reloadAndWait(true);
     await waitFor(".shell", 4000);
     await evalJs(`document.querySelector('#region-rail [data-conv-id="sys-notes"]')?.click()`);
     await waitFor("#notes-body-editor", 4000);
@@ -3643,7 +3782,7 @@ async function runNotesEditorProbe({ baseUrl, client, vp, theme }) {
       ok: Boolean(fb.editable && fb.statusText.includes("Basic editor")),
     };
     // Restore clean page state cleanly
-    await client.send("Page.reload", { ignoreCache: true });
+    await client.reloadAndWait(true);
     await waitFor(".shell", 4000);
   }
 
@@ -3731,6 +3870,1172 @@ async function runNotesEditorProbe({ baseUrl, client, vp, theme }) {
     cspViolations,
     probeErrors,
   };
+}
+
+async function runLockScreenProbe({ chromeBin, opts }) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date().toISOString();
+
+  const mockState = {
+    hasProfiles: true,
+    unlocked: true,
+    activeProfileId: "prof-1",
+    lockReason: null,
+    lockedAt: null,
+    failNoteSave: false,
+    noteBody: "Alpine Secret Initial Body",
+    noteSaveCalls: [],
+    wrongAttempts: 0,
+    lockoutUntil: 0,
+    autolock: { autolock_minutes: 30, backstop_minutes: 35, lock_on_sleep: true, keep_unlocked_media: true },
+    streamAborted: false,
+  };
+  const profilesBase = [
+    { id: "prof-1", name: "Alex Mercer", created_at: nowIso, last_active_at: nowIso, credential_services_count: 2 },
+    { id: "prof-2", name: "Work Sandbox", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0 },
+  ];
+
+  const jsonRes = (res, data, status = 200) => {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(data));
+  };
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    if (reqUrl === "/__lock_probe/mode" && req.method === "POST") {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        const p = JSON.parse(b || "{}");
+        if (typeof p.hasProfiles === "boolean") mockState.hasProfiles = p.hasProfiles;
+        if (typeof p.unlocked === "boolean") mockState.unlocked = p.unlocked;
+        if ("lockReason" in p) mockState.lockReason = p.lockReason;
+        if (typeof p.failNoteSave === "boolean") mockState.failNoteSave = p.failNoteSave;
+        jsonRes(res, { ok: true });
+      });
+      return;
+    }
+    const buildProfiles = () => {
+      if (!mockState.hasProfiles) return [];
+      const rem = mockState.lockoutUntil > Date.now() ? Math.max(1, Math.ceil((mockState.lockoutUntil - Date.now()) / 1000)) : 0;
+      return profilesBase.map((p) => ({
+        ...p,
+        is_active: mockState.unlocked && p.id === mockState.activeProfileId,
+        failed_attempts: p.id === "prof-1" ? mockState.wrongAttempts : 0,
+        retry_after_seconds: p.id === "prof-1" ? rem : 0,
+      }));
+    };
+    if (reqUrl === "/health") {
+      const pList = buildProfiles();
+      jsonRes(res, {
+        ok: true,
+        online: true,
+        ready: true,
+        version: "0.7.7",
+        profile_unlocked: mockState.unlocked,
+        profile: {
+          unlocked: mockState.unlocked,
+          active_profile_id: mockState.unlocked ? mockState.activeProfileId : null,
+          lock_reason: mockState.unlocked ? null : mockState.lockReason,
+          locked_at: mockState.unlocked ? null : mockState.lockedAt,
+          unlock_to_ready_ms: 4.5,
+        },
+        models: [{ id: "gemma-4-e4b", state: "ready" }],
+        mail: { unlocked: mockState.unlocked, accounts_count: mockState.unlocked ? 1 : 0, inbox_unread: mockState.unlocked ? 1 : 0 },
+        news: { clusters: 0, followed_stories: 0, topics: 0 },
+        drives: { total_files: 0, indexed_docs: 0 },
+        notes: { total_notes: mockState.unlocked ? 1 : 0 },
+      });
+      return;
+    }
+    if (reqUrl === "/knowledge") {
+      const pList = buildProfiles();
+      jsonRes(res, {
+        pause_learning: false, queue_len: 0, top_domains: [], top_topics: [], passages: [], this_week: [], bookmarks_indexed: [],
+        brain: { brain_dir: "~/.satz/brain", brain_md: "", entity_count: 0, locked: !mockState.unlocked, entities: [] },
+        profile: {
+          profiles: pList,
+          active_profile_id: mockState.unlocked ? mockState.activeProfileId : null,
+          unlocked: mockState.unlocked,
+          active_profile: mockState.unlocked ? pList.find((x) => x.id === mockState.activeProfileId) ?? null : null,
+          lock_reason: mockState.unlocked ? null : mockState.lockReason,
+          locked_at: mockState.unlocked ? null : mockState.lockedAt,
+        },
+        vault: { backend: "keychain", locked: !mockState.unlocked, services: [] },
+      });
+      return;
+    }
+    if (reqUrl === "/profile/autolock") {
+      if (req.method === "POST") {
+        let b = "";
+        req.on("data", (c) => (b += c));
+        req.on("end", () => {
+          const p = JSON.parse(b || "{}");
+          if (typeof p.autolock_minutes === "number") {
+            mockState.autolock.autolock_minutes = p.autolock_minutes;
+            mockState.autolock.backstop_minutes = p.autolock_minutes === 0 ? 0 : p.autolock_minutes + 5;
+          }
+          if (typeof p.lock_on_sleep === "boolean") mockState.autolock.lock_on_sleep = p.lock_on_sleep;
+          if (typeof p.keep_unlocked_media === "boolean") mockState.autolock.keep_unlocked_media = p.keep_unlocked_media;
+          jsonRes(res, { ok: true, ...mockState.autolock });
+        });
+        return;
+      }
+      jsonRes(res, { ok: true, ...mockState.autolock });
+      return;
+    }
+    if (reqUrl === "/profile/lock") {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        const p = JSON.parse(b || "{}");
+        mockState.unlocked = false;
+        mockState.lockReason = p.reason || "manual";
+        mockState.lockedAt = Date.now();
+        jsonRes(res, { ok: true, lock_reason: mockState.lockReason, locked_at: mockState.lockedAt });
+      });
+      return;
+    }
+    if (reqUrl === "/profile/unlock") {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        const t0 = performance.now();
+        const parsed = JSON.parse(b || "{}");
+        const pid = parsed.profile_id || "prof-1";
+        res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+        const okPin = (pid === "prof-1" && parsed.pin === "123456") || (pid === "prof-2" && parsed.pin === "654321");
+        if (okPin) {
+          mockState.unlocked = true;
+          mockState.activeProfileId = pid;
+          mockState.lockReason = null;
+          mockState.lockedAt = null;
+          mockState.wrongAttempts = 0;
+          mockState.lockoutUntil = 0;
+          mockState.failNoteSave = false;
+          const pList = buildProfiles();
+          const unlockMs = Number((performance.now() - t0 + 3.2).toFixed(2));
+          res.write(`data: ${JSON.stringify({ done: true, ok: true, unlock_to_ready_ms: unlockMs, profiles: pList, active_profile_id: pid, unlocked: true, active_profile: pList.find((x) => x.id === pid) })}\n\n`);
+        } else {
+          mockState.wrongAttempts += 1;
+          if (mockState.wrongAttempts >= 2) {
+            mockState.lockoutUntil = Date.now() + 1800;
+            res.write(`data: ${JSON.stringify({ done: true, ok: false, error: "Too many incorrect PIN attempts. Try again in 2s.", retry_after_seconds: 2 })}\n\n`);
+          } else {
+            res.write(`data: ${JSON.stringify({ done: true, ok: false, error: "Incorrect PIN." })}\n\n`);
+          }
+        }
+        res.end();
+      });
+      return;
+    }
+    if (reqUrl === "/chat") {
+      res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+      res.write(`data: ${JSON.stringify({ status: "Thinking...", phase: "streaming" })}\n\n`);
+      res.write(`data: ${JSON.stringify({ delta: "Partial response token before lock" })}\n\n`);
+      const timer = setTimeout(() => {
+        try {
+          res.write(`data: ${JSON.stringify({ done: true, ok: true, annotated_text: "Completed stream" })}\n\n`);
+          res.end();
+        } catch {}
+      }, 15000);
+      req.on("close", () => {
+        mockState.streamAborted = true;
+        clearTimeout(timer);
+      });
+      return;
+    }
+    if (reqUrl === "/notes/v2/list" || reqUrl === "/notes/v2/search") {
+      jsonRes(res, {
+        ok: true,
+        locked: !mockState.unlocked,
+        total: mockState.unlocked ? 1 : 0,
+        notes: mockState.unlocked
+          ? [
+              { note_id: "note-1", slug: "alpine-secret", title: "Alpine Secret Gear", kind: "note", mode: "note", word_count: 8, updated_at: nowSec, created_at: nowSec - 100, pinned: false, chat_pinned: false, tags: [], snippet: mockState.noteBody },
+              { note_id: "note-2", slug: "bravo-plan", title: "Bravo Plan Notes", kind: "note", mode: "note", word_count: 5, updated_at: nowSec - 500, created_at: nowSec - 900, pinned: false, chat_pinned: false, tags: [], snippet: "Second note" },
+            ]
+          : [],
+        hits: [], tags: [], type_counts: {},
+        counts: { all: mockState.unlocked ? 2 : 0, meeting: 0, thought: 0, manual: mockState.unlocked ? 2 : 0, pinned: 0 },
+      });
+      return;
+    }
+    if (reqUrl.startsWith("/notes/v2/detail")) {
+      jsonRes(res, {
+        ok: true,
+        note: {
+          note_id: "note-1", slug: "alpine-secret", title: "Alpine Secret Gear", kind: "note", mode: "note",
+          word_count: 8, updated_at: nowSec, created_at: nowSec - 100, pinned: false, chat_pinned: false,
+          tags: [], notes_body: mockState.noteBody, raw_markdown: mockState.noteBody,
+          blocks: [{ type: "text", text: mockState.noteBody }], transcript: [], action_items: [], links: [], assets: [],
+        },
+      });
+      return;
+    }
+    if (reqUrl === "/notes/v2/save") {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        const p = JSON.parse(b || "{}");
+        const okSave = Boolean(mockState.unlocked && !mockState.failNoteSave);
+        mockState.noteSaveCalls.push({ ok: okSave, body: p.notes_body });
+        if (!okSave) { jsonRes(res, { ok: false, error: "Profile locked" }, 200); return; }
+        if (typeof p.notes_body === "string") mockState.noteBody = p.notes_body;
+        jsonRes(res, {
+          ok: true,
+          note: {
+            note_id: p.note_id || "note-1", slug: "alpine-secret", title: "Alpine Secret Gear", kind: "note", mode: "note",
+            word_count: 10, updated_at: nowSec + 1, created_at: nowSec - 100, pinned: false, chat_pinned: false,
+            tags: [], notes_body: mockState.noteBody, raw_markdown: mockState.noteBody,
+            blocks: [{ type: "text", text: mockState.noteBody }], transcript: [], action_items: [], links: [], assets: [],
+          },
+        });
+      });
+      return;
+    }
+    if (reqUrl === "/mail/accounts") {
+      jsonRes(res, { ok: true, unlocked: mockState.unlocked, accounts: mockState.unlocked ? [{ id: "acc-1", label: "Work", email: "alex@example.org", inbox_unread: 1, message_count: 1 }] : [] });
+      return;
+    }
+    if (reqUrl === "/mail/lane") {
+      jsonRes(res, { ok: true, unlocked: mockState.unlocked, messages: mockState.unlocked ? [{ id: "mail-1", subject: "Payroll Wire Transfer", from_addr: "payroll@corp.example", snippet: "Confidential salary", received_at: nowSec }] : [], total: mockState.unlocked ? 1 : 0 });
+      return;
+    }
+    if (reqUrl === "/telemetry/summary") {
+      jsonRes(res, { ok: true, total_events: 0, error_count: 0, pending_uploads: 0, dev_dir: "/tmp/satz-tel", instance: { instance_id: "probe-1", hosted_sync_enabled: false, hosted_endpoint: "" }, by_subsystem: [] });
+      return;
+    }
+    if (reqUrl === "/models/config" || reqUrl === "/models/roles") {
+      jsonRes(res, { ok: true, roles: { chat: "gemma-4-e4b", chat_llm: "gemma-4-e4b" }, providers: [], available_models: ["gemma-4-e4b", "planck3 (web)"] });
+      return;
+    }
+    if (reqUrl === "/routing/policy") { jsonRes(res, { ok: true, default_model: "gemma-4-e4b", stats: [], rules: [] }); return; }
+    if (reqUrl === "/doctor") { jsonRes(res, { roles: [{ role: "chat", state: "ready", model: "gemma-4-e4b", ok: true }] }); return; }
+    if (reqUrl === "/digest") { jsonRes(res, { entries: [] }); return; }
+    if (reqUrl.startsWith("/mail") || reqUrl.startsWith("/notes") || reqUrl.startsWith("/evals") || reqUrl.startsWith("/telemetry") || reqUrl.startsWith("/i18n") || reqUrl.startsWith("/passwords") || reqUrl.startsWith("/drives") || reqUrl.startsWith("/news") || reqUrl.startsWith("/providers") || reqUrl.startsWith("/content_translation") || reqUrl.startsWith("/audio")) {
+      jsonRes(res, { ok: true, unlocked: mockState.unlocked, accounts: [], presets: [], items: [], logins: [], pending: [], primary: [], related: [], counts: {}, stories: [], topics: [], followed_stories: [], bundle: {}, languages: [], notes: [] });
+      return;
+    }
+    const relPath = reqUrl === "/" ? "/index.html" : reqUrl;
+    const diskPath = path.join(DIST_DIR, decodeURIComponent(relPath));
+    if (diskPath.startsWith(DIST_DIR) && fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
+      const ext = path.extname(diskPath);
+      const headers = { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" };
+      if (ext === ".html") headers["Content-Security-Policy"] = TARGET_MAIN_UI_CSP;
+      res.writeHead(200, headers);
+      fs.createReadStream(diskPath).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-lock-probe-"));
+  const debugPort = await new Promise((resolve) => {
+    const tmp = http.createServer();
+    tmp.listen(0, "127.0.0.1", () => {
+      const p = tmp.address().port;
+      tmp.close(() => resolve(p));
+    });
+  });
+
+  const chrome = spawn(
+    chromeBin,
+    ["--headless=new", "--disable-gpu", "--no-sandbox", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`, "--window-size=1200,800", "about:blank"],
+    { stdio: "ignore" }
+  );
+
+  const buildInitScript = () => {
+    const longMsgs = Array.from({ length: 18 }, (_, i) => ({
+      id: `m-${i}`,
+      conversation_id: "conv-1",
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: i === 1 ? "Secret Chat Answer" : `Long scrollable turn ${i} with alpine route notes for vertical scroll restore.`,
+      model: "gemma-4-e4b",
+      created_at: nowIso,
+    }));
+    const convsInit = [
+      { id: "conv-1", title: "Secret Trip Thread", origin: "chat", pinned: false, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 2, primary_url: "https://secret.alpha.example/a", ephemeral: false },
+      { id: "conv-mail", title: "Mail", origin: "mail", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+      { id: "conv-notes", title: "Notes", origin: "notes", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+      { id: "conv-settings", title: "Settings", origin: "settings", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+    ];
+    return `(() => {
+      localStorage.removeItem("security.lock_screen");
+      localStorage.setItem("notes.wysiwyg", "false");
+      let cbId = 1, tokSeq = 1, guestSeq = 1, msgSeq = 1;
+      const cbs = new Map(), listeners = new Map();
+      const dbConvs = ${JSON.stringify(convsInit)};
+      const dbMsgs = { "conv-1": ${JSON.stringify(longMsgs)} };
+      window.__lp = { invokes: [], syncHistory: [], bioCalls: 0, cspViolations: [] };
+      window.addEventListener("securitypolicyviolation", (e) => window.__lp.cspViolations.push(e.violatedDirective));
+      window.__lp.emitTauri = (ev, pl) => {
+        for (const h of listeners.get(ev) || []) {
+          const entry = cbs.get(h);
+          if (entry && typeof entry.fn === "function") entry.fn({ event: ev, payload: pl });
+        }
+      };
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        transformCallback(fn, once) { const id = cbId++; cbs.set(id, { fn, once }); return id; },
+        unregisterCallback(id) { cbs.delete(id); },
+        async invoke(cmd, args) {
+          window.__lp.invokes.push({ cmd, args: args ?? null });
+          if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe", verified: true };
+          if (cmd === "sync_tab_webviews") { window.__lp.syncHistory.push(args?.visibleTabs || []); return null; }
+          if (cmd === "list_conversations") {
+            const sc = args?.scope || "saved";
+            return dbConvs.filter((c) => (sc === "guest" ? Boolean(c.ephemeral) : !c.ephemeral));
+          }
+          if (cmd === "create_conversation") {
+            const c = { id: "conv-ephem-" + (guestSeq++), title: args?.title || "new session", origin: args?.origin || "chat", pinned: false, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 0, ephemeral: Boolean(args?.ephemeral) };
+            dbConvs.push(c);
+            return c;
+          }
+          if (cmd === "delete_ephemeral_conversations") {
+            for (let i = dbConvs.length - 1; i >= 0; i--) if (dbConvs[i].ephemeral) dbConvs.splice(i, 1);
+            return 1;
+          }
+          if (cmd === "get_conversation" || cmd === "get_conversation_bundle") {
+            const cid = args?.conversationId || args?.conversation_id;
+            const c = dbConvs.find((x) => x.id === cid) || dbConvs[0];
+            return {
+              conversation: c,
+              tabs: c.id === "conv-1" ? [
+                { id: "tab-1", conversation_id: "conv-1", position: 0, url: "https://secret.alpha.example/a", title: "Secret Tab 1", is_open: true, created_at: ${JSON.stringify(nowIso)}, kind: "site" },
+                { id: "tab-2", conversation_id: "conv-1", position: 1, url: "https://secret.beta.example/b", title: "Secret Tab 2", is_open: true, created_at: ${JSON.stringify(nowIso)}, kind: "site" },
+              ] : [],
+              sources: [],
+              messages: dbMsgs[c.id] || [],
+              history: [],
+            };
+          }
+          if (cmd === "add_message") {
+            const cid = args?.conversationId || args?.conversation_id || "conv-1";
+            const msg = {
+              id: "msg-" + (msgSeq++),
+              conversation_id: cid,
+              role: args?.role || "user",
+              content: args?.content || "",
+              model: args?.model || null,
+              extras_json: args?.extrasJson || args?.extras_json || null,
+              created_at: ${JSON.stringify(nowIso)},
+            };
+            dbMsgs[cid] = dbMsgs[cid] || [];
+            dbMsgs[cid].push(msg);
+            return msg;
+          }
+          if (cmd === "update_message_extras") {
+            const mid = args?.messageId || args?.message_id;
+            const ext = args?.extrasJson || args?.extras_json || null;
+            for (const arr of Object.values(dbMsgs)) {
+              const found = arr.find((m) => m.id === mid);
+              if (found) found.extras_json = ext;
+            }
+            return null;
+          }
+          if (cmd === "ensure_mail_conversation") return dbConvs[1];
+          if (cmd === "ensure_notes_conversation") return dbConvs[2];
+          if (cmd === "ensure_settings_conversation") return dbConvs[3];
+          if (cmd.startsWith("ensure_")) return dbConvs[3];
+          if (cmd === "list_bookmarks") return [{ id: "bm-1", title: "Private Vault Bookmark", url: "https://private.bm.example", position: 0, created_at: ${JSON.stringify(nowIso)} }];
+          if (cmd === "notifications_settings_get") return { enabled: true, banners_enabled: true, os_enabled: false, badge_enabled: false, dnd_enabled: false, mail_enabled: true, mail_include_subject: true, system_enabled: true, retention_days: 30, os_permission_hint_dismissed: true };
+          if (cmd === "notifications_unread_count" || cmd === "notifications_set_active_profile") return 1;
+          if (cmd === "notifications_list") return { items: [{ id: "n-1", profile_id: "prof-1", title: "Payroll Wire Transfer", body: "Secret notif", origin: "https://mail.example", source_kind: "mail", is_read: false, created_at: ${JSON.stringify(nowIso)} }], next_cursor: null, has_more: false, unread_count: 1 };
+          if (cmd === "device_auth_status") {
+            const p = args?.profileId || "prof-1";
+            return { available: true, enrolled: p === "prof-1", label: "Touch ID" };
+          }
+          if (cmd === "device_unlock") { window.__lp.bioCalls += 1; return { unlocked: false, code: "cancelled" }; }
+          if (cmd === "lock_monitor_config_set" || cmd === "lock_monitor_config_get") return args?.config ?? {};
+          if (cmd === "lock_app") {
+            const reason = args?.reason || "manual";
+            const token = "probe-tok-" + (tokSeq++);
+            window.setTimeout(() => window.__lp.emitTauri("lock-imminent", { reason, token, budget_ms: 3000 }), 10);
+            return true;
+          }
+          if (cmd === "lock_monitor_ack_flush" || cmd === "lock_monitor_stay_unlocked" || cmd === "lock_monitor_set_locked") return true;
+          if (cmd === "get_audio_state") return { audible_tab_ids: [], audible_conversation_ids: [] };
+          if (cmd === "audio_check_capabilities") return { supported: false, reason: "probe" };
+          if (cmd.startsWith("plugin:event|listen")) {
+            if (args?.event) {
+              const arr = listeners.get(args.event) || [];
+              arr.push(args.handler || 1);
+              listeners.set(args.event, arr);
+            }
+            return args?.handler || 1;
+          }
+          if (cmd.startsWith("plugin:app|version")) return "0.7.7";
+          return null;
+        }
+      };
+    })();`;
+  };
+
+  let client;
+  try {
+    const wsUrl = await waitForDevTools(debugPort);
+    client = new CdpClient(wsUrl);
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+    await client.send("Page.bringToFront");
+    await client.send("Page.addScriptToEvaluateOnNewDocument", { source: buildInitScript() });
+    await client.navigateAndWait(`${baseUrl}/`);
+
+    const evalJs = async (expression) => {
+      const r = await client.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || JSON.stringify(r.exceptionDetails));
+      return r.result?.value;
+    };
+
+    // 1. Seed active session: Compare 2-up, mid scroll, composer draft, in-flight chat stream -> manual lock & measure paint latency
+    const manualRes = await evalJs(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const profBtn = document.getElementById("rail-profile-btn");
+        if (document.querySelector('[data-conv-id="conv-1"]') && profBtn && (profBtn.getAttribute("title") || "").includes("Alex Mercer")) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      document.querySelector('[data-conv-id="conv-1"]')?.click();
+      for (let i = 0; i < 40; i++) {
+        if (document.getElementById("chat-composer-input") && document.getElementById("tab-strip-compare-btn")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      document.getElementById("tab-strip-compare-btn")?.click();
+      await new Promise((r) => setTimeout(r, 60));
+      if (document.getElementById("region-shell")?.classList.contains("agent-folded")) {
+        document.getElementById("toggle-agent-rail-btn")?.click();
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      document.getElementById("chat-model-chip")?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-select-model="gemma-4-e4b"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const msgList = document.getElementById("chat-messages-list");
+      if (msgList) { msgList.scrollTop = 160; msgList.dispatchEvent(new Event("scroll")); }
+      const comp0 = document.getElementById("chat-composer-input");
+      if (comp0) {
+        comp0.value = "Streamed query";
+        comp0.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      document.getElementById("chat-send-btn")?.click();
+      let sawPartial = false;
+      for (let i = 0; i < 60; i++) {
+        if (document.body.innerText.includes("Partial response token")) {
+          sawPartial = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const compDraft = document.getElementById("chat-composer-input");
+      if (compDraft) compDraft.value = "Draft kept across lock";
+
+      const t0 = performance.now();
+      document.getElementById("rail-profile-btn")?.click();
+      await new Promise((r) => setTimeout(r, 25));
+      document.querySelector('[data-prof-action="toggle-lock"]')?.click();
+      for (let i = 0; i < 80; i++) {
+        if (!document.getElementById("region-lock")?.classList.contains("hidden")) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const paintMs = Number((performance.now() - t0).toFixed(2));
+      window.dispatchEvent(new Event("focus"));
+      await new Promise((r) => setTimeout(r, 60));
+      const shellText = document.getElementById("region-shell")?.innerText || "";
+      const seededLeak = ["Secret Trip Thread", "Secret Chat Answer", "Alpine Secret Gear", "Payroll Wire Transfer", "secret.alpha.example"].some((s) => shellText.includes(s));
+      return {
+        paintMs,
+        sawPartial,
+        lockedVisible: !document.getElementById("region-lock")?.classList.contains("hidden"),
+        shellInert: document.getElementById("region-shell")?.hasAttribute("inert"),
+        webviewsCleared: JSON.stringify(window.__lp.syncHistory[window.__lp.syncHistory.length - 1] || []) === "[]",
+        seededLeak,
+        roleDialog: document.getElementById("region-lock")?.getAttribute("role") === "dialog",
+        noSkip: !document.getElementById("region-lock")?.innerText.toLowerCase().includes("skip"),
+        bioPromptedOnce: window.__lp.bioCalls === 1,
+      };
+    })()`);
+
+    // 2. Esc no-op, focus trap, wrong PIN, lockout countdown & expiry, then correct PIN restore
+    const pinLockoutRestoreRes = await evalJs(`(async () => {
+      document.getElementById("region-lock")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 30));
+      const stayedLockedOnEsc = !document.getElementById("region-lock")?.classList.contains("hidden");
+
+      const pin = document.getElementById("lock-pin-input");
+      pin.value = "000000";
+      pin.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 100));
+      const wrong1 = document.getElementById("lock-feedback")?.textContent?.trim() || "";
+
+      const pin2 = document.getElementById("lock-pin-input");
+      pin2.value = "999999";
+      pin2.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 100));
+      const disabledDuringLockout = Boolean(document.getElementById("lock-pin-input")?.disabled);
+      const lockoutMsg = document.getElementById("lock-feedback")?.textContent?.trim() || "";
+      for (let i = 0; i < 60; i++) {
+        if (!document.getElementById("lock-pin-input")?.disabled) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const reenabledAfterLockout = !document.getElementById("lock-pin-input")?.disabled;
+
+      const tUnlock0 = performance.now();
+      const pinOk = document.getElementById("lock-pin-input");
+      pinOk.value = "123456";
+      pinOk.dispatchEvent(new Event("input", { bubbles: true }));
+      for (let i = 0; i < 60; i++) {
+        if (document.getElementById("region-lock")?.classList.contains("hidden")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      const unlockToReadyClientMs = Number((performance.now() - tUnlock0).toFixed(2));
+      return {
+        stayedLockedOnEsc,
+        wrong1HasErr: wrong1.length > 0,
+        disabledDuringLockout,
+        lockoutHasCountdown: /0:\\d\\d/.test(lockoutMsg),
+        reenabledAfterLockout,
+        unlockToReadyClientMs,
+        restoredCompare: document.querySelectorAll('[id^="webview-slot-"]').length === 2,
+        restoredDraft: document.getElementById("chat-composer-input")?.value === "Draft kept across lock",
+        stoppedMarkerShown: document.body.innerText.includes("Stopped when Satz locked"),
+      };
+    })()`);
+
+    // 3. T-60 warning + Stay unlocked + Note edit failing while locking -> replayed after unlock + Switch profile clears
+    const warningNoteSwitchRes = await evalJs(`(async () => {
+      window.__lp.emitTauri("lock-warning", { seconds: 60 });
+      await new Promise((r) => setTimeout(r, 30));
+      const warnVisible = !document.getElementById("region-lock-soon")?.classList.contains("hidden");
+      document.getElementById("lock-soon-stay-btn")?.click();
+      await new Promise((r) => setTimeout(r, 30));
+      const warnCleared = document.getElementById("region-lock-soon")?.classList.contains("hidden");
+
+      document.querySelector('[data-conv-id="conv-notes"]')?.click();
+      for (let i = 0; i < 60; i++) {
+        if (document.getElementById("notes-body-editor")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return { warnVisible, warnCleared };
+    })()`);
+    // 3b. On Notes: manual lock -> PIN unlock with no edits -> the whole notes library is listed again.
+    const notesPlainUnlockRes = await evalJs(`(async () => {
+      document.getElementById("rail-profile-btn")?.click();
+      await new Promise((r) => setTimeout(r, 25));
+      document.querySelector('[data-prof-action="toggle-lock"]')?.click();
+      for (let i = 0; i < 60; i++) {
+        if (!document.getElementById("region-lock")?.classList.contains("hidden")) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      const pin = document.getElementById("lock-pin-input");
+      pin.value = "123456";
+      pin.dispatchEvent(new Event("input", { bubbles: true }));
+      for (let i = 0; i < 60; i++) {
+        if (document.getElementById("region-lock")?.classList.contains("hidden")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      let both = false;
+      for (let i = 0; i < 40; i++) {
+        const txt = document.getElementById("region-viewport")?.innerText || "";
+        if (txt.includes("Alpine Secret Gear") && txt.includes("Bravo Plan Notes")) { both = true; break; }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return { notesAfterPlainUnlock: both };
+    })()`);
+    await fetch(`${baseUrl}/__lock_probe/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ failNoteSave: true }),
+    });
+    const replayAndSwitchRes = await evalJs(`(async () => {
+      const ed = document.getElementById("notes-body-editor");
+      ed.value = "Queued note replay body";
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      window.__lp.emitTauri("lock-imminent", { reason: "inactivity", token: "inact-1", budget_ms: 3000 });
+      for (let i = 0; i < 60; i++) {
+        if (!document.getElementById("region-lock")?.classList.contains("hidden")) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const inactReason = document.getElementById("lock-reason")?.textContent?.trim() || "";
+      const pin = document.getElementById("lock-pin-input");
+      pin.value = "123456";
+      pin.dispatchEvent(new Event("input", { bubbles: true }));
+      for (let i = 0; i < 60; i++) {
+        if (document.getElementById("region-lock")?.classList.contains("hidden") && document.getElementById("notes-body-editor")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      const savedAfterUnlock = document.body.innerText.includes("Saved after unlock");
+      // After unlocking on Notes, the whole library must be back (not just the replayed note, not empty).
+      let notesListRestored = false;
+      for (let i = 0; i < 40; i++) {
+        const txt = document.body.innerText;
+        if (txt.includes("Alpine Secret Gear") && txt.includes("Bravo Plan Notes")) { notesListRestored = true; break; }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      // Sleep lock -> Switch to prof-2 -> lands on Home with prof-1 state gone
+      window.__lp.emitTauri("lock-imminent", { reason: "sleep", token: "sleep-1", budget_ms: 800 });
+      for (let i = 0; i < 40; i++) {
+        if (!document.getElementById("region-lock")?.classList.contains("hidden")) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      document.querySelector('[data-lock-select-profile="prof-2"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const pinW = document.getElementById("lock-pin-input");
+      pinW.value = "654321";
+      pinW.dispatchEvent(new Event("input", { bubbles: true }));
+      for (let i = 0; i < 60; i++) {
+        if (document.getElementById("region-lock")?.classList.contains("hidden")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return {
+        inactReasonOk: inactReason.includes("30"),
+        savedAfterUnlock,
+        notesListRestored,
+        switchedToHome: Boolean(document.getElementById("start-view-root") || !document.getElementById("notes-body-editor")),
+      };
+    })()`);
+
+    // 4. Layout matrix (desktop-1200 / mobile-390 x light / dark x ltr / rtl + reduced-motion) while locked
+    await evalJs(`(() => { window.__lp.emitTauri("lock-imminent", { reason: "screen_lock", token: "sl-1", budget_ms: 800 }); })()`);
+    await sleep(60);
+    const matrixResults = [];
+    for (const vp of [{ name: "desktop-1200", w: 1200, h: 800 }, { name: "mobile-390", w: 390, h: 844 }]) {
+      await client.send("Emulation.setDeviceMetricsOverride", { width: vp.w, height: vp.h, deviceScaleFactor: 1, mobile: vp.w < 600 });
+      for (const theme of ["light", "dark"]) {
+        for (const dir of ["ltr", "rtl"]) {
+          await client.send("Emulation.setEmulatedMedia", {
+            media: "screen",
+            features: [
+              { name: "prefers-color-scheme", value: theme },
+              { name: "prefers-reduced-motion", value: "reduce" },
+            ],
+          });
+          const m = await evalJs(`(() => {
+            document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)});
+            document.documentElement.setAttribute("dir", ${JSON.stringify(dir)});
+            const host = document.getElementById("region-lock");
+            const card = document.getElementById("lock-card");
+            const r = card?.getBoundingClientRect();
+            const pin = document.getElementById("lock-pin-input");
+            return {
+              overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+              cardFits: Boolean(r && r.left >= 0 && r.right <= ${vp.w} + 1),
+              reducedDurZero: getComputedStyle(host).getPropertyValue("--dur-2").trim() === "0ms" || getComputedStyle(pin).animationName === "none",
+            };
+          })()`);
+          matrixResults.push({ vp: vp.name, theme, dir, ok: m.overflowX <= 0 && m.cardFits && m.reducedDurZero, ...m });
+        }
+      }
+    }
+
+    // 5. Cold start with profiles -> startup lock -> guest session (no saved convs, ephemeral cleanup) + zero-profile unchanged
+    await fetch(`${baseUrl}/__lock_probe/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hasProfiles: true, unlocked: false, lockReason: "startup" }),
+    });
+    await client.navigateAndWait(`${baseUrl}/`);
+    const coldGuestRes = await evalJs(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        if (document.getElementById("lock-guest-btn")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const startupLocked = !document.getElementById("region-lock")?.classList.contains("hidden");
+      document.getElementById("lock-guest-btn")?.click();
+      for (let i = 0; i < 40; i++) {
+        if (document.getElementById("rail-guest-signin-btn")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const guestSavedHidden = !document.body.innerText.includes("Secret Trip Thread") && !document.body.innerText.includes("Private Vault Bookmark");
+      const inp = document.querySelector("#region-viewport .cmd-field input");
+      if (inp) {
+        inp.value = "https://guest.probe.example";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      }
+      for (let i = 0; i < 40; i++) {
+        if (window.__lp.invokes.some((x) => x.cmd === "create_conversation")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const ephemCreated = window.__lp.invokes.some((x) => x.cmd === "create_conversation" && x.args?.ephemeral === true);
+      document.getElementById("rail-guest-signin-btn")?.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const deletedAfterReturn = window.__lp.invokes.some((x) => x.cmd === "delete_ephemeral_conversations");
+      return { startupLocked, guestSavedHidden, ephemCreated, deletedAfterReturn };
+    })()`);
+
+    await fetch(`${baseUrl}/__lock_probe/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hasProfiles: false, unlocked: false }),
+    });
+    await client.navigateAndWait(`${baseUrl}/`);
+    const zeroProfRes = await evalJs(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelector("#onboarding-modal")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return {
+        lockHidden: document.getElementById("region-lock")?.classList.contains("hidden"),
+        onboardingVisible: Boolean(document.querySelector("#onboarding-modal")),
+      };
+    })()`);
+
+    const cspViolations = await evalJs(`window.__lp?.cspViolations || []`);
+    const ok =
+      manualRes.sawPartial &&
+      manualRes.lockedVisible &&
+      manualRes.shellInert &&
+      manualRes.webviewsCleared &&
+      !manualRes.seededLeak &&
+      manualRes.roleDialog &&
+      manualRes.noSkip &&
+      manualRes.bioPromptedOnce &&
+      manualRes.paintMs < 150 &&
+      pinLockoutRestoreRes.stayedLockedOnEsc &&
+      pinLockoutRestoreRes.wrong1HasErr &&
+      pinLockoutRestoreRes.disabledDuringLockout &&
+      pinLockoutRestoreRes.lockoutHasCountdown &&
+      pinLockoutRestoreRes.reenabledAfterLockout &&
+      pinLockoutRestoreRes.restoredCompare &&
+      pinLockoutRestoreRes.restoredDraft &&
+      pinLockoutRestoreRes.stoppedMarkerShown &&
+      pinLockoutRestoreRes.unlockToReadyClientMs < 2000 &&
+      warningNoteSwitchRes.warnVisible &&
+      warningNoteSwitchRes.warnCleared &&
+      replayAndSwitchRes.inactReasonOk &&
+      replayAndSwitchRes.savedAfterUnlock &&
+      replayAndSwitchRes.notesListRestored &&
+      notesPlainUnlockRes.notesAfterPlainUnlock &&
+      replayAndSwitchRes.switchedToHome &&
+      matrixResults.every((x) => x.ok) &&
+      coldGuestRes.startupLocked &&
+      coldGuestRes.guestSavedHidden &&
+      coldGuestRes.ephemCreated &&
+      coldGuestRes.deletedAfterReturn &&
+      zeroProfRes.lockHidden &&
+      zeroProfRes.onboardingVisible &&
+      cspViolations.length === 0;
+
+    return {
+      ok,
+      performance: {
+        lockPaintMs: manualRes.paintMs,
+        unlockToReadyClientMs: pinLockoutRestoreRes.unlockToReadyClientMs,
+      },
+      manualRes,
+      pinLockoutRestoreRes,
+      warningNoteSwitchRes,
+      replayAndSwitchRes,
+      notesPlainUnlockRes,
+      matrixCount: matrixResults.length,
+      failedMatrix: matrixResults.filter((x) => !x.ok),
+      coldGuestRes,
+      zeroProfRes,
+      cspViolations,
+    };
+  } finally {
+    client?.close();
+    chrome.kill("SIGKILL");
+    await new Promise((r) => { chrome.once("exit", r); setTimeout(r, 400); });
+    server.closeAllConnections?.();
+    server.close();
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+}
+
+async function runFeedV2Probe({ chromeBin }) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date().toISOString();
+  const mockState = {
+    unlocked: true,
+    guest: false,
+    briefRefreshes: 0,
+    feedbackCalls: [],
+  };
+
+  const makeForYouItems = () =>
+    Array.from({ length: 12 }, (_, idx) => {
+      const doms = ["rust-lang.org", "developer.mozilla.org", "reuters.example", "webkit.org"];
+      const dom = doms[idx % doms.length];
+      return {
+        id: `fy-${idx + 1}`,
+        title: `Curated engineering story ${idx + 1}`,
+        url: `https://${dom}/article-${idx + 1}`,
+        domain: dom,
+        summary: `Concise two line summary for story ${idx + 1} matching your recent systems reading.`,
+        kind: idx % 3 === 0 ? "news_cluster" : idx % 3 === 1 ? "bookmark_changed" : "continue_read",
+        because: idx % 2 === 0 ? "Rust async runtimes" : "Browser privacy",
+        why: ["You read 4 Rust articles this week", "Matches your active coding session"],
+        merged_from: idx === 0 ? ["Ars Technica", "Reuters"] : [],
+        delta: idx === 1 ? "2 new sections updated since yesterday" : "",
+        ts: nowSec - (idx + 1) * 900,
+      };
+    });
+
+  const server = http.createServer((req, res) => {
+    const fullUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const reqUrl = fullUrl.pathname;
+    const jsonRes = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (reqUrl === "/__feed_probe/state" && req.method === "POST") {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        const p = JSON.parse(b || "{}");
+        if (typeof p.unlocked === "boolean") mockState.unlocked = p.unlocked;
+        if (typeof p.guest === "boolean") mockState.guest = p.guest;
+        jsonRes(200, { ok: true, ...mockState });
+      });
+      return;
+    }
+    if (reqUrl === "/health") {
+      jsonRes(200, {
+        ok: true,
+        status: "ok",
+        ready: true,
+        version: "0.7.7",
+        digest_revision: `rev-${mockState.briefRefreshes}`,
+        profile: { profiles: [{ id: "prof-1", name: "Alex" }], unlocked: mockState.unlocked, active_profile_id: mockState.unlocked ? "prof-1" : null },
+        models: [{ id: "gemma-4-e4b", state: "ready" }],
+        mail: { unlocked: mockState.unlocked, accounts_count: 1, inbox_unread: 1 },
+        news: { clusters: 2, followed_stories: 1, topics: 2 },
+        drives: { total_files: 0, indexed_docs: 0 },
+        notes: { total_notes: 1 },
+      });
+      return;
+    }
+    if (reqUrl === "/knowledge") {
+      const pList = [{ id: "prof-1", name: "Alex", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0, is_active: mockState.unlocked }];
+      jsonRes(200, {
+        pause_learning: false, queue_len: 0, top_domains: [], top_topics: [], passages: [], this_week: [], bookmarks_indexed: [],
+        brain: { brain_dir: "~/.satz/brain", brain_md: "", entity_count: 0, locked: !mockState.unlocked, entities: [] },
+        profile: { profiles: pList, active_profile_id: mockState.unlocked ? "prof-1" : null, unlocked: mockState.unlocked, active_profile: mockState.unlocked ? pList[0] : null },
+        vault: { backend: "keychain", locked: !mockState.unlocked, services: [] },
+      });
+      return;
+    }
+    if (reqUrl === "/profile/guest") {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        const p = JSON.parse(b || "{}");
+        mockState.guest = Boolean(p.guest);
+        jsonRes(200, { ok: true, guest: mockState.guest });
+      });
+      return;
+    }
+    if (reqUrl === "/digest/feedback") {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        mockState.feedbackCalls.push(JSON.parse(b || "{}"));
+        jsonRes(200, { ok: true, logged: true });
+      });
+      return;
+    }
+    if (reqUrl === "/digest") {
+      if (!mockState.unlocked || mockState.guest) {
+        jsonRes(200, { ok: true, locked: true, learning: false, profile_age_days: 0, cursor: 0, next_cursor: null, sections: { brief: null, needs_you: [], coming_up: [], for_you: [] }, items: [] });
+        return;
+      }
+      if (fullUrl.searchParams.get("refresh_brief") === "1") mockState.briefRefreshes += 1;
+      const cursor = Math.max(0, Number(fullUrl.searchParams.get("cursor") || 0));
+      const limit = Math.max(1, Number(fullUrl.searchParams.get("limit") || 8));
+      const allFy = makeForYouItems();
+      const pageFy = allFy.slice(cursor, cursor + limit);
+      const nextCur = cursor + limit < allFy.length ? cursor + limit : null;
+      jsonRes(200, {
+        ok: true,
+        learning: true,
+        profile_age_days: 1.2,
+        cursor,
+        next_cursor: nextCur,
+        sections: {
+          brief: {
+            day_key: "2026-12-24",
+            headline: `Daily brief rev ${mockState.briefRefreshes}`,
+            summary: "1 needs your attention · Next: Flight PG212 to Bangkok",
+            needs_you_count: 1,
+            bullets: [
+              { text: "Curated engineering story 1 [1]", url: "https://rust-lang.org/article-1", domain: "rust-lang.org", citation: 1 },
+            ],
+            model_id: "template",
+            validated: true,
+            generated_at: nowSec,
+          },
+          needs_you: [
+            { id: "need-1", title: "Reply from Maya Chen", url: "satzmail://message/msg-1", domain: "mail", summary: "Can we move Thursday check-in to 3pm?", kind: "mail_reply", ts: nowSec - 120 },
+            { id: "need-2", title: "Flight check-in opens soon", url: "satzmail://message/msg-2", domain: "mail", summary: "Check-in available 24h before departure", kind: "mail_important", ts: nowSec - 300 },
+          ],
+          coming_up: [
+            { id: "trip_krabi", kind: "trip", title: "Trip to Krabi · Dec 24 to 29: Flight + Stay", start: nowSec + 3600, end: nowSec + 86400, day_label: "Tomorrow", location: "Krabi", refs: { confirmation: "ABC123" }, source_thread_ids: ["th-1"], status: "upcoming" },
+            { id: "ag_2", kind: "event", title: "Architecture design review", start: nowSec + 90000, end: nowSec + 93600, day_label: "Friday", location: "Room 4B", refs: {}, source_thread_ids: ["th-2"], status: "upcoming" },
+          ],
+          for_you: pageFy,
+        },
+        items: pageFy,
+      });
+      return;
+    }
+    if (reqUrl === "/models/config" || reqUrl === "/models/roles") {
+      jsonRes(200, { ok: true, roles: { chat: "gemma-4-e4b", chat_llm: "gemma-4-e4b" }, providers: [], available_models: ["gemma-4-e4b", "planck3 (web)"] });
+      return;
+    }
+    if (reqUrl === "/routing/policy") { jsonRes(200, { ok: true, default_model: "gemma-4-e4b", stats: [], rules: [] }); return; }
+    if (reqUrl === "/doctor") { jsonRes(200, { roles: [{ role: "chat", state: "ready", model: "gemma-4-e4b", ok: true }] }); return; }
+    if (reqUrl.startsWith("/mail") || reqUrl.startsWith("/notes") || reqUrl.startsWith("/evals") || reqUrl.startsWith("/telemetry") || reqUrl.startsWith("/i18n") || reqUrl.startsWith("/passwords") || reqUrl.startsWith("/drives") || reqUrl.startsWith("/news") || reqUrl.startsWith("/providers") || reqUrl.startsWith("/content_translation") || reqUrl.startsWith("/audio")) {
+      jsonRes(200, { ok: true, unlocked: mockState.unlocked, accounts: [], presets: [], items: [], logins: [], pending: [], primary: [], related: [], counts: {}, stories: [], topics: [], followed_stories: [], bundle: {}, languages: [], notes: [] });
+      return;
+    }
+    const relPath = reqUrl === "/" ? "/index.html" : reqUrl;
+    const diskPath = path.join(DIST_DIR, decodeURIComponent(relPath));
+    if (diskPath.startsWith(DIST_DIR) && fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
+      const ext = path.extname(diskPath);
+      const headers = { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" };
+      if (ext === ".html") headers["Content-Security-Policy"] = TARGET_MAIN_UI_CSP;
+      res.writeHead(200, headers);
+      fs.createReadStream(diskPath).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-feed-probe-"));
+  const debugPort = await new Promise((resolve) => {
+    const tmp = http.createServer();
+    tmp.listen(0, "127.0.0.1", () => {
+      const p = tmp.address().port;
+      tmp.close(() => resolve(p));
+    });
+  });
+
+  const chrome = spawn(
+    chromeBin,
+    ["--headless=new", "--disable-gpu", "--no-sandbox", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`, "--window-size=1200,800", "about:blank"],
+    { stdio: "ignore" }
+  );
+
+  const initScript = `(() => {
+    localStorage.setItem("feed.v2", "true");
+    localStorage.setItem("security.lock_screen", "false");
+    let cbId = 1;
+    const cbs = new Map(), listeners = new Map();
+    const convs = [
+      { id: "conv-mail", title: "Mail", origin: "mail", pinned: true, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 0, ephemeral: false },
+      { id: "conv-settings", title: "Settings", origin: "settings", pinned: true, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 0, ephemeral: false },
+    ];
+    window.__fp = { errors: [], cspViolations: [] };
+    window.addEventListener("error", (e) => window.__fp.errors.push(String(e.message || e.error || "error")));
+    window.addEventListener("securitypolicyviolation", (e) => window.__fp.cspViolations.push(e.violatedDirective));
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+      transformCallback(fn, once) { const id = cbId++; cbs.set(id, { fn, once }); return id; },
+      unregisterCallback(id) { cbs.delete(id); },
+      async invoke(cmd, args) {
+        if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe", verified: true };
+        if (cmd === "list_conversations") return args?.scope === "guest" ? [] : convs;
+        if (cmd.startsWith("ensure_")) return convs[0];
+        if (cmd === "list_bookmarks") return [];
+        if (cmd === "notifications_settings_get") return { enabled: true, banners_enabled: false, os_enabled: false, badge_enabled: false, dnd_enabled: false, mail_enabled: true, mail_include_subject: true, system_enabled: true, retention_days: 30, os_permission_hint_dismissed: true };
+        if (cmd === "notifications_unread_count" || cmd === "notifications_set_active_profile") return 0;
+        if (cmd === "notifications_list") return { items: [], next_cursor: null, has_more: false, unread_count: 0 };
+        if (cmd === "lock_monitor_config_get" || cmd === "lock_monitor_config_set") return args?.config ?? {};
+        if (cmd === "lock_monitor_set_locked" || cmd === "sync_tab_webviews" || cmd === "delete_ephemeral_conversations") return true;
+        if (cmd === "get_audio_state") return { audible_tab_ids: [], audible_conversation_ids: [] };
+        if (cmd.startsWith("plugin:event|listen")) {
+          if (args?.event) {
+            const arr = listeners.get(args.event) || [];
+            arr.push(args.handler || 1);
+            listeners.set(args.event, arr);
+          }
+          return args?.handler || 1;
+        }
+        return null;
+      }
+    };
+  })();`;
+
+  let client;
+  try {
+    const wsUrl = await waitForDevTools(debugPort);
+    client = new CdpClient(wsUrl);
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+    await client.send("Page.bringToFront");
+    await client.send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
+    await client.navigateAndWait(`${baseUrl}/`);
+
+    const evalJs = async (expression) => {
+      const r = await client.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || JSON.stringify(r.exceptionDetails));
+      return r.result?.value;
+    };
+
+    const interactiveRes = await evalJs(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelectorAll(".feed-item").length >= 8 && document.getElementById("start-feed-brief-card")) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const initialCount = document.querySelectorAll(".feed-item").length;
+      const metaText = document.getElementById("start-foryou-meta")?.textContent || "";
+      const hasLearningNote = metaText.includes("still learning what you like");
+      const hasNeeds = document.querySelectorAll(".feed-need-card").length === 2;
+      const hasTrip = document.querySelectorAll(".feed-agenda-trip").length === 1;
+      const hasBecause = document.querySelectorAll(".feed-because").length >= 1;
+      const hasAlso = document.querySelectorAll(".feed-also").length >= 1;
+      const hasDelta = document.querySelectorAll(".feed-delta").length >= 1;
+
+      document.getElementById("start-feed-brief-collapse-btn")?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const briefCollapsed = document.getElementById("start-feed-brief-card")?.classList.contains("is-collapsed");
+      document.getElementById("start-feed-brief-collapse-btn")?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const briefExpanded = !document.getElementById("start-feed-brief-card")?.classList.contains("is-collapsed");
+
+      document.getElementById("start-feed-load-more-btn")?.click();
+      for (let i = 0; i < 40; i++) {
+        if (document.querySelectorAll(".feed-item").length > initialCount) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const afterLoadMoreCount = document.querySelectorAll(".feed-item").length;
+
+      document.querySelector('[data-feed-done="need-1"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const needsAfterDone = document.querySelectorAll(".feed-need-card").length;
+
+      document.querySelector('[data-feed-done="trip_krabi"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const agendaAfterDone = document.querySelectorAll(".feed-agenda-card").length;
+
+      document.querySelector('[data-feed-menu-toggle="fy-1"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const menuVisible = Boolean(document.querySelector(".feed-item-menu"));
+      document.querySelector('[data-feed-why-toggle="fy-1"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const whyVisible = Boolean(document.querySelector("#why-fy-1"));
+
+      document.querySelector('[data-feed-menu-toggle="fy-1"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-feed-hide="fy-1"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const fy1Gone = !document.querySelector('[data-feed-id="fy-1"]');
+
+      document.querySelector('[data-feed-menu-toggle="fy-2"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-feed-hide-source="fy-2"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const mozillaRemaining = document.querySelectorAll('[data-digest-domain="developer.mozilla.org"]').length;
+
+      return {
+        initialCount,
+        hasLearningNote,
+        hasNeeds,
+        hasTrip,
+        hasBecause,
+        hasAlso,
+        hasDelta,
+        briefCollapsed,
+        briefExpanded,
+        afterLoadMoreCount,
+        needsAfterDone,
+        agendaAfterDone,
+        menuVisible,
+        whyVisible,
+        fy1Gone,
+        mozillaRemaining,
+      };
+    })()`);
+
+    const matrix = [];
+    for (const vp of [{ name: "desktop-1200", width: 1200, height: 800 }, { name: "mobile-390", width: 390, height: 844 }]) {
+      await client.send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: vp.width <= 420 });
+      for (const theme of ["light", "dark"]) {
+        for (const dir of ["ltr", "rtl"]) {
+          await evalJs(`(() => { document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)}); document.documentElement.dir = ${JSON.stringify(dir)}; })()`);
+          await sleep(40);
+          const m = await evalJs(`(() => ({ ox: Math.max(0, document.documentElement.scrollWidth - window.innerWidth) }))()`);
+          matrix.push({ vp: vp.name, theme, dir, ok: m.ox === 0, ...m });
+        }
+      }
+    }
+    await evalJs(`(() => { document.documentElement.setAttribute("data-theme", "light"); document.documentElement.dir = "ltr"; })()`);
+
+    await fetch(`${baseUrl}/__feed_probe/state`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ unlocked: false, guest: true }),
+    });
+    await client.navigateAndWait(`${baseUrl}/`);
+    const lockedRes = await evalJs(`(async () => {
+      for (let i = 0; i < 60; i++) {
+        if (document.getElementById("start-foryou-section")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const sec = document.getElementById("start-foryou-section");
+      return {
+        sectionHidden: Boolean(sec?.classList.contains("hidden")),
+        slotEmpty: (document.getElementById("start-foryou-slot")?.innerHTML || "").trim() === "",
+        feedItemsCount: document.querySelectorAll(".feed-item, .feed-need-card, .feed-agenda-card, .feed-brief").length,
+      };
+    })()`);
+
+    const pageErrors = await evalJs(`([...(window.__fp?.errors || []), ...(window.__fp?.cspViolations || [])])`);
+    const ok =
+      interactiveRes.initialCount === 8 &&
+      interactiveRes.hasLearningNote &&
+      interactiveRes.hasNeeds &&
+      interactiveRes.hasTrip &&
+      interactiveRes.hasBecause &&
+      interactiveRes.hasAlso &&
+      interactiveRes.hasDelta &&
+      interactiveRes.briefCollapsed &&
+      interactiveRes.briefExpanded &&
+      interactiveRes.afterLoadMoreCount === 12 &&
+      interactiveRes.needsAfterDone === 1 &&
+      interactiveRes.agendaAfterDone === 1 &&
+      interactiveRes.menuVisible &&
+      interactiveRes.whyVisible &&
+      interactiveRes.fy1Gone &&
+      interactiveRes.mozillaRemaining === 0 &&
+      matrix.every((x) => x.ok) &&
+      lockedRes.sectionHidden &&
+      lockedRes.slotEmpty &&
+      lockedRes.feedItemsCount === 0 &&
+      mockState.feedbackCalls.length >= 4 &&
+      pageErrors.length === 0;
+
+    return {
+      ok,
+      interactiveRes,
+      matrixCount: matrix.length,
+      failedMatrix: matrix.filter((x) => !x.ok),
+      lockedRes,
+      feedbackCount: mockState.feedbackCalls.length,
+      pageErrors,
+    };
+  } finally {
+    client?.close();
+    chrome.kill("SIGKILL");
+    await new Promise((r) => { chrome.once("exit", r); setTimeout(r, 400); });
+    server.closeAllConnections?.();
+    server.close();
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
 }
 
 run().catch((err) => {

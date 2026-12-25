@@ -1018,5 +1018,227 @@ class TestPasswordVaultM6Tools(unittest.TestCase):
         self.assertTrue(any(f["category"] == "vault_v2_plaintext" for f in findings), findings)
 
 
+class TestLockedStateM5(unittest.TestCase):
+    def setUp(self) -> None:
+        self._old_kr_env = os.environ.get("SATZ_MEMORY_KEYRING")
+        os.environ["SATZ_MEMORY_KEYRING"] = "1"
+        self.tmp = Path(tempfile.mkdtemp(prefix="satz_test_m5_lock_"))
+        self.store_path = self.tmp / "planck_store.sqlite"
+        self.rt = _make_runtime(self.tmp)
+        self.token = "ui-tok-m5"
+        self.native_token = "nat-tok-m5"
+        self.server = make_sidecar_server(
+            self.rt,
+            host="127.0.0.1",
+            port=0,
+            auth_token=self.token,
+            native_token=self.native_token,
+        )
+        self.port = self.server.server_address[1]
+        import threading
+
+        self.srv_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.srv_thread.start()
+
+    def tearDown(self) -> None:
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+        except Exception:
+            pass
+        try:
+            self.rt.close()
+        except Exception:
+            pass
+        if self._old_kr_env is None:
+            os.environ.pop("SATZ_MEMORY_KEYRING", None)
+        else:
+            os.environ["SATZ_MEMORY_KEYRING"] = self._old_kr_env
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+        use_token: bool = True,
+    ) -> tuple[int, dict]:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            hdrs = {"Content-Type": "application/json"}
+            if use_token:
+                hdrs["X-Satz-Token"] = self.token
+            if headers:
+                hdrs.update(headers)
+            raw = json.dumps(body).encode("utf-8") if body is not None else (b"{}" if method == "POST" else None)
+            conn.request(method, path, body=raw, headers=hdrs)
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+            return resp.status, data
+        finally:
+            conn.close()
+
+    def test_autolock_persistence_backstop_and_native_activity(self) -> None:
+        # 1. Default global settings
+        st, cfg = self._req("GET", "/profile/autolock")
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg["autolock_minutes"], 30)
+        self.assertEqual(cfg["backstop_minutes"], 35)
+        self.assertTrue(cfg["lock_on_sleep"])
+        self.assertTrue(cfg["keep_unlocked_media"])
+
+        # Reject invalid values
+        bad_st, _ = self._req("POST", "/profile/autolock", {"autolock_minutes": 7})
+        self.assertEqual(bad_st, 400)
+        bad_bool_st, _ = self._req("POST", "/profile/autolock", {"autolock_minutes": True})
+        self.assertEqual(bad_bool_st, 400)
+
+        # Persist 5 min setting -> backstop = 10 min; survives runtime restart
+        ok_st, upd = self._req(
+            "POST",
+            "/profile/autolock",
+            {"autolock_minutes": 5, "lock_on_sleep": False, "keep_unlocked_media": False},
+        )
+        self.assertEqual(ok_st, 200)
+        self.assertEqual(upd["autolock_minutes"], 5)
+        self.assertEqual(upd["backstop_minutes"], 10)
+        self.assertFalse(upd["lock_on_sleep"])
+        self.assertFalse(upd["keep_unlocked_media"])
+
+        rt_restarted = satz_passwords.ProfilePasswordManager(self.tmp)
+        reloaded = rt_restarted.get_autolock_settings()
+        self.assertEqual(reloaded["autolock_minutes"], 5)
+        self.assertEqual(reloaded["backstop_minutes"], 10)
+        self.assertFalse(reloaded["lock_on_sleep"])
+
+        # 2. Backstop locks at timeout + 5 min (10 min), NOT at 6 min
+        pm = self.rt.passwords
+        pm.create_profile("BackstopUser", "123456")
+        pm._last_activity_ts = time.time() - (6 * 60)
+        pm._check_autolock()
+        self.assertTrue(pm.unlocked)
+
+        pm._last_activity_ts = time.time() - (10 * 60 + 5)
+        pm._check_autolock()
+        self.assertFalse(pm.unlocked)
+        self.assertEqual(pm.lock_reason, "backstop")
+        self.assertIsNotNone(pm.locked_at)
+
+        st_status, prof_status = self._req("GET", "/profile/status")
+        self.assertEqual(st_status, 200)
+        self.assertEqual(prof_status["lock_reason"], "backstop")
+        self.assertIsNotNone(prof_status["locked_at"])
+        st_health, health_data = self._req("GET", "/health")
+        self.assertEqual(st_health, 200)
+        self.assertEqual(health_data["profile"]["lock_reason"], "backstop")
+        self.assertIsNotNone(health_data["profile"]["locked_at"])
+
+        # 3. 0 ("Never") disables backstop even after hours
+        self._req("POST", "/profile/autolock", {"autolock_minutes": 0})
+        pid = prof_status["profiles"][0]["id"]
+        st_ul, ul_data = self._req("POST", "/profile/unlock", {"profile_id": pid, "pin": "123456"})
+        self.assertEqual(st_ul, 200)
+        self.assertGreaterEqual(float(ul_data.get("unlock_to_ready_ms") or 0), 0.0)
+        self.assertLess(float(ul_data.get("unlock_to_ready_ms") or 99999), 2000.0)
+
+        pm._last_activity_ts = time.time() - 36000.0
+        pm._check_autolock()
+        self.assertTrue(pm.unlocked)
+
+        # 4. /profile/activity requires native token & no Origin
+        st_no_nat, _ = self._req("POST", "/profile/activity", {})
+        self.assertEqual(st_no_nat, 401)
+        st_origin, _ = self._req(
+            "POST",
+            "/profile/activity",
+            {},
+            headers={"X-Satz-Native-Token": self.native_token, "Origin": "https://evil.example"},
+            use_token=False,
+        )
+        self.assertEqual(st_origin, 403)
+        old_ts = time.time() - 1000.0
+        pm._last_activity_ts = old_ts
+        st_nat, nat_data = self._req(
+            "POST",
+            "/profile/activity",
+            {},
+            headers={"X-Satz-Native-Token": self.native_token},
+            use_token=False,
+        )
+        self.assertEqual(st_nat, 200)
+        self.assertTrue(nat_data["ok"])
+        self.assertGreater(pm._last_activity_ts, old_ts + 500.0)
+
+    def test_read_poll_endpoints_do_not_touch_activity_and_fast_reunlock_keeps_caches(self) -> None:
+        pm = self.rt.passwords
+        pm.create_profile("ReadAudit", "123456")
+        pid = pm.active_profile_id
+        assert pid
+
+        # Seed sentinel timestamp far earlier than now
+        stale_ts = time.time() - 500.0
+        pm._last_activity_ts = stale_ts
+
+        for get_route in (
+            "/health",
+            "/knowledge",
+            "/profile/status",
+            "/passwords",
+            "/passwords/logins",
+            "/passwords/pending",
+            "/notes/v2/list",
+            "/notes/v2/search?q=test",
+            "/mail/accounts",
+            "/mail/lane?name=inbox",
+        ):
+            st_code, _ = self._req("GET", get_route)
+            self.assertEqual(st_code, 200, get_route)
+            self.assertAlmostEqual(
+                pm._last_activity_ts,
+                stale_ts,
+                places=3,
+                msg=f"GET {get_route} unexpectedly refreshed _last_activity_ts!",
+            )
+
+        for post_route, post_body in (
+            ("/passwords/match", {"url": "https://example.com"}),
+            ("/drives/list", {"folder_key": ""}),
+        ):
+            st_dl, _ = self._req("POST", post_route, post_body)
+            self.assertEqual(st_dl, 200, post_route)
+            self.assertAlmostEqual(
+                pm._last_activity_ts,
+                stale_ts,
+                places=3,
+                msg=f"POST {post_route} unexpectedly refreshed _last_activity_ts!",
+            )
+
+        # Calling get_unlocked_credentials_map (used by background sync/health) must not touch activity
+        _ = pm.get_unlocked_credentials_map()
+        self.assertAlmostEqual(pm._last_activity_ts, stale_ts, places=3)
+
+        # Reauth DOES refresh activity
+        pm.verify_reauth("123456")
+        self.assertGreater(pm._last_activity_ts, stale_ts + 100.0)
+
+        # Profile-agnostic caches survive lock + unlock, and lock reason records cleanly
+        web_before = self.rt.web
+        local_before = self.rt.local_models
+        i18n_before = self.rt.i18n
+        self._req("POST", "/profile/lock", {"reason": "sleep"})
+        self.assertEqual(pm.lock_reason, "sleep")
+
+        st_re, re_data = self._req("POST", "/profile/unlock", {"profile_id": pid, "pin": "123456"})
+        self.assertEqual(st_re, 200)
+        self.assertIs(self.rt.web, web_before)
+        self.assertIs(self.rt.local_models, local_before)
+        self.assertIs(self.rt.i18n, i18n_before)
+        self.assertIsNone(pm.lock_reason)
+        self.assertLess(float(re_data["unlock_to_ready_ms"]), 2000.0)
+
+
 if __name__ == "__main__":
     unittest.main()
