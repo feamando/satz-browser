@@ -380,6 +380,38 @@ def _scan_sqlite_file(db_path: Path, rel_posix: str) -> list[dict[str, Any]]:
     return findings
 
 
+PUBLIC_NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
+
+
+def _scan_npm_lockfile_registries(fp: Path, rel: str) -> list[dict[str, Any]]:
+    """Every lockfile tarball must resolve from the public npm registry.
+
+    A machine-level `.npmrc` pointing at a private/corporate mirror otherwise writes that host into
+    `resolved`: CI runners cannot reach it (npm ci hangs and crashes) and the public repo leaks the host.
+    """
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    bad: list[str] = []
+    for key, meta in (data.get("packages") or {}).items():
+        resolved = str((meta or {}).get("resolved") or "")
+        if resolved.startswith(("http://", "https://")) and not resolved.startswith(PUBLIC_NPM_REGISTRY_PREFIX):
+            bad.append(key or "<root>")
+    if not bad:
+        return []
+    return [
+        {
+            "severity": "high",
+            "category": "npm_private_registry_lockfile",
+            "path": rel,
+            "line": 0,
+            "snippet": f"{len(bad)} package(s) resolve outside {PUBLIC_NPM_REGISTRY_PREFIX} (e.g. {bad[0]}); "
+            "reinstall with the public registry before committing.",
+        }
+    ]
+
+
 def _git_files_for_mode(mode: str, repo_root: Path) -> list[str]:
     def _git(args: list[str]) -> list[str]:
         res = subprocess.run(["git", *args], cwd=str(repo_root), capture_output=True, text=True, timeout=5)
@@ -457,6 +489,9 @@ def run_audit(
         if ext == ".sqlite" and rel == "dev/brain/brain_index.sqlite":
             findings.extend(_scan_sqlite_file(fp, rel))
             continue
+
+        if rel == "package-lock.json":
+            findings.extend(_scan_npm_lockfile_registries(fp, rel))
 
         if ext in TEXT_SCAN_EXTS or ext == "":
             try:

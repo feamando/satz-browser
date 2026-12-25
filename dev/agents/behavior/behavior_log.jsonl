@@ -599,3 +599,4 @@
 {"ts": "2026-12-25T07:01:40.595099+00:00", "event": "manifest_edit_parity_ok", "tool": "Edit", "version": "0.7.7", "paths": ["src-tauri/tauri.conf.json"]}
 {"ts": "2026-12-25T07:55:04.711489+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
 {"ts": "2026-12-25T07:55:08.909013+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-25T08:57:34.515960+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}

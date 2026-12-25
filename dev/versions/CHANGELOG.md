@@ -16,7 +16,7 @@ First published release since `0.7.6`: it also contains everything listed under 
 - **Notification clicks:** clicking an email notification opens that email; grouped "N new emails" notifications open the matching Mail lane (`src/notifications.ts`, `src/main.ts`).
 - **Feed content quality (`sidecar/satz_text_clean.py`, `sidecar/satz_mail_pipeline.py`, `sidecar/satz_mail.py`):** summaries no longer show consent banners, capture markers, tracking URLs or notification counters; "reply waiting" only for real asks from people (one per thread, never a URL as the ask, quoted text and reply subjects ignored); receipts name the actual merchant instead of the payment processor; promo codes need a real code and an explicit expiry.
 - **Triggered watches in the feed** keep their `watch_triggered` kind and show the actual change (for example `EUR 129.00 -> EUR 99.00`) in the title.
-- **CI & Release Reliability (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):** `npm ci` retries transient Windows runner crashes (`Exit handler never called!`) up to 3 times.
+- **CI & Release Reliability (`package-lock.json`, `scripts/security_audit.py`, `.github/workflows/`):** the notes-editor packages had been resolved through a private registry mirror, which CI runners cannot reach, so `npm ci` hung and crashed (`Exit handler never called!`) and the `0.7.7` build never finished. All lockfile entries now resolve from the public npm registry (same integrity hashes), the security audit fails any lockfile entry outside `registry.npmjs.org`, and `npm ci` retries up to 3 times.
 
 ## [0.7.7] - 2026-12-22
 ### Added
