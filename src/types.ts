@@ -869,8 +869,22 @@ export interface CloudProviderInfo {
   key_source: string;
   masked_key: string;
   stored_key?: string;
-  models: Array<{ id: string; slug: string; label: string; provider?: string }>;
+  models: CloudModelInfo[];
   privacy_disclosure: string;
+  /** v0.42 A8: catalog-recommended chat model id ("" when none). */
+  recommended_model?: string;
+  /** v0.42 A6: localized disclosure key (`settings.cloud_disclosure`) + params. */
+  disclosure_key?: string;
+  disclosure_params?: { host?: string; provider?: string };
+}
+
+export interface CloudModelInfo {
+  id: string;
+  slug: string;
+  label: string;
+  provider?: string;
+  recommended?: boolean;
+  price_tier?: number;
 }
 
 export interface ModelManagementConfig {
@@ -1181,6 +1195,64 @@ export interface LockState {
   lockoutUntil: number | null;
   guestSession: boolean;
   selectedProfileId: string | null;
+  /** v0.42 M1: onboarding entered from the startup lock; the shell stays in "no profile unlocked" mode (SATZ-54). */
+  onboardingFromStartup?: boolean;
+}
+
+/** v0.42 per-profile onboarding record (`GET/POST /profile/onboarding`, v1.md §2.6). */
+export interface ProfileOnboardingRecord {
+  version: number;
+  completed: string[];
+  skipped: string[];
+  checklist: Record<string, "done" | "dismissed">;
+  tour: "offered" | "done" | "dismissed" | "" | null;
+  completed_at: number;
+}
+
+export interface ProfileOnboardingResponse {
+  ok: boolean;
+  available: boolean;
+  reason?: string;
+  exists?: boolean;
+  schema_version?: number;
+  onboarding: ProfileOnboardingRecord | null;
+  step_ids?: string[];
+  checklist_ids?: string[];
+  error?: string;
+}
+
+export interface BookmarkImportSource {
+  id: string;
+  browser: string;
+  label: string;
+  profile: string;
+  kind: string;
+  readable: boolean;
+  needs_picker: boolean;
+}
+
+export interface BookmarkImportParseResult {
+  ok: boolean;
+  kind?: string;
+  items?: Array<{ title: string; url: string; folder_path: string[] }>;
+  count?: number;
+  default_folder?: { i18n_key: string; params?: Record<string, string> };
+  error?: string;
+  needs_picker?: boolean;
+}
+
+export interface PasswordImportGuide {
+  browser: string;
+  label: string;
+  i18n_key: string;
+  csv_format?: string;
+}
+
+export interface OnboardingTopic {
+  id: string;
+  i18n_key: string;
+  en: string;
+  query?: string;
 }
 
 export interface LockMonitorConfig {
@@ -1440,7 +1512,119 @@ export type CommandRouteKind =
   | "search_drives"
   | "search_news"
   | "search_brain"
-  | "run_command";
+  | "run_command"
+  // v0.41 Browsing History & Autosuggest (CONTRACT.md §5)
+  | "history_url"
+  | "history_query"
+  | "open_tab"
+  | "bookmark"
+  | "remote_suggestion";
+
+/** v0.41: history query routes (CONTRACT.md §2). */
+export type HistoryQueryRoute = "web_search" | "ask" | "brain" | "news" | "mail" | "notes" | "command";
+
+/** v0.41: command bar / address dropdown section of a suggestion row. */
+export type SuggestSection = "top_hit" | "queries" | "pages" | "remote" | "routes";
+
+export interface HistorySuggestItem {
+  kind: "history_url" | "history_query";
+  id: number;
+  title: string;
+  url?: string;
+  query?: string;
+  route?: HistoryQueryRoute;
+  favicon_origin?: string;
+  score: number;
+  match_ranges: Array<[number, number]>;
+  field: "title" | "url" | "query";
+  sensitive?: boolean;
+  section?: "top_hit" | "queries" | "pages";
+  typed_count?: number;
+  visit_count?: number;
+}
+
+export interface HistoryInlineCompletion {
+  completion: string;
+  url: string;
+  url_id: number;
+}
+
+export interface HistorySuggestResponse {
+  inline: HistoryInlineCompletion | null;
+  items: HistorySuggestItem[];
+  took_ms?: number;
+  skipped?: string;
+}
+
+export type HistorySegment = "pages" | "queries" | "closed";
+
+export interface HistoryListItem {
+  id: number;
+  kind: "visit" | "url" | "query" | "closed";
+  title: string;
+  url?: string;
+  query?: string;
+  route?: HistoryQueryRoute;
+  ts: number;
+  visit_count?: number;
+  favicon_origin?: string;
+  url_id?: number;
+  tab_id?: string;
+  conversation_id?: string;
+}
+
+export interface HistoryListResponse {
+  items: HistoryListItem[];
+  next_before_ts: number | null;
+  skipped?: string;
+}
+
+export type HistoryClearRange = "hour" | "day" | "week" | "month" | "all";
+export type HistoryClearKind = "pages" | "queries" | "closed";
+
+export interface HistoryClearCounts {
+  pages: number;
+  visits: number;
+  queries: number;
+  closed: number;
+}
+
+export interface HistorySettings {
+  enabled: boolean;
+  retention_days: number;
+  suggest_pages: boolean;
+  suggest_queries: boolean;
+  hide_sensitive: boolean;
+  search_engine: string;
+  remote_suggest: boolean;
+  skipped?: string;
+}
+
+export interface HistoryImportSource {
+  id: string;
+  browser: string;
+  profile: string;
+  kinds: string[];
+  readable: boolean;
+  needs_picker: boolean;
+}
+
+export interface HistoryImportResult {
+  ok: boolean;
+  imported?: { urls: number; visits: number; queries: number };
+  skipped?: string | number;
+  error?: string;
+}
+
+export interface HistoryClosedTab {
+  tab_id: string;
+  conversation_id: string;
+  url: string;
+  title: string;
+}
+
+/** v0.41: where a UI navigation came from (`nav_source` on navigate_tab / open_tab). */
+export type NavSource = "typed" | "suggestion" | "bookmark" | "link" | "agent" | "reload" | "back_forward";
 
 export type CommandBarActionId =
   | "home"
@@ -1449,7 +1633,8 @@ export type CommandBarActionId =
   | "compare"
   | "lock"
   | "brain"
-  | "settings";
+  | "settings"
+  | "history";
 
 export interface CommandBarRoute {
   kind: CommandRouteKind;
@@ -1467,6 +1652,16 @@ export interface CommandBarRoute {
   escalated?: boolean;
   escalation_reason?: string;
   suggestions?: RoutingSuggestionItem[];
+  // v0.41 history suggestion fields (only on history_url / history_query / open_tab / bookmark / remote_suggestion)
+  section?: SuggestSection;
+  history_id?: number;
+  history_route?: HistoryQueryRoute;
+  title?: string;
+  match_ranges?: Array<[number, number]>;
+  match_field?: "title" | "url" | "query";
+  favicon_origin?: string;
+  tab_id?: string;
+  conversation_id?: string;
 }
 
 export type EffortLevel = "minimal" | "low" | "medium" | "high";

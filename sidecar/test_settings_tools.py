@@ -1609,6 +1609,35 @@ class TestSettingsToolsAndRegistry(unittest.TestCase):
                         f"Non-read tool {td.name} must never touch lock setting token {tok!r}",
                     )
 
+    def test_v041_history_tools_read_confirm_gate_and_no_settings_writes(self) -> None:
+        """v0.41 D7: history settings are user-controlled; only a read tool and a confirm-gated clear exist."""
+        self.rt.passwords.create_profile("History Tools", "246810")
+        self.rt._refresh_active_profile_brain()
+        self.rt.history_v1_enabled = True
+        specs = {s.name: s for s in SATZ_TOOL_REGISTRY.list_tools()}
+        self.assertEqual(specs["settings_get_history_settings"].mode, "read")
+        self.assertEqual(specs["history_search"].mode, "read")
+        self.assertEqual(specs["settings_prepare_clear_history"].mode, "confirm_gate")
+        forbidden = ("history.enabled", "retention_days", "suggest_pages", "suggest_queries", "hide_sensitive",
+                     "search_engine", "search.engine", "remote_suggest", "history.v1")
+        for td in SATZ_TOOL_REGISTRY.list_tools():
+            if td.mode == "read":
+                continue
+            blob = json.dumps({"name": td.name, "desc": td.description, "params": td.parameters}).lower()
+            for tok in forbidden:
+                self.assertNotIn(tok, blob, f"Non-read tool {td.name} must never write history/search setting {tok!r}")
+        h_set = self._make_harness(origin="settings")
+        res = h_set._dispatch_tool_call("settings_get_history_settings", {})
+        self.assertTrue(res.get("user_controlled_only"))
+        self.assertEqual(h_set.ui_cards[-1]["data"]["section"], "history")
+        gate = h_set._dispatch_tool_call("settings_prepare_clear_history", {"range": "day", "kinds": ["pages"]})
+        self.assertTrue(gate.get("confirm_required"))
+        tok = h_set.ui_cards[-1]["confirm_token"]
+        out = execute_confirm_gate(self.rt, confirm_token=tok)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["refresh_hints"], ["history"])
+        self.assertEqual(self.rt.history.get_settings()["enabled"], True)
+
     def test_m8_personalization_read_only_tool_and_scheduler_budget(self) -> None:
         from satz_profile_context import get_personalization_prefs, set_personalization_prefs
         from satz_scheduler import BATTERY_MIN_INTERVAL_SECONDS, SatzBackgroundScheduler

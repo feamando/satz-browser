@@ -28,6 +28,7 @@ import hmac
 import base64
 import html as html_lib
 import satz_text_clean as stc
+import satz_onboarding
 import io
 import ipaddress
 import json
@@ -606,6 +607,89 @@ def resolve_runtime_sgs_root(
     return cand, cand.is_dir()
 
 
+
+# ── v0.42 D10: recommended cloud model per provider ──────────────────────────────────────────────
+# Cloud models are discovered live from each provider (`_discover_provider_models`), so the catalog names the
+# recommended general chat model as slug patterns in preference order (the newest matching slug wins). When none
+# matches, the fallback is the cheapest general chat model by price tier, then the first entry.
+CLOUD_RECOMMENDED_PATTERNS: dict[str, tuple[str, ...]] = {
+    "gemini": (r"^gemini-3\.5-flash$", r"^gemini-flash-latest$", r"^gemini-[\d.]+-flash(-preview)?$"),
+    "anthropic": (r"^claude-haiku-[\d-]+$", r"^claude-[\d-]+-haiku(-[\d]+)?$", r"^claude-sonnet-[\d-]+$"),
+    "openai": (r"^gpt-[\d.]+-mini$", r"^gpt-[\d.]+o-mini$"),
+    "mistral": (r"^mistral-small-latest$", r"^mistral-small-[\d]+$", r"^mistral-medium-latest$"),
+}
+_CLOUD_NON_GENERAL_TOKENS = frozenset(
+    {
+        "embed", "embedding", "tts", "audio", "realtime", "image", "vision", "code", "codestral", "devstral",
+        "pixtral", "ocr", "moderation", "search", "transcribe", "computer", "research", "robotics", "live",
+        "thinking", "reasoning", "magistral", "voxtral", "saba",
+    }
+)
+_CLOUD_TIER_LOW = frozenset({"lite", "nano", "mini", "haiku", "small", "tiny", "ministral", "8b"})
+_CLOUD_TIER_HIGH = frozenset({"pro", "opus", "large", "ultra", "max"})
+
+
+def _cloud_slug_tokens(slug: str) -> list[str]:
+    return [t for t in re.split(r"[-_:/\s]+", str(slug or "").lower()) if t]
+
+
+def is_general_chat_cloud_model(slug: str) -> bool:
+    toks = _cloud_slug_tokens(slug)
+    if not toks:
+        return False
+    if re.match(r"^o\d", toks[0]):  # OpenAI o-series reasoning models
+        return False
+    return not any(t in _CLOUD_NON_GENERAL_TOKENS for t in toks)
+
+
+def cloud_price_tier(slug: str) -> int:
+    """1 = low cost, 2 = standard, 3 = premium (from the slug's family tokens)."""
+    toks = set(_cloud_slug_tokens(slug))
+    if toks & _CLOUD_TIER_LOW:
+        return 1
+    if toks & _CLOUD_TIER_HIGH:
+        return 3
+    return 2
+
+
+def pick_recommended_model(provider_id: str, models: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """D10 rule: catalog pattern (newest match), else cheapest general chat model by tier, else the first entry."""
+    items = [m for m in (models or []) if isinstance(m, dict) and m.get("id")]
+    if not items:
+        return None
+
+    def slug_of(m: dict[str, Any]) -> str:
+        return str(m.get("slug") or str(m.get("id") or "").split(":", 1)[-1].removesuffix(" (cloud)"))
+
+    general = [m for m in items if is_general_chat_cloud_model(slug_of(m))]
+    for pat in CLOUD_RECOMMENDED_PATTERNS.get(str(provider_id or "").lower(), ()):
+        hits = [m for m in general if re.match(pat, slug_of(m).lower())]
+        if hits:
+            return sorted(hits, key=lambda m: slug_of(m).lower(), reverse=True)[0]
+    if general:
+        return min(enumerate(general), key=lambda im: (cloud_price_tier(slug_of(im[1])), im[0]))[1]
+    return items[0]
+
+
+def annotate_recommended_models(provider_id: str, models: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Copies the model list, adds `price_tier`, and sets `recommended: true` on exactly one entry."""
+    rec = pick_recommended_model(provider_id, models)
+    rec_id = str(rec.get("id")) if rec else ""
+    out: list[dict[str, Any]] = []
+    marked = False
+    for m in models or []:
+        if not isinstance(m, dict):
+            continue
+        c = dict(m)
+        c["price_tier"] = cloud_price_tier(str(c.get("slug") or c.get("id") or ""))
+        c.pop("recommended", None)
+        if not marked and rec_id and str(c.get("id")) == rec_id:
+            c["recommended"] = True
+            marked = True
+        out.append(c)
+    return out
+
+
 class SatzSidecarRuntime:
     def __init__(
         self,
@@ -751,6 +835,10 @@ class SatzSidecarRuntime:
         self.agenda = AgendaExtractor(self)
         self.feed_engine = FeedEngine(self)
         self.scheduler = SatzBackgroundScheduler(self)
+        from satz_history import SatzHistory
+
+        # v0.41: per-profile browsing history (never read by the profile model or the feed, D3).
+        self.history = SatzHistory(self)
         if os.environ.get("SATZ_DISABLE_AUTO_NEWS_SYNC", "").strip() != "1":
             self.scheduler.start()
         # v0.40 M10: unified feed and adaptive profile on by default.
@@ -1361,6 +1449,10 @@ class SatzSidecarRuntime:
             if is_unlocked:
                 self.emit_unlock_progress("store", "done")
 
+        if getattr(self, "history", None) is not None:
+            # Clears suggestion pools and the remote-suggest cache; applies retention on unlock (v1.md §2.6).
+            self.history.on_profile_change()
+
         if hasattr(self, "mail") and self.mail is not None:
             self.mail.rebind_profile(defer_sync_start=use_defer)
         if hasattr(self, "drives") and self.drives is not None:
@@ -1599,7 +1691,9 @@ class SatzSidecarRuntime:
             from satz_translate import ensure_translation_tables_on_conn
             from satz_notes import init_notes_tables
             from satz_profile_bundle import ensure_planck_sync_triggers
+            from satz_history import ensure_history_tables_on_conn
 
+            ensure_history_tables_on_conn(db_conn)
             ensure_skills_tables_on_conn(db_conn)
             ensure_provider_tables_on_conn(db_conn)
             ensure_translation_tables_on_conn(db_conn)
@@ -2113,6 +2207,18 @@ class SatzSidecarRuntime:
         },
     ]
 
+    def recommended_model_for(self, provider_id: str) -> dict[str, Any] | None:
+        """v0.42 D10: the recommended chat model among the provider's cached models (no network call)."""
+        with self.store_lock:
+            row = self.store.db.execute(
+                "SELECT value FROM satz_meta WHERE key = ?", (f"cloud_models_{str(provider_id or '').lower()}",)
+            ).fetchone()
+        try:
+            models = json.loads(row["value"]) if row and row["value"] else []
+        except Exception:
+            models = []
+        return pick_recommended_model(provider_id, models if isinstance(models, list) else [])
+
     def _resolve_provider_api_key(self, provider_id: str) -> tuple[str, str]:
         spec = next((p for p in self.CLOUD_PROVIDERS_SPEC if p["id"] == provider_id), None)
         if not spec:
@@ -2389,6 +2495,8 @@ class SatzSidecarRuntime:
             force_ref = bool(refresh_provider and refresh_provider in (pid, "all"))
             models = self._get_cached_or_discover_models(pid, key, force_refresh=force_ref)
             is_configured = bool(key or len(models) > 0)
+            annotated_models = annotate_recommended_models(pid, models)
+            rec_model = next((m for m in annotated_models if m.get("recommended")), None)
             providers_out.append(
                 {
                     "id": pid,
@@ -2400,12 +2508,16 @@ class SatzSidecarRuntime:
                     "key_source": key_src if key else ("cached" if models else "none"),
                     "masked_key": (f"{key[:4]}...{key[-4:]}" if len(key) >= 10 else ("***" if key else "")),
                     "stored_key": key,
-                    "models": models,
+                    "models": annotated_models,
+                    "recommended_model": str((rec_model or {}).get("id") or ""),
+                    # English text kept for older frontends; v0.42 renders `disclosure_key` with `disclosure_params`.
                     "privacy_disclosure": (
                         f"Opt-in cloud provider: only active when a ({pid}:...) model is selected. "
                         f"Models are pulled live from {spec['host']}. Sends prompt + checked source passages over HTTPS; "
                         "vault secrets and raw mail databases never leave your machine."
                     ),
+                    "disclosure_key": "settings.cloud_disclosure",
+                    "disclosure_params": {"host": spec["host"], "provider": spec["label"]},
                 }
             )
 
@@ -3856,6 +3968,15 @@ class SatzSidecarRuntime:
                     guest=guest,
                     ephemeral=ephemeral,
                 )
+
+        # v0.41: the Rust dwell tick also lands on the latest matching history visit (no new timer).
+        if dwell_val > 0.0 and getattr(self, "history", None) is not None:
+            try:
+                self.history.add_dwell(
+                    url, int(dwell_val * 1000.0), origin=origin, guest=guest, ephemeral=ephemeral
+                )
+            except Exception as he:
+                self.record_error("history_dwell", he)
 
         with self.store_lock:
             if source_id and norm_origin not in ("settings", "news_settings"):
@@ -14229,6 +14350,14 @@ def make_sidecar_server(
             if not self._has_valid_token():
                 return self._json({"error": "unauthorized"}, 401)
 
+            if route_path.startswith("/history/") and getattr(runtime, "history", None) is not None:
+                h_obj, h_code = runtime.history.handle_get(route_path, query_params)
+                return self._json(h_obj, h_code)
+
+            if route_path in satz_onboarding.GET_ROUTES:
+                o_obj, o_code = satz_onboarding.handle_get(runtime, route_path, query_params)
+                return self._json(o_obj, o_code)
+
             if route_path == "/doctor":
                 return self._json(runtime.get_doctor())
             if route_path == "/telemetry/summary":
@@ -14710,6 +14839,14 @@ def make_sidecar_server(
                 data = json.loads(raw_body or b"{}")
             except json.JSONDecodeError:
                 return self._json({"error": "invalid json"}, 400)
+
+            if post_route.startswith("/history/") and getattr(runtime, "history", None) is not None:
+                h_obj, h_code = runtime.history.handle_post(post_route, data if isinstance(data, dict) else {})
+                return self._json(h_obj, h_code)
+
+            if post_route in satz_onboarding.POST_ROUTES:
+                o_obj, o_code = satz_onboarding.handle_post(runtime, post_route, data if isinstance(data, dict) else {})
+                return self._json(o_obj, o_code)
 
             if post_route == "/audio/session/start":
                 try:
@@ -15375,6 +15512,12 @@ def make_sidecar_server(
                             )
                         if getattr(runtime.passwords, "on_profile_change", None) is None:
                             runtime._refresh_active_profile_brain(defer_heavy=True)
+                        if self.path == "/profile/create":
+                            # v0.42 D8: a new profile starts at onboarding schema version 2.
+                            try:
+                                satz_onboarding.init_new_profile_record(runtime)
+                            except Exception as ob_exc:
+                                runtime.record_error("onboarding_init", ob_exc)
                     unlock_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
                     runtime.last_unlock_to_ready_ms = unlock_ms
                     try:
@@ -15455,7 +15598,10 @@ def make_sidecar_server(
                     return self._json({"ok": False, "error": str(ve)}, 400)
 
             if self.path == "/profile/guest":
-                runtime.guest_session = bool(data.get("guest", False))
+                # v0.42 A3: `{"guest": false}` (or `{"enabled": false}`) ends the guest session without a lock.
+                runtime.guest_session = bool(data.get("guest", data.get("enabled", False)))
+                if runtime.guest_session and getattr(runtime, "history", None) is not None:
+                    runtime.history.clear_remote_cache()
                 if runtime.guest_session and getattr(runtime, "profile_model", None) is not None:
                     runtime.profile_model.clear_ram_cache()
                 if runtime.guest_session and getattr(runtime, "feed_engine", None) is not None:
@@ -15527,6 +15673,7 @@ def make_sidecar_server(
                         pin=str(data.get("pin") or "").strip() or None,
                         passphrase=str(data.get("passphrase") or "").strip() or None,
                         use_recovery_code=bool(data.get("use_recovery_code", False)),
+                        include_history=bool(data.get("include_history", True)),
                     )
                     return self._json({"ok": True, **res})
                 except PermissionError as e:

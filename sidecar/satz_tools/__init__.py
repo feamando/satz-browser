@@ -13,6 +13,7 @@ from satz_tools.registry import (
 from satz_tools import (  # noqa: F401
     news_settings,
     settings_app,
+    settings_history,
     settings_i18n,
     settings_mail,
     settings_models,

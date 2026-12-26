@@ -100,5 +100,17 @@
     "query": "release_gate three manifests semver parity Ed25519 updater prepare_for_update",
     "expected_any": ["dev/agents/release_management.md", "dev/agents/hooks/release_gate.py"],
     "expected_terms": ["release_gate", "prepare_for_update"]
+  },
+  {
+    "id": "q-onboarding-impact-gate",
+    "query": "onboarding impact verdict plan gate surface map step ids",
+    "expected_any": ["dev/docs/ONBOARDING.md", "dev/agents/hooks/plan_onboarding_check.py"],
+    "expected_terms": ["onboarding"]
+  },
+  {
+    "id": "q-browsing-history-autosuggest",
+    "query": "browsing history autosuggest frecency address bar inline completion",
+    "expected_any": ["dev/plans/v0.41-browsing-history-autosuggest/v1.md", "dev/plans/v0.41-browsing-history-autosuggest/EXECUTION_PROMPT.md"],
+    "expected_terms": ["frecency"]
   }
 ]

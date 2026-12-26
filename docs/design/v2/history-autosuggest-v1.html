@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en" data-theme="light" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Satz Browsing History &amp; Autosuggest v0.41 Prototype</title>
+<!-- Uses the real design system: tokens and component rules come from src/design-system. -->
+<link rel="stylesheet" href="../../../src/design-system/tokens.css">
+<link rel="stylesheet" href="../../../src/design-system/components.css">
+<style>
+  /* Prototype-only layout (tokens only, no raw colors). */
+  body { margin: 0; background: var(--ground); color: var(--ink); font: var(--fs-base) var(--font-ui); }
+  .proto-page { max-width: 1200px; margin: 0 auto; padding: var(--sp-7) var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-8); }
+  .proto-bar { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; }
+  .proto-bar h1 { margin: 0 var(--sp-4) 0 0; font: 600 var(--fs-xl) var(--font-display); }
+  .proto-sec { display: flex; flex-direction: column; gap: var(--sp-4); }
+  .proto-sec > h2 { margin: 0; font-size: var(--fs-lg); }
+  .proto-sec > p { margin: 0; color: var(--muted); max-width: 70ch; }
+  .proto-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--sp-6); }
+  .proto-frame { position: relative; min-width: 0; }
+  .proto-frame .history-layer,
+  .proto-frame .modal-backdrop { position: relative; inset: auto; z-index: auto; padding: var(--sp-4); border-radius: var(--r-outer); }
+  .proto-frame .history-view { max-height: none; }
+  .proto-frame .cmd { width: 100%; }
+  .proto-page-stub { height: 220px; border-radius: var(--r-inner); border: 1px solid var(--line); background: var(--solid); display: flex; align-items: center; justify-content: center; color: var(--faint); }
+  .proto-frame .addr { max-width: 100%; }
+  .proto-frame .suggest-listbox.addr-suggest { position: relative; top: auto; margin-top: var(--sp-2); }
+  .proto-note { font-size: var(--fs-xs); color: var(--faint); }
+  [data-motion="reduce"] * { transition: none !important; animation: none !important; }
+</style>
+</head>
+<body>
+<main class="proto-page">
+  <div class="proto-bar">
+    <h1>History &amp; Autosuggest</h1>
+    <div class="seg seg-sm" role="group" aria-label="Theme">
+      <button type="button" data-set-theme="light" aria-pressed="true">Light</button>
+      <button type="button" data-set-theme="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="seg seg-sm" role="group" aria-label="Direction">
+      <button type="button" data-set-dir="ltr" aria-pressed="true">LTR</button>
+      <button type="button" data-set-dir="rtl" aria-pressed="false">RTL</button>
+    </div>
+    <div class="seg seg-sm" role="group" aria-label="Motion">
+      <button type="button" data-set-motion="full" aria-pressed="true">Motion</button>
+      <button type="button" data-set-motion="reduce" aria-pressed="false">Reduced</button>
+    </div>
+  </div>
+
+  <!-- 1. Command bar sections -->
+  <section class="proto-sec" id="suggest-command">
+    <h2>Command bar and start bar</h2>
+    <p>Typing "git": Top hit (1), Requests and searches (at most 3), Pages (at most 4), opt-in Search suggestions, then today's routes in their existing order. Matches are highlighted from match_ranges; the remove button shows on hover, focus or selection (Shift+Delete).</p>
+    <div class="proto-frame">
+      <div class="cmd glass" data-tier="2">
+        <div class="cmd-field">
+          <input type="text" role="combobox" aria-expanded="true" aria-controls="proto-cmd-routes" aria-autocomplete="both" aria-activedescendant="proto-opt-0" value="github.com/" aria-label="Command bar">
+        </div>
+        <div id="proto-cmd-routes" class="cmd-results suggest-listbox" role="listbox" aria-label="Suggestions">
+          <div class="suggest-section" role="presentation">Top hit</div>
+          <div class="menu-item suggest-row" role="option" id="proto-opt-0" aria-selected="true">
+            <span class="suggest-ico" aria-hidden="true"><svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg></span>
+            <span class="suggest-row-main"><span class="suggest-title truncate"><mark class="suggest-mark">Git</mark>Hub</span><span class="suggest-url truncate"><mark class="suggest-mark">git</mark>hub.com</span></span>
+            <span class="suggest-hint">History</span>
+            <button type="button" class="ibtn ibtn--s suggest-remove" aria-label="Remove from suggestions">x</button>
+          </div>
+          <div class="suggest-section" role="presentation">Requests and searches</div>
+          <div class="menu-item suggest-row" role="option" id="proto-opt-1" aria-selected="false">
+            <span class="suggest-ico" aria-hidden="true">?</span>
+            <span class="suggest-row-main"><span class="suggest-title truncate"><mark class="suggest-mark">git</mark> rebase onto main</span></span>
+            <span class="suggest-hint">Ask</span>
+            <button type="button" class="ibtn ibtn--s suggest-remove" aria-label="Remove from suggestions">x</button>
+          </div>
+          <div class="menu-item suggest-row" role="option" id="proto-opt-2" aria-selected="false">
+            <span class="suggest-ico" aria-hidden="true">?</span>
+            <span class="suggest-row-main"><span class="suggest-title truncate"><mark class="suggest-mark">git</mark> stash pop conflict</span></span>
+            <span class="suggest-hint">Search DuckDuckGo</span>
+            <button type="button" class="ibtn ibtn--s suggest-remove" aria-label="Remove from suggestions">x</button>
+          </div>
+          <div class="suggest-section" role="presentation">Pages</div>
+          <div class="menu-item suggest-row" role="option" id="proto-opt-3" aria-selected="false">
+            <span class="suggest-ico" aria-hidden="true">o</span>
+            <span class="suggest-row-main"><span class="suggest-title truncate">Pull requests</span><span class="suggest-url truncate"><mark class="suggest-mark">git</mark>hub.com/pulls</span></span>
+            <span class="suggest-hint">Switch to tab</span>
+          </div>
+          <div class="menu-item suggest-row" role="option" id="proto-opt-4" aria-selected="false">
+            <span class="suggest-ico" aria-hidden="true">o</span>
+            <span class="suggest-row-main"><span class="suggest-title truncate"><mark class="suggest-mark">Git</mark> book</span><span class="suggest-url truncate">git-scm.example/book</span></span>
+            <span class="suggest-hint">Bookmark</span>
+          </div>
+          <div class="suggest-section" role="presentation">Search suggestions</div>
+          <div class="menu-item suggest-row" role="option" id="proto-opt-5" aria-selected="false">
+            <span class="suggest-ico" aria-hidden="true">?</span>
+            <span class="suggest-row-main"><span class="suggest-title truncate"><mark class="suggest-mark">git</mark> cherry pick</span></span>
+            <span class="suggest-hint">Search DuckDuckGo</span>
+          </div>
+          <div class="suggest-section" role="presentation">Actions</div>
+          <button type="button" class="menu-item" role="option" aria-selected="false"><span class="truncate">ask planck3 (web) · git</span><span class="end">local only</span></button>
+          <button type="button" class="menu-item" role="option" aria-selected="false"><span class="truncate">search brain · git</span><span class="end">local only</span></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Address bar dropdown + inline completion -->
+  <section class="proto-sec" id="suggest-address">
+    <h2>Address bar dropdown</h2>
+    <p>ARIA combobox. Inline completion is selected text after the caret ("gi" + "thub.com/"): typing replaces it, Backspace removes it, never shown after a deletion keystroke or during IME composition. Opens only after typing. While open the native page is hidden under a still snapshot (or the ground token if capture fails).</p>
+    <div class="proto-grid">
+      <div class="proto-frame">
+        <div class="addr addr-combobox" data-tier="2">
+          <input id="proto-addr" class="address-input" type="text" role="combobox" aria-expanded="true" aria-controls="proto-addr-list" aria-autocomplete="both" value="github.com/" aria-label="Address">
+        </div>
+        <div id="proto-addr-list" class="menu suggest-listbox addr-suggest" role="listbox" aria-label="Suggestions">
+          <div class="menu-item suggest-row" role="option" aria-selected="false">
+            <span class="suggest-ico" aria-hidden="true">o</span>
+            <span class="suggest-row-main"><span class="suggest-title truncate">GitHub</span><span class="suggest-url truncate"><mark class="suggest-mark">gi</mark>thub.com</span></span>
+            <span class="suggest-hint">History</span>
+            <button type="button" class="ibtn ibtn--s suggest-remove" aria-label="Remove from suggestions">x</button>
+          </div>
+          <div class="menu-item suggest-row" role="option" aria-selected="true">
+            <span class="suggest-ico" aria-hidden="true">o</span>
+            <span class="suggest-row-main"><span class="suggest-title truncate">Satz issues</span><span class="suggest-url truncate"><mark class="suggest-mark">gi</mark>thub.com/satz/issues</span></span>
+            <span class="suggest-hint">History</span>
+            <button type="button" class="ibtn ibtn--s suggest-remove" aria-label="Remove from suggestions">x</button>
+          </div>
+          <div class="menu-item suggest-row" role="option" aria-selected="false">
+            <span class="suggest-ico" aria-hidden="true">?</span>
+            <span class="suggest-row-main"><span class="suggest-title truncate"><mark class="suggest-mark">gi</mark>raffe facts</span></span>
+            <span class="suggest-hint">Search DuckDuckGo</span>
+          </div>
+        </div>
+      </div>
+      <div class="proto-frame">
+        <div class="webview-slot has-addr-snapshot proto-page-stub">
+          <span>Page snapshot placeholder</span>
+          <div class="addr-snapshot" aria-hidden="true"></div>
+        </div>
+        <div class="proto-note">Fallback: the ground token fills the page area when capture_tab_snapshot returns nothing.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. History view -->
+  <section class="proto-sec" id="history-view">
+    <h2>History view</h2>
+    <p>Cmd+Y (macOS) / Ctrl+H (Windows), rail menu "History", command alias "history". Search, three segments, day groups with locale dates.</p>
+    <div class="proto-frame">
+      <div class="history-layer">
+        <section class="card history-view" role="dialog" aria-label="History">
+          <div class="history-head"><b>History</b><span class="history-head-acts"><button type="button" class="btn btn--s btn--secondary">Clear browsing data...</button><button type="button" class="ibtn ibtn--s" aria-label="Close">x</button></span></div>
+          <div class="history-tools">
+            <div class="input-wrap history-search"><input class="input" type="search" placeholder="Search history" aria-label="Search history"></div>
+            <div class="seg seg-sm history-seg" role="tablist" aria-label="History type">
+              <button type="button" role="tab" aria-selected="true">Pages</button>
+              <button type="button" role="tab" aria-selected="false">Searches and requests</button>
+              <button type="button" role="tab" aria-selected="false">Recently closed</button>
+            </div>
+          </div>
+          <div class="history-filter"><span class="chip is-on">From github.com</span><button type="button" class="btn btn--ghost btn--s">Show all</button></div>
+          <div class="history-list">
+            <section class="history-day">
+              <h3 class="history-day-label">Today</h3>
+              <div class="history-day-rows" role="list">
+                <div class="history-row" role="listitem">
+                  <span class="history-time">10:42</span><span class="history-ico">o</span>
+                  <button type="button" class="history-row-main"><span class="history-title truncate">Satz issues</span><span class="history-url truncate">github.com/satz/issues</span></button>
+                  <span class="history-row-acts"><button type="button" class="ibtn ibtn--s" aria-label="Open in new tab">+</button><button type="button" class="ibtn ibtn--s" aria-label="Copy link">c</button>
+                    <span class="history-menu-anchor"><button type="button" class="ibtn ibtn--s" aria-label="More actions" aria-expanded="true">...</button>
+                      <div class="menu history-row-menu" role="menu"><button type="button" class="menu-item" role="menuitem">Remove from history</button><button type="button" class="menu-item" role="menuitem">More from this site</button><button type="button" class="menu-item danger" role="menuitem">Forget this site</button></div>
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </section>
+            <section class="history-day">
+              <h3 class="history-day-label">Yesterday</h3>
+              <div class="history-day-rows" role="list">
+                <div class="history-row" role="listitem"><span class="history-time">18:03</span><span class="history-ico">o</span><button type="button" class="history-row-main"><span class="history-title truncate">Rust release notes</span><span class="history-url truncate">blog.rust-lang.org/2026/12/rust</span></button><span class="history-row-acts"></span></div>
+              </div>
+            </section>
+          </div>
+          <div class="history-foot"><button type="button" class="btn btn--ghost btn--s">Show older</button></div>
+        </section>
+      </div>
+    </div>
+    <div class="proto-grid">
+      <div class="proto-frame" id="history-state-off">
+        <div class="banner warn history-off-banner"><span>History is off. Pages and searches are not being saved.</span><button type="button" class="btn btn--s">Open Settings</button></div>
+      </div>
+      <div class="proto-frame" id="history-state-guest">
+        <div class="card"><div class="history-empty">Guest sessions do not keep history.</div></div>
+      </div>
+      <div class="proto-frame" id="history-state-empty">
+        <div class="card"><div class="history-empty">Pages you visit appear here.</div></div>
+      </div>
+      <div class="proto-frame" id="history-state-locked">
+        <div class="proto-note">Locked: nothing renders (no layer, no rows, no snapshot, command bar shows no history rows).</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. Clear browsing data -->
+  <section class="proto-sec" id="history-clear">
+    <h2>Clear browsing data</h2>
+    <div class="proto-frame">
+      <div class="modal-backdrop history-dialog-layer">
+        <div class="card history-dialog history-clear-dialog" role="dialog" aria-label="Clear browsing data">
+          <div class="card-h"><b>Clear browsing data</b></div>
+          <label class="history-clear-field"><span class="label">Time range</span>
+            <select class="select"><option>Last hour</option><option>Last 24 hours</option><option>Last 7 days</option><option>Last 4 weeks</option><option>All time</option></select>
+          </label>
+          <fieldset class="history-clear-kinds"><legend class="label">Clear</legend>
+            <label class="kb-tel-toggle"><input type="checkbox" checked><span>Pages</span></label>
+            <label class="kb-tel-toggle"><input type="checkbox" checked><span>Searches and requests</span></label>
+            <label class="kb-tel-toggle"><input type="checkbox" checked><span>Recently closed tabs</span></label>
+          </fieldset>
+          <div class="history-clear-counts">Removes 14 visits, 3 searches and requests, 1 closed tab.</div>
+          <div class="muted history-clear-note">Cookies and site data are not cleared here. Manage site permissions in Settings > Notifications.</div>
+          <div class="form-row history-dialog-acts"><button type="button" class="btn btn--ghost">Cancel</button><button type="button" class="btn btn--primary">Clear data</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. Settings > History -->
+  <section class="proto-sec" id="history-settings">
+    <h2>Settings &gt; History</h2>
+    <div class="proto-frame">
+      <div class="card">
+        <div class="section history-settings">
+          <label class="kb-tel-toggle"><input type="checkbox" checked><span>Keep browsing history</span></label>
+          <div class="form-row"><span class="muted">Keep history for</span><select class="select"><option>30 days</option><option selected>90 days</option><option>1 year</option><option>Forever</option></select></div>
+          <label class="kb-tel-toggle"><input type="checkbox" checked><span>Suggest pages from history</span></label>
+          <label class="kb-tel-toggle"><input type="checkbox" checked><span>Suggest past searches and requests</span></label>
+          <label class="kb-tel-toggle"><input type="checkbox" checked><span>Hide sensitive sites from suggestions</span></label>
+          <div class="form-row"><span class="muted">Search engine</span><select class="select"><option>DuckDuckGo</option><option>Google</option><option>Bing</option><option>Brave Search</option><option>Startpage</option><option>Ecosia</option><option>Kagi</option></select></div>
+          <label class="kb-tel-toggle"><input type="checkbox"><span>Show suggestions from DuckDuckGo</span></label>
+          <div class="muted history-remote-warning">What you type in the address and command bars is sent to DuckDuckGo as you type.</div>
+          <div class="banner history-off-note"><span>History is off. What was kept stays until you clear it.</span><button type="button" class="btn btn--s">Clear existing history</button></div>
+          <div class="form-row"><button type="button" class="btn">Clear browsing data...</button><button type="button" class="btn btn--ghost">Open history</button><button type="button" class="btn btn--ghost">Import history from another browser...</button></div>
+          <div class="history-import-panel">
+            <div class="history-import-row"><span class="history-import-name truncate"><b>chrome</b> <span class="muted">Default</span></span><button type="button" class="btn btn--s">Import</button><span class="history-import-result">Imported 812 pages, 4310 visits and 96 searches.</span></div>
+            <div class="history-import-row"><span class="history-import-name truncate"><b>safari</b> <span class="muted">Default</span></span><span class="muted">Needs access: choose the file below</span></div>
+            <div class="history-import-picker"><div class="label">Choose History.db...</div><div class="form-row"><input class="input" type="text" placeholder="Path to History.db or places.sqlite"><button type="button" class="btn btn--s">Import</button></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  const root = document.documentElement;
+  const press = (attr, val) => document.querySelectorAll(`[${attr}]`).forEach((b) => b.setAttribute("aria-pressed", b.getAttribute(attr) === val ? "true" : "false"));
+  document.querySelectorAll("[data-set-theme]").forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute("data-set-theme"); root.setAttribute("data-theme", v); press("data-set-theme", v); }));
+  document.querySelectorAll("[data-set-dir]").forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute("data-set-dir"); root.setAttribute("dir", v); press("data-set-dir", v); }));
+  document.querySelectorAll("[data-set-motion]").forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute("data-set-motion"); root.setAttribute("data-motion", v); press("data-set-motion", v); }));
+  // Inline completion demo: "gi" typed, "thub.com/" selected.
+  const addr = document.getElementById("proto-addr");
+  if (addr) { try { addr.setSelectionRange(2, addr.value.length); } catch (_) {} }
+})();
+</script>
+</body>
+</html>

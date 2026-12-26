@@ -1231,6 +1231,108 @@ components:
   prototype: docs/design/v2/organisms-v1.html#stage-h
   owner: onboarding
   status: v2-done
+- id: organism.onboard_step_shell
+  layer: organism
+  classes:
+  - .ob-step
+  - .ob-head
+  - .ob-progress
+  - .ob-progress-bar
+  - .ob-close
+  - .ob-title
+  - .ob-lede
+  - .ob-lang
+  - .ob-wordmark
+  - .ob-mark
+  - .ob-tabs
+  - .ob-form
+  - .ob-body
+  - .ob-field
+  - .ob-field-label
+  - .ob-foot
+  - .ob-foot-end
+  - .ob-hint
+  - .ob-link
+  - .ob-device
+  - .ob-device-ico
+  - .ob-lockline
+  - .ob-cards
+  - .ob-card
+  - .ob-card-h
+  - .ob-card-body
+  - .ob-radio
+  - .ob-chips
+  - .ob-add
+  - .ob-sheet
+  - .ob-sheet-steps
+  - .ob-sr-only
+  prototype: docs/design/v2/onboarding-v2.html#ob-welcome
+  owner: onboarding
+  status: v2-done
+  states:
+  - name: welcome
+    label: Welcome with language select and Create / Import / Try tabs
+  - name: step
+    label: Step N of M with Back, Skip this step and the primary action
+  - name: sheet
+    label: Second-profile compact sheet with the step list
+- id: molecule.onboard_privacy_row_group
+  layer: molecule
+  classes:
+  - .ob-group
+  - .ob-prow
+  - .ob-prow-main
+  - .ob-warn
+  - .ob-stated
+  prototype: docs/design/v2/onboarding-v2.html#ob-privacy
+  owner: onboarding
+  status: v2-done
+  states:
+  - name: default
+    label: Learning, History and App groups with Settings warnings
+  - name: no-cloud
+    label: Without a cloud model (cloud rows hidden, lock line shown when no device unlock)
+- id: molecule.onboard_import_source_row
+  layer: molecule
+  classes:
+  - .ob-src
+  - .ob-src-h
+  - .ob-src-ico
+  - .ob-src-items
+  - .ob-src-help
+  prototype: docs/design/v2/onboarding-v2.html#ob-import
+  owner: onboarding
+  status: v2-done
+  states:
+  - name: default
+    label: Detected browser with Passwords, Bookmarks and History actions
+  - name: imported
+    label: Result badge after an import
+- id: organism.onboard_checklist_card
+  layer: organism
+  classes:
+  - .ob-home-cards
+  - .ob-checklist-card
+  - .ob-check
+  - .ob-tick
+  - .ob-meter
+  - .is-done
+  prototype: docs/design/v2/onboarding-v2.html#ob-home
+  owner: onboarding
+  status: v2-done
+  states:
+  - name: default
+    label: Get started with progress meter, actions and dismiss per item
+- id: organism.onboard_whatsnew_card
+  layer: organism
+  classes:
+  - .ob-whatsnew-card
+  prototype: docs/design/v2/onboarding-v2.html#ob-home
+  owner: onboarding
+  status: v2-done
+  states:
+  - name: default
+    label: New to set up with the steps newer than the profile version
 - id: screen.voice_and_notes
   layer: screen
   classes:
@@ -1809,3 +1911,107 @@ components:
     label: Empty state when no mail, browse, or news signals are available
   - name: locked
     label: Hidden on locked profile or guest session
+- id: molecule.suggest_listbox
+  layer: molecule
+  classes:
+  - .suggest-listbox
+  - .suggest-section
+  - .suggest-row
+  - .suggest-ico
+  - .suggest-row-main
+  - .suggest-title
+  - .suggest-url
+  - .suggest-hint
+  - .suggest-remove
+  - .suggest-mark
+  - .addr-combobox
+  - .addr-suggest
+  - .has-addr-snapshot
+  - .addr-snapshot
+  - .addr-snapshot-img
+  prototype: docs/design/v2/history-autosuggest-v1.html#suggest-command
+  owner: history
+  status: v2-done
+  states:
+  - name: command
+    label: Command and start bar sections Top hit, Requests and searches, Pages, Search suggestions, then today's routes
+  - name: address
+    label: Address bar ARIA combobox with a flat list of at most 8 rows and inline completion as selected text
+  - name: remove
+    label: Remove button on hover, focus or selection; Shift+Delete hides the row
+  - name: snapshot
+    label: Native page hidden under a still snapshot (or the ground token) while the address dropdown is open
+  - name: locked
+    label: Nothing renders while locked; guest sessions only see their open tabs
+- id: organism.history_view
+  layer: organism
+  classes:
+  - .history-layer
+  - .history-view
+  - .history-head
+  - .history-head-acts
+  - .history-off-banner
+  - .history-tools
+  - .history-search
+  - .history-seg
+  - .history-filter
+  - .history-list
+  - .history-day
+  - .history-day-label
+  - .history-day-rows
+  - .history-row
+  - .history-time
+  - .history-ico
+  - .history-row-main
+  - .history-title
+  - .history-url
+  - .history-row-acts
+  - .history-menu-anchor
+  - .history-row-menu
+  - .history-empty
+  - .history-foot
+  - .history-settings
+  - .history-off-note
+  - .history-remote-warning
+  - .history-import-panel
+  - .history-import-row
+  - .history-import-name
+  - .history-import-result
+  - .history-import-picker
+  prototype: docs/design/v2/history-autosuggest-v1.html#history-view
+  owner: history
+  status: v2-done
+  states:
+  - name: pages
+    label: Pages grouped by Today, Yesterday, weekday and date with row actions
+  - name: queries
+    label: Searches and requests with their route; Enter runs the same route again
+  - name: closed
+    label: Recently closed tabs; Mod+Shift+T reopens the newest
+  - name: off
+    label: History is off banner with a link to Settings; kept history stays listed
+  - name: guest
+    label: Guest sessions do not keep history
+  - name: locked
+    label: Renders nothing while locked
+  - name: settings
+    label: Settings > History section with retention, suggestion sources, search engine, remote suggestions warning and import
+- id: molecule.history_clear_dialog
+  layer: molecule
+  classes:
+  - .history-dialog-layer
+  - .history-dialog
+  - .history-clear-dialog
+  - .history-clear-field
+  - .history-clear-kinds
+  - .history-clear-counts
+  - .history-clear-note
+  - .history-dialog-acts
+  prototype: docs/design/v2/history-autosuggest-v1.html#history-clear
+  owner: history
+  status: v2-done
+  states:
+  - name: default
+    label: Time range select, Pages / Searches and requests / Recently closed checkboxes, live counts from clear_preview
+  - name: forget_site
+    label: Forget this site confirm that removes every URL, visit and query on the eTLD+1

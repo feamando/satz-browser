@@ -2,6 +2,50 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.9] - 2026-12-26
+### Added
+- **Browsing History & Autosuggest (`v0.41`, see [`NOTES_v0.41.md`](NOTES_v0.41.md)):** Satz now keeps a private, per-profile history of the pages you visit and the searches and requests you type. Nothing is recorded while locked, in guest or private sessions, or from Settings.
+  - **Suggestions:**
+    - The command bar and start bar suggest past requests, searches, pages, bookmarks and open tabs.
+    - The address bar is a real dropdown with inline completion ("git" becomes "github.com/").
+    - `Shift+Delete` removes any suggestion.
+  - **History view:** `Cmd+Y` / `Ctrl+H`. Search, day groups, remove an entry or forget a whole site, reopen recently closed tabs (`Cmd+Shift+T` / `Ctrl+Shift+T`), and Clear browsing data by time range.
+  - **Settings > History:**
+    - keep history on or off;
+    - retention (default 90 days);
+    - suggestion sources;
+    - a default search engine (DuckDuckGo stays the default);
+    - opt-in suggestions from the search engine (off by default, with a warning);
+    - import from Chrome, Edge, Brave, Arc, Vivaldi, Firefox and Safari.
+  - **Portability:** history travels in `.satzprofile` bundles.
+  - **Chat:** chat can look up a page you visited only through a private tool that needs your confirmation before anything goes to a cloud model.
+  - **Platforms:** in-page (single-page app) navigations are recorded on macOS and Windows.
+- **Onboarding Refresh (`v0.42`, see [`NOTES_v0.42.md`](NOTES_v0.42.md)):** a new first-run flow:
+  - language detected from your system;
+  - create a profile and offer Touch ID / Windows Hello right away, with the lock defaults shown;
+  - pick a local or cloud model (a recommended model is preselected);
+  - one "Your defaults" screen that shows every on-by-default learning, cloud, history, notification and update setting with the same warnings as Settings;
+  - "Bring your stuff" (passwords CSV, bookmarks and history from your other browser);
+  - topics to follow.
+  - **After onboarding:**
+    - Home shows a Get started checklist that completes as you use Satz;
+    - a re-anchored guided tour;
+    - for existing profiles, a "New to set up" card instead of the full flow.
+  - **More:** "Try without a profile" is always a guest session, with an offer to keep its chats when you create a profile. Every new profile gets the same setup, however it was created. Settings "Set up again" replaces "Replay guided tour".
+
+### Fixed
+- **Guided tour:** it had stopped appearing after the v0.31 sidebar redesign, and could leave website tabs hidden until Escape. Every stop now anchors, and missing anchors are skipped (`src/rail.ts`, `src/onboarding.ts`).
+- **Primary and danger buttons:** they had been silently unstyled since the design system v2 migration. This affected onboarding Continue, chat confirm and retry, mail send, feedback and the profile prompt. A new design-lint rule catches removed v1 class names (`scripts/design_lint.py`).
+- **Guest mode after creating or importing a profile from the startup lock:** guest mode is now turned off, so learning, the feed and the agenda work at once instead of after the next lock.
+- **Hardened the onboarding entry from the startup lock.**
+- **Locking during onboarding:** it no longer leaves the flow stuck. The step is restored after unlock.
+- **Onboarding text and accessibility:** all onboarding text is localized, including the cloud disclosure and the model presets, and onboarding now follows the ARIA tab and dialog patterns.
+- **Guest tabs** no longer write rows to the conversation page trail (`src-tauri/src/db.rs`).
+- **`Mod+Shift+T`** reopens the last closed tab instead of opening a new one (`src/keys.ts`).
+
+### Changed
+- **Planning:** every plan from `v0.41` on must declare its onboarding impact against [`dev/docs/ONBOARDING.md`](../docs/ONBOARDING.md). This is enforced by `dev/agents/hooks/plan_onboarding_check.py` (planning-prompt reminder, Stop gate, release gate). The release gate also runs `scripts/onboarding_surface_check.py`, which checks that the step registry, the surface map and the tour anchors agree.
+
 ## [0.7.8] - 2026-12-25
 First published release since `0.7.6`: it also contains everything listed under `0.7.7`, which was tagged but never published (its release build failed on a transient CI error).
 

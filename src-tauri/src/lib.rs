@@ -1,6 +1,7 @@
 pub mod audio_capture;
 pub mod db;
 pub mod device_auth;
+pub mod history;
 pub mod lock_monitor;
 pub mod notifications;
 pub mod webview_manager;
@@ -658,6 +659,12 @@ fn delete_ephemeral_conversations(db: State<'_, DbState>) -> Result<usize, Strin
 }
 
 #[tauri::command]
+fn keep_ephemeral_conversations(db: State<'_, DbState>) -> Result<usize, String> {
+    db.keep_ephemeral_conversations()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn rename_conversation(
     db: State<'_, DbState>,
     conversation_id: String,
@@ -761,14 +768,18 @@ fn ensure_news_perspectives_conversation(db: State<'_, DbState>) -> Result<Conve
 #[tauri::command]
 fn open_tab(
     db: State<'_, DbState>,
+    history_state: State<'_, history::HistoryState>,
     conversation_id: String,
     url: String,
     title: Option<String>,
     kind: Option<String>,
+    nav_source: Option<String>,
 ) -> Result<BrowserTab, String> {
     let (tab, _src) = db
         .open_tab_with_kind(&conversation_id, &url, title.as_deref(), kind.as_deref())
         .map_err(|e| e.to_string())?;
+    // v0.41: the first load of the new tab is recorded with this transition.
+    history_state.set_nav_source(&tab.id, nav_source.as_deref(), history::PENDING_NAV_SOURCE_TTL);
     Ok(tab)
 }
 
@@ -780,7 +791,12 @@ async fn close_tab(
     tab_id: String,
 ) -> Result<(), String> {
     wv_state.mark_tab_closing(&tab_id);
+    // v0.41: read the tab before it is marked closed, for `/history/closed_tab`.
+    let closing_ctx = db.get_tab_history_context(&tab_id).ok().flatten();
     db.close_tab(&tab_id).map_err(|e| e.to_string())?;
+    if let Some(ctx) = closing_ctx.as_ref() {
+        history::post_closed_tab(&app, &tab_id, ctx);
+    }
     close_tab_webview(&app, &wv_state, &tab_id);
     Ok(())
 }
@@ -800,9 +816,13 @@ async fn navigate_tab(
     app: AppHandle,
     wv_state: State<'_, WebviewManagerState>,
     db: State<'_, DbState>,
+    history_state: State<'_, history::HistoryState>,
     tab_id: String,
     url: String,
+    nav_source: Option<String>,
 ) -> Result<BrowserTab, String> {
+    // v0.41: set before navigating so the finished load always sees it.
+    history_state.set_nav_source(&tab_id, nav_source.as_deref(), history::PENDING_NAV_SOURCE_TTL);
     let normalized = navigate_tab_webview_impl(&app, &wv_state, &tab_id, &url)?;
     let res = db
         .record_tab_navigation_or_title(&tab_id, Some(&normalized), None)
@@ -817,7 +837,12 @@ async fn navigate_and_capture_tab(
     tab_id: String,
     url: String,
     wait_ms: Option<u64>,
+    nav_source: Option<String>,
 ) -> Result<BrowserTab, String> {
+    // v0.41: model page reads default to `agent` (set inside the impl when absent).
+    if let Some(hs) = app.try_state::<history::HistoryState>() {
+        hs.set_nav_source(&tab_id, nav_source.as_deref(), history::PENDING_NAV_SOURCE_TTL);
+    }
     let app_clone = app.clone();
     let tid = tab_id.clone();
     let target_url = url.clone();
@@ -882,6 +907,8 @@ async fn execute_tab_action(
     action: TabActionPayload,
 ) -> Result<serde_json::Value, String> {
     webview_manager::validate_expected_http_origin(&action.expected_origin)?;
+    // v0.41: model-issued DOM actions that navigate are agent visits.
+    webview_manager::mark_agent_navigation(&app, &tab_id, history::AGENT_ACTION_NAV_SOURCE_TTL);
     let app_clone = app.clone();
     let tid = tab_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -954,8 +981,46 @@ fn respond_tab_media_permission(
 }
 
 #[tauri::command]
-async fn control_tab(app: AppHandle, tab_id: String, action: String) -> Result<(), String> {
+async fn control_tab(
+    app: AppHandle,
+    tab_id: String,
+    action: String,
+    nav_source: Option<String>,
+) -> Result<(), String> {
+    // v0.41: shell buttons default to back_forward / reload; agent callers pass `agent`.
+    if let Some(hs) = app.try_state::<history::HistoryState>() {
+        let source = history::normalize_nav_source(nav_source.as_deref())
+            .or_else(|| history::nav_source_for_control_action(&action));
+        hs.set_nav_source(&tab_id, source, history::PENDING_NAV_SOURCE_TTL);
+    }
     control_tab_webview_impl(&app, &tab_id, &action)
+}
+
+/// v0.41: in-memory PNG data URL of the visible tab viewport (address dropdown placeholder).
+#[tauri::command]
+async fn capture_tab_snapshot(app: AppHandle, tab_id: String) -> Result<Option<String>, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        webview_manager::capture_tab_snapshot_impl(&app_clone, &tab_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// v0.41: non-ephemeral legacy `history_log` rows for the one-time per-profile bootstrap.
+#[tauri::command]
+async fn export_legacy_history(app: AppHandle) -> Result<Vec<db::LegacyHistoryRow>, String> {
+    if history::is_app_locked(&app) {
+        return Err("locked".to_string());
+    }
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = app_clone.state::<DbState>();
+        db.export_legacy_history(history::LEGACY_EXPORT_CAP)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3535,6 +3600,7 @@ fn app_ipc_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         archive_conversation,
         delete_conversation,
         delete_ephemeral_conversations,
+        keep_ephemeral_conversations,
         open_tab,
         close_tab,
         reorder_tabs,
@@ -3548,6 +3614,8 @@ fn app_ipc_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         apply_tab_translation_segments,
         respond_tab_media_permission,
         control_tab,
+        capture_tab_snapshot,
+        export_legacy_history,
         focus_webview,
         sync_tab_webviews,
         capture_open_tabs,
@@ -3718,6 +3786,7 @@ pub fn run() {
             app.manage(db_state);
             app.manage(notif_hub);
             app.manage(wv_manager);
+            app.manage(history::HistoryState::default());
 
             let resource_dir = app.path().resource_dir().ok();
             let bridge_url = start_webview_bridge(app.handle().clone(), bridge_token.clone());

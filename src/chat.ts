@@ -2282,7 +2282,7 @@ function renderSettingsUiCardsHtml(
                 ? `<input type="password" class="input pin" data-sc-gate-pin="${escapeHtml(c.id)}" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.pin6_placeholder"))}" ${isCardBusy ? "disabled" : ""} />`
                 : ""
             }
-            <button type="button" class="btn ${isDanger ?"danger" : "primary"}" data-sc-gate-confirm="${escapeHtml(c.id)}" data-sc-gate-token="${escapeHtml(c.confirm_token || "")}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("common.confirm"))}</button>
+            <button type="button" class="btn ${isDanger ?"btn--danger" : "btn--primary"}" data-sc-gate-confirm="${escapeHtml(c.id)}" data-sc-gate-token="${escapeHtml(c.confirm_token || "")}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("common.confirm"))}</button>
             <button type="button" class="btn" data-sc-gate-cancel="${escapeHtml(c.id)}" data-sc-msg="${escapeHtml(msgId)}" ${isCardBusy ? "disabled" : ""}>${escapeHtml(t("common.cancel"))}</button>
           </div>
         </div>
@@ -3231,7 +3231,7 @@ export function renderMessageBlock(
       <div class="chat-audit-row">
         ${
           lastPromptHere
-            ? `<button type="button" class="btn ${isErrorMsg || isLockStoppedMsg ? "primary" : ""}" data-retry-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("common.retry"))}</button>
+            ? `<button type="button" class="btn ${isErrorMsg || isLockStoppedMsg ? "btn--primary" : ""}" data-retry-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("common.retry"))}</button>
                ${!isSettingsConv ? `<button type="button" class="btn" data-use-planck-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("chat.use_planck"))}</button>` : ""}`
             : ""
         }

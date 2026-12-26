@@ -115,6 +115,14 @@ def build_prompt_context(prompt: str) -> str:
             nbr_suffix = f" -> related: {nbr_names}" if nbr_names else ""
             lines.append(f"- [{kind}] {path_str} ({title}, score={score}){nbr_suffix}")
 
+    try:
+        import plan_onboarding_check
+
+        if plan_onboarding_check.is_planning_prompt(prompt):
+            lines.append(plan_onboarding_check.planning_reminder())
+    except Exception:
+        pass
+
     return "\n".join(lines)
 
 

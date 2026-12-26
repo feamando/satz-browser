@@ -1088,6 +1088,11 @@ SOURCE_TOOLS_SPEC: list[dict[str, Any]] = [
 ]
 
 
+_HISTORY_CUE_RE = re.compile(
+    r"\b(?:my\s+)?(?:browsing\s+)?history\b|\b(?:i|I)\s+(?:visited|saw|read|opened|was\s+on|looked\s+at)\b|"
+    r"\bthat\s+(?:page|site|article|link|website)\b|\bpages?\s+i\b|\bwhich\s+(?:page|site)\b",
+    re.I,
+)
 _EXPLICIT_WEB_RE = re.compile(
     r"\b("
     r"web\s+search|"
@@ -2221,6 +2226,7 @@ class WebSearchSessionHarness:
             "notes": "notes",
             "drive": "Drive",
             "credential": "credentials",
+            "history": "browsing history",
         }
         kinds_disp = ", ".join(kind_names.get(k, k) for k in kinds_sorted)
         site_disp = target_host or clean_url
@@ -3485,6 +3491,14 @@ class WebSearchSessionHarness:
         tools = []
         if allow_web_tools:
             tools.extend(WEB_SEARCH_TOOLS_SPEC)
+
+        # v0.41: read-only `history_search` (private-tainted, fenced) only when the user asks about past browsing.
+        if (
+            not getattr(self, "ephemeral", False)
+            and origin not in ("news_settings", "shopping", "locate")
+            and _HISTORY_CUE_RE.search(user_clean)
+        ):
+            tools.extend(SATZ_TOOL_REGISTRY.active_specs(domains=["history"]))
 
         needs_read_source = any(
             isinstance(hs, dict) and (bool(hs.get("was_cut")) or str(hs.get("context_tier") or "") == "manifest")
@@ -5444,6 +5458,19 @@ class WebSearchSessionHarness:
                     "blocked": True,
                     "error": "Locate tools cannot be invoked from page or untrusted chat context.",
                 }
+            if tool_domain == "history":
+                if origin_now in ("settings", "news_settings", "shopping", "locate") or getattr(self, "ephemeral", False):
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error": "History tools are not available in this conversation.",
+                    }
+                return SATZ_TOOL_REGISTRY.dispatch(
+                    name,
+                    args,
+                    runtime=self.runtime,
+                    session=self,
+                )
             if tool_domain not in ("news_settings", "shopping", "locate") and origin_now != "settings":
                 return {
                     "ok": False,

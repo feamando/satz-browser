@@ -4,12 +4,15 @@ import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount } from "./i18n";
 import { isModKey } from "./keys";
 import { normalizeNotifSiteOriginFromUrl } from "./notifications";
-import { escapeHtml, extractDomain, formatClockSecs, getTabOpeningElapsedMs, isAppLocked, isMeetingUrl, isNotificationsV1Enabled, isPasswordsV2Enabled, MOD_LABEL, state } from "./state";
-import type { SitePermissionState, TabBoundsSpec } from "./types";
+import { escapeHtml, extractDomain, formatClockSecs, getTabOpeningElapsedMs, isAppLocked, isHistoryV1Enabled, isMeetingUrl, isNotificationsV1Enabled, isPasswordsV2Enabled, MOD_LABEL, state } from "./state";
+import type { NavSource, SitePermissionState, TabBoundsSpec } from "./types";
+import { bindAddressCombobox, closeAddressSuggest } from "./history_suggest";
 
 export interface TopBarActions {
   onNavTab: (tabId: string, action: "back" | "forward" | "reload") => void;
-  onNavigateAddress: (tabId: string, url: string) => void;
+  onNavigateAddress: (tabId: string, url: string, opts?: { navSource?: NavSource }) => void;
+  /** v0.41: "Switch to tab" rows in the address dropdown. */
+  onSwitchToTab?: (tabId: string) => void;
   onTranslateTab?: (tabId: string, force?: boolean) => void;
   onWatchTab: (tabId: string) => void;
   onClipTabToNote?: (tabId: string) => void;
@@ -194,6 +197,7 @@ export function renderTopBar(actions: TopBarActions): void {
 
   const detail = state.activeDetail;
   if (isAppLocked() || !detail || state.showKnowledgeView || state.showBrainView) {
+    if (state.addressSuggestOpen) closeAddressSuggest({ silent: true });
     container.classList.add("hidden");
     container.classList.remove("chrome-row");
     container.innerHTML = "";
@@ -203,6 +207,20 @@ export function renderTopBar(actions: TopBarActions): void {
 
   container.classList.remove("hidden");
   container.classList.add("chrome-row");
+
+  // v0.41: keep what the user is typing (and the open dropdown) across top bar re-renders.
+  const prevAddr = isHistoryV1Enabled()
+    ? (container.querySelector("[data-address-tab]") as HTMLInputElement | null)
+    : null;
+  const keepAddr =
+    prevAddr && document.activeElement === prevAddr
+      ? {
+          tabId: prevAddr.getAttribute("data-address-tab") || "",
+          value: prevAddr.value,
+          selStart: prevAddr.selectionStart,
+          selEnd: prevAddr.selectionEnd,
+        }
+      : null;
 
   const openTabs = detail.tabs.filter((t) => t.is_open);
   const isMailConv = detail.conversation.origin === "mail";
@@ -760,11 +778,33 @@ export function renderTopBar(actions: TopBarActions): void {
   });
 
   const addrInput = container.querySelector("[data-address-tab]") as HTMLInputElement | null;
+  if (addrInput && isHistoryV1Enabled()) {
+    const addrTabId = addrInput.getAttribute("data-address-tab") || "";
+    if (keepAddr && keepAddr.tabId === addrTabId) {
+      addrInput.value = keepAddr.value;
+      addrInput.focus();
+      try {
+        addrInput.setSelectionRange(keepAddr.selStart ?? keepAddr.value.length, keepAddr.selEnd ?? keepAddr.value.length);
+      } catch {
+        // ignore
+      }
+    }
+    bindAddressCombobox(addrInput, addrTabId, {
+      onNavigate: (tabId, value, navSource) => actions.onNavigateAddress(tabId, value, { navSource }),
+      onSwitchToTab: (tabId) => actions.onSwitchToTab?.(tabId),
+      // Immediate (not debounced): the native page must hide as soon as the dropdown opens.
+      onWebviewSync: () => {
+        void syncWebviewsNow();
+      },
+    });
+  } else if (state.addressSuggestOpen) {
+    closeAddressSuggest({ silent: true });
+  }
   addrInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.defaultPrevented) {
       e.preventDefault();
       const tabId = addrInput.getAttribute("data-address-tab");
-      if (tabId) actions.onNavigateAddress(tabId, addrInput.value);
+      if (tabId) actions.onNavigateAddress(tabId, addrInput.value, { navSource: "typed" });
     }
   });
 
@@ -1241,8 +1281,11 @@ export async function syncWebviewsNow(): Promise<void> {
     state.showKnowledgeView ||
     state.showBrainView ||
     state.commandBarOpen ||
+    state.addressSuggestOpen ||
+    state.historyViewOpen ||
     state.profilePromptOpen ||
-    state.onboardingTourStep !== null ||
+    // v0.42 A1: hide webviews only while a tour popover is actually shown.
+    (state.onboardingTourStep !== null && Boolean(document.getElementById("onboard-tour-popover"))) ||
     state.postUnlockLoading ||
     state.mailComposeModalOpen ||
     state.feedbackModalOpen ||

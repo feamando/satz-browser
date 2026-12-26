@@ -1,4 +1,5 @@
 import { apiSetNotificationSettings } from "./api";
+import { bindHistorySettingsListeners, renderHistorySettingsSectionHtml } from "./history_view";
 import { icon } from "./design-system/icons";
 import { renderDisclosureHtml } from "./design-system/disclosure";
 import { deviceAuthAvailable, deviceUnlockEnrolled, deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
@@ -43,7 +44,9 @@ import {
   getUiLayoutPref,
   getUiThemePref,
   IS_MAC,
+  isHistoryV1Enabled,
   isNotificationsV1Enabled,
+  isOnboardingV2Enabled,
   isPasswordsV2Enabled,
   MOD_LABEL,
   setAutoUpdateCheckPref,
@@ -68,6 +71,8 @@ import type {
 export interface KnowledgeActions {
   onChangeAppearance?: () => void;
   onReplayTour?: () => void;
+  /** v0.42 Settings "Set up again" (replaces "Replay guided tour" when `onboarding.v2` is on). */
+  onSetupAgain?: () => void;
   onOpenOnboarding?: () => void;
   onCheckAppUpdate?: () => Promise<void>;
   onInstallAppUpdate?: () => Promise<void>;
@@ -1647,6 +1652,7 @@ export function renderKnowledgeView(
     isNotificationsV1Enabled() &&
     (!isLaneView || activeLane === "notifications" || activeLane === "profiles");
   const showTelemetry = !isLaneView || activeLane === "profiles";
+  const showHistory = isHistoryV1Enabled() && (!isLaneView || activeLane === "profiles");
 
   const kbScope = isEmbedded ? "embedded" : isLaneView ? `lane:${activeLane}` : "manual";
   const prevPage = container.querySelector(".kb-page") as HTMLElement | null;
@@ -1770,7 +1776,12 @@ export function renderKnowledgeView(
                 : ""
             }
             <button id="kb-check-update-btn" type="button" class="btn" ${up.checking || up.installing ? "disabled" : ""}>${escapeHtml(up.checking ? t("settings.app_checking_update") : t("settings.app_check_update_btn"))}</button>
-            <button id="kb-replay-tour-btn" type="button" class="btn">${escapeHtml(t("settings.replay_tour_btn"))}</button>
+            ${
+              isOnboardingV2Enabled()
+                ? `<button id="kb-setup-again-btn" type="button" class="btn">${escapeHtml(t("settings.setup_again_btn"))}</button>
+                   <button id="kb-start-tour-btn" type="button" class="btn btn--ghost">${escapeHtml(t("settings.take_tour_btn"))}</button>`
+                : `<button id="kb-replay-tour-btn" type="button" class="btn">${escapeHtml(t("settings.replay_tour_btn"))}</button>`
+            }
             ${
               showInstallBtn
                 ? `<button id="kb-install-update-btn" type="button" class="btn btn--primary" ${up.installing ? "disabled" : ""}>${escapeHtml(installLabel)}</button>`
@@ -2156,6 +2167,7 @@ export function renderKnowledgeView(
                 discoveredCloudModels.map((m) => m.id)
               )
         }
+        ${!showHistory ? "" : renderHistorySettingsSectionHtml(Boolean(acc.history), wrapSettingsAccCardHtml)}
         ${!showNotifications ? "" : renderNotificationsSectionHtml(Boolean(acc.notifications))}
         ${!showTelemetry ? "" : renderTelemetrySectionHtml(Boolean(acc.telemetry))}
       </div>
@@ -2287,14 +2299,14 @@ export function renderKnowledgeView(
   });
 
   container.querySelector("#kb-expand-all-btn")?.addEventListener("click", () => {
-    for (const k of ["models", "profiles", "vault", "providers", "mail", "drives", "indexing", "translation", "notifications"]) {
+    for (const k of ["models", "profiles", "vault", "providers", "mail", "drives", "indexing", "translation", "notifications", "history"]) {
       state.settingsAccordionOpen[k] = true;
     }
     renderKnowledgeView(container, actions);
   });
 
   container.querySelector("#kb-collapse-all-btn")?.addEventListener("click", () => {
-    for (const k of ["models", "profiles", "vault", "providers", "mail", "drives", "indexing", "translation", "notifications"]) {
+    for (const k of ["models", "profiles", "vault", "providers", "mail", "drives", "indexing", "translation", "notifications", "history"]) {
       state.settingsAccordionOpen[k] = false;
     }
     renderKnowledgeView(container, actions);
@@ -2572,6 +2584,12 @@ export function renderKnowledgeView(
 
   container.querySelector("#kb-replay-tour-btn")?.addEventListener("click", () => {
     actions.onReplayTour?.();
+  });
+  container.querySelector("#kb-start-tour-btn")?.addEventListener("click", () => {
+    actions.onReplayTour?.();
+  });
+  container.querySelector("#kb-setup-again-btn")?.addEventListener("click", () => {
+    actions.onSetupAgain?.();
   });
 
   if (showNotifications) {
@@ -3033,6 +3051,7 @@ export function renderKnowledgeView(
   bindActionProvidersListeners(container, actions);
   bindContentTranslationListeners(container, actions);
   bindTelemetryListeners(container, actions);
+  bindHistorySettingsListeners(container, () => renderKnowledgeView(container, actions, laneFilter, isEmbedded));
 
   if (preserveScroll) {
     const nextPage = container.querySelector(".kb-page") as HTMLElement | null;

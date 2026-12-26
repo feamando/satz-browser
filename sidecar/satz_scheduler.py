@@ -127,6 +127,16 @@ class SatzBackgroundScheduler:
                 beh.reduce_old_verbatim_queries(now=cur_t)
                 beh.rollup_old_behavior_events(now=cur_t)
                 ran.append("retention")
+            # v0.41 history retention + frecency recompute (<= once / 24 h). Not gated by pause learning (D3).
+            hist = getattr(self.runtime, "history", None)
+            if hist is not None and hasattr(hist, "run_idle_maintenance"):
+                try:
+                    ran.extend(hist.run_idle_maintenance(now=cur_t))
+                except Exception as exc:
+                    try:
+                        self.runtime.record_error("history_maintenance", exc)
+                    except Exception:
+                        pass
             pm = getattr(self.runtime, "profile_model", None)
             if pm is not None and not pause_learning:
                 pm.rebuild(now=cur_t, bootstrap=False, allow_llm=allow_llm)

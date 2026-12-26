@@ -239,7 +239,9 @@ def ensure_planck_sync_triggers(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def _collect_planck_store_snapshot(conn: sqlite3.Connection) -> tuple[dict[str, Any], float]:
+def _collect_planck_store_snapshot(
+    conn: sqlite3.Connection, *, include_history: bool = True
+) -> tuple[dict[str, Any], float]:
     """Reads all portable settings & knowledge tables from a `planck_store.sqlite` connection."""
     ensure_planck_sync_triggers(conn)
     max_ts = 0.0
@@ -310,6 +312,13 @@ def _collect_planck_store_snapshot(conn: sqlite3.Connection) -> tuple[dict[str, 
             for col in ("updated_at", "changed_at", "last_success_at", "ts", "retrieved_at", "created_at", "last_seen", "built_at"):
                 if col in row:
                     max_ts = max(max_ts, _to_epoch(row.get(col)))
+    if include_history:
+        # v0.41 browsing history (export option "Include browsing history", default on).
+        from satz_history import collect_history_snapshot
+
+        hist_snap, hts = collect_history_snapshot(conn)
+        snapshot.update(hist_snap)
+        max_ts = max(max_ts, hts)
     return snapshot, max_ts
 
 
@@ -452,6 +461,22 @@ def _merge_satz_meta(
         if not k:
             continue
         inc_map[k] = (str(item.get("value") or ""), float(item.get("updated_at") or 0.0))
+
+    # v0.42 D8: the onboarding record merges (union of completed/skipped, max version) instead of newest-wins.
+    ob_item = inc_map.get("onboarding")
+    if is_merge and ob_item is not None and "onboarding" in loc_rows:
+        from satz_onboarding import merge_onboarding_records
+
+        try:
+            loc_ob = json.loads(loc_rows["onboarding"] or "{}")
+        except Exception:
+            loc_ob = {}
+        try:
+            inc_ob = json.loads(ob_item[0] or "{}")
+        except Exception:
+            inc_ob = {}
+        merged_ob = json.dumps(merge_onboarding_records(loc_ob, inc_ob), ensure_ascii=False, sort_keys=True)
+        inc_map["onboarding"] = (merged_ob, max(float(ob_item[1]), loc_ts.get("onboarding", 0.0)) + 0.000001)
 
     # Apply newer live entries
     for k, (val, its) in inc_map.items():
@@ -831,7 +856,17 @@ def _merge_planck_store_conn(conn: sqlite3.Connection, snap: dict[str, Any], *, 
 
     _merge_planck_knowledge_tables(conn, snap, is_merge=is_merge)
     _merge_upm_and_behavior_tables(conn, snap, is_merge=is_merge)
+    _merge_history_tables(conn, snap)
     conn.commit()
+
+
+def _merge_history_tables(conn: sqlite3.Connection, snap: dict[str, Any]) -> None:
+    """v1.md §2.8: union by url_norm / (url_norm, ts) / (query_norm, route); frecency recomputed."""
+    if not any(snap.get(t) for t in ("hist_urls", "hist_visits", "hist_queries", "hist_closed_tabs")):
+        return
+    from satz_history import merge_history_snapshot
+
+    merge_history_snapshot(conn, snap)
 
 
 def _merge_upm_and_behavior_tables(conn: sqlite3.Connection, snap: dict[str, Any], *, is_merge: bool) -> None:
@@ -1610,6 +1645,7 @@ def export_profile_bundle(
     pin: str | None = None,
     passphrase: str | None = None,
     use_recovery_code: bool = False,
+    include_history: bool = True,
 ) -> dict[str, Any]:
     """
     Exports a profile's decrypted vault + Brain + settings/knowledge setups into a standalone
@@ -1644,13 +1680,13 @@ def export_profile_bundle(
     planck_snap: dict[str, Any] = {}
     if is_active:
         with runtime.store_lock:
-            planck_snap, pts = _collect_planck_store_snapshot(runtime.store.db)
+            planck_snap, pts = _collect_planck_store_snapshot(runtime.store.db, include_history=include_history)
             max_ts = max(max_ts, pts)
     elif store_path.exists():
         tmp_store = type(runtime.store)(store_path)
         try:
             runtime._init_satz_tables_on_conn(tmp_store.db)
-            planck_snap, pts = _collect_planck_store_snapshot(tmp_store.db)
+            planck_snap, pts = _collect_planck_store_snapshot(tmp_store.db, include_history=include_history)
             max_ts = max(max_ts, pts)
         finally:
             tmp_store.close()

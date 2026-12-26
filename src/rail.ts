@@ -17,9 +17,12 @@ import {
   isAppLocked,
   isConvStreaming,
   isGuestSession,
+  isNoProfileUnlockedShell,
   isNotifDndCurrentlyActive,
   isNotificationsV1Enabled,
   MOD_LABEL,
+  IS_MAC,
+  isHistoryV1Enabled,
   normalizePreviewUrlKey,
   setRailAccordionPref,
   state,
@@ -48,6 +51,8 @@ export interface RailActions {
   onReorderBookmarks?: (bookmarkIds: string[]) => void;
   onOpenKnowledgeView: () => void;
   onOpenBrainView?: () => void;
+  /** v0.41: rail menu item "History". */
+  onOpenHistoryView?: () => void;
   onOpenCommandBar?: () => void;
   onOpenProfileUnlock?: () => void;
   onLockProfile?: () => void;
@@ -140,8 +145,10 @@ export function renderRail(actions: RailActions): void {
 
   const q = state.railFilter.trim().toLowerCase();
   const guestActive = isGuestSession();
+  // v0.42 SATZ-54: with no profile unlocked (Welcome, startup-lock onboarding, guest) nothing saved is drawn.
+  const noProfileShell = guestActive || isNoProfileUnlockedShell();
   const visibleConvs = state.conversations.filter((c) => {
-    if (guestActive && !c.ephemeral) {
+    if (noProfileShell && !c.ephemeral) {
       return false;
     }
     // Settings & sub-workspaces are opened from dedicated buttons rather than duplicating in the rail.
@@ -304,7 +311,7 @@ export function renderRail(actions: RailActions): void {
         role="button"
         tabindex="0"
         data-conv-id="${escapeHtml(c.id)}"
-        ${isMail ? 'data-mail-rail-all="1"' : ""}
+        ${isMail ? 'data-mail-rail-all="1" data-onboard-anchor="mail"' : isNews ? 'data-onboard-anchor="news"' : isNotes ? 'data-onboard-anchor="notes"' : ""}
         title="${escapeHtml(rowTitle)}"
       >
         <span class="dot-ic">${rowIcon}</span>
@@ -440,11 +447,11 @@ export function renderRail(actions: RailActions): void {
         </section>
 
         ${
-          guestActive
+          noProfileShell
             ? ""
             : `<section class="sec-block disc ${acc.sources ? "is-open" : ""}" data-acc="sources">
           <div class="sec-head-row">
-            <button class="disc-trigger" type="button" data-acc-toggle="sources" data-onboard-anchor="bookmarks" aria-expanded="${acc.sources ? "true" : "false"}" title="${escapeHtml(t("rail.bookmarks_title"))}">
+            <button class="disc-trigger" type="button" data-acc-toggle="sources" data-onboard-anchor="saved" aria-expanded="${acc.sources ? "true" : "false"}" title="${escapeHtml(t("rail.bookmarks_title"))}">
               <span class="sec-label">${escapeHtml(t("rail.saved"))}</span>
               <span class="sec-count">${state.bookmarks.length}</span>
               <span class="chev" aria-hidden="true">${icon("chev", "ico-sm")}</span>
@@ -547,6 +554,17 @@ export function renderRail(actions: RailActions): void {
                     <button class="menu-item" type="button" data-prof-action="replay-tour">
                       ${icon("spark", "ico-sm")}
                       <span>${escapeHtml(t("onboard.demo_tour_btn"))}</span>
+                    </button>
+                  `
+                  : ""
+              }
+              ${
+                isHistoryV1Enabled() && actions.onOpenHistoryView
+                  ? `
+                    <button class="menu-item" type="button" data-prof-action="history">
+                      ${icon("clock", "ico-sm")}
+                      <span>${escapeHtml(t("history.title"))}</span>
+                      <span class="end">${escapeHtml(IS_MAC ? "cmd+Y" : "ctrl+H")}</span>
                     </button>
                   `
                   : ""
@@ -982,6 +1000,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
         actions.onOpenKnowledgeView();
       } else if (action === "install-update") {
         actions.onInstallAppUpdate?.();
+      } else if (action === "history") {
+        actions.onOpenHistoryView?.();
       } else if (action === "replay-tour") {
         actions.onReplayOnboardingTour?.();
       } else if (action === "toggle-lock") {

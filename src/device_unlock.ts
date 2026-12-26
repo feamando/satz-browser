@@ -25,7 +25,15 @@ function hasTauri(): boolean {
 async function fetchStatus(profileId: string): Promise<DeviceAuthStatus> {
   if (!hasTauri()) return { available: false, kind: "none", enrolled: false, reason: "no_tauri" };
   try {
-    return await invoke<DeviceAuthStatus>("device_auth_status", { profileId: profileId || null });
+    const res = await invoke<DeviceAuthStatus | null>("device_auth_status", { profileId: profileId || null });
+    // A missing or malformed reply (older host, mocked shell) must read as "not available", never throw.
+    if (!res || typeof res !== "object") return { available: false, kind: "none", enrolled: false, reason: "status_error" };
+    return {
+      available: Boolean(res.available),
+      kind: res.kind ?? "none",
+      enrolled: Boolean(res.enrolled),
+      reason: String(res.reason ?? ""),
+    };
   } catch {
     return { available: false, kind: "none", enrolled: false, reason: "status_error" };
   }

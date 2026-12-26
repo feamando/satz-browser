@@ -1298,6 +1298,8 @@ pub fn should_skip_webview_load_event(url: &str, is_closing: bool) -> bool {
 /// WebView backends before `close()` drops it (essential on macOS where `wry` retains `WKWebView`).
 fn teardown_tab_webview_native(wv: &tauri::Webview) {
     let _ = wv.eval(TAB_MEDIA_TEARDOWN_JS);
+    #[cfg(target_os = "macos")]
+    let observer_tab_id = wv.label().strip_prefix("tab-").map(|s| s.to_string());
     let _ = wv.with_webview(move |platform_wv| unsafe {
         #[cfg(target_os = "macos")]
         {
@@ -1309,6 +1311,9 @@ fn teardown_tab_webview_native(wv: &tauri::Webview) {
                 return;
             }
             let wk: &WKWebView = &*wk_ptr;
+            if let Some(tid) = observer_tab_id.as_deref() {
+                detach_macos_url_observer(tid, wk);
+            }
             wk.stopLoading();
             if wk.respondsToSelector(objc2::sel!(closeAllMediaPresentationsWithCompletionHandler:)) {
                 wk.closeAllMediaPresentationsWithCompletionHandler(None);
@@ -1403,6 +1408,9 @@ fn cleanup_tab_webview_runtime(
     state.tab_urls.lock().unwrap().remove(tab_id);
     state.last_shown.lock().unwrap().remove(tab_id);
     if remove_visible {
+        if let Some(hs) = app.try_state::<crate::history::HistoryState>() {
+            hs.forget_tab(tab_id);
+        }
         let mut drained_req_ids: Vec<String> = Vec::new();
         {
             let mut prompts = state.pending_media_prompts.lock().unwrap();
@@ -1641,6 +1649,7 @@ pub fn sync_tab_webviews_impl(
             attach_child_webview_accelerators(app.clone(), &child_wv, spec.tab_id.clone());
             #[cfg(target_os = "macos")]
             attach_macos_media_ui_delegate(app, &child_wv, &spec.tab_id);
+            attach_tab_history_observers(app, &child_wv, &spec.tab_id);
 
             let _ = child_wv.show();
         }
@@ -3425,6 +3434,151 @@ fn attach_macos_media_ui_delegate(app: &AppHandle, child_wv: &tauri::Webview, ta
     });
 }
 
+#[cfg(target_os = "macos")]
+struct SatzTabUrlObserverIvars {
+    app: AppHandle,
+    tab_id: String,
+}
+
+// v0.41: WKWebView `URL` / `loading` key-value observer for same-document (SPA) navigations.
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "SatzTabUrlObserver"]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = SatzTabUrlObserverIvars]
+    struct SatzTabUrlObserver;
+
+    unsafe impl SatzNSObjectProtocol for SatzTabUrlObserver {}
+
+    impl SatzTabUrlObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe_value_for_key_path(
+            &self,
+            key_path: *mut objc2_foundation::NSString,
+            object: *mut objc2::runtime::AnyObject,
+            _change: *mut objc2::runtime::AnyObject,
+            _context: *mut std::ffi::c_void,
+        ) {
+            use objc2::DeclaredClass;
+            if key_path.is_null() || object.is_null() {
+                return;
+            }
+            unsafe {
+                let kp = (*key_path).to_string();
+                let wk = &*(object as *const objc2_web_kit::WKWebView);
+                let ivars = self.ivars();
+                handle_macos_url_kvo(&ivars.app, &ivars.tab_id, &kp, wk);
+            }
+        }
+    }
+);
+
+#[cfg(target_os = "macos")]
+impl SatzTabUrlObserver {
+    fn new(
+        app: AppHandle,
+        tab_id: String,
+        mtm: objc2_foundation::MainThreadMarker,
+    ) -> objc2::rc::Retained<Self> {
+        let alloc = mtm
+            .alloc::<SatzTabUrlObserver>()
+            .set_ivars(SatzTabUrlObserverIvars { app, tab_id });
+        unsafe { objc2::msg_send![super(alloc), init] }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_URL_OBSERVED_KEYS: [&str; 2] = ["URL", "loading"];
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Observer plus the address of the WKWebView it is registered on (main thread only).
+    static MACOS_URL_OBSERVERS: std::cell::RefCell<HashMap<String, (objc2::rc::Retained<SatzTabUrlObserver>, usize)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn handle_macos_url_kvo(
+    app: &AppHandle,
+    tab_id: &str,
+    key_path: &str,
+    wk: &objc2_web_kit::WKWebView,
+) {
+    let loading = wk.isLoading();
+    match key_path {
+        "loading" => {
+            if loading {
+                if let Some(hs) = app.try_state::<crate::history::HistoryState>() {
+                    if let Ok(mut spa) = hs.spa.lock() {
+                        spa.note_load_begin(tab_id);
+                    }
+                }
+            }
+        }
+        "URL" => {
+            // A URL change while a provisional/full load is running belongs to on_page_load.
+            if !loading {
+                if let Some(url) = wk.URL().and_then(|u| u.absoluteString()) {
+                    note_spa_url_change(app, tab_id, &url.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn attach_macos_url_observer(app: &AppHandle, child_wv: &tauri::Webview, tab_id: &str) {
+    let app_c = app.clone();
+    let tid = tab_id.to_string();
+    let _ = child_wv.with_webview(move |platform_wv| {
+        let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+            return;
+        };
+        unsafe {
+            let wk_ptr = platform_wv.inner() as *const objc2_web_kit::WKWebView;
+            if wk_ptr.is_null() {
+                return;
+            }
+            let wk = &*wk_ptr;
+            let observer = SatzTabUrlObserver::new(app_c, tid.clone(), mtm);
+            for key in MACOS_URL_OBSERVED_KEYS {
+                let k = objc2_foundation::NSString::from_str(key);
+                let _: () = objc2::msg_send![
+                    wk,
+                    addObserver: &*observer,
+                    forKeyPath: &*k,
+                    options: 0usize,
+                    context: std::ptr::null_mut::<std::ffi::c_void>()
+                ];
+            }
+            MACOS_URL_OBSERVERS.with(|cell| {
+                if let Some(old) = cell.borrow_mut().insert(tid, (observer, wk_ptr as usize)) {
+                    // Possibly still registered on a webview that was never torn down: never free it.
+                    std::mem::forget(old);
+                }
+            });
+        }
+    });
+}
+
+/// Unregisters the KVO observer before the WKWebView is unloaded (main thread).
+#[cfg(target_os = "macos")]
+unsafe fn detach_macos_url_observer(tab_id: &str, wk: &objc2_web_kit::WKWebView) {
+    let entry = MACOS_URL_OBSERVERS.with(|cell| cell.borrow_mut().remove(tab_id));
+    if let Some((observer, ptr)) = entry {
+        if ptr == wk as *const objc2_web_kit::WKWebView as usize {
+            for key in MACOS_URL_OBSERVED_KEYS {
+                let k = objc2_foundation::NSString::from_str(key);
+                let _: () = objc2::msg_send![wk, removeObserver: &*observer, forKeyPath: &*k];
+            }
+        } else {
+            std::mem::forget(observer);
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub fn macos_safari_ua_application_name_from(ua: &str) -> &str {
     ua.rsplit(") ")
@@ -3573,6 +3727,17 @@ fn build_child_tab_webview_builder_with_mode(
     let app_title = app.clone();
     let app_nw = app.clone();
 
+    // v0.41: remember per-webview recording mode (private webviews never record history).
+    if let Some(hs) = app.try_state::<crate::history::HistoryState>() {
+        hs.set_mode(
+            tab_id,
+            crate::history::TabWebviewMode {
+                incognito: ephemeral,
+                page_events: emit_page_events,
+            },
+        );
+    }
+
     let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed_url)).incognito(ephemeral);
     // Keep WebView2's native evergreen UA on Windows so User-Agent stays aligned with Sec-CH-UA;
     // WKWebView on macOS omits Version/Safari tokens by default and requires the desktop UA.
@@ -3699,6 +3864,15 @@ fn build_child_tab_webview_builder_with_mode(
                 set_tab_audio_state(&app_load, &tid_load, false);
             }
 
+            if payload.event() == PageLoadEvent::Started {
+                // A full-document load owns this navigation: drop any pending SPA candidate.
+                if let Some(hs) = app_load.try_state::<crate::history::HistoryState>() {
+                    if let Ok(mut spa) = hs.spa.lock() {
+                        spa.note_load_begin(&tid_load);
+                    }
+                }
+            }
+
             if payload.event() == PageLoadEvent::Finished {
                 if let Some(db) = app_load.try_state::<DbState>() {
                     let _ = db.record_tab_navigation_or_title(
@@ -3707,6 +3881,7 @@ fn build_child_tab_webview_builder_with_mode(
                         None,
                     );
                 }
+                record_history_visit_on_load_finished(&app_load, &wv, &tid_load, &url_str, ephemeral);
                 if !url_str.starts_with("satzmail://") {
                     trigger_dom_capture_and_ingest(
                         app_load.clone(),
@@ -3761,6 +3936,10 @@ fn build_child_tab_webview_builder_with_mode(
                     current_url.as_deref(),
                     Some(&title),
                 );
+            }
+            // v0.41: `/history/title`, debounced 2 s per tab; never creates a visit.
+            if !ephemeral {
+                crate::history::schedule_history_title(&app_title, &tid_title, &cur_u, &title);
             }
             if !cur_u.starts_with("satzmail://") {
                 trigger_dom_capture_and_ingest(
@@ -4996,6 +5175,367 @@ fn sidecar_port_and_native_token<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16,
     (0, String::new())
 }
 
+/// v0.41: records a full-document visit after `PageLoadEvent::Finished` (fire-and-forget).
+/// The SPA baseline and the pending nav source are updated synchronously; the guard check,
+/// optional Navigation Timing probe and the sidecar post run on a worker thread.
+/// Redirect chains are collapsed: wry reports Started at commit (macOS) / ContentLoading
+/// (Windows), both after redirects, so only the final URL is observable cheaply and
+/// `redirect_from` is never sent.
+fn record_history_visit_on_load_finished<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    wv: &tauri::Webview<R>,
+    tab_id: &str,
+    url: &str,
+    incognito: bool,
+) {
+    let Some(hs) = app.try_state::<crate::history::HistoryState>() else {
+        return;
+    };
+    if let Ok(mut spa) = hs.spa.lock() {
+        spa.note_load_finished(tab_id, url);
+    }
+    let pending = hs.take_nav_source(tab_id);
+    if incognito || !crate::history::is_recordable_history_scheme(url) {
+        return;
+    }
+    let app_c = app.clone();
+    let wv_c = wv.clone();
+    let tid = tab_id.to_string();
+    let url_c = url.to_string();
+    let _ = std::thread::Builder::new()
+        .name("satz-history-visit".into())
+        .spawn(move || {
+            let Some(ctx) = crate::history::guarded_tab_context(&app_c, &tid, &url_c, incognito) else {
+                return;
+            };
+            let transition = if pending.is_some() {
+                crate::history::classify_load_transition(pending, None)
+            } else {
+                let perf = eval_webview_script_string(
+                    &wv_c,
+                    crate::history::PERF_NAV_TYPE_JS,
+                    Duration::from_millis(400),
+                )
+                .and_then(|raw| serde_json::from_str::<String>(&raw).ok());
+                crate::history::classify_load_transition(None, perf.as_deref())
+            };
+            crate::history::send_history_visit_blocking(
+                &app_c, &ctx, &tid, &url_c, None, transition, incognito,
+            );
+        });
+}
+
+/// v0.41: a same-document URL change observed natively (macOS KVO, WebView2 SourceChanged).
+pub(crate) fn note_spa_url_change<R: tauri::Runtime>(app: &AppHandle<R>, tab_id: &str, url: &str) {
+    if app
+        .try_state::<WebviewManagerState>()
+        .is_some_and(|st| st.is_tab_closing(tab_id))
+    {
+        return;
+    }
+    let Some(hs) = app.try_state::<crate::history::HistoryState>() else {
+        return;
+    };
+    let start = hs
+        .spa
+        .lock()
+        .map(|mut g| g.note_url_change(tab_id, url, Instant::now()))
+        .unwrap_or(false);
+    if start {
+        spawn_spa_checker(app.clone(), tab_id.to_string());
+    }
+}
+
+fn spawn_spa_checker<R: tauri::Runtime>(app: AppHandle<R>, tab_id: String) {
+    let _ = std::thread::Builder::new()
+        .name("satz-history-spa".into())
+        .spawn(move || {
+            let mut wait = Duration::from_millis(crate::history::SPA_STABLE_MS + 20);
+            for _ in 0..512 {
+                std::thread::sleep(wait);
+                let Some(hs) = app.try_state::<crate::history::HistoryState>() else {
+                    return;
+                };
+                let poll = match hs.spa.lock() {
+                    Ok(mut g) => g.poll(&tab_id, Instant::now()),
+                    Err(_) => return,
+                };
+                match poll {
+                    crate::history::DebouncePoll::Fire(url) => {
+                        on_spa_visit(&app, &tab_id, &url);
+                        return;
+                    }
+                    crate::history::DebouncePoll::Wait(d) => wait = d + Duration::from_millis(20),
+                    crate::history::DebouncePoll::Idle => return,
+                }
+            }
+            if let Some(hs) = app.try_state::<crate::history::HistoryState>() {
+                if let Ok(mut g) = hs.spa.lock() {
+                    g.reset_checker(&tab_id);
+                }
+            }
+        });
+}
+
+/// Records a stable SPA URL as a `spa` visit and tells the shell through the additive
+/// `tab-page-event` `url_changed` (address bar refresh). Runs on the checker thread.
+fn on_spa_visit<R: tauri::Runtime>(app: &AppHandle<R>, tab_id: &str, url: &str) {
+    let Some(hs) = app.try_state::<crate::history::HistoryState>() else {
+        return;
+    };
+    // The shell/agent action that caused a same-document navigation is spent here.
+    let _ = hs.take_nav_source(tab_id);
+    let incognito = hs.is_incognito(tab_id);
+    if hs.emits_page_events(tab_id) {
+        let _ = app.emit(
+            "tab-page-event",
+            TabPageEventPayload {
+                tab_id: tab_id.to_string(),
+                event_type: "url_changed".to_string(),
+                url: Some(url.to_string()),
+                title: None,
+                has_password_field: None,
+                favicon_url: None,
+            },
+        );
+    }
+    if let Some(ctx) = crate::history::guarded_tab_context(app, tab_id, url, incognito) {
+        crate::history::send_history_visit_blocking(app, &ctx, tab_id, url, None, "spa", incognito);
+    }
+}
+
+/// v0.41: marks the next load of `tab_id` as agent-driven (keeps an explicit pending source).
+pub fn mark_agent_navigation<R: tauri::Runtime>(app: &AppHandle<R>, tab_id: &str, ttl: Duration) {
+    if let Some(hs) = app.try_state::<crate::history::HistoryState>() {
+        hs.set_nav_source_if_absent(tab_id, Some("agent"), ttl);
+    }
+}
+
+/// v0.41: attaches the native SPA URL observers to a freshly built tab webview.
+fn attach_tab_history_observers(app: &AppHandle, child_wv: &tauri::Webview, tab_id: &str) {
+    #[cfg(target_os = "macos")]
+    attach_macos_url_observer(app, child_wv, tab_id);
+    #[cfg(windows)]
+    attach_webview2_source_observer(app, child_wv, tab_id);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = (app, child_wv, tab_id);
+}
+
+#[cfg(windows)]
+fn attach_webview2_source_observer(app: &AppHandle, child_wv: &tauri::Webview, tab_id: &str) {
+    let app_c = app.clone();
+    let tid = tab_id.to_string();
+    let _ = child_wv.with_webview(move |platform_wv| unsafe {
+        use webview2_com::{take_pwstr, SourceChangedEventHandler};
+        use windows::core::PWSTR;
+
+        let controller = platform_wv.controller();
+        let Ok(core_wv) = controller.CoreWebView2() else {
+            return;
+        };
+        let handler = SourceChangedEventHandler::create(Box::new(move |sender, args| {
+            let (Some(sender), Some(args)) = (sender, args) else {
+                return Ok(());
+            };
+            // Same-document navigations (pushState, replaceState, popstate, fragments) only.
+            let mut is_new_doc = windows::core::BOOL(0);
+            if args.IsNewDocument(&mut is_new_doc).is_ok() && !is_new_doc.as_bool() {
+                let mut uri = PWSTR::null();
+                if sender.Source(&mut uri).is_ok() {
+                    let url = take_pwstr(uri);
+                    note_spa_url_change(&app_c, &tid, &url);
+                }
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        let _ = core_wv.add_SourceChanged(&handler, &mut token);
+    });
+}
+
+/// v0.41: PNG data URL of the visible tab viewport for the address dropdown placeholder.
+/// Kept in memory only (never written to disk). `None` when the tab is hidden, Satz is
+/// locked, or capture is unsupported/failed.
+pub fn capture_tab_snapshot_impl(app: &AppHandle, tab_id: &str) -> Result<Option<String>, String> {
+    if crate::history::is_app_locked(app) {
+        return Ok(None);
+    }
+    let Some(state) = app.try_state::<WebviewManagerState>() else {
+        return Ok(None);
+    };
+    if !state.visible_tabs.lock().unwrap().contains(tab_id) || state.is_tab_closing(tab_id) {
+        return Ok(None);
+    }
+    let Some(wv) = app.get_webview(&tab_webview_label(tab_id)) else {
+        return Ok(None);
+    };
+    let png = capture_webview_png(&wv, Duration::from_millis(1500));
+    Ok(png.and_then(|bytes| crate::history::png_data_url(&bytes)))
+}
+
+#[cfg(target_os = "macos")]
+fn capture_webview_png(wv: &tauri::Webview, timeout: Duration) -> Option<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    let tx_outer = tx.clone();
+    let res = wv.with_webview(move |platform_wv| unsafe {
+        use block2::RcBlock;
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSError, NSNumber, NSRect};
+
+        let wk_ptr = platform_wv.inner() as *const objc2_web_kit::WKWebView;
+        if wk_ptr.is_null() {
+            let _ = tx.send(None);
+            return;
+        }
+        let wk = &*wk_ptr;
+        let bounds: NSRect = objc2::msg_send![wk, bounds];
+        let css_w = bounds.size.width.floor();
+        let css_h = bounds.size.height.floor();
+        if css_w < 2.0 || css_h < 2.0 {
+            let _ = tx.send(None);
+            return;
+        }
+        let cfg: Retained<AnyObject> =
+            objc2::msg_send![objc2::class!(WKSnapshotConfiguration), new];
+        let width_num = NSNumber::new_f64(css_w);
+        let _: () = objc2::msg_send![&*cfg, setSnapshotWidth: &*width_num];
+        let tx_cb = tx.clone();
+        let handler = RcBlock::new(move |img: *mut AnyObject, _err: *mut NSError| {
+            let out = if img.is_null() {
+                None
+            } else {
+                macos_image_to_png(&*img, css_w, css_h)
+            };
+            let _ = tx_cb.send(out);
+        });
+        let _: () = objc2::msg_send![wk, takeSnapshotWithConfiguration: &*cfg, completionHandler: &*handler];
+    });
+    if res.is_err() {
+        let _ = tx_outer.send(None);
+    }
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+/// Redraws the snapshot into a 1x bitmap of at most the viewport CSS size and encodes PNG.
+#[cfg(target_os = "macos")]
+unsafe fn macos_image_to_png(img: &objc2::runtime::AnyObject, max_w: f64, max_h: f64) -> Option<Vec<u8>> {
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString};
+
+    let img_size: NSSize = objc2::msg_send![img, size];
+    let (src_w, src_h) = (img_size.width, img_size.height);
+    if src_w < 1.0 || src_h < 1.0 {
+        return None;
+    }
+    let scale = (max_w / src_w).min(max_h / src_h).min(1.0);
+    let target_w = ((src_w * scale).round() as isize).max(1);
+    let target_h = ((src_h * scale).round() as isize).max(1);
+
+    let rep_alloc: Allocated<AnyObject> = objc2::msg_send![objc2::class!(NSBitmapImageRep), alloc];
+    let null_planes: *mut *mut u8 = std::ptr::null_mut();
+    let color_space = NSString::from_str("NSDeviceRGBColorSpace");
+    let rep: Option<Retained<AnyObject>> = objc2::msg_send![
+        rep_alloc,
+        initWithBitmapDataPlanes: null_planes,
+        pixelsWide: target_w,
+        pixelsHigh: target_h,
+        bitsPerSample: 8isize,
+        samplesPerPixel: 4isize,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: &*color_space,
+        bytesPerRow: 0isize,
+        bitsPerPixel: 0isize
+    ];
+    let rep = rep?;
+    let ctx: Option<Retained<AnyObject>> = objc2::msg_send![
+        objc2::class!(NSGraphicsContext),
+        graphicsContextWithBitmapImageRep: &*rep
+    ];
+    let ctx = ctx?;
+    let _: () = objc2::msg_send![objc2::class!(NSGraphicsContext), saveGraphicsState];
+    let _: () = objc2::msg_send![objc2::class!(NSGraphicsContext), setCurrentContext: &*ctx];
+    let dst = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(target_w as f64, target_h as f64));
+    let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+    // NSCompositingOperationCopy = 1; a zero fromRect draws the whole image.
+    let _: () = objc2::msg_send![img, drawInRect: dst, fromRect: whole, operation: 1usize, fraction: 1.0f64];
+    let _: () = objc2::msg_send![objc2::class!(NSGraphicsContext), restoreGraphicsState];
+    let props: Retained<AnyObject> = objc2::msg_send![objc2::class!(NSDictionary), dictionary];
+    // NSBitmapImageFileTypePNG = 4.
+    let data: Option<Retained<NSData>> =
+        objc2::msg_send![&*rep, representationUsingType: 4usize, properties: &*props];
+    data.map(|d| d.to_vec())
+}
+
+#[cfg(windows)]
+fn capture_webview_png(wv: &tauri::Webview, timeout: Duration) -> Option<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    let tx_outer = tx.clone();
+    let res = wv.with_webview(move |platform_wv| unsafe {
+        use webview2_com::CapturePreviewCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        use windows::Win32::System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET};
+
+        let controller = platform_wv.controller();
+        let Ok(core_wv) = controller.CoreWebView2() else {
+            let _ = tx.send(None);
+            return;
+        };
+        // In-memory stream only; the PNG never touches disk.
+        let Ok(stream) = CreateStreamOnHGlobal(HGLOBAL::default(), true) else {
+            let _ = tx.send(None);
+            return;
+        };
+        let stream_cb = stream.clone();
+        let tx_cb = tx.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+            let mut out: Option<Vec<u8>> = None;
+            if result.is_ok() {
+                let mut size: u64 = 0;
+                if stream_cb.Seek(0, STREAM_SEEK_END, Some(&mut size as *mut u64)).is_ok()
+                    && size > 0
+                    && size < 64 * 1024 * 1024
+                    && stream_cb.Seek(0, STREAM_SEEK_SET, None).is_ok()
+                {
+                    let mut buf = vec![0u8; size as usize];
+                    let mut read: u32 = 0;
+                    let hr = stream_cb.Read(
+                        buf.as_mut_ptr() as *mut core::ffi::c_void,
+                        size as u32,
+                        Some(&mut read as *mut u32),
+                    );
+                    if hr.is_ok() {
+                        buf.truncate(read as usize);
+                        out = Some(buf);
+                    }
+                }
+            }
+            let _ = tx_cb.send(out);
+            Ok(())
+        }));
+        if core_wv
+            .CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
+            .is_err()
+        {
+            let _ = tx.send(None);
+        }
+    });
+    if res.is_err() {
+        let _ = tx_outer.send(None);
+    }
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn capture_webview_png(wv: &tauri::Webview, timeout: Duration) -> Option<Vec<u8>> {
+    let _ = (wv, timeout);
+    None
+}
+
 /// Captures the rendered DOM + visible text on Windows via WebView2 `ExecuteScript`
 /// and posts `{conversation_id, source_id, url, title, visible_text, html}` to `POST /ingest`.
 /// Section 2.3: Never triggers autofill during capture.
@@ -5492,6 +6032,8 @@ pub fn navigate_and_capture_tab_with_mode(
 ) -> Result<String, String> {
     let parsed_url = normalize_url(raw_url)?;
     let normalized_str = parsed_url.to_string();
+    // v0.41: model page reads and agent tools navigate as `agent` unless the caller said otherwise.
+    mark_agent_navigation(app, tab_id, crate::history::PENDING_NAV_SOURCE_TTL);
     {
         wv_state
             .tab_urls
@@ -5533,6 +6075,7 @@ pub fn navigate_and_capture_tab_with_mode(
                 attach_child_webview_accelerators(app.clone(), &child_wv, tab_id.to_string());
                 #[cfg(target_os = "macos")]
                 attach_macos_media_ui_delegate(app, &child_wv, tab_id);
+                attach_tab_history_observers(app, &child_wv, tab_id);
                 let is_vis = wv_state.visible_tabs.lock().unwrap().contains(tab_id);
                 if !is_vis {
                     let _ = child_wv.hide();
@@ -5559,6 +6102,7 @@ pub fn navigate_and_capture_tab_with_mode(
             attach_child_webview_accelerators(app.clone(), &child_wv, tab_id.to_string());
             #[cfg(target_os = "macos")]
             attach_macos_media_ui_delegate(app, &child_wv, tab_id);
+            attach_tab_history_observers(app, &child_wv, tab_id);
             let _ = child_wv.hide();
         }
     }
@@ -7682,6 +8226,7 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
             element_label: req_json.get("element_label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             selector_hint: req_json.get("selector_hint").cloned(),
         };
+        mark_agent_navigation(&app, &tab_id, crate::history::AGENT_ACTION_NAV_SOURCE_TTL);
         match run_tab_action_impl(&app, &db, &wv_state, &tab_id, &payload) {
             Ok(mut res) => {
                 let (aff_url, aff_title, elements) =
@@ -7736,6 +8281,9 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
                 return;
             }
         };
+        if let Some(hs) = app.try_state::<crate::history::HistoryState>() {
+            hs.set_nav_source(&tab_id, Some("agent"), crate::history::PENDING_NAV_SOURCE_TTL);
+        }
         if let Err(err) = control_tab_webview_impl(&app, &tab_id, &action) {
             write_bridge_json_response(&mut stream, 500, "Control Failed", &serde_json::json!({"ok": false, "error": err}));
             return;
@@ -8029,6 +8577,7 @@ pub fn navigate_and_run_shop_capture_impl(
             .insert(target_tab_id.clone(), normalized_str.clone());
     }
     let _ = db.record_tab_navigation_or_title(&target_tab_id, Some(&normalized_str), None);
+    mark_agent_navigation(app, &target_tab_id, crate::history::PENDING_NAV_SOURCE_TTL);
 
     let started = Instant::now();
     let label = tab_webview_label(&target_tab_id);
@@ -8075,6 +8624,7 @@ pub fn navigate_and_run_shop_capture_impl(
             attach_child_webview_accelerators(app.clone(), &child_wv, target_tab_id.clone());
             #[cfg(target_os = "macos")]
             attach_macos_media_ui_delegate(app, &child_wv, &target_tab_id);
+            attach_tab_history_observers(app, &child_wv, &target_tab_id);
             if focus_during_capture {
                 let _ = child_wv.show();
                 let _ = child_wv.set_focus();
@@ -9216,6 +9766,39 @@ pub fn drop_native_tab_notification_handles(app: &AppHandle, tab_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_v041_macos_url_observer_class_registers() {
+        // Registers the class and verifies the KVO override signature against NSObject.
+        use objc2::ClassType;
+        let cls = SatzTabUrlObserver::class();
+        assert_eq!(cls.name().to_str().unwrap(), "SatzTabUrlObserver");
+        assert!(cls
+            .instance_method(objc2::sel!(observeValueForKeyPath:ofObject:change:context:))
+            .is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_v041_macos_snapshot_png_is_downscaled_in_memory() {
+        use objc2::rc::{Allocated, Retained};
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSSize;
+        unsafe {
+            let alloc: Allocated<AnyObject> = objc2::msg_send![objc2::class!(NSImage), alloc];
+            let img: Option<Retained<AnyObject>> =
+                objc2::msg_send![alloc, initWithSize: NSSize::new(80.0, 40.0)];
+            let img = img.expect("NSImage");
+            let png = macos_image_to_png(&img, 40.0, 30.0).expect("png bytes");
+            let url = crate::history::png_data_url(&png).expect("png signature");
+            assert!(url.starts_with("data:image/png;base64,"));
+            // IHDR width/height (big endian) at bytes 16..24: scaled to fit 40x30 keeping aspect.
+            let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+            let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+            assert_eq!((w, h), (40, 20));
+        }
+    }
 
     #[test]
     fn test_lru_cap_evicts_oldest_non_visible_tabs_at_8() {

@@ -25,7 +25,7 @@ import {
   syncTabNotificationPermission,
 } from "./notifications";
 import {
-  enterGuestSessionFromStartupLock,
+  enterGuestSessionWithoutProfile,
   enterLockedState,
   exitLockedState,
   exitStartupLockForOnboarding,
@@ -37,6 +37,19 @@ import {
   replayPendingSavesOnUnlock,
 } from "./lock";
 import { renderLockSoonBar } from "./lock_screen";
+import {
+  isOnboardingV2FlowOpen,
+  loadProfileOnboardingState,
+  onboardingTourEnded,
+  onboardingTourStopShown,
+  onboardingV2AfterProfileCreated,
+  onboardingV2AfterProfileImported,
+  onboardingV2HandleEscape,
+  openOnboardingSetupAgain,
+  registerOnboardingV2Host,
+  renderOnboardingV2Overlay,
+  type OnboardingV2Host,
+} from "./onboarding_v2";
 import { syncChromeContainer } from "./tabs";
 import {
   type ClientTabCommand,
@@ -60,6 +73,8 @@ import {
   apiCreateConversation,
   apiDeleteConversation,
   apiDeleteEphemeralConversations,
+  apiKeepEphemeralConversations,
+  sidecarSetGuestMode,
   apiEnsureMailConversation,
   apiEnsureNewsConversation,
   apiEnsureNewsPerspectivesConversation,
@@ -335,6 +350,7 @@ import {
   renderNewsSettingsManualView,
 } from "./news";
 import {
+  pickRecommendedCloudModel,
   renderOnboardingOverlay,
   renderOnboardingTourPopover,
   updateOnboardingDownloadsInPlace,
@@ -387,6 +403,9 @@ import {
   isFeedV2Enabled,
   isGuestSession,
   isLockScreenEnabled,
+  isNoProfileUnlockedShell,
+  isOnboardingNetworkHold,
+  isOnboardingV2Enabled,
   isNotesV2Enabled,
   isNotificationsV1Enabled,
   isPasswordsV2Enabled,
@@ -402,7 +421,10 @@ import {
   resolveLearnedRouteForPrompt,
   setAutoUpdateCheckPref,
   setAutoUpdateDownloadPref,
+  setOnboardingInstallState,
+  setOnboardingNetworkHold,
   setOnboardingTourDonePref,
+  signalOnboardingChecklist,
   setRailAccordionPref,
   setUiAgentFoldedPref,
   setUiLayoutPref,
@@ -414,6 +436,28 @@ import {
   type SidebarPanelKind,
 } from "./state";
 import { renderStatusLine, setErrorLogReportHandler } from "./status";
+import {
+  apiExportLegacyHistory,
+  sidecarHistoryBootstrapLegacy,
+  sidecarHistoryBootstrapStatus,
+  sidecarHistoryDelete,
+  sidecarHistoryPopClosedTab,
+  sidecarHistoryRecordQuery,
+} from "./api";
+import { clearHistorySuggestCaches, closeAddressSuggest } from "./history_suggest";
+import {
+  closeHistoryView,
+  handleHistoryEscape,
+  isHistoryViewOpen,
+  loadHistorySettings,
+  openHistoryView,
+  refreshHistoryView,
+  registerHistoryViewActions,
+  renderHistoryView,
+  resetHistoryViewForLock,
+} from "./history_view";
+import { buildEngineSearchUrl, isHistoryV1Enabled, isSearchLikeAddressInput, rankCommandBarRoutes } from "./state";
+import type { HistoryQueryRoute, NavSource } from "./types";
 import {
   renderPasswordSaveBar,
   renderTabStrip,
@@ -747,6 +791,11 @@ function triggerStartupSyncIfNeeded(syncKey: string): void {
     state.newsStories.length === 0 &&
     !state.sidecar.news?.last_sync_at
   ) {
+    // v0.42: no network the user did not start while onboarding runs; the first news sync waits for Home.
+    if (isOnboardingNetworkHold() || (isOnboardingV2Enabled() && (isOnboardingV2FlowOpen() || onboardingV2CreateInFlight))) {
+      deferredStartupNewsSync = true;
+      return;
+    }
     void sidecarRefreshNews(false, false).then(async () => {
       await refreshNewsState(state.newsActiveLane || "stories");
       renderRailRegion();
@@ -1077,13 +1126,59 @@ function applySidecarUnlockStreamEvent(ev: UnlockStreamEvent): void {
 
 function renderProfilePromptOrOnboarding(): void {
   renderProfileUnlockOverlay(getProfilePromptActions());
-  renderOnboardingOverlay(getOnboardingActions());
+  if (isOnboardingV2Enabled()) {
+    registerOnboardingV2Host(getOnboardingV2Host());
+    renderOnboardingV2Overlay();
+  } else {
+    renderOnboardingOverlay(getOnboardingActions());
+  }
+}
+
+/** v0.42 registry flow host (flag `onboarding.v2`): the v1 actions plus the new steps' side effects. */
+function getOnboardingV2Host(): OnboardingV2Host {
+  return {
+    ...getOnboardingActions(),
+    onStartGuest: () => {
+      enterOnboardingDemoMode();
+    },
+    onCancelToLock: () => {
+      state.onboardingStep = null;
+      state.onboardingFlow = null;
+      state.profilePromptOpen = false;
+      state.profileImportDraft = null;
+      enterLockedState("startup");
+    },
+    onOpenLockSettings: () => {
+      state.settingsScrollTarget = "kb-lock-section";
+      void openSettingsConversation("settings-manual");
+    },
+    onOpenMailSetup: () => {
+      void openAddMailAccountSettings();
+    },
+    onFlowClosed: () => {
+      runDeferredStartupNewsSync();
+      renderAllRegions();
+      scheduleWebviewLayoutSync();
+    },
+    onStartTour: () => {
+      startOnboardingTourFromHome();
+    },
+    onBookmarksImported: async () => {
+      await refreshLists();
+      renderRailRegion();
+    },
+    onUpdatePersonalization: handleUserUpdatePersonalization,
+    onToggleAutoUpdateCheck: () => {
+      // Same pref write as Settings; no update check is started from onboarding (no unrequested network).
+      syncLocalAppPrefsToSidecar();
+    },
+  };
 }
 
 function renderOnboardingTour(): void {
   renderOnboardingTourPopover({
-    onSetTourStep: (step) => {
-      setOnboardingTourStep(step);
+    onSetTourStep: (step, reachedEnd) => {
+      setOnboardingTourStep(step, reachedEnd);
     },
     onRenderRail: () => {
       renderRailRegion();
@@ -1091,12 +1186,17 @@ function renderOnboardingTour(): void {
   });
 }
 
-function setOnboardingTourStep(step: number | null): void {
+function setOnboardingTourStep(step: number | null, reachedEnd = false): void {
+  const wasActive = state.onboardingTourStep !== null;
   state.onboardingTourStep = step;
   if (step === null) {
     setOnboardingTourDonePref(true);
+    if (wasActive) onboardingTourEnded(reachedEnd);
   }
   renderOnboardingTour();
+  if (step !== null && isOnboardingV2Enabled()) {
+    onboardingTourStopShown(document.getElementById("onboard-tour-popover")?.getAttribute("data-tour-stop") || "");
+  }
   scheduleWebviewLayoutSync();
 }
 
@@ -1142,35 +1242,27 @@ function openProfileGateOrOnboarding(): void {
   maybeAutoOfferDeviceUnlock();
 }
 
+/**
+ * v0.42 A12 + SATZ-54: "Try without a profile" is always a guest session (ephemeral chats, no saved conversations
+ * or bookmarks), with 0 profiles too and also when onboarding was opened from the startup lock.
+ */
 function enterOnboardingDemoMode(): void {
-  if (
-    isLockScreenEnabled() &&
-    (state.knowledge.profile?.profiles.length ?? 0) > 0 &&
-    !state.knowledge.profile?.unlocked
-  ) {
-    void startGuestSession();
+  if (state.knowledge.profile?.unlocked && state.knowledge.profile?.active_profile) {
+    state.onboardingStep = null;
+    state.profilePromptOpen = false;
+    renderProfilePromptOrOnboarding();
     return;
   }
   state.profileImportDraft = null;
   state.onboardingValidationMsg = "";
-  state.onboardingStep = null;
-  state.onboardingDemoMode = true;
-  state.profilePromptOpen = false;
-  state.profilePromptDismissed = true;
   syncConfiguredChatModel(state.modelConfig ?? state.sidecar.model_config ?? null, true);
-  if (!getOnboardingTourDonePref()) {
-    state.onboardingTourStep = 0;
-  }
-  renderProfilePromptOrOnboarding();
-  renderAllRegions();
-  scheduleWebviewLayoutSync();
+  void startGuestSession();
 }
 
 function finishOnboardingModelSetup(): void {
   state.onboardingStep = null;
   state.profilePromptOpen = false;
   state.profilePromptDismissed = false;
-  state.onboardingDemoMode = false;
   if (!getOnboardingTourDonePref()) {
     state.onboardingTourStep = 0;
   }
@@ -1181,13 +1273,14 @@ function finishOnboardingModelSetup(): void {
 
 function getOnboardingActions(): OnboardingActions {
   return {
-    onCreateProfile: (name: string, pin: string) => {
+    onCreateProfile: (name: string, pin: string, keepGuestChats?: boolean) => {
       void performProfileUnlockOrCreate({
         mode: "create",
         name,
         pin,
         closeModalOnSuccess: true,
         fromOnboarding: true,
+        keepGuestChats: Boolean(keepGuestChats),
       });
     },
     onImportProfileFile: (bundleB64: string, pin: string, localPin?: string) => {
@@ -1215,10 +1308,11 @@ function getOnboardingActions(): OnboardingActions {
         return { ok: false, error: err };
       }
       const prov = res.cloud_providers?.find((p) => p.id === providerId);
-      const firstModelId = prov?.models?.[0]?.id ?? "";
+      // v0.42 A8 (D10): the catalog's recommended model, not the first listed one.
+      const recommendedModelId = pickRecommendedCloudModel(prov);
       let latestCfg = res;
-      if (firstModelId) {
-        const selRes = await sidecarUpdateModelConfig({ role_chat: firstModelId });
+      if (recommendedModelId) {
+        const selRes = await sidecarUpdateModelConfig({ role_chat: recommendedModelId });
         if (selRes.ok) latestCfg = selRes;
       }
       syncConfiguredChatModel(latestCfg, true);
@@ -1255,7 +1349,7 @@ function getOnboardingActions(): OnboardingActions {
         ensureHfDownloadPolling();
         showAppToast(state.modelConfigStatusMsg);
       } else {
-        state.modelConfigStatusMsg = `${t("common.error_prefix")} ${res.error ?? "download failed"}`;
+        state.modelConfigStatusMsg = `${t("common.error_prefix")} ${res.error ?? t("onboard.err_download_failed")}`;
         showAppToast(state.modelConfigStatusMsg, "danger");
       }
       renderOnboardingOverlay(getOnboardingActions());
@@ -1297,7 +1391,7 @@ function getOnboardingActions(): OnboardingActions {
           linkRes.message || t("main.lm_linked_ok", { path: res.path });
         showAppToast(state.modelConfigStatusMsg);
       } else {
-        state.modelConfigStatusMsg = `${t("common.error_prefix")} ${linkRes.error ?? "failed to link model"}`;
+        state.modelConfigStatusMsg = `${t("common.error_prefix")} ${linkRes.error ?? t("onboard.err_link_failed")}`;
         showAppToast(state.modelConfigStatusMsg, "danger");
       }
       const [docRoles, health] = await Promise.all([
@@ -1312,13 +1406,40 @@ function getOnboardingActions(): OnboardingActions {
     onFinishModelSetup: () => {
       finishOnboardingModelSetup();
     },
-    onSetTourStep: (step: number | null) => {
-      setOnboardingTourStep(step);
+    onSetTourStep: (step: number | null, reachedEnd?: boolean) => {
+      setOnboardingTourStep(step, reachedEnd);
     },
     onRenderRail: () => {
       renderRailRegion();
     },
+    onSelectLanguage: async (lang: string, auto: boolean) => {
+      await handleOnboardingLanguage(lang, auto);
+    },
   };
+}
+
+/** v0.42 A10 / `ob.language`: switch the UI language from Welcome (install-wide; per profile once one exists). */
+async function handleOnboardingLanguage(lang: string, auto: boolean): Promise<void> {
+  if (!auto) setOnboardingInstallState({ language_done: true });
+  if (lang === "en") {
+    switchActiveLocale("en");
+  } else {
+    const res = await sidecarSwitchI18nLanguage({ lang, catalog: getCatalogManifestRecord(), sync_missing: false });
+    if (res.ok && res.active_locale && res.active_locale !== "en") {
+      state.i18nStatus = res;
+      const bundle = await sidecarGetI18nBundle(res.active_locale);
+      setActiveLocaleBundle(res.active_locale, res.active_label || res.active_locale, res.active_dir === "rtl" ? "rtl" : "ltr", bundle?.entries ?? {});
+      const missing = (res.target?.missing ?? 0) + (res.target?.stale ?? 0);
+      // An explicit choice may fill missing strings in the background; system detection never starts that.
+      if (!auto && missing > 0 && !state.i18nTranslating) void handleTranslateUiLanguage(res.active_locale, false, true);
+    } else if (!res.ok || res.active_locale === "en") {
+      // Offline or no bundle yet: apply direction locally so the modal re-renders in the chosen script.
+      switchActiveLocale(lang);
+    }
+  }
+  if (!auto) setOnboardingInstallState({ language_done: true });
+  renderAllRegions();
+  renderProfilePromptOrOnboarding();
 }
 
 async function startGuestSession(): Promise<void> {
@@ -1338,9 +1459,12 @@ async function startGuestSession(): Promise<void> {
   state.mailMessageDetails = {};
   state.mailMessageHtml = {};
   state.onboardingStep = null;
+  state.onboardingFlow = null;
   state.profilePromptOpen = false;
   state.profilePromptDismissed = true;
-  enterGuestSessionFromStartupLock();
+  state.bookmarks = [];
+  enterGuestSessionWithoutProfile();
+  renderProfilePromptOrOnboarding();
   await refreshLists();
   renderAllRegions();
   scheduleWebviewLayoutSync();
@@ -1363,6 +1487,23 @@ function startOnboardingFromStartupLock(mode: "create" | "upload"): void {
   scheduleWebviewLayoutSync();
 }
 
+// Held only between a successful create and the hand-off to the v2 flow (same call stack); never stored.
+let onboardingV2CreatedPin = "";
+let onboardingV2CreateInFlight = false;
+let deferredStartupNewsSync = false;
+
+function runDeferredStartupNewsSync(): void {
+  if (isOnboardingV2FlowOpen()) return;
+  setOnboardingNetworkHold(false);
+  if (!deferredStartupNewsSync) return;
+  deferredStartupNewsSync = false;
+  if (!state.knowledge.profile?.unlocked || isAppLocked()) return;
+  void sidecarRefreshNews(false, false).then(async () => {
+    await refreshNewsState(state.newsActiveLane || "stories");
+    renderRailRegion();
+  });
+}
+
 async function performProfileUnlockOrCreate(opts: {
   mode: "unlock" | "keychain" | "create" | "import";
   profileId?: string;
@@ -1372,6 +1513,8 @@ async function performProfileUnlockOrCreate(opts: {
   localPin?: string;
   closeModalOnSuccess?: boolean;
   fromOnboarding?: boolean;
+  /** v0.42 D4: keep this guest session's chats when the profile is created. */
+  keepGuestChats?: boolean;
 }): Promise<{
   ok: boolean;
   error: string;
@@ -1384,6 +1527,9 @@ async function performProfileUnlockOrCreate(opts: {
   }
   const prevPromptOpen = state.profilePromptOpen;
   const lockedScreenActive = isLockScreenEnabled() && state.lock.locked;
+  if (isOnboardingV2Enabled() && opts.mode === "create") {
+    setOnboardingNetworkHold(true);
+  }
   const matchedProfName =
     opts.mode === "create"
       ? (opts.name ?? "").trim()
@@ -1451,16 +1597,34 @@ async function performProfileUnlockOrCreate(opts: {
     retryAfterSeconds = res.retryAfterSeconds;
     lockoutUntil = res.lockoutUntil;
     if (ok && res.profile) {
+      // v0.42 A3 + SATZ-54: a create or import that started from the startup lock or a guest session ends the
+      // sidecar guest mode (no lock needed), and the shell leaves "no profile unlocked" mode.
+      const fromNoProfileShell = Boolean(state.lock.onboardingFromStartup || state.lock.guestSession);
+      if ((opts.mode === "create" || opts.mode === "import") && fromNoProfileShell) {
+        if (opts.mode === "create" && opts.keepGuestChats && state.lock.guestSession) {
+          await apiKeepEphemeralConversations();
+        }
+        await sidecarSetGuestMode(false);
+        state.lock = { ...state.lock, guestSession: false, onboardingFromStartup: false };
+      }
       state.knowledge = { ...state.knowledge, profile: res.profile };
       state.profileImportDraft = null;
-      state.onboardingDemoMode = false;
       state.onboardingValidationMsg = "";
-      if (opts.mode === "create" && opts.fromOnboarding) {
+      if (opts.mode === "create" && isOnboardingV2Enabled()) {
+        // v0.42 registry flow: the full flow advances; a profile created elsewhere gets the per-profile sheet.
+        state.modelConfigStatusMsg = "";
+        if (!opts.fromOnboarding) {
+          state.onboardingStep = null;
+          state.onboardingFlow = null;
+        }
+        onboardingV2CreatedPin = opts.pin ?? "";
+        onboardingV2CreateInFlight = true;
+      } else if (opts.mode === "create" && opts.fromOnboarding) {
         state.onboardingStep = "models";
         state.profilePromptOpen = true;
         state.profilePromptDismissed = false;
         state.modelConfigStatusMsg = "";
-        setOnboardingTourDonePref(false);
+        // v0.42 A11: creating a profile no longer resets the tour flag for every profile on this install.
       } else {
         state.onboardingStep = null;
         state.profilePromptOpen = false;
@@ -1500,11 +1664,23 @@ async function performProfileUnlockOrCreate(opts: {
       } finally {
         clearUnlockOverlayState();
       }
+      if (isOnboardingV2Enabled() && (opts.mode === "create" || opts.mode === "import")) {
+        const pinForUnlock = onboardingV2CreatedPin;
+        onboardingV2CreatedPin = "";
+        if (opts.mode === "create") onboardingV2AfterProfileCreated(pinForUnlock);
+        else if (opts.fromOnboarding) await onboardingV2AfterProfileImported();
+        onboardingV2CreateInFlight = false;
+        runDeferredStartupNewsSync();
+      }
       if (isLockScreenEnabled() && state.lock.locked) {
         await exitLockedState(unlockedPid);
         return { ok, error: errMsg, cancelled, retryAfterSeconds, lockoutUntil };
       }
     } else {
+      if (opts.mode === "create" && isOnboardingV2Enabled() && !isOnboardingV2FlowOpen()) {
+        setOnboardingNetworkHold(false);
+        deferredStartupNewsSync = false;
+      }
       clearUnlockOverlayState();
       renderPostUnlockGlassOverlay();
       if (!lockedScreenActive && (prevPromptOpen || opts.closeModalOnSuccess)) {
@@ -1914,7 +2090,7 @@ async function openProfileDeleteDialog(
               <li>${escapeHtml(t("profile.delete_item_notes"))}</li>
             </ul>
             <input id="prof-del-pin-input" class="input pin" type="password" inputmode="numeric" maxlength="6" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${escapeHtml(t("profile.delete_pin_ph"))}" value="${escapeHtml(activePin)}" ${dis} />
-            ${modalError ? `<div class="muted danger">${escapeHtml(modalError)}</div>` : ""}
+            ${modalError ? `<div class="banner danger" role="alert">${escapeHtml(modalError)}</div>` : ""}
             <div class="form-row">
               <button id="prof-del-confirm-btn" type="button" class="btn btn--danger" ${dis}>${escapeHtml(t("profile.delete_confirm_btn"))}</button>
               <button id="prof-del-cancel-btn" type="button" class="btn btn--ghost" ${dis}>${escapeHtml(t("common.cancel"))}</button>
@@ -1975,6 +2151,8 @@ async function openProfileExportDialog(
     let mode: "recovery" | "passphrase" = "recovery";
     let pinVal = (initialPin ?? "").trim();
     let passphraseVal = "";
+    // v0.41: "Include browsing history" (default on) when history.v1 is on.
+    let includeHistory = true;
     let needsPin = !pinVal && Date.now() >= state.passwordsReauthUntilMs;
     let busy = false;
     let modalError = "";
@@ -2057,6 +2235,11 @@ async function openProfileExportDialog(
                 ? `<div class="form-row"><input id="prof-exp-pin" class="input pin" type="password" inputmode="numeric" maxlength="6" placeholder="${escapeHtml(t("profile.export_pin_ph"))}" value="${escapeHtml(pinVal)}" ${dis} /></div>`
                 : ""
             }
+            ${
+              isHistoryV1Enabled()
+                ? `<label class="kb-tel-toggle"><input id="prof-exp-include-history" type="checkbox" ${includeHistory ? "checked" : ""} ${dis} /><span>${escapeHtml(t("history.export_include"))}</span></label>`
+                : ""
+            }
             ${modalError ? `<div class="banner danger">${escapeHtml(modalError)}</div>` : ""}
             <div class="form-row">
               <button id="prof-exp-submit-btn" type="button" class="btn btn--primary" ${dis}>
@@ -2071,6 +2254,9 @@ async function openProfileExportDialog(
 
       overlay.querySelector("#prof-exp-close-btn")?.addEventListener("click", () => {
         if (!busy) cleanup({ cancelled: true });
+      });
+      overlay.querySelector("#prof-exp-include-history")?.addEventListener("change", (ev) => {
+        includeHistory = (ev.target as HTMLInputElement).checked;
       });
       overlay.querySelector("#prof-exp-cancel-btn")?.addEventListener("click", () => {
         if (!busy) cleanup({ cancelled: true });
@@ -2092,6 +2278,8 @@ async function openProfileExportDialog(
         if (pEl) passphraseVal = pEl.value;
         const pinEl = overlay.querySelector("#prof-exp-pin") as HTMLInputElement | null;
         if (pinEl) pinVal = pinEl.value.trim();
+        const histEl = overlay.querySelector("#prof-exp-include-history") as HTMLInputElement | null;
+        if (histEl) includeHistory = histEl.checked;
       };
       overlay.querySelector("#prof-exp-submit-btn")?.addEventListener("click", async () => {
         if (busy) return;
@@ -2111,6 +2299,7 @@ async function openProfileExportDialog(
         renderDialog();
         const res = await sidecarExportProfile(profileId, {
           ...(pinVal ? { pin: pinVal } : {}),
+          ...(isHistoryV1Enabled() ? { includeHistory } : {}),
           ...(mode === "passphrase"
             ? { passphrase: passphraseVal.trim() }
             : { useRecoveryCode: true }),
@@ -2239,6 +2428,14 @@ let profileAuthGeneration = 0;
 
 async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
   profileAuthGeneration += 1;
+  // v0.41: history caches belong to one profile; reload per-profile history settings.
+  void syncHistoryAfterProfileChange(unlocked);
+  // v0.42: per-profile onboarding record (checklist, whatsnew); cleared while locked or in a guest session.
+  if (isOnboardingV2Enabled()) {
+    void loadProfileOnboardingState().then(() => {
+      if (!state.activeDetail && !state.showKnowledgeView && !state.showBrainView) renderViewportRegion();
+    });
+  }
   const activeProfileId = unlocked ? (state.knowledge.profile?.active_profile?.id ?? null) : null;
   void apiSetNotificationsActiveProfile(activeProfileId).then(async () => {
     // Locking or unlocking starts a fresh session: everything received so far counts as seen,
@@ -3762,6 +3959,42 @@ async function initApp(): Promise<void> {
     }
   });
 
+  registerHistoryViewActions({
+    onOpenUrl: (url, title, newTab) => {
+      const cur = state.activeDetail?.conversation;
+      if (newTab && cur && cur.origin !== "settings" && cur.origin !== "news_settings" && cur.origin !== "mail") {
+        void handleOpenUrlAsTab(url, title || extractDomain(url), false, "suggestion");
+      } else {
+        void startDirectBrowsing(url, title || undefined, "suggestion");
+      }
+    },
+    onRerunQuery: (query, route) => {
+      void executeHistorySuggestRoute({
+        kind: "history_query",
+        label: query,
+        destination: "",
+        privacy: t("privacy.local_only"),
+        leaves_machine: false,
+        query,
+        history_route: route,
+      });
+    },
+    onReopenClosed: (item) => {
+      void (async () => {
+        if (typeof item.id === "number") {
+          await sidecarHistoryDelete("closed", [item.id]);
+        }
+        await reopenClosedTabItem({ url: item.url || "", title: item.title, conversation_id: item.conversation_id });
+      })();
+    },
+    onOpenSettings: () => {
+      state.settingsAccordionOpen.history = true;
+      void openSettingsConversation("settings-manual");
+    },
+    onWebviewSync: () => scheduleWebviewLayoutSync(),
+    onToast: (msg) => showAppToast(msg, "info"),
+  });
+
   bindKeyboardShortcuts({
     onOpenHome: () => {
       resetToNewConversation(false);
@@ -3791,6 +4024,20 @@ async function initApp(): Promise<void> {
     },
     onNewTab: () => {
       void handleCreateNewTab();
+    },
+    onReopenClosedTab: () => {
+      if (!isHistoryV1Enabled()) {
+        // Pre-v0.41 behaviour: Mod+Shift+T opened a new tab.
+        void handleCreateNewTab();
+        return;
+      }
+      void handleReopenClosedTab();
+    },
+    onOpenHistory: () => {
+      if (!isHistoryV1Enabled()) return false;
+      if (isHistoryViewOpen()) closeHistoryView();
+      else openHistoryView();
+      return true;
     },
     onCloseTab: () => {
       void handleCloseOrArchiveShortcut(false);
@@ -3859,6 +4106,13 @@ async function initApp(): Promise<void> {
       }
     },
     onEscape: () => {
+      if (state.addressSuggestOpen) {
+        closeAddressSuggest({ revertInline: true });
+        return;
+      }
+      if (handleHistoryEscape()) {
+        return;
+      }
       if (state.whisperPromptModalOpen) {
         closeWhisperSetupModal(getAudioUiCallbacks());
         return;
@@ -3892,8 +4146,20 @@ async function initApp(): Promise<void> {
         return;
       }
       if (state.profilePromptOpen) {
+        if (isOnboardingV2Enabled() && isOnboardingV2FlowOpen()) {
+          onboardingV2HandleEscape();
+          scheduleWebviewLayoutSync();
+          return;
+        }
         if (state.onboardingStep === "models") {
           finishOnboardingModelSetup();
+        } else if (isGuestSession() && state.onboardingStep === "welcome") {
+          // A guest who opened Create from the session keeps the session (and its chats) on Escape.
+          state.onboardingStep = null;
+          state.profilePromptOpen = false;
+          state.profilePromptDismissed = true;
+          renderProfilePromptOrOnboarding();
+          scheduleWebviewLayoutSync();
         } else if (
           isLockScreenEnabled() &&
           (state.knowledge.profile?.profiles.length ?? 0) > 0 &&
@@ -5382,7 +5648,8 @@ async function ensureSystemConversationsAndRefreshLists(): Promise<void> {
 }
 
 async function refreshLists(): Promise<void> {
-  if (isGuestSession()) {
+  // v0.42 SATZ-54: guest, demo and startup-lock onboarding never list saved conversations or bookmarks.
+  if (isGuestSession() || isNoProfileUnlockedShell()) {
     state.conversations = await apiListConversations("guest");
     state.bookmarks = [];
     return;
@@ -5780,6 +6047,7 @@ function renderAllRegions(): void {
   renderWorkspaceRegions();
   renderStatusLine();
   renderCommandBarOverlay(getStartScreenActions());
+  renderHistoryView();
   renderComposeModalRegion();
   renderFeedbackModalRegion();
   renderPostUnlockGlassOverlay();
@@ -6280,13 +6548,13 @@ function renderRailRegion(): void {
       scheduleWebviewLayoutSync();
     },
     onOpenBookmark: (url) => {
-      void startDirectBrowsing(url);
+      void startDirectBrowsing(url, undefined, "bookmark");
     },
     onOpenBookmarkInNewTab: (url, title) => {
       if (state.activeDetail && state.activeDetail.conversation.origin !== "mail") {
-        void handleOpenUrlAsTab(url, title || extractDomain(url), false);
+        void handleOpenUrlAsTab(url, title || extractDomain(url), false, "bookmark");
       } else {
-        void startDirectBrowsing(url, title);
+        void startDirectBrowsing(url, title, "bookmark");
       }
     },
     onBookmarkCurrent: () => {
@@ -6300,6 +6568,11 @@ function renderRailRegion(): void {
     onReorderBookmarks: (bookmarkIds) => {
       renderRailRegion();
       void apiReorderBookmarks(bookmarkIds);
+    },
+    onOpenHistoryView: () => {
+      state.profileMenuOpen = false;
+      renderRailRegion();
+      openHistoryView();
     },
     onOpenBrainView: () => {
       void handleToggleBrainView();
@@ -6317,6 +6590,16 @@ function renderRailRegion(): void {
     onOpenProfileUnlock: () => {
       state.profilePromptDismissed = false;
       state.onboardingStep = null;
+      if (isGuestSession() && (state.knowledge.profile?.profiles.length ?? 0) === 0) {
+        // v0.42 D4: 0 profiles, guest session: create a profile from here and offer to keep the chats.
+        state.onboardingStep = "welcome";
+        state.onboardingMode = "create";
+        state.profilePromptOpen = true;
+        renderProfilePromptOrOnboarding();
+        renderRailRegion();
+        scheduleWebviewLayoutSync();
+        return;
+      }
       if (isGuestSession()) {
         enterLockedState("startup");
         return;
@@ -6707,10 +6990,14 @@ function renderTopBarRegion(): void {
     onNavTab: (tabId, action) => {
       void apiControlTab(tabId, action);
     },
-    onNavigateAddress: (tabId, rawVal) => {
+    onNavigateAddress: (tabId, rawVal, navOpts) => {
       void (async () => {
         if (!state.activeDetail) return;
         const targetUrl = normalizeUrl(rawVal);
+        if (isSearchLikeAddressInput(rawVal)) {
+          // v0.41: address text that became a search is also a web_search query.
+          void sidecarHistoryRecordQuery(rawVal, "web_search", state.activeDetail.conversation.id);
+        }
         recordClientTelemetry("nav", "address_bar", {
           metrics: { domain: extractDomain(targetUrl) },
         });
@@ -6724,7 +7011,7 @@ function renderTopBarRegion(): void {
           weight: 2.5,
           provenance: "user_typed",
         });
-        await apiNavigateTab(tabId, targetUrl);
+        await apiNavigateTab(tabId, targetUrl, navOpts?.navSource ?? "typed");
         state.activeDetail = await apiGetConversation(
           state.activeDetail.conversation.id
         );
@@ -6738,6 +7025,13 @@ function renderTopBarRegion(): void {
           void apiFocusWebview(tabId);
         }
       })();
+    },
+    onSwitchToTab: (tabId) => {
+      if (!state.activeDetail?.tabs.some((tb) => tb.id === tabId && tb.is_open)) return;
+      state.compareMode = false;
+      state.activeTabId = tabId;
+      syncDefaultAgentRailForActiveView();
+      renderWorkspaceRegions();
     },
     onTranslateTab: (tabId, force = false) => {
       void handleTranslateTab(tabId, force);
@@ -6943,6 +7237,7 @@ async function refreshTelemetrySummaryState(): Promise<void> {
 }
 
 async function loadSettingsPanelData(forceModelSync = false): Promise<void> {
+  if (isHistoryV1Enabled()) await loadHistorySettings();
   const today = getLocalDateString();
   const tzOffsetMin = getLocalTzOffsetMinutes();
   const [kb, docRoles, mCfg, gStatus, dStatus, pol, provReg, trCfg, telSum, evalSum, lockCfg, persCfg] = await Promise.all([
@@ -7843,6 +8138,9 @@ function getKnowledgeActions(): KnowledgeActions {
   return {
       onReplayTour: () => {
         startOnboardingTourFromHome();
+      },
+      onSetupAgain: () => {
+        void openOnboardingSetupAgain();
       },
       onOpenOnboarding: () => {
         state.profilePromptDismissed = false;
@@ -9287,6 +9585,9 @@ function bindToolbarEvents(viewport: HTMLElement): void {
         const tabId = el.getAttribute("data-address-tab");
         if (tabId && state.activeDetail) {
           const targetUrl = normalizeUrl(el.value);
+          if (isSearchLikeAddressInput(el.value)) {
+            void sidecarHistoryRecordQuery(el.value, "web_search", state.activeDetail.conversation.id);
+          }
           void sidecarLogBehaviorEvent({
             event_type: "typed_url",
             domain: extractDomain(targetUrl),
@@ -9297,7 +9598,7 @@ function bindToolbarEvents(viewport: HTMLElement): void {
             weight: 2.5,
             provenance: "user_typed",
           });
-          await apiNavigateTab(tabId, targetUrl);
+          await apiNavigateTab(tabId, targetUrl, "typed");
           state.activeDetail = await apiGetConversation(
             state.activeDetail.conversation.id
           );
@@ -10301,6 +10602,9 @@ function getChatActions() {
           if (res.refresh_hints?.includes("passwords")) {
             await refreshPasswordsManagerState();
           }
+          if (res.refresh_hints?.includes("history")) {
+            await refreshHistoryView();
+          }
           if (res.refresh_hints?.includes("notifications")) {
             await refreshNotificationSettingsAndPerms();
             const curTab = state.activeDetail?.tabs.find((tb) => tb.id === state.activeTabId && tb.kind === "site");
@@ -11275,6 +11579,7 @@ async function selectConversation(
 }
 
 function handleToggleCommandBar(): void {
+  signalOnboardingChecklist("command_bar");
   if (
     !state.activeDetail &&
     !state.showBrainView &&
@@ -11474,6 +11779,108 @@ function getStartScreenActions() {
   };
 }
 
+/** v0.41: history route recorded for an executed command bar route (null: not a query). */
+function historyRouteForCommand(route: CommandBarRoute): HistoryQueryRoute | null {
+  switch (route.kind) {
+    case "ask_model":
+    case "url_and_question":
+      return "ask";
+    case "search_brain":
+      return "brain";
+    case "search_news":
+      return "news";
+    case "search_mail":
+      return "mail";
+    case "run_command":
+      return "command";
+    default:
+      return null;
+  }
+}
+
+function recordCommandRouteQuery(route: CommandBarRoute, raw: string): void {
+  if (!isHistoryV1Enabled()) return;
+  const histRoute = historyRouteForCommand(route);
+  if (!histRoute) return;
+  const text =
+    route.kind === "ask_model"
+      ? (route.question ?? raw)
+      : route.kind === "url_and_question" || route.kind === "run_command"
+        ? raw
+        : (route.query ?? raw);
+  if (text.trim()) void sidecarHistoryRecordQuery(text.trim(), histRoute);
+}
+
+/** v0.41: Enter on a history / suggestion row (command bar and start bar). */
+async function executeHistorySuggestRoute(route: CommandBarRoute): Promise<void> {
+  // v0.42 ob.checklist "Find anything you visited": the first accepted history suggestion completes it.
+  signalOnboardingChecklist("history");
+  if (route.kind === "open_tab" && route.tab_id) {
+    const cid = route.conversation_id;
+    if (state.activeDetail?.tabs.some((tb) => tb.id === route.tab_id && tb.is_open)) {
+      state.showBrainView = false;
+      state.showKnowledgeView = false;
+      state.compareMode = false;
+      state.activeTabId = route.tab_id;
+      syncDefaultAgentRailForActiveView();
+      renderAllRegions();
+      return;
+    }
+    if (cid) {
+      await selectConversation(cid, { targetTabId: route.tab_id });
+      return;
+    }
+  }
+  if ((route.kind === "history_url" || route.kind === "bookmark" || route.kind === "open_tab") && route.url) {
+    await startDirectBrowsing(route.url, route.title || undefined, route.kind === "bookmark" ? "bookmark" : "suggestion");
+    return;
+  }
+  const q = (route.query || route.label || "").trim();
+  if (!q) return;
+  const histRoute: HistoryQueryRoute =
+    route.kind === "remote_suggestion" ? "web_search" : (route.history_route ?? "ask");
+  if (histRoute === "web_search") {
+    void sidecarHistoryRecordQuery(q, "web_search");
+    await startDirectBrowsing(buildEngineSearchUrl(q), q, "suggestion");
+    return;
+  }
+  if (histRoute === "notes") {
+    void sidecarHistoryRecordQuery(q, "notes");
+    state.notesSearchQuery = q;
+    await openNotesWorkspace();
+    return;
+  }
+  const base = rankCommandBarRoutes(q);
+  const wantKind: CommandBarRoute["kind"] =
+    histRoute === "brain"
+      ? "search_brain"
+      : histRoute === "news"
+        ? "search_news"
+        : histRoute === "mail"
+          ? "search_mail"
+          : histRoute === "command"
+            ? "run_command"
+            : "ask_model";
+  let rerun = base.find((r) => r.kind === wantKind);
+  if (!rerun && histRoute === "ask") {
+    rerun = base.find((r) => r.kind === "url_and_question");
+  }
+  if (!rerun) {
+    rerun =
+      wantKind === "search_brain" || wantKind === "search_news" || wantKind === "search_mail"
+        ? { kind: wantKind, label: q, destination: "", privacy: t("privacy.local_only"), leaves_machine: false, query: q }
+        : base.find((r) => r.kind === "ask_model") ?? {
+            kind: "ask_model",
+            label: q,
+            destination: "",
+            privacy: t("privacy.local_only"),
+            leaves_machine: false,
+            question: q,
+          };
+  }
+  await handleExecuteCommandRoute(rerun, q);
+}
+
 async function handleExecuteCommandRoute(
   route: CommandBarRoute,
   raw: string
@@ -11482,8 +11889,24 @@ async function handleExecuteCommandRoute(
   state.commandModelMenuOpen = null;
   renderCommandBarOverlay(getStartScreenActions());
 
+  if (
+    route.kind === "history_url" ||
+    route.kind === "history_query" ||
+    route.kind === "open_tab" ||
+    route.kind === "bookmark" ||
+    route.kind === "remote_suggestion"
+  ) {
+    await executeHistorySuggestRoute(route);
+    return;
+  }
+  recordCommandRouteQuery(route, raw);
+
   if (route.kind === "run_command") {
     const cid = route.command_id;
+    if (cid === "history") {
+      openHistoryView();
+      return;
+    }
     if (cid === "home" || cid === "new_conversation") {
       resetToNewConversation();
       return;
@@ -11525,7 +11948,7 @@ async function handleExecuteCommandRoute(
       weight: 2.5,
       provenance: "user_typed",
     });
-    await startDirectBrowsing(route.url);
+    await startDirectBrowsing(route.url, undefined, "typed");
     return;
   }
 
@@ -11655,6 +12078,9 @@ async function handleExecuteCommandRoute(
 
 async function handleStartSubmission(raw: string): Promise<void> {
   const parsed = classifyStartInput(raw);
+  if (parsed.kind !== "url_only" && raw.trim() && isHistoryV1Enabled()) {
+    void sidecarHistoryRecordQuery(raw.trim(), "ask");
+  }
   if (parsed.kind === "url_only" && parsed.url) {
     void sidecarLogBehaviorEvent({
       event_type: "typed_url",
@@ -11666,7 +12092,7 @@ async function handleStartSubmission(raw: string): Promise<void> {
       weight: 2.5,
       provenance: "user_typed",
     });
-    await startDirectBrowsing(parsed.url);
+    await startDirectBrowsing(parsed.url, undefined, "typed");
     return;
   }
 
@@ -11700,7 +12126,7 @@ async function handleStartSubmission(raw: string): Promise<void> {
   await handleSendChatMessage(question);
 }
 
-async function startDirectBrowsing(rawUrl: string, tabTitle?: string): Promise<void> {
+async function startDirectBrowsing(rawUrl: string, tabTitle?: string, navSource?: NavSource): Promise<void> {
   const url = normalizeUrl(rawUrl);
   const domain = extractDomain(url);
   recordClientTelemetry("nav", "direct_open", {
@@ -11708,7 +12134,7 @@ async function startDirectBrowsing(rawUrl: string, tabTitle?: string): Promise<v
   });
   const cleanTitle = (tabTitle || "").trim();
   const conv = await apiCreateConversation(domain, "direct");
-  const tab = await apiOpenTab(conv.id, url, cleanTitle || domain);
+  const tab = await apiOpenTab(conv.id, url, cleanTitle || domain, undefined, navSource);
   markTabOpening(tab.id);
   state.activeDetail = await apiGetConversation(conv.id);
   state.showBrainView = false;
@@ -11765,6 +12191,72 @@ async function handleRecaptureAllTabs(): Promise<void> {
   await apiCaptureOpenTabs(convId);
   state.activeDetail = await apiGetConversation(convId);
   renderAllRegions();
+}
+
+/** v0.41: Mod+Shift+T and "Recently closed" rows reopen a closed tab in its conversation, else the current one. */
+async function reopenClosedTabItem(item: { url: string; title: string; conversation_id?: string }): Promise<void> {
+  if (!item.url) return;
+  const cid = item.conversation_id || "";
+  const conv = cid ? state.conversations.find((c) => c.id === cid && c.status !== "archived") : undefined;
+  const reusable =
+    conv && conv.origin !== "settings" && conv.origin !== "news_settings" && conv.origin !== "mail";
+  if (reusable && conv) {
+    if (state.activeDetail?.conversation.id !== conv.id) {
+      await selectConversation(conv.id, { skipRender: true });
+    }
+    await handleOpenUrlAsTab(item.url, item.title || extractDomain(item.url), true);
+    return;
+  }
+  const cur = state.activeDetail?.conversation;
+  if (cur && cur.origin !== "settings" && cur.origin !== "news_settings" && cur.origin !== "mail") {
+    await handleOpenUrlAsTab(item.url, item.title || extractDomain(item.url), true);
+    return;
+  }
+  await startDirectBrowsing(item.url, item.title || undefined);
+}
+
+async function handleReopenClosedTab(): Promise<void> {
+  if (isAppLocked()) return;
+  if (isGuestSession()) {
+    showAppToast(t("history.reopened_none"), "info");
+    return;
+  }
+  const item = await sidecarHistoryPopClosedTab();
+  if (!item) {
+    showAppToast(t("history.reopened_none"), "info");
+    return;
+  }
+  await reopenClosedTabItem(item);
+}
+
+/** v0.41 M7: one-time legacy `history_log` copy, only for an install with exactly one profile. */
+let legacyHistoryBootstrapTried = false;
+async function maybeBootstrapLegacyHistory(): Promise<void> {
+  if (legacyHistoryBootstrapTried || !isHistoryV1Enabled() || isAppLocked() || isGuestSession()) return;
+  const kb = await sidecarFetchKnowledge();
+  const profiles = kb?.profile?.profiles ?? [];
+  if (!kb?.profile?.unlocked || profiles.length === 0 || isAppLocked()) return;
+  legacyHistoryBootstrapTried = true;
+  if (profiles.length !== 1) return;
+  const pending = await sidecarHistoryBootstrapStatus();
+  if (!pending) return;
+  const rows = await apiExportLegacyHistory();
+  if (isAppLocked()) return;
+  await sidecarHistoryBootstrapLegacy(rows, profiles.length);
+  clearHistorySuggestCaches();
+}
+
+/** v0.41: (re)load per-profile history state after unlock or a profile switch. */
+async function syncHistoryAfterProfileChange(unlocked: boolean): Promise<void> {
+  clearHistorySuggestCaches();
+  if (!unlocked) {
+    resetHistoryViewForLock();
+    return;
+  }
+  if (!isHistoryV1Enabled()) return;
+  await loadHistorySettings();
+  renderHistoryView();
+  void maybeBootstrapLegacyHistory();
 }
 
 async function handleCreateNewTab(): Promise<void> {
@@ -12031,7 +12523,7 @@ async function executeClientTabCommands(
     if (c.cmd === "navigate" && c.url) {
       await apiNavigateAndCaptureTab(targetTid, c.url, 2400).catch(() => null);
     } else if (c.cmd === "control" && c.action) {
-      await apiControlTab(targetTid, c.action).catch(() => null);
+      await apiControlTab(targetTid, c.action, "agent").catch(() => null);
     } else if (c.cmd === "action") {
       await apiExecuteTabAction(targetTid, {
         expected_origin: c.expected_origin,
@@ -12085,14 +12577,17 @@ async function refreshTabsAndActivateAdded(cid: string): Promise<void> {
 async function handleOpenUrlAsTab(
   url: string,
   title: string,
-  activate = true
+  activate = true,
+  navSource?: NavSource
 ): Promise<void> {
   if (!state.activeDetail) return;
   const convId = state.activeDetail.conversation.id;
   const tab = await apiOpenTab(
     convId,
     url,
-    title || extractDomain(url)
+    title || extractDomain(url),
+    undefined,
+    navSource
   );
   markTabOpening(tab.id);
   state.activeDetail = await apiGetConversation(convId);

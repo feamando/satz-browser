@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { extractDomain, isGuestSession, state } from "./state";
+import { extractDomain, isGuestSession, isHistoryV1Enabled, state } from "./state";
 import { deviceAuthErrorMessage, deviceAuthRemove, devicePromptForPin } from "./device_unlock";
 import type {
   AgentTaskCard,
@@ -13,6 +13,19 @@ import type {
   BrainProposalItem,
   BrainSearchResponse,
   BrowserTab,
+  HistoryClearCounts,
+  HistoryClearKind,
+  HistoryClearRange,
+  HistoryClosedTab,
+  HistoryImportResult,
+  HistoryImportSource,
+  HistoryListResponse,
+  HistoryQueryRoute,
+  HistorySegment,
+  HistorySettings,
+  HistorySuggestItem,
+  HistorySuggestResponse,
+  NavSource,
   ChatEmailCard,
   ChatImageAttachment,
   ChatMessage,
@@ -562,13 +575,15 @@ export async function apiOpenTab(
   conversationId: string,
   url: string,
   title?: string,
-  kind?: TabKind
+  kind?: TabKind,
+  navSource?: NavSource
 ): Promise<BrowserTab> {
   return await invoke<BrowserTab>("open_tab", {
     conversationId,
     url,
     title: title ?? null,
     kind: kind ?? null,
+    navSource: navSource ?? null,
   });
 }
 
@@ -578,9 +593,10 @@ export async function apiCloseTab(tabId: string): Promise<void> {
 
 export async function apiNavigateTab(
   tabId: string,
-  url: string
+  url: string,
+  navSource?: NavSource
 ): Promise<BrowserTab> {
-  return await invoke<BrowserTab>("navigate_tab", { tabId, url });
+  return await invoke<BrowserTab>("navigate_tab", { tabId, url, navSource: navSource ?? null });
 }
 
 export async function apiNavigateAndCaptureTab(
@@ -716,9 +732,10 @@ export async function apiFindInTab(
 
 export async function apiControlTab(
   tabId: string,
-  action: "back" | "forward" | "reload"
+  action: "back" | "forward" | "reload",
+  navSource?: NavSource
 ): Promise<void> {
-  await invoke("control_tab", { tabId, action });
+  await invoke("control_tab", { tabId, action, navSource: navSource ?? null });
 }
 
 export async function apiFocusWebview(target?: string | null): Promise<void> {
@@ -1471,7 +1488,7 @@ async function postProfileAuthWithProgress(
 
 export async function sidecarExportProfile(
   profileId?: string,
-  opts?: string | { pin?: string; passphrase?: string; useRecoveryCode?: boolean }
+  opts?: string | { pin?: string; passphrase?: string; useRecoveryCode?: boolean; includeHistory?: boolean }
 ): Promise<{
   ok: boolean;
   reauth_required?: boolean;
@@ -1499,6 +1516,7 @@ export async function sidecarExportProfile(
           ...(optObj.pin ? { pin: optObj.pin } : {}),
           ...(optObj.passphrase ? { passphrase: optObj.passphrase } : {}),
           ...(optObj.useRecoveryCode ? { use_recovery_code: true } : {}),
+          ...(typeof optObj.includeHistory === "boolean" ? { include_history: optObj.includeHistory } : {}),
         }),
       },
       60000
@@ -4939,6 +4957,226 @@ export async function sidecarLogBehaviorEvent(payload: {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v0.41 Browsing History & Autosuggest (CONTRACT.md §2, §3, §4)
+// Every helper short-circuits (no request) while locked, in a guest session,
+// or with the `history.v1` flag off. Reads return empty results instead of errors.
+// ---------------------------------------------------------------------------
+
+/** True when no history request may be made (lock, guest, flag off). */
+export function isHistoryRequestBlocked(): boolean {
+  return !isHistoryV1Enabled() || Boolean(state.lock.locked) || isGuestSession();
+}
+
+const EMPTY_SUGGEST: HistorySuggestResponse = { inline: null, items: [] };
+
+async function historyGetJson<T>(path: string, params: Record<string, string>, signal?: AbortSignal, timeoutMs = 4000): Promise<T | null> {
+  if (isHistoryRequestBlocked()) return null;
+  const qs = new URLSearchParams(params).toString();
+  try {
+    const res = await sidecarFetch(`${path}${qs ? `?${qs}` : ""}`, signal ? { signal } : {}, signal ? undefined : timeoutMs);
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function historyPostJson<T>(path: string, body: Record<string, unknown>, timeoutMs = 8000): Promise<T | null> {
+  if (isHistoryRequestBlocked()) return null;
+  try {
+    const res = await sidecarFetch(
+      path,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      timeoutMs
+    );
+    const data = (await res.json().catch(() => null)) as T | null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/** `POST /history/query`: fire-and-forget; skipped for settings origins and ephemeral conversations. */
+export async function sidecarHistoryRecordQuery(
+  query: string,
+  route: HistoryQueryRoute,
+  conversationId?: string | null
+): Promise<void> {
+  const q = (query || "").trim();
+  if (!q || isHistoryRequestBlocked()) return;
+  const origin = state.activeDetail?.conversation.origin ?? "";
+  const ephemeral = Boolean(state.activeDetail?.conversation.ephemeral);
+  if (ephemeral || origin === "settings" || origin === "news_settings") return;
+  await historyPostJson("/history/query", {
+    query: q.slice(0, 500),
+    route,
+    ...(conversationId ? { conversation_id: conversationId } : {}),
+    origin,
+    ephemeral,
+  }, 2000);
+}
+
+export async function sidecarHistorySuggest(
+  q: string,
+  context: "command" | "address" | "start",
+  opts?: { limit?: number; conversationId?: string; mailContext?: boolean; signal?: AbortSignal }
+): Promise<HistorySuggestResponse> {
+  const params: Record<string, string> = { q, context, limit: String(opts?.limit ?? 8) };
+  if (opts?.conversationId) params.conversation_id = opts.conversationId;
+  if (opts?.mailContext) params.mail_context = "1";
+  const data = await historyGetJson<HistorySuggestResponse>("/history/suggest", params, opts?.signal);
+  if (!data || !Array.isArray(data.items)) return { ...EMPTY_SUGGEST };
+  return { inline: data.inline ?? null, items: data.items, took_ms: data.took_ms, skipped: data.skipped };
+}
+
+export async function sidecarHistoryTop(limit = 50): Promise<HistorySuggestItem[]> {
+  const data = await historyGetJson<{ items?: HistorySuggestItem[] }>("/history/top", { limit: String(limit) });
+  return Array.isArray(data?.items) ? data!.items! : [];
+}
+
+export async function sidecarHistoryHide(kind: "url" | "query", id: number): Promise<boolean> {
+  const data = await historyPostJson<{ ok?: boolean }>("/history/hide", { kind, id });
+  return Boolean(data?.ok);
+}
+
+export async function sidecarHistoryList(opts: {
+  segment: HistorySegment;
+  q?: string;
+  beforeTs?: number | null;
+  limit?: number;
+  host?: string;
+}): Promise<HistoryListResponse> {
+  const params: Record<string, string> = { segment: opts.segment, limit: String(opts.limit ?? 100) };
+  if (opts.q) params.q = opts.q;
+  if (opts.beforeTs) params.before_ts = String(opts.beforeTs);
+  if (opts.host) params.host = opts.host;
+  const data = await historyGetJson<HistoryListResponse>("/history/list", params);
+  if (!data || !Array.isArray(data.items)) return { items: [], next_before_ts: null };
+  return { items: data.items, next_before_ts: data.next_before_ts ?? null, skipped: data.skipped };
+}
+
+export async function sidecarHistoryDelete(
+  kind: "url" | "query" | "visit" | "closed",
+  ids: number[]
+): Promise<number> {
+  const data = await historyPostJson<{ ok?: boolean; removed?: number }>("/history/delete", { kind, ids });
+  return data?.ok ? Number(data.removed ?? 0) : 0;
+}
+
+export async function sidecarHistoryForgetSite(host: string): Promise<{ ok: boolean; site?: string; removed?: Record<string, number> }> {
+  const data = await historyPostJson<{ ok?: boolean; site?: string; removed?: Record<string, number> }>("/history/forget_site", { host });
+  return { ok: Boolean(data?.ok), site: data?.site, removed: data?.removed };
+}
+
+export async function sidecarHistoryClear(
+  range: HistoryClearRange,
+  kinds: HistoryClearKind[]
+): Promise<{ ok: boolean; removed?: Partial<HistoryClearCounts> }> {
+  const data = await historyPostJson<{ ok?: boolean; removed?: Partial<HistoryClearCounts> }>("/history/clear", { range, kinds });
+  return { ok: Boolean(data?.ok), removed: data?.removed };
+}
+
+export async function sidecarHistoryClearPreview(
+  range: HistoryClearRange,
+  kinds: HistoryClearKind[]
+): Promise<HistoryClearCounts | null> {
+  const data = await historyGetJson<{ counts?: Partial<HistoryClearCounts> }>("/history/clear_preview", {
+    range,
+    kinds: kinds.join(","),
+  });
+  if (!data?.counts) return null;
+  return {
+    pages: Number(data.counts.pages ?? 0),
+    visits: Number(data.counts.visits ?? 0),
+    queries: Number(data.counts.queries ?? 0),
+    closed: Number(data.counts.closed ?? 0),
+  };
+}
+
+export async function sidecarHistoryPopClosedTab(): Promise<HistoryClosedTab | null> {
+  const data = await historyPostJson<{ item?: HistoryClosedTab | null }>("/history/closed_tab/pop", {});
+  return data?.item && data.item.url ? data.item : null;
+}
+
+export async function sidecarHistoryGetSettings(): Promise<HistorySettings | null> {
+  const data = await historyGetJson<HistorySettings>("/history/settings", {});
+  if (!data || typeof data.enabled !== "boolean") return null;
+  return data;
+}
+
+/** UI-only writer (no chat tool writes `history.*` / `search.*`). */
+export async function sidecarHistorySetSettings(patch: Partial<HistorySettings>): Promise<HistorySettings | null> {
+  const data = await historyPostJson<{ ok?: boolean; settings?: HistorySettings }>("/history/settings", patch as Record<string, unknown>);
+  return data?.ok && data.settings ? data.settings : null;
+}
+
+export async function sidecarHistoryRemoteSuggest(
+  q: string,
+  opts?: { signal?: AbortSignal; mailContext?: boolean }
+): Promise<{ items: string[]; engine: string }> {
+  const params: Record<string, string> = { q };
+  if (opts?.mailContext) params.mail_context = "1";
+  const data = await historyGetJson<{ items?: unknown[]; engine?: string }>("/history/remote_suggest", params, opts?.signal);
+  const items = Array.isArray(data?.items) ? data!.items!.map((x) => String(x)).filter(Boolean) : [];
+  return { items, engine: String(data?.engine ?? "") };
+}
+
+export async function sidecarHistoryImportSources(): Promise<HistoryImportSource[]> {
+  const data = await historyGetJson<{ sources?: HistoryImportSource[] }>("/history/import/sources", {});
+  return Array.isArray(data?.sources) ? data!.sources! : [];
+}
+
+export async function sidecarHistoryImport(
+  req: { source_id: string } | { browser: string; path: string }
+): Promise<HistoryImportResult> {
+  const data = await historyPostJson<HistoryImportResult>("/history/import", req as Record<string, unknown>, 120000);
+  return data ?? { ok: false, error: "unavailable" };
+}
+
+export async function sidecarHistoryBootstrapStatus(): Promise<boolean> {
+  const data = await historyGetJson<{ pending?: boolean }>("/history/bootstrap_status", {});
+  return Boolean(data?.pending);
+}
+
+export async function sidecarHistoryBootstrapLegacy(
+  rows: Array<{ url: string; title: string; visited_at: number; conversation_id: string }>,
+  profileCount: number
+): Promise<{ ok: boolean; imported?: number; skipped?: string }> {
+  const data = await historyPostJson<{ ok?: boolean; imported?: number; skipped?: string }>(
+    "/history/bootstrap_legacy",
+    { rows, profile_count: profileCount },
+    60000
+  );
+  return { ok: Boolean(data?.ok), imported: data?.imported, skipped: data?.skipped };
+}
+
+/** `capture_tab_snapshot` (Rust): PNG data URL of the visible viewport, or null. Never stored. */
+export async function apiCaptureTabSnapshot(tabId: string): Promise<string | null> {
+  if (isHistoryRequestBlocked()) return null;
+  try {
+    const res = await invoke<string | null>("capture_tab_snapshot", { tabId });
+    return typeof res === "string" && res.startsWith("data:image/") ? res : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `export_legacy_history` (Rust): legacy `history_log` rows for the one-time single-profile bootstrap. */
+export async function apiExportLegacyHistory(): Promise<Array<{ url: string; title: string; visited_at: number; conversation_id: string }>> {
+  if (isHistoryRequestBlocked()) return [];
+  try {
+    const rows = await invoke<Array<{ url: string; title: string; visited_at: number; conversation_id: string }>>("export_legacy_history");
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function sidecarCaptureFailureEval(payload: {
   user_msg: string;
   bad_assistant_answer: string;
@@ -7558,3 +7796,103 @@ export async function apiLockMonitorAckFlush(token: string): Promise<boolean> {
   }
 }
 
+
+// ---------- v0.42 Onboarding Refresh (sidecar routes in sidecar/satz_onboarding.py, NOTES_v0.42.md) ----------
+
+async function onboardingJson<T>(path: string, init?: RequestInit): Promise<T | null> {
+  try {
+    const res = await sidecarFetch(path, init);
+    const body = (await res.json().catch(() => null)) as T | null;
+    return body;
+  } catch {
+    return null;
+  }
+}
+
+function onboardingPost(body: unknown): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  };
+}
+
+/** `GET /profile/onboarding`; `available: false` while locked or in a guest session. */
+export async function sidecarGetProfileOnboarding(): Promise<import("./types").ProfileOnboardingResponse> {
+  const data = await onboardingJson<import("./types").ProfileOnboardingResponse>("/profile/onboarding", { method: "GET" });
+  if (!data) return { ok: false, available: false, onboarding: null, reason: "offline" };
+  return { ...data, onboarding: data.onboarding ?? null, available: Boolean(data.available) };
+}
+
+/** `POST /profile/onboarding` (ids only, never names or PINs). */
+export async function sidecarPostProfileOnboarding(patch: {
+  completed?: string[];
+  skipped?: string[];
+  checklist?: Record<string, "done" | "dismissed" | null>;
+  tour?: "offered" | "done" | "dismissed";
+  version?: number;
+  finished?: boolean;
+  reset?: boolean;
+  legacy_tour_done?: boolean;
+}): Promise<{ ok: boolean; onboarding?: import("./types").ProfileOnboardingRecord | null; error?: string }> {
+  const data = await onboardingJson<{ ok?: boolean; onboarding?: import("./types").ProfileOnboardingRecord; error?: string }>(
+    "/profile/onboarding",
+    onboardingPost(patch)
+  );
+  return { ok: Boolean(data?.ok), onboarding: data?.onboarding ?? null, error: data?.error };
+}
+
+export async function sidecarBookmarkImportSources(): Promise<import("./types").BookmarkImportSource[]> {
+  const data = await onboardingJson<{ sources?: import("./types").BookmarkImportSource[] }>("/bookmarks/import/sources", { method: "GET" });
+  return Array.isArray(data?.sources) ? data!.sources! : [];
+}
+
+export async function sidecarBookmarkImportParse(
+  req: { source_id: string } | { path: string; kind?: string; browser_label?: string }
+): Promise<import("./types").BookmarkImportParseResult> {
+  const data = await onboardingJson<import("./types").BookmarkImportParseResult>("/bookmarks/import/parse", onboardingPost(req));
+  return data ?? { ok: false, error: "unavailable" };
+}
+
+export async function sidecarPasswordImportGuides(): Promise<import("./types").PasswordImportGuide[]> {
+  const data = await onboardingJson<{ guides?: import("./types").PasswordImportGuide[] }>("/passwords/import/guide", { method: "GET" });
+  return Array.isArray(data?.guides) ? data!.guides! : [];
+}
+
+export async function sidecarOnboardingTopics(): Promise<import("./types").OnboardingTopic[]> {
+  const data = await onboardingJson<{ topics?: import("./types").OnboardingTopic[] }>("/onboarding/topics", { method: "GET" });
+  return Array.isArray(data?.topics) ? data!.topics! : [];
+}
+
+export async function sidecarOnboardingInterests(payload: {
+  topic_ids: string[];
+  labels?: Record<string, string>;
+  custom?: string[];
+}): Promise<{ ok: boolean; count?: number; error?: string }> {
+  const data = await onboardingJson<{ ok?: boolean; count?: number; error?: string }>("/onboarding/interests", onboardingPost(payload));
+  return { ok: Boolean(data?.ok), count: data?.count, error: data?.error };
+}
+
+/** Counts-only onboarding telemetry (`POST /onboarding/event`, closed allowlists; v1.md §2.7). */
+export async function sidecarOnboardingEvent(ev: {
+  event: string;
+  step?: string;
+  ms?: number;
+  kind?: string;
+  ok?: boolean;
+  item?: string;
+  state?: string;
+  stop?: string;
+}): Promise<void> {
+  await onboardingJson("/onboarding/event", onboardingPost(ev));
+}
+
+/** v0.42 D4: turn this guest session's ephemeral conversations into saved ones (Rust, one statement). */
+export async function apiKeepEphemeralConversations(): Promise<number> {
+  try {
+    const n = await invoke<number>("keep_ephemeral_conversations");
+    return Number(n ?? 0);
+  } catch {
+    return 0;
+  }
+}

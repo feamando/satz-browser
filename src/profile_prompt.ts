@@ -326,7 +326,7 @@ export function renderInlineProfileGateHtml(opts: {
             <button
               id="inline-create-submit-btn"
               type="button"
-              class="btn ${hasProfiles ?"" : "primary"}"
+              class="btn ${hasProfiles ?"" : "btn--primary"}"
               ${unlocking ? "disabled" : ""}
             >
               ${escapeHtml(unlocking ? t("profile.creating") : t("profile.create_unlock"))}

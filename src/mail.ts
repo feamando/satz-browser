@@ -1358,10 +1358,10 @@ function renderAcctBarHtml(
         <span>${escapeHtml(syncLabel)}</span>
         ${
           showOnboardingBtn
-            ? `<button id="mail-onboarding-toggle-btn" type="button" class="btn ${state.mailOnboardingOpen ?"primary" : ""}">${escapeHtml(t("mail.sort_10"))}</button>`
+            ? `<button id="mail-onboarding-toggle-btn" type="button" class="btn ${state.mailOnboardingOpen ?"btn--primary" : ""}">${escapeHtml(t("mail.sort_10"))}</button>`
             : ""
         }
-        <button id="mail-contacts-toggle-btn" type="button" class="btn ${state.mailContactsOpen ?"primary" : ""}" title="${escapeHtml(t("mail.contacts_title"))}">
+        <button id="mail-contacts-toggle-btn" type="button" class="btn ${state.mailContactsOpen ?"btn--primary" : ""}" title="${escapeHtml(t("mail.contacts_title"))}">
           ${icon("users", "ico-sm")}
           <span>${escapeHtml(t("mail.contacts_btn"))}</span>
           ${state.mailContactsCounts.suggested > 0 ? `<span class="badge soft">${state.mailContactsCounts.suggested}</span>` : ""}
@@ -3646,7 +3646,7 @@ export function renderEmailTabHeaderHtml(
                     ? t("mail.tr_show_translated", { src: srcLang || "?", tgt: tgtLang })
                     : t("mail.tr_show_orig", { src: srcLang || "?" })
                 )}</button>`
-              : `<button type="button" class="${needsTranslateOffer ?"btn primary" : "btn"}" data-email-translate="${escapeHtml(mid)}">${escapeHtml(
+              : `<button type="button" class="${needsTranslateOffer ?"btn btn--primary" : "btn"}" data-email-translate="${escapeHtml(mid)}">${escapeHtml(
                   t("mail.tr_translate_btn", { tgt: primaryLang })
                 )}</button>`
             : ""

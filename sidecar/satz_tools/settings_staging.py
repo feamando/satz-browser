@@ -276,6 +276,24 @@ def execute_confirm_gate(
     params = dict(gate.get("params") or {})
     extra = dict(action_payload or {})
 
+    if act == "clear_history":
+        hist = getattr(runtime, "history", None)
+        if hist is None:
+            return {"ok": False, "error": "History is unavailable."}
+        res = hist.clear(str(params.get("range") or ""), [str(k) for k in (params.get("kinds") or [])] or None)
+        if not res.get("ok") or res.get("skipped"):
+            return {"ok": False, "error": str(res.get("error") or res.get("skipped") or "Could not clear history.")}
+        rm = res.get("removed") or {}
+        return {
+            "ok": True,
+            "message": (
+                f"Cleared {int(rm.get('visits', 0))} visits, {int(rm.get('queries', 0))} searches and requests "
+                f"and {int(rm.get('closed', 0))} closed tabs."
+            ),
+            "refresh_hints": ["history"],
+            "removed": rm,
+        }
+
     if act == "google_disconnect":
         clear_cfg = bool(params.get("clear_client_config", False))
         st = runtime.google_auth.disconnect(clear_client_config=clear_cfg)

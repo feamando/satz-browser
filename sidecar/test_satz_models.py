@@ -2646,5 +2646,72 @@ class TestSatzSidecar(unittest.TestCase):
             self.assertEqual(kw_arg["env"]["SATZ_PICKER_TITLE"], "Pick'; Start-Process calc; '")
 
 
+
+class TestRecommendedCloudModel(unittest.TestCase):
+    """v0.42 D10 / A8: one recommended general chat model per provider, never `models[0]` by position."""
+
+    @staticmethod
+    def _m(pid: str, *slugs: str) -> list[dict[str, Any]]:
+        return [{"id": f"{pid}:{s} (cloud)", "slug": s, "label": s, "provider": pid} for s in slugs]
+
+    def test_catalog_pattern_then_cheapest_general_then_first(self):
+        from satz_models import annotate_recommended_models, cloud_price_tier, is_general_chat_cloud_model, pick_recommended_model
+
+        cases = {
+            "gemini": (["gemini-3.5-flash-lite", "gemini-3-pro-preview", "gemini-3.5-flash"], "gemini-3.5-flash"),
+            "anthropic": (["claude-opus-4-1-20250805", "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001"], "claude-haiku-4-5-20251001"),
+            "openai": (["o3-mini", "gpt-5-pro", "gpt-5", "gpt-5-mini", "gpt-4.1-mini"], "gpt-5-mini"),
+            "mistral": (["mistral-large-latest", "codestral-latest", "mistral-small-latest"], "mistral-small-latest"),
+        }
+        for pid, (slugs, want) in cases.items():
+            with self.subTest(provider=pid):
+                models = self._m(pid, *slugs)
+                self.assertNotEqual(models[0]["slug"], want, "fixture must not put the answer first")
+                self.assertEqual(pick_recommended_model(pid, models)["slug"], want)
+                ann = annotate_recommended_models(pid, models)
+                self.assertEqual([m["slug"] for m in ann if m.get("recommended")], [want])
+                self.assertNotIn("recommended", models[0], "the cached list is not mutated")
+        # Fallback: no catalog pattern matches -> cheapest general chat model by price tier.
+        fb = self._m("openai", "gpt-9-pro", "gpt-9", "gpt-9-nano", "o5-mini")
+        self.assertEqual(pick_recommended_model("openai", fb)["slug"], "gpt-9-nano")
+        # Ties keep catalog order; no general chat model -> first entry.
+        self.assertEqual(pick_recommended_model("unknown", self._m("x", "alpha", "beta"))["slug"], "alpha")
+        self.assertEqual(pick_recommended_model("mistral", self._m("mistral", "codestral-2", "mistral-embed"))["slug"], "codestral-2")
+        self.assertIsNone(pick_recommended_model("gemini", []))
+        self.assertEqual(cloud_price_tier("gemini-3.5-flash-lite"), 1)
+        self.assertEqual(cloud_price_tier("gemini-3-pro"), 3)
+        self.assertEqual(cloud_price_tier("gemini-3.5-flash"), 2, "the 'mini' inside 'gemini' is not a tier token")
+        self.assertFalse(is_general_chat_cloud_model("o4-mini"))
+        self.assertFalse(is_general_chat_cloud_model("text-embedding-3-small"))
+
+    def test_provider_payload_has_recommended_and_i18n_disclosure(self):
+        tmp = Path(tempfile.mkdtemp(prefix="satz_rec_model_"))
+        rt = SatzSidecarRuntime(sgs_root=Path(__file__).resolve().parent.parent.parent / "sgs", store_path=tmp / "s.sqlite",
+                                start_background_workers=False)
+        try:
+            with rt.store_lock:
+                rt.store.db.execute(
+                    "INSERT OR REPLACE INTO satz_meta (key, value) VALUES ('cloud_models_gemini', ?)",
+                    (json.dumps(self._m("gemini", "gemini-3.5-flash-lite", "gemini-3.5-flash")),),
+                )
+                rt.store.db.commit()
+            with mock.patch.object(rt, "_resolve_provider_api_key", return_value=("", "none")):
+                cfg = rt.get_model_management_config()
+            prov = {p["id"]: p for p in cfg["cloud_providers"]}
+            g = prov["gemini"]
+            self.assertEqual(g["recommended_model"], "gemini:gemini-3.5-flash (cloud)")
+            self.assertEqual(sum(1 for m in g["models"] if m.get("recommended")), 1)
+            self.assertEqual(rt.recommended_model_for("gemini")["slug"], "gemini-3.5-flash")
+            self.assertIsNone(rt.recommended_model_for("anthropic"))
+            for p in prov.values():
+                self.assertEqual(p["disclosure_key"], "settings.cloud_disclosure")
+                self.assertEqual(p["disclosure_params"]["host"], p["host"])
+                self.assertIn("Opt-in cloud provider", p["privacy_disclosure"], "English text kept for compatibility")
+            self.assertEqual(prov["anthropic"]["recommended_model"], "")
+        finally:
+            rt.close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

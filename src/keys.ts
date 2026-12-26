@@ -5,6 +5,10 @@ export interface ShortcutHandlers {
   onNewConversation: () => void;
   onFilterConversations: () => void;
   onNewTab: () => void;
+  /** v0.41: Mod+Shift+T reopens the most recently closed tab (falls back to a new tab when history is off). */
+  onReopenClosedTab?: () => void;
+  /** v0.41: Cmd+Y (macOS) / Ctrl+H (Windows) opens the History view. */
+  onOpenHistory?: () => boolean;
   onCloseTab: () => void;
   onArchiveConversation?: () => void;
   onSelectTabByNumber: (num: number) => void;
@@ -75,6 +79,15 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
       return;
     }
 
+    // v0.41: Ctrl+H (Windows) / Cmd+Y (macOS) open History; Mod+Shift+H stays Home below.
+    if (!e.shiftKey && ((IS_MAC && key === "y") || (!IS_MAC && key === "h")) && handlers.onOpenHistory) {
+      if (handlers.onOpenHistory()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
+
     if (e.shiftKey && key === "h") {
       e.preventDefault();
       handlers.onOpenHome?.();
@@ -124,6 +137,13 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
       }
       e.preventDefault();
       handlers.onFilterConversations();
+      return;
+    }
+
+    if (key === "t" && e.shiftKey && handlers.onReopenClosedTab) {
+      e.preventDefault();
+      e.stopPropagation();
+      handlers.onReopenClosedTab();
       return;
     }
 

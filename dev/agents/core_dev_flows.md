@@ -42,6 +42,7 @@ When modifying frontend or Rust code locally on Windows:
 
 ### E. Development Management & Dev Brain Workflow (`dev/`)
 - **New Features:** Create `dev/plans/<plan-slug>/v1.md` and `tasks.md` from [../plans/_template/v1.md](../plans/_template/v1.md). Revise plans via `v2.md`, `v3.md`, etc.
+- **Onboarding impact (v0.41+):** Before finishing a plan, read [ONBOARDING.md](../docs/ONBOARDING.md) and fill the template's `## Onboarding impact` section (`affects` / `discovery` / `none` with a reason). Name the step ids it touches, give the execution prompt a milestone for it, and update the surface map when the plan ships. Check with `python dev/agents/hooks/plan_onboarding_check.py --changed`. The Stop gate and `release_gate.py` (`--all`) block on failures.
 - **Version numbering:** before numbering any new plan, version note or release, check the latest number first: `ls dev/plans dev/versions` and `git tag --sort=-v:refname`, and read `dev/versions/CHANGELOG.md`. Take the next number above the highest `vX.Y` found in any of them. Never reuse a number, even if that version never shipped.
 - **Index & Accuracy Gate:** After modifying files under `dev/`, run:
   ```bash

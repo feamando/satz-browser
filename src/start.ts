@@ -2,6 +2,7 @@ import { startDitherLoaderAnimation } from "./design-system/brand";
 import { icon, type IconName } from "./design-system/icons";
 import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { formatLocaleDateLine, t, tCount } from "./i18n";
+import { bindOnboardingHomeCards, renderOnboardingHomeCardsHtml } from "./onboarding_v2";
 import {
   bindProfileUploadSectionEvents,
   renderProfileUploadSectionHtml,
@@ -15,12 +16,28 @@ import {
   isAppLocked,
   isFeedV2Enabled,
   isGuestSession,
+  isNoProfileUnlockedShell,
   isLockScreenEnabled,
   MOD_LABEL,
+  isHistoryV1Enabled,
   rankCommandBarRoutes,
   state,
 } from "./state";
 import type { CommandBarRoute, DigestEntry, FeedAgendaItem, FeedDailyBrief, LocalModelId } from "./types";
+import {
+  applyInlineSuffix,
+  bindSuggestFavicons,
+  buildCommandSuggestions,
+  defaultSuggestIndex,
+  hideSuggestRoute,
+  inlineSuffixFor,
+  isHistorySuggestKind,
+  isRemovableSuggestRoute,
+  prefetchHistoryTopSnapshot,
+  renderSuggestRowHtml,
+  renderSuggestSectionHtml,
+  scheduleHistorySuggest,
+} from "./history_suggest";
 
 export interface StartScreenActions {
   onSubmitStartInput: (raw: string) => void;
@@ -881,11 +898,60 @@ export function updateOverlayDigestInPlace(actions: StartScreenActions): boolean
   return true;
 }
 
+/** v0.41: command bar routes with history sections when `history.v1` is on (base order kept). */
+function getBigBarRoutes(prefixId: "start" | "overlay"): CommandBarRoute[] {
+  const base = rankCommandBarRoutes(state.commandBarInput);
+  if (!isHistoryV1Enabled()) return base;
+  return buildCommandSuggestions(state.commandBarInput, prefixId === "start" ? "start" : "command", base).routes;
+}
+
+function renderSectionedRoutesListHtml(
+  routes: CommandBarRoute[],
+  selectedIdx: number,
+  prefixId: string
+): string {
+  let lastSection: string | undefined;
+  const rows: string[] = [];
+  routes.forEach((r, idx) => {
+    if (r.section && r.section !== lastSection) {
+      rows.push(renderSuggestSectionHtml(r.section));
+      lastSection = r.section;
+    }
+    if (isHistorySuggestKind(r.kind)) {
+      rows.push(renderSuggestRowHtml(r, idx, idx === selectedIdx, { idPrefix: `${prefixId}-sugg`, idxAttr: "data-cmd-route-idx" }));
+      return;
+    }
+    const isSelected = idx === selectedIdx;
+    rows.push(`
+            <button
+              type="button"
+              class="menu-item"
+              role="option"
+              id="${escapeHtml(prefixId)}-sugg-opt-${idx}"
+              data-cmd-route-idx="${idx}"
+              aria-selected="${isSelected ? "true" : "false"}"
+            >
+              ${routeKindIcon(r.kind)}
+              <span class="truncate">${escapeHtml(r.label)}</span>
+              <span class="end">${escapeHtml(formatPlainPrivacyNote(r.privacy))}</span>
+            </button>
+          `);
+  });
+  return `
+    <div id="${escapeHtml(prefixId)}-routes" class="cmd-results suggest-listbox" role="listbox" aria-label="${escapeHtml(t("suggest.listbox_label"))}" data-suggest-q="${escapeHtml(state.commandBarInput.trim())}">
+      ${rows.join("")}
+    </div>
+  `;
+}
+
 function renderRoutesListHtml(
   routes: CommandBarRoute[],
   selectedIdx: number,
   prefixId: string
 ): string {
+  if (routes.some((r) => r.section)) {
+    return renderSectionedRoutesListHtml(routes, selectedIdx, prefixId);
+  }
   return `
     <div id="${escapeHtml(prefixId)}-routes" class="cmd-results">
       ${routes
@@ -971,7 +1037,7 @@ export function renderBigBarHtml(
 
   return `
     <div id="${boxId}" class="cmd glass ${mode ==="overlay" ? "cmd-bigbar" : ""}" data-tier="2">
-      <div class="cmd-field">
+      <div class="cmd-field" ${mode === "start" ? 'data-onboard-anchor="command_bar"' : ""}>
           ${icon("cmd", "ico-sm")}
           <input
             id="${inputId}"
@@ -1105,11 +1171,12 @@ export function renderStartScreen(
   actions: StartScreenActions,
   autoFocusInput = true
 ): void {
+  const noProfileShell = isGuestSession() || isNoProfileUnlockedShell();
   const resumeConvs = state.conversations
-    .filter((c) => c.status === "active" && c.origin !== "settings")
+    .filter((c) => c.status === "active" && c.origin !== "settings" && (!noProfileShell || c.ephemeral))
     .slice(0, 6);
 
-  const initialRoutes = rankCommandBarRoutes(state.commandBarInput);
+  const initialRoutes = getBigBarRoutes("start");
   const clampedIdx = Math.max(
     0,
     Math.min(state.commandBarSelectedIdx, Math.max(0, initialRoutes.length - 1))
@@ -1240,8 +1307,10 @@ export function renderStartScreen(
 
       ${unlockPromptHtml}
 
+      ${renderOnboardingHomeCardsHtml()}
+
       <div class="home-cols">
-        <div id="start-foryou-section" class="${v2Hidden ? "hidden" : ""}">
+        <div id="start-foryou-section" class="${v2Hidden ? "hidden" : ""}" data-onboard-anchor="feed">
           <div class="label home-section-head">
             <span>${escapeHtml(t("start.foryou"))}</span>
             <span class="ct" id="start-foryou-meta">${escapeHtml(foryouMeta)}</span>
@@ -1357,6 +1426,7 @@ export function renderStartScreen(
     });
 
   bindProfileUploadSectionEvents(container, "start", actions.onImportProfileFile);
+  bindOnboardingHomeCards(container, () => renderStartScreen(container, actions, false));
 
   container
     .querySelector("#start-refresh-digest-btn")
@@ -1397,7 +1467,7 @@ export function renderCommandBarOverlay(
     overlay.className = "cmd-backdrop";
   }
 
-  const routes = rankCommandBarRoutes(state.commandBarInput);
+  const routes = getBigBarRoutes("overlay");
   const clampedIdx = Math.max(
     0,
     Math.min(state.commandBarSelectedIdx, Math.max(0, routes.length - 1))
@@ -1475,8 +1545,15 @@ function bindBigBarEvents(
     input.setSelectionRange(len, len);
   }
 
+  const historyOn = isHistoryV1Enabled();
+  const suggestCtx: "start" | "command" = prefixId === "start" ? "start" : "command";
+  // v0.41: inline completion suffix currently shown as selected text after the typed input.
+  let inlineSuffix = "";
+  let allowInline = true;
+  let composing = false;
+
   const refreshSlot = () => {
-    const routes = rankCommandBarRoutes(state.commandBarInput);
+    const routes = getBigBarRoutes(prefixId);
     if (state.commandBarSelectedIdx >= routes.length) {
       state.commandBarSelectedIdx = 0;
     }
@@ -1485,11 +1562,50 @@ function bindBigBarEvents(
       state.commandBarSelectedIdx,
       prefixId
     );
+    if (historyOn) {
+      const list = slot.querySelector(".cmd-results") as HTMLElement | null;
+      if (list) {
+        list.setAttribute("data-suggest-q", state.commandBarInput.trim());
+        list.setAttribute(
+          "data-suggest-source",
+          buildCommandSuggestions(state.commandBarInput, suggestCtx, []).source
+        );
+      }
+      bindSuggestFavicons(slot);
+      const sel = routes[state.commandBarSelectedIdx];
+      if (sel && routes.some((r) => r.section)) {
+        input.setAttribute("aria-activedescendant", `${prefixId}-sugg-opt-${state.commandBarSelectedIdx}`);
+      } else {
+        input.removeAttribute("aria-activedescendant");
+      }
+      input.setAttribute("aria-expanded", routes.length > 0 ? "true" : "false");
+    }
     bindRouteClicks();
   };
 
+  const applyInline = () => {
+    if (!historyOn || !allowInline || composing) return;
+    const typed = state.commandBarInput;
+    const caretAtEnd = (input.selectionEnd ?? input.value.length) === input.value.length;
+    if (!caretAtEnd || input.value !== typed + inlineSuffix) return;
+    const built = buildCommandSuggestions(typed, suggestCtx, []);
+    const suffix = inlineSuffixFor(typed, built.inline);
+    if (suffix && suffix !== inlineSuffix) {
+      inlineSuffix = suffix;
+      applyInlineSuffix(input, typed, suffix);
+    }
+  };
+
+  let userMovedSelection = false;
+  const onLiveSuggest = (q: string) => {
+    if (state.commandBarInput.trim() !== q || !input.isConnected) return;
+    if (!userMovedSelection) state.commandBarSelectedIdx = defaultSuggestIndex(getBigBarRoutes(prefixId));
+    refreshSlot();
+    applyInline();
+  };
+
   const executeRouteAt = (idx: number) => {
-    const routes = rankCommandBarRoutes(state.commandBarInput);
+    const routes = getBigBarRoutes(prefixId);
     const chosen = routes[idx] ?? routes[0];
     if (!chosen) return;
     const raw = state.commandBarInput.trim();
@@ -1505,13 +1621,30 @@ function bindBigBarEvents(
 
   const bindRouteClicks = () => {
     slot.querySelectorAll("[data-cmd-route-idx]").forEach((el) => {
-      el.addEventListener("click", () => {
+      el.addEventListener("click", (ev) => {
+        const rm = (ev.target as HTMLElement).closest("[data-suggest-remove-idx]");
+        if (rm) {
+          ev.stopPropagation();
+          removeRouteAt(Number(rm.getAttribute("data-suggest-remove-idx") ?? "-1"));
+          return;
+        }
         const idx = Number(
           (el as HTMLElement).getAttribute("data-cmd-route-idx") ?? "0"
         );
         executeRouteAt(idx);
       });
     });
+  };
+
+  const removeRouteAt = (idx: number): boolean => {
+    const routes = getBigBarRoutes(prefixId);
+    const route = routes[idx];
+    if (!route || !hideSuggestRoute(route)) return false;
+    const next = getBigBarRoutes(prefixId);
+    state.commandBarSelectedIdx = Math.max(0, Math.min(idx, next.length - 1));
+    refreshSlot();
+    input.focus();
+    return true;
   };
 
   bindRouteClicks();
@@ -1559,14 +1692,73 @@ function bindBigBarEvents(
       actions.onToggleVoicePrompt?.(isOverlay ? "command_overlay" : "command_start");
     });
 
-  input.addEventListener("input", () => {
+  if (historyOn) {
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-autocomplete", "both");
+    input.setAttribute("aria-controls", `${prefixId}-routes`);
+    input.setAttribute("aria-expanded", "true");
+    input.addEventListener("focus", () => {
+      void prefetchHistoryTopSnapshot();
+    });
+    input.addEventListener("compositionstart", () => {
+      composing = true;
+    });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+    });
+    void prefetchHistoryTopSnapshot();
+  }
+
+  input.addEventListener("input", (e) => {
+    const ie = e as InputEvent;
+    if (historyOn) {
+      allowInline = !(typeof ie.inputType === "string" && ie.inputType.startsWith("delete")) && !ie.isComposing;
+      inlineSuffix = "";
+    }
     state.commandBarInput = input.value;
-    state.commandBarSelectedIdx = 0;
+    state.commandBarSelectedIdx = historyOn ? defaultSuggestIndex(getBigBarRoutes(prefixId)) : 0;
+    userMovedSelection = false;
     refreshSlot();
+    if (historyOn) {
+      applyInline();
+      scheduleHistorySuggest(suggestCtx, state.commandBarInput, onLiveSuggest);
+    }
   });
 
   input.addEventListener("keydown", (e) => {
-    const routes = rankCommandBarRoutes(state.commandBarInput);
+    const routes = getBigBarRoutes(prefixId);
+    if (historyOn && !e.isComposing && !composing) {
+      if (e.key === "Tab" && !e.shiftKey && inlineSuffix) {
+        e.preventDefault();
+        state.commandBarInput = input.value;
+        inlineSuffix = "";
+        try {
+          input.setSelectionRange(input.value.length, input.value.length);
+        } catch {
+          // ignore
+        }
+        refreshSlot();
+        scheduleHistorySuggest(suggestCtx, state.commandBarInput, onLiveSuggest);
+        return;
+      }
+      if (e.key === "Delete" && e.shiftKey) {
+        const sel = routes[state.commandBarSelectedIdx];
+        if (sel && isRemovableSuggestRoute(sel)) {
+          e.preventDefault();
+          removeRouteAt(state.commandBarSelectedIdx);
+          return;
+        }
+      }
+      if (e.key === "Escape" && inlineSuffix) {
+        e.preventDefault();
+        e.stopPropagation();
+        input.value = state.commandBarInput;
+        inlineSuffix = "";
+        allowInline = false;
+        return;
+      }
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") userMovedSelection = true;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       state.commandBarSelectedIdx =

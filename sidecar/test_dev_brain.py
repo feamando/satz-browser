@@ -899,5 +899,241 @@ class TestDevPipelineAndBrain(unittest.TestCase):
             self.assertIn("unfinished dirty plan checklist", str(ctx.exception))
 
 
+class TestPlanOnboardingGate(unittest.TestCase):
+    """Every plan from v0.41 on declares its onboarding impact (dev/agents/hooks/plan_onboarding_check.py)."""
+
+    GOOD_AFFECTS = (
+        "# Plan\n\n## 5. Onboarding impact\n**Verdict:** affects\n- Steps touched: `ob.privacy` gains a history toggle.\n\n## 6. Next\n"
+    )
+
+    def test_gated_paths_respect_version_threshold(self) -> None:
+        import plan_onboarding_check as poc
+
+        self.assertTrue(poc.is_gated_plan_path("dev/plans/v0.41-browsing-history/v1.md"))
+        self.assertTrue(poc.is_gated_plan_path("dev/plans/v1.2-anything/v3.md"))
+        self.assertTrue(poc.is_gated_plan_path("dev/plans/v0.41-browsing-history/EXECUTION_PROMPT.md"))
+        self.assertFalse(poc.is_gated_plan_path("dev/plans/v0.40-profile-harness-unified-feed/v2.md"))
+        self.assertFalse(poc.is_gated_plan_path("dev/plans/v0.41-browsing-history/tasks.md"))
+        self.assertFalse(poc.is_gated_plan_path("dev/plans/_template/v1.md"))
+        self.assertFalse(poc.is_gated_plan_path("dev/docs/v0.41.md"))
+
+    def test_section_and_verdict_rules(self) -> None:
+        import plan_onboarding_check as poc
+
+        rel = "dev/plans/v0.41-x/v1.md"
+        self.assertIsNone(poc.check_plan_text(rel, self.GOOD_AFFECTS))
+        self.assertIn("missing", poc.check_plan_text(rel, "# Plan\n## 1. Goal\ntext\n"))
+        self.assertIn("Verdict", poc.check_plan_text(rel, "## Onboarding impact\nWe will think about it.\n"))
+        self.assertIn("unknown", poc.check_plan_text(rel, "## Onboarding impact\n**Verdict:** maybe later\n"))
+        self.assertIn("reason", poc.check_plan_text(rel, "## Onboarding impact\n**Verdict:** none\n"))
+        self.assertIsNone(
+            poc.check_plan_text(rel, "## Onboarding impact\n**Verdict:** none - internal CI change, no user-facing surface\n")
+        )
+        # Step ids must sit inside the section, not elsewhere in the plan.
+        leaked = "Uses `ob.models` here.\n## Onboarding impact\n**Verdict:** discovery\nSomething.\n## Next\n"
+        self.assertIn("step ids", poc.check_plan_text(rel, leaked))
+        self.assertIsNone(poc.check_plan_text(rel, "## Onboarding impact\n**Verdict:** `discovery`\nAdd a new step tip.\n"))
+        unknown = "## Onboarding impact\n**Verdict:** affects\nTouches `ob.nonexistent`.\n"
+        self.assertIn("not in", poc.check_plan_text(rel, unknown, known_ids={"ob.models"}))
+        self.assertIsNone(poc.check_plan_text(rel, self.GOOD_AFFECTS, known_ids={"ob.privacy"}))
+        self.assertIn("ob.privacy", poc.known_step_ids())
+        prompt_rel = "dev/plans/v0.41-x/EXECUTION_PROMPT.md"
+        self.assertIn("execution prompt", poc.check_plan_text(prompt_rel, "# Execution prompt\nDo M1.\n"))
+        self.assertIsNone(poc.check_plan_text(prompt_rel, "Implement the plan's Onboarding impact section in M4.\n"))
+
+    def test_real_gated_plans_pass_and_prompt_reminder(self) -> None:
+        import plan_onboarding_check as poc
+
+        self.assertEqual(poc.check_all(), [])
+        self.assertTrue(poc.is_planning_prompt("Plan browsing history and autosuggest"))
+        self.assertFalse(poc.is_planning_prompt("fix the typo in README"))
+        self.assertIn("Onboarding impact", poc.planning_reminder())
+
+    def test_stop_gate_blocks_on_changed_plan_without_section(self) -> None:
+        import plan_onboarding_check as poc
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            env_patch = {
+                "SATZ_BEHAVIOR_DB_PATH": str(Path(tmpd) / "raw.sqlite"),
+                "SATZ_ERROR_LOG_PATH": str(Path(tmpd) / "err.jsonl"),
+                "SATZ_DISABLE_BG_WORKER": "1",
+            }
+            fake_mon = {"stale_count": 0, "broken_edge_count": 0, "broken_links": []}
+            with mock.patch.dict(os.environ, env_patch), \
+                 mock.patch("dev_brain.DevBrain.monitor", return_value=fake_mon), \
+                 mock.patch.object(stop_gate_check, "_git_dirty_paths", return_value=[]), \
+                 mock.patch.object(poc, "check_changed", return_value=["dev/plans/v0.99-x/v1.md: missing section"]):
+                reason = stop_gate_check.evaluate_stop({"continuationActive": False, "terminationReason": "NO_TOOL_CALL"})
+            self.assertIsNotNone(reason)
+            self.assertIn("Plan onboarding gate failed", reason)
+            with mock.patch.dict(os.environ, env_patch), \
+                 mock.patch("dev_brain.DevBrain.monitor", return_value=fake_mon), \
+                 mock.patch.object(stop_gate_check, "_git_dirty_paths", return_value=[]), \
+                 mock.patch.object(poc, "check_changed", return_value=[]):
+                self.assertIsNone(
+                    stop_gate_check.evaluate_stop({"continuationActive": False, "terminationReason": "NO_TOOL_CALL"})
+                )
+
+
+class TestOnboardingSurfaceCheck(unittest.TestCase):
+    """scripts/onboarding_surface_check.py: registry, ONBOARDING.md step table and tour anchor parity."""
+
+    DOC = (
+        "# Onboarding Surface Map\n\n## 2. Steps\n"
+        "| Id | Step | Status | What it does / writes |\n|---|---|---|---|\n"
+        "| `ob.gate` | Entry gate | shipped | Gate. |\n"
+        "| `ob.tour` | Tour | shipped, broken | Tour. |\n"
+        "| `ob.privacy` | Privacy | planned v0.42 | Defaults. |\n\n"
+        "## 3. Feature coverage\n| Feature | Step ids | Status |\n|---|---|---|\n"
+        "| Profiles | `ob.gate` | covered |\n"
+    )
+    REGISTRY = (
+        "// Registry of onboarding steps; ids match dev/docs/ONBOARDING.md.\n"
+        "export const ONBOARDING_STEPS = [\n"
+        '  { id: "ob.gate", scope: "install", introducedIn: 1, optional: false },\n'
+        "  { id: 'ob.tour', scope: \"profile\", introducedIn: 1, optional: true },\n"
+        '  { id: "ob.privacy", scope: "profile", introducedIn: 2, optional: true },\n'
+        "];\n"
+        'export const TOUR_STOPS = [{ tourAnchor: "mail" }, { tourAnchor: "settings" }];\n'
+    )
+    RAIL = (
+        "export function rail(): string {\n"
+        '  return `<button data-onboard-anchor="mail"></button><button data-onboard-anchor="settings"></button>`;\n'
+        "}\n"
+    )
+
+    def _repo(self, tmpd: str, *, registry: str | None, rail: str | None = None) -> Path:
+        root = Path(tmpd)
+        (root / "dev" / "docs").mkdir(parents=True)
+        (root / "dev" / "docs" / "ONBOARDING.md").write_text(self.DOC, encoding="utf-8")
+        (root / "src").mkdir()
+        (root / "src" / "rail.ts").write_text(self.RAIL if rail is None else rail, encoding="utf-8")
+        # Attribute selectors in the tour code must not count as emitted anchors.
+        (root / "src" / "onboarding.ts").write_text(
+            "const s = '[data-onboard-anchor=\"news\"]';\n", encoding="utf-8"
+        )
+        if registry is not None:
+            (root / "src" / "onboarding_steps.ts").write_text(registry, encoding="utf-8")
+        return root
+
+    def test_doc_parsing_and_pass(self) -> None:
+        import onboarding_surface_check as osc
+
+        steps = osc.parse_doc_steps(self.DOC)
+        self.assertEqual(set(steps), {"ob.gate", "ob.tour", "ob.privacy"})
+        self.assertTrue(osc.is_shipped(steps["ob.tour"]))
+        self.assertFalse(osc.is_shipped(steps["ob.privacy"]))
+        ids, anchors = osc.parse_registry(self.REGISTRY)
+        self.assertEqual(ids, ["ob.gate", "ob.tour", "ob.privacy"])
+        self.assertEqual(anchors, ["mail", "settings"])
+        with tempfile.TemporaryDirectory() as tmpd:
+            report = osc.run_check(self._repo(tmpd, registry=self.REGISTRY))
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertTrue(report["registry_present"])
+        self.assertNotIn("news", report["emitted_anchors"])
+        # ob.privacy is registered but still "planned" in the doc: warning, not failure.
+        self.assertTrue(any("ob.privacy" in w for w in report["warnings"]))
+
+    def test_missing_registry_id_fails(self) -> None:
+        import onboarding_surface_check as osc
+
+        no_tour = self.REGISTRY.replace("  { id: 'ob.tour', scope: \"profile\", introducedIn: 1, optional: true },\n", "")
+        unknown = self.REGISTRY.replace('"ob.privacy"', '"ob.nonexistent"')
+        with tempfile.TemporaryDirectory() as tmpd:
+            root = self._repo(tmpd, registry=no_tour)
+            report = osc.run_check(root)
+            self.assertFalse(report["ok"])
+            self.assertTrue(any("ob.tour" in e and "does not register" in e for e in report["errors"]))
+            (root / "src" / "onboarding_steps.ts").write_text(unknown, encoding="utf-8")
+            report = osc.run_check(root)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("ob.nonexistent" in e and "step table" in e for e in report["errors"]))
+
+    def test_missing_anchor_fails(self) -> None:
+        import onboarding_surface_check as osc
+
+        rail_without_settings = 'export const r = `<button data-onboard-anchor="mail"></button>`;\n'
+        with tempfile.TemporaryDirectory() as tmpd:
+            report = osc.run_check(self._repo(tmpd, registry=self.REGISTRY, rail=rail_without_settings))
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("'settings'" in e for e in report["errors"]))
+        self.assertFalse(any("'mail'" in e for e in report["errors"]))
+
+    def test_registry_absent_skips_and_cli(self) -> None:
+        import onboarding_surface_check as osc
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            root = self._repo(tmpd, registry=None)
+            report = osc.run_check(root)
+            self.assertTrue(report["ok"])
+            self.assertFalse(report["registry_present"])
+            self.assertIn("registry not present yet", report["skipped"][0])
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = osc.main(["--json", "--repo-root", str(root)])
+            self.assertEqual(rc, 0)
+            self.assertFalse(json.loads(buf.getvalue())["registry_present"])
+            # --strict escalates the "registered but not shipped" warning.
+            (root / "src" / "onboarding_steps.ts").write_text(self.REGISTRY, encoding="utf-8")
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(osc.main(["--repo-root", str(root)]), 0)
+                self.assertEqual(osc.main(["--strict", "--repo-root", str(root)]), 1)
+        # The real repository passes (skips parity until src/onboarding_steps.ts lands).
+        self.assertTrue(osc.run_check()["ok"])
+
+
+class TestDesignLintLegacyClass(unittest.TestCase):
+    """scripts/design_lint.py legacy-class rule: removed DS v1 `.btn.primary` style tokens (v0.42 A2)."""
+
+    def test_seeded_legacy_classes_are_flagged(self) -> None:
+        import design_lint
+
+        ctx = design_lint.legacy_class_css_context(design_lint.COMPONENTS_CSS)
+        self.assertIn("banner", ctx["danger"][1])  # .banner.danger is a valid v2 compound
+        cases = {
+            'const a = `<button class="btn ${on ?"primary" : ""}">x</button>`;': ["primary"],
+            "const b = '<button class=\"btn ghost\">x</button>';": ["ghost"],
+            'const c = `<button class="${on ? "btn primary" : "btn"}">x</button>`;': ["primary"],
+            'const d = `<button class="btn ${bad ? "danger" : `primary`}">x</button>`;': ["danger", "primary"],
+            'const e = `<i class="primary"></i>`;': ["primary"],
+        }
+        for src, expected in cases.items():
+            hits = [tok for _off, tok in design_lint.find_legacy_class_tokens(src, ctx)]
+            self.assertEqual(hits, expected, src)
+        clean = [
+            'const f = `<button class="btn ${on ? "btn--primary" : ""}">x</button>`;',
+            'const g = `<div class="banner danger">x</div><span class="badge danger"></span>`;',
+            'const h = `<div class="viewport-primary feedback-footer-primary"></div>`;',
+            'const i = `<button class="btn btn--ghost btn--s">x</button>`;',
+            "const j = `${x ? `<b class=\"badge soft\">1</b>` : \"\"}`;\n// class=\"btn primary\" in a comment",
+            'const k = `<p class="muted">${t("primary")}</p>`;',
+        ]
+        for src in clean:
+            self.assertEqual(design_lint.find_legacy_class_tokens(design_lint._blank_line_comments(src), ctx), [], src)
+
+    def test_lint_ts_file_reports_seeded_class_with_line(self) -> None:
+        import design_lint
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            root = Path(tmpd)
+            ts = root / "src" / "seeded.ts"
+            ts.parent.mkdir()
+            ts.write_text(
+                "const re = /[\"']/g;\n"
+                "// class=\"btn primary\" in a comment is ignored\n"
+                'export const v = `<button class="btn ${ok ?"primary" : ""}">Go</button>`;\n',
+                encoding="utf-8",
+            )
+            ctx = design_lint.legacy_class_css_context(design_lint.COMPONENTS_CSS)
+            out = design_lint.lint_ts_file(ts, set(), set(), set(), root, ctx)
+        legacy = [v for v in out if v.rule == "legacy-class"]
+        self.assertEqual(len(legacy), 1, out)
+        self.assertEqual(legacy[0].line, 3)
+        self.assertIn("btn--primary", legacy[0].message)
+        # The real tree is clean for this rule (no baseline growth).
+        real = [v for v in design_lint.collect_violations() if v.rule == "legacy-class"]
+        self.assertEqual(real, [])
+
+
 if __name__ == "__main__":
     unittest.main()

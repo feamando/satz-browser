@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "source": "v0.42 D11: curated ob.interests chips; each creates a news topic follow (v0.40 D8 user action).",
+  "topics": [
+    {"id": "technology", "i18n_key": "onboard.topic.technology", "en": "Technology", "query": "technology"},
+    {"id": "science", "i18n_key": "onboard.topic.science", "en": "Science", "query": "science research"},
+    {"id": "business", "i18n_key": "onboard.topic.business", "en": "Business", "query": "business economy"},
+    {"id": "design", "i18n_key": "onboard.topic.design", "en": "Design", "query": "design"},
+    {"id": "health", "i18n_key": "onboard.topic.health", "en": "Health", "query": "health medicine"},
+    {"id": "sports", "i18n_key": "onboard.topic.sports", "en": "Sports", "query": "sports"},
+    {"id": "travel", "i18n_key": "onboard.topic.travel", "en": "Travel", "query": "travel"},
+    {"id": "food", "i18n_key": "onboard.topic.food", "en": "Food", "query": "food cooking"},
+    {"id": "music", "i18n_key": "onboard.topic.music", "en": "Music", "query": "music"},
+    {"id": "film", "i18n_key": "onboard.topic.film", "en": "Film and TV", "query": "film television"},
+    {"id": "gaming", "i18n_key": "onboard.topic.gaming", "en": "Gaming", "query": "video games"},
+    {"id": "climate", "i18n_key": "onboard.topic.climate", "en": "Climate", "query": "climate environment"},
+    {"id": "politics", "i18n_key": "onboard.topic.politics", "en": "Politics", "query": "politics"},
+    {"id": "finance", "i18n_key": "onboard.topic.finance", "en": "Finance", "query": "finance markets"},
+    {"id": "education", "i18n_key": "onboard.topic.education", "en": "Education", "query": "education"},
+    {"id": "parenting", "i18n_key": "onboard.topic.parenting", "en": "Parenting", "query": "parenting family"},
+    {"id": "books", "i18n_key": "onboard.topic.books", "en": "Books", "query": "books literature"},
+    {"id": "art", "i18n_key": "onboard.topic.art", "en": "Art", "query": "art"},
+    {"id": "cars", "i18n_key": "onboard.topic.cars", "en": "Cars", "query": "cars automotive"},
+    {"id": "space", "i18n_key": "onboard.topic.space", "en": "Space", "query": "space astronomy"},
+    {"id": "programming", "i18n_key": "onboard.topic.programming", "en": "Programming", "query": "programming software development"},
+    {"id": "ai", "i18n_key": "onboard.topic.ai", "en": "AI", "query": "artificial intelligence"},
+    {"id": "startups", "i18n_key": "onboard.topic.startups", "en": "Startups", "query": "startups venture"},
+    {"id": "local_news", "i18n_key": "onboard.topic.local_news", "en": "Local news", "query": "local news"}
+  ]
+}

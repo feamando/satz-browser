@@ -72,6 +72,8 @@ function parseArgs(argv) {
     else if (a === "--check-hardening") opts.checkHardening = true;
     else if (a === "--check-lock-screen") opts.checkLockScreen = true;
     else if (a === "--check-feed-v2") opts.checkFeedV2 = true;
+    else if (a === "--check-history-suggest") opts.checkHistorySuggest = true;
+    else if (a === "--check-onboarding") opts.checkOnboarding = true;
     else if (a === "--vp") { const v = argv[++i]; opts.viewports = opts.viewports.filter((x) => x.name === v); }
     else if (a === "--theme") { const th = argv[++i]; opts.themes = opts.themes.filter((x) => x === th); }
   }
@@ -1376,6 +1378,24 @@ async function run() {
     }
     console.log(JSON.stringify(lockReport, null, 2));
     if (!lockReport.ok) process.exitCode = 1;
+    return;
+  }
+  if (opts.checkOnboarding) {
+    const obReport = await runOnboardingProbe({ chromeBin, opts });
+    if (opts.out) {
+      fs.writeFileSync(opts.out, JSON.stringify(obReport, null, 2) + "\n", "utf-8");
+    }
+    console.log(JSON.stringify(obReport, null, 2));
+    if (!obReport.ok) process.exitCode = 1;
+    return;
+  }
+  if (opts.checkHistorySuggest) {
+    const histReport = await runHistorySuggestProbe({ chromeBin, opts });
+    if (opts.out) {
+      fs.writeFileSync(opts.out, JSON.stringify(histReport, null, 2) + "\n", "utf-8");
+    }
+    console.log(JSON.stringify(histReport, null, 2));
+    if (!histReport.ok) process.exitCode = 1;
     return;
   }
   if (opts.checkFeedV2) {
@@ -2885,7 +2905,8 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
 
   // 11 Onboarding (clean empty-profiles session)
   await setMockConfig({ unlocked: false, profilesEmpty: true, slowUnlockMs: 650 });
-  await evalJs(`localStorage.removeItem("satz.onboard_dismissed")`);
+  // v0.42: the stale `satz.onboard_dismissed` key no longer exists; reset the real onboarding keys instead.
+  await evalJs(`(() => { localStorage.removeItem("satz.ui.onboardingTourDone"); localStorage.removeItem("satz.ui.onboarding"); })()`);
   await client.reloadAndWait(true);
   await waitForSel(".shell");
   await sleep(260);
@@ -5036,6 +5057,1536 @@ async function runFeedV2Probe({ chromeBin }) {
     server.close();
     try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
   }
+}
+
+// ---------------------------------------------------------------------------
+// v0.41 --check-history-suggest: command bar, address dropdown and History view
+// with a seeded mock sidecar (synthetic data only).
+// ---------------------------------------------------------------------------
+async function runHistorySuggestProbe({ chromeBin }) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date().toISOString();
+  const mock = {
+    unlocked: true,
+    lockReason: null,
+    hidden: new Set(),
+    calls: [],
+    queries: [],
+    settings: { enabled: true, retention_days: 90, suggest_pages: true, suggest_queries: true, hide_sensitive: true, search_engine: "duckduckgo", remote_suggest: true },
+    afterLockHistoryCalls: 0,
+    lockedPhase: false,
+  };
+  const URLS = [
+    { id: 1, url: "https://github.com/", title: "GitHub", typed_count: 9, visit_count: 40, score: 300 },
+    { id: 2, url: "https://github.com/satz/issues", title: "Satz issues", typed_count: 3, visit_count: 22, score: 120 },
+    { id: 3, url: "https://gist.github.com/demo", title: "Git gists <img src=x onerror=alert(1)>", typed_count: 0, visit_count: 5, score: 40 },
+    { id: 4, url: "https://docs.rust-lang.example/book", title: "The Rust book", typed_count: 1, visit_count: 9, score: 60 },
+    { id: 5, url: "https://news.example.org/gizmos", title: "Gizmo reviews", typed_count: 0, visit_count: 3, score: 20 },
+  ];
+  const QUERIES = [
+    { id: 11, query: "git rebase onto main", route: "ask", score: 50 },
+    { id: 12, query: "git stash pop conflict", route: "web_search", score: 30 },
+    { id: 13, query: "gizmo battery life", route: "web_search", score: 10 },
+  ];
+  const bare = (u) => u.replace(/^https?:\/\//, "").replace(/^www\./, "");
+  const suggest = (q, ctx) => {
+    const qn = q.toLowerCase();
+    const items = [];
+    for (const u of URLS) {
+      if (mock.hidden.has(`url:${u.id}`)) continue;
+      const b = bare(u.url);
+      const ui = b.toLowerCase().indexOf(qn);
+      const ti = u.title.toLowerCase().indexOf(qn);
+      if (ui === 0) items.push({ kind: "history_url", id: u.id, title: u.title, url: u.url, score: u.score / 10, match_ranges: [[u.url.indexOf(b), u.url.indexOf(b) + qn.length]], field: "url", sensitive: false });
+      else if (ti >= 0) items.push({ kind: "history_url", id: u.id, title: u.title, url: u.url, score: u.score / 20, match_ranges: [[ti, ti + qn.length]], field: "title", sensitive: false });
+    }
+    items.sort((a, b) => b.score - a.score);
+    const qs = QUERIES.filter((x) => !mock.hidden.has(`query:${x.id}`) && x.query.startsWith(qn) && (ctx !== "address" || x.route === "web_search"))
+      .map((x) => ({ kind: "history_query", id: x.id, title: x.query, query: x.query, route: x.route, score: x.score / 10, match_ranges: [[0, qn.length]], field: "query", sensitive: false, section: "queries" }));
+    const pages = items.slice(0, 5).map((it, i) => ({ ...it, section: i === 0 && it.field === "url" && ctx !== "address" ? "top_hit" : "pages" }));
+    let inline = null;
+    if (!/\s/.test(qn)) {
+      const host = URLS.find((u) => !mock.hidden.has(`url:${u.id}`) && new URL(u.url).host.startsWith(qn) && (u.typed_count >= 1 || u.visit_count >= 3));
+      if (host && !(ctx === "start" && qn.length < 2)) inline = { completion: new URL(host.url).host + "/", url: `https://${new URL(host.url).host}/`, url_id: host.id };
+    }
+    return { inline, items: [...pages, ...qs], took_ms: 1.2 };
+  };
+  const listRows = (segment) => {
+    if (segment === "queries") return QUERIES.map((x, i) => ({ id: x.id, kind: "query", title: x.query, query: x.query, route: x.route, ts: nowSec - i * 4000 }));
+    if (segment === "closed") return [{ id: 21, kind: "closed", title: "Closed tab demo", url: "https://closed.example/a", ts: nowSec - 600, tab_id: "tab-x", conversation_id: "conv-1" }];
+    return URLS.map((u, i) => ({ id: 100 + i, kind: "visit", url_id: u.id, title: u.title, url: u.url, ts: nowSec - i * 60000, visit_count: u.visit_count }));
+  };
+  const readBody = (req) => new Promise((resolve) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { try { resolve(JSON.parse(b || "{}")); } catch { resolve({}); } }); });
+  const jsonRes = (res, data, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(data)); };
+  const profiles = () => [{ id: "prof-1", name: "Alex", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0, is_active: mock.unlocked, failed_attempts: 0, retry_after_seconds: 0 }];
+
+  const server = http.createServer(async (req, res) => {
+    const full = new URL(req.url || "/", "http://127.0.0.1");
+    const p = full.pathname;
+    if (p === "/__hist_probe/state" && req.method === "POST") {
+      const b = await readBody(req);
+      if (typeof b.unlocked === "boolean") mock.unlocked = b.unlocked;
+      if ("lockReason" in b) mock.lockReason = b.lockReason;
+      if (typeof b.lockedPhase === "boolean") { mock.lockedPhase = b.lockedPhase; mock.afterLockHistoryCalls = 0; }
+      if (b.settings) Object.assign(mock.settings, b.settings);
+      jsonRes(res, { ok: true });
+      return;
+    }
+    if (p === "/__hist_probe/calls") { jsonRes(res, { calls: mock.calls, queries: mock.queries, hidden: [...mock.hidden], afterLock: mock.afterLockHistoryCalls }); return; }
+    if (p.startsWith("/history/")) {
+      mock.calls.push(p);
+      if (mock.lockedPhase) mock.afterLockHistoryCalls += 1;
+      if (p === "/history/top") { jsonRes(res, { items: URLS.filter((u) => !mock.hidden.has(`url:${u.id}`)).map((u) => ({ kind: "history_url", id: u.id, title: u.title, url: u.url, score: u.score, typed_count: u.typed_count, visit_count: u.visit_count, match_ranges: [], field: "url" })) }); return; }
+      if (p === "/history/suggest") { await sleep(2); jsonRes(res, suggest(full.searchParams.get("q") || "", full.searchParams.get("context") || "command")); return; }
+      if (p === "/history/remote_suggest") { const q = full.searchParams.get("q") || ""; jsonRes(res, { items: mock.settings.remote_suggest ? [`${q} tutorial`, `${q} cheat sheet`] : [], engine: "duckduckgo" }); return; }
+      if (p === "/history/hide") { const b = await readBody(req); mock.hidden.add(`${b.kind}:${b.id}`); jsonRes(res, { ok: true }); return; }
+      if (p === "/history/query") { const b = await readBody(req); mock.queries.push(b); jsonRes(res, { ok: true }); return; }
+      if (p === "/history/list") { jsonRes(res, { items: listRows(full.searchParams.get("segment") || "pages"), next_before_ts: null }); return; }
+      if (p === "/history/clear_preview") { jsonRes(res, { counts: { pages: 4, visits: 14, queries: 3, closed: 1 } }); return; }
+      if (p === "/history/clear" || p === "/history/delete") { await readBody(req); jsonRes(res, { ok: true, removed: 1 }); return; }
+      if (p === "/history/forget_site") { const b = await readBody(req); mock.queries.push({ forget: b.host }); jsonRes(res, { ok: true, site: b.host, removed: { urls: 2, visits: 5, queries: 1 } }); return; }
+      if (p === "/history/settings") { if (req.method === "POST") { Object.assign(mock.settings, await readBody(req)); jsonRes(res, { ok: true, settings: mock.settings }); } else jsonRes(res, mock.settings); return; }
+      if (p === "/history/closed_tab/pop") { jsonRes(res, { item: { tab_id: "tab-x", conversation_id: "conv-1", url: "https://closed.example/a", title: "Closed tab demo" } }); return; }
+      if (p === "/history/bootstrap_status") { jsonRes(res, { pending: false }); return; }
+      if (p === "/history/import/sources") { jsonRes(res, { sources: [] }); return; }
+      jsonRes(res, { ok: true });
+      return;
+    }
+    if (p === "/health") {
+      jsonRes(res, { ok: true, online: true, ready: true, version: "0.7.8", profile_unlocked: mock.unlocked,
+        profile: { unlocked: mock.unlocked, active_profile_id: mock.unlocked ? "prof-1" : null, lock_reason: mock.unlocked ? null : mock.lockReason },
+        models: [{ id: "gemma-4-e4b", state: "ready" }], mail: { unlocked: mock.unlocked, accounts_count: 0, inbox_unread: 0 },
+        news: { clusters: 0, followed_stories: 0, topics: 0 }, drives: { total_files: 0, indexed_docs: 0 }, notes: { total_notes: 0 } });
+      return;
+    }
+    if (p === "/knowledge") {
+      const pl = profiles();
+      jsonRes(res, { pause_learning: false, queue_len: 0, top_domains: [], top_topics: [], passages: [], this_week: [], bookmarks_indexed: [],
+        brain: { brain_dir: "~/.satz/brain", brain_md: "", entity_count: 0, locked: !mock.unlocked, entities: [] },
+        profile: { profiles: pl, active_profile_id: mock.unlocked ? "prof-1" : null, unlocked: mock.unlocked, active_profile: mock.unlocked ? pl[0] : null, lock_reason: mock.unlocked ? null : mock.lockReason },
+        vault: { backend: "keychain", locked: !mock.unlocked, services: [] } });
+      return;
+    }
+    if (p === "/profile/lock") { await readBody(req); mock.unlocked = false; mock.lockReason = "manual"; jsonRes(res, { ok: true, lock_reason: "manual" }); return; }
+    if (p === "/profile/guest") { const b = await readBody(req); jsonRes(res, { ok: true, guest: Boolean(b.guest) }); return; }
+    if (p === "/digest") { jsonRes(res, { ok: true, learning: false, cursor: 0, next_cursor: null, sections: { brief: null, needs_you: [], coming_up: [], for_you: [] }, items: [] }); return; }
+    if (p === "/models/config" || p === "/models/roles") { jsonRes(res, { ok: true, roles: { chat: "gemma-4-e4b" }, providers: [], available_models: ["gemma-4-e4b"] }); return; }
+    if (p === "/routing/policy") { jsonRes(res, { ok: true, default_model: "gemma-4-e4b", stats: [], rules: [] }); return; }
+    if (p === "/doctor") { jsonRes(res, { roles: [] }); return; }
+    if (/^\/(mail|notes|evals|telemetry|i18n|passwords|drives|news|providers|content_translation|audio|profile|favicons|behavior|recipes)/.test(p)) {
+      jsonRes(res, { ok: true, unlocked: mock.unlocked, accounts: [], presets: [], items: [], logins: [], pending: [], primary: [], related: [], counts: {}, stories: [], topics: [], followed_stories: [], bundle: {}, languages: [], notes: [], icons: {}, by_origin: {} });
+      return;
+    }
+    const relPath = p === "/" ? "/index.html" : p;
+    const diskPath = path.join(DIST_DIR, decodeURIComponent(relPath));
+    if (diskPath.startsWith(DIST_DIR) && fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
+      const ext = path.extname(diskPath);
+      const headers = { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" };
+      if (ext === ".html") headers["Content-Security-Policy"] = TARGET_MAIN_UI_CSP;
+      res.writeHead(200, headers);
+      fs.createReadStream(diskPath).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-hist-probe-"));
+  const debugPort = await new Promise((resolve) => {
+    const tmp = http.createServer();
+    tmp.listen(0, "127.0.0.1", () => { const pp = tmp.address().port; tmp.close(() => resolve(pp)); });
+  });
+  const chrome = spawn(chromeBin, ["--headless=new", "--disable-gpu", "--no-sandbox", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`, "--window-size=1200,800", "about:blank"], { stdio: "ignore" });
+  const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+  const initScript = `(() => {
+    localStorage.setItem("history.v1", "true");
+    localStorage.removeItem("security.lock_screen");
+    let cbId = 1, tabSeq = 10, convSeq = 1;
+    const cbs = new Map(), listeners = new Map();
+    const convs = [
+      { id: "conv-1", title: "Research", origin: "chat", pinned: false, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 1, primary_url: "https://github.com/satz/issues", ephemeral: false },
+      { id: "conv-settings", title: "Settings", origin: "settings", pinned: true, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 0, ephemeral: false },
+    ];
+    const tabsByConv = { "conv-1": [{ id: "tab-1", conversation_id: "conv-1", position: 0, url: "https://github.com/satz/issues", title: "Satz issues", is_open: true, created_at: ${JSON.stringify(nowIso)}, kind: "site" }] };
+    window.__hp = { invokes: [], errors: [], cspViolations: [] };
+    window.addEventListener("error", (e) => window.__hp.errors.push(String(e.message || "error")));
+    window.addEventListener("securitypolicyviolation", (e) => window.__hp.cspViolations.push(e.violatedDirective));
+    window.__hp.emitTauri = (ev, pl) => { for (const h of listeners.get(ev) || []) { const en = cbs.get(h); if (en && typeof en.fn === "function") en.fn({ event: ev, payload: pl }); } };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+      transformCallback(fn, once) { const id = cbId++; cbs.set(id, { fn, once }); return id; },
+      unregisterCallback(id) { cbs.delete(id); },
+      async invoke(cmd, args) {
+        window.__hp.invokes.push({ cmd, args: args ?? null, t: performance.now() });
+        if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe", verified: true };
+        if (cmd === "list_conversations") return args?.scope === "guest" ? convs.filter((c) => c.ephemeral) : convs.filter((c) => !c.ephemeral);
+        if (cmd === "create_conversation") { const c = { id: "conv-new-" + (convSeq++), title: args?.title || "new", origin: args?.origin || "chat", pinned: false, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 0, ephemeral: Boolean(args?.ephemeral) }; convs.push(c); tabsByConv[c.id] = []; return c; }
+        if (cmd === "open_tab") { const tb = { id: "tab-" + (tabSeq++), conversation_id: args.conversationId, position: 0, url: args.url, title: args.title || args.url, is_open: true, created_at: ${JSON.stringify(nowIso)}, kind: args.kind || "site" }; (tabsByConv[args.conversationId] = tabsByConv[args.conversationId] || []).push(tb); return tb; }
+        if (cmd === "navigate_tab") { for (const arr of Object.values(tabsByConv)) { const tb = arr.find((x) => x.id === args.tabId); if (tb) { tb.url = args.url; return tb; } } return null; }
+        if (cmd === "get_conversation" || cmd === "get_conversation_bundle") {
+          const cid = args?.conversationId || args?.conversation_id;
+          const c = convs.find((x) => x.id === cid) || convs[0];
+          return { conversation: c, tabs: tabsByConv[c.id] || [], sources: [], messages: [], history: [] };
+        }
+        if (cmd === "capture_tab_snapshot") return ${JSON.stringify(PNG)};
+        if (cmd === "export_legacy_history") return [];
+        if (cmd === "ensure_settings_conversation") return convs[1];
+        if (cmd.startsWith("ensure_")) { const o = cmd.replace(/^ensure_|_conversation$/g, ""); let c = convs.find((x) => x.origin === o); if (!c) { c = { id: "conv-" + o, title: o, origin: o, pinned: true, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 0, ephemeral: false }; convs.push(c); } return c; }
+        if (cmd === "list_bookmarks") return [{ id: "bm-1", title: "Git book", url: "https://git-scm.example/book", position: 0, created_at: ${JSON.stringify(nowIso)} }];
+        if (cmd === "notifications_settings_get") return { enabled: true, banners_enabled: false, os_enabled: false, badge_enabled: false, dnd_enabled: false, mail_enabled: true, mail_include_subject: true, system_enabled: true, retention_days: 30, os_permission_hint_dismissed: true };
+        if (cmd === "notifications_unread_count" || cmd === "notifications_set_active_profile" || cmd === "notifications_mark_read") return 0;
+        if (cmd === "notifications_list") return { items: [], next_cursor: null, has_more: false, unread_count: 0 };
+        if (cmd === "lock_monitor_config_get" || cmd === "lock_monitor_config_set") return args?.config ?? {};
+        if (cmd === "device_auth_status") return { available: false, enrolled: false, label: "" };
+        if (cmd === "get_audio_state") return { audible_tab_ids: [], audible_conversation_ids: [] };
+        if (cmd === "audio_check_capabilities") return { supported: false, reason: "probe" };
+        if (cmd.startsWith("plugin:event|listen")) { if (args?.event) { const arr = listeners.get(args.event) || []; arr.push(args.handler || 1); listeners.set(args.event, arr); } return args?.handler || 1; }
+        if (cmd.startsWith("plugin:app|version")) return "0.7.8";
+        return true;
+      }
+    };
+  })();`;
+
+  let client;
+  try {
+    const wsUrl = await waitForDevTools(debugPort);
+    client = new CdpClient(wsUrl);
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+    await client.send("Page.bringToFront");
+    await client.send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
+    await client.navigateAndWait(`${baseUrl}/`);
+    const evalJs = async (expression) => {
+      const r = await client.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || JSON.stringify(r.exceptionDetails));
+      return r.result?.value;
+    };
+    const getCalls = async () => (await fetch(`${baseUrl}/__hist_probe/calls`)).json();
+    const setMock = async (patch) => fetch(`${baseUrl}/__hist_probe/state`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
+
+    // Shared in-page helpers.
+    await evalJs(`(() => {
+      const H = window.__hpH = {};
+      H.sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      H.mac = /Mac/.test(navigator.platform);
+      H.until = async (fn, ms = 3000) => { const t0 = performance.now(); while (performance.now() - t0 < ms) { try { if (fn()) return true; } catch {} await H.sleep(10); } return false; };
+      H.key = (target, key, extra = {}) => target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...extra }));
+      H.mod = (key, extra = {}) => window.dispatchEvent(new KeyboardEvent("keydown", { key, code: "Key" + key.toUpperCase(), bubbles: true, cancelable: true, ...(H.mac ? { metaKey: true } : { ctrlKey: true }), ...extra }));
+      // Type one character the way a browser does: replace the selection, fire input.
+      H.typeChar = (inp, ch) => {
+        const s = inp.selectionStart ?? inp.value.length, e = inp.selectionEnd ?? inp.value.length;
+        inp.value = inp.value.slice(0, s) + ch + inp.value.slice(e);
+        inp.setSelectionRange(s + 1, s + 1);
+        inp.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ch }));
+      };
+      H.backspace = (inp) => {
+        const s = inp.selectionStart ?? inp.value.length, e = inp.selectionEnd ?? inp.value.length;
+        const from = s === e ? Math.max(0, s - 1) : s;
+        inp.value = inp.value.slice(0, from) + inp.value.slice(e);
+        inp.setSelectionRange(from, from);
+        inp.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      };
+      H.cmdInput = () => document.getElementById("command-bar-input") || document.getElementById("start-main-input");
+      H.cmdListSel = () => (document.getElementById("command-bar-input") ? "#overlay-routes" : "#start-routes");
+      H.openCmd = async () => { H.mod("k"); await H.until(() => H.cmdInput()); const i = H.cmdInput(); i?.focus(); return i; };
+      H.clear = (inp) => { inp.value = ""; inp.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" })); };
+      // Keystroke to DOM render: time from the input event until the list shows live results for the typed text.
+      H.timedType = async (inp, word, listSel) => {
+        const out = [];
+        H.clear(inp);
+        for (const ch of word) {
+          const t0 = performance.now();
+          H.typeChar(inp, ch);
+          const syncMs = performance.now() - t0;
+          const want = (inp.value.slice(0, inp.selectionStart ?? inp.value.length)).trim();
+          let liveMs = null;
+          await new Promise((resolve) => {
+            const check = () => { const el = document.querySelector(listSel); return el && el.getAttribute("data-suggest-q") === want && el.getAttribute("data-suggest-source") === "live"; };
+            if (check()) { liveMs = performance.now() - t0; resolve(); return; }
+            const mo = new MutationObserver(() => { if (check()) { liveMs = performance.now() - t0; mo.disconnect(); resolve(); } });
+            mo.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-suggest-source", "data-suggest-q"] });
+            setTimeout(() => { mo.disconnect(); resolve(); }, 1500);
+          });
+          out.push({ syncMs, liveMs });
+        }
+        return out;
+      };
+    })()`);
+
+    // ---- 1. Command bar mode ------------------------------------------------
+    const cmdRes = await evalJs(`(async () => {
+      const H = window.__hpH;
+      await H.until(() => document.getElementById("rail-new-conv-btn") || document.querySelector(".side-foot"), 6000);
+      await H.sleep(300);
+      const inp = await H.openCmd();
+      const LS = H.cmdListSel();
+      if (!inp) return { missing: true, lockShown: !document.getElementById("region-lock")?.classList.contains("hidden"), text: document.body.innerText.slice(0, 300), perf: [], sections: [], afterTab: {}, inlineSel: [] };
+      const perf = [];
+      for (const w of ["git", "gist", "rust", "gizmo", "the r", "satz", "gi"]) perf.push(...(await H.timedType(inp, w, LS)));
+      H.clear(inp);
+      for (const ch of "git") H.typeChar(inp, ch);
+      await H.until(() => document.querySelector(LS)?.getAttribute("data-suggest-source") === "live");
+      await H.sleep(30);
+      const box = document.querySelector(LS);
+      const sections = [...box.querySelectorAll(".suggest-section")].map((x) => x.textContent.trim());
+      const lastSec = [...box.children].filter((x) => x.classList.contains("suggest-section")).pop();
+      const routesAfter = lastSec && lastSec.textContent.trim() === "Actions" && lastSec.nextElementSibling?.tagName === "BUTTON";
+      const escaped = !box.querySelector('img[src="x"]') && box.textContent.includes("<img src=x");
+      const marks = box.querySelectorAll("mark.suggest-mark").length;
+      const comboOk = inp.getAttribute("role") === "combobox" && box.getAttribute("role") === "listbox";
+      const topTitle = box.querySelector('.suggest-row[aria-selected="true"] .suggest-title')?.textContent || "";
+      const hasRemove = Boolean(box.querySelector('.suggest-row[aria-selected="true"] .suggest-remove'));
+      H.key(inp, "Delete", { shiftKey: true });
+      await H.sleep(40);
+      const afterTop = document.querySelector(LS + ' .suggest-row[aria-selected="true"] .suggest-title')?.textContent || "";
+      const githubRowsAfter = [...document.querySelectorAll(LS + " .suggest-title")].filter((x) => x.textContent.trim() === "GitHub").length;
+      // Inline completion: "g" -> "github.com/" with the suffix selected; Tab accepts; Backspace never re-applies.
+      H.clear(inp);
+      H.typeChar(inp, "g");
+      await H.sleep(120);
+      const startSingleNoInline = LS !== "#start-routes" || inp.value === "g";
+      H.typeChar(inp, "i");
+      await H.until(() => inp.value.length > 2, 1000);
+      const inlineVal = inp.value, inlineSel = [inp.selectionStart, inp.selectionEnd];
+      H.key(inp, "Tab");
+      const afterTab = { v: inp.value, s: inp.selectionStart, e: inp.selectionEnd };
+      H.backspace(inp);
+      await H.sleep(120);
+      const afterBack = inp.value;
+      // Enter on a top hit navigates with nav_source "suggestion".
+      H.clear(inp);
+      for (const ch of "docs") H.typeChar(inp, ch);
+      await H.until(() => document.querySelector(LS)?.getAttribute("data-suggest-source") === "live");
+      const topKind = document.querySelector(LS + ' .suggest-row[aria-selected="true"]')?.getAttribute("data-suggest-kind") || "";
+      H.key(inp, "Enter");
+      await H.until(() => window.__hp.invokes.some((x) => x.cmd === "open_tab" && x.args?.navSource === "suggestion"), 2000);
+      const navSuggestion = window.__hp.invokes.some((x) => x.cmd === "open_tab" && x.args?.navSource === "suggestion" && /docs\\.rust-lang/.test(x.args?.url || ""));
+      return { perf, sections, routesAfter, escaped, marks, comboOk, topTitle, hasRemove, afterTop, githubRowsAfter, startSingleNoInline, inlineVal, inlineSel, afterTab, afterBack, topKind, navSuggestion, ctx: LS };
+    })()`);
+    const callsAfterCmd = await getCalls();
+    if (cmdRes.missing) return { ok: false, failed: ["commandBarMissing"], details: cmdRes };
+
+    // ---- 2. History view mode (command alias, shortcut, segments, dialogs) --
+    const viewRes = await evalJs(`(async () => {
+      const H = window.__hpH;
+      await H.sleep(200);
+      const inp = await H.openCmd();
+      const LS = H.cmdListSel();
+      H.clear(inp);
+      for (const ch of "history") H.typeChar(inp, ch);
+      await H.sleep(80);
+      H.key(inp, "Enter");
+      const opened = await H.until(() => document.querySelector("#history-view-layer .history-view"));
+      await H.until(() => document.querySelectorAll(".history-row").length > 0);
+      const dayLabels = [...document.querySelectorAll(".history-day-label")].map((x) => x.textContent.trim());
+      const pageRows = document.querySelectorAll(".history-row").length;
+      const segs = document.querySelectorAll("[data-history-seg]").length;
+      document.querySelector('[data-history-seg="queries"]')?.click();
+      await H.until(() => document.querySelector(".history-view")?.getAttribute("data-history-segment") === "queries" && document.querySelectorAll(".history-row").length > 0);
+      const queryRows = [...document.querySelectorAll(".history-title")].map((x) => x.textContent.trim());
+      document.querySelector('[data-history-seg="closed"]')?.click();
+      await H.until(() => document.querySelector(".history-view")?.getAttribute("data-history-segment") === "closed" && document.querySelectorAll(".history-row").length > 0);
+      const closedRows = document.querySelectorAll(".history-row").length;
+      document.querySelector('[data-history-seg="pages"]')?.click();
+      await H.until(() => document.querySelector(".history-view")?.getAttribute("data-history-segment") === "pages" && document.querySelectorAll(".history-row").length > 0);
+      document.getElementById("history-clear-btn")?.click();
+      await H.until(() => /14 visits/.test(document.getElementById("history-clear-counts")?.textContent || ""));
+      const clearCounts = document.getElementById("history-clear-counts")?.textContent || "";
+      const clearKinds = document.querySelectorAll("[data-history-clear-kind]").length;
+      const clearRanges = document.querySelectorAll("#history-clear-range option").length;
+      document.getElementById("history-clear-cancel-btn")?.click();
+      document.querySelector('[data-history-act="menu"][data-history-idx="0"]')?.click();
+      await H.until(() => document.querySelector(".history-row-menu"));
+      document.querySelector('[data-history-act="forget"]')?.click();
+      await H.until(() => document.getElementById("history-forget-confirm-btn"));
+      const forgetDialog = Boolean(document.querySelector('[role="alertdialog"]'));
+      document.getElementById("history-forget-confirm-btn")?.click();
+      await H.sleep(150);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await H.sleep(50);
+      const closedByEsc = !document.getElementById("history-view-layer");
+      H.mac ? H.mod("y") : H.mod("h");
+      const shortcutOpens = await H.until(() => document.querySelector("#history-view-layer .history-view"), 1500);
+      return { opened: Boolean(opened), dayLabels, pageRows, segs, queryRows, closedRows, clearCounts, clearKinds, clearRanges, forgetDialog, closedByEsc, shortcutOpens };
+    })()`);
+    const callsAfterView = await getCalls();
+
+    // ---- 3. Layout matrix with the History view open: 390/1200, light/dark, LTR/RTL
+    const matrix = [];
+    for (const vp of [{ name: "desktop-1200", width: 1200, height: 800 }, { name: "mobile-390", width: 390, height: 844 }]) {
+      await client.send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: vp.width <= 420 });
+      for (const theme of ["light", "dark"]) {
+        for (const dir of ["ltr", "rtl"]) {
+          await evalJs(`(() => { document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)}); document.documentElement.dir = ${JSON.stringify(dir)}; })()`);
+          await sleep(40);
+          const m = await evalJs(`(() => {
+            const v = document.querySelector(".history-view");
+            const r = v?.getBoundingClientRect();
+            return { ox: Math.max(0, document.documentElement.scrollWidth - window.innerWidth), viewOx: v ? Math.max(0, v.scrollWidth - v.clientWidth) : -1, inViewport: r ? r.left >= -1 && r.right <= window.innerWidth + 1 : false };
+          })()`);
+          matrix.push({ vp: vp.name, theme, dir, ok: m.ox === 0 && m.viewOx === 0 && m.inViewport, ...m });
+        }
+      }
+    }
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 2, mobile: false });
+    await evalJs(`(() => { document.documentElement.setAttribute("data-theme", "light"); document.documentElement.dir = "ltr"; })()`);
+
+    // History off: banner with a Settings link, kept history still listed.
+    await setMock({ settings: { enabled: false } });
+    const offRes = await evalJs(`(async () => {
+      const H = window.__hpH;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await H.sleep(30);
+      // Settings are cached per profile; drop them so the view reloads them.
+      H.mac ? H.mod("y") : H.mod("h");
+      await H.until(() => document.querySelector(".history-off-banner"), 2000);
+      return { opened: Boolean(document.querySelector(".history-view")), offBanner: Boolean(document.querySelector('.history-off-banner [id="history-open-settings-btn"]')), rowsKept: document.querySelectorAll(".history-row").length };
+    })()`);
+    await setMock({ settings: { enabled: true } });
+
+    // Reduced motion.
+    await client.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    const reducedMotion = await evalJs(`(async () => {
+      const H = window.__hpH;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await H.sleep(30);
+      const inp = await H.openCmd();
+      const LS = H.cmdListSel();
+      H.clear(inp);
+      for (const ch of "gis") H.typeChar(inp, ch);
+      await H.until(() => document.querySelector(LS + " .suggest-remove"));
+      const el = document.querySelector(LS + " .suggest-remove");
+      const dur = el ? getComputedStyle(el).transitionDuration : "missing";
+      // Layout of the open command bar sections at 390 px.
+      return { dur, ok: el ? dur.split(",").every((d) => parseFloat(d) === 0) : false };
+    })()`);
+    await client.send("Emulation.setEmulatedMedia", { features: [] });
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    const cmdMobile = await evalJs(`(async () => { await new Promise((r) => setTimeout(r, 40)); return { ox: Math.max(0, document.documentElement.scrollWidth - window.innerWidth) }; })()`);
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 2, mobile: false });
+
+    // ---- 4. Address bar mode ------------------------------------------------
+    const addrRes = await evalJs(`(async () => {
+      const H = window.__hpH;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await H.sleep(60);
+      await H.until(() => document.querySelector("[data-address-tab]"), 3000);
+      const inp = document.querySelector("[data-address-tab]");
+      if (!inp) return { missing: true };
+      const tabId = inp.getAttribute("data-address-tab");
+      inp.focus();
+      await H.sleep(60);
+      const focusOnlyOpen = Boolean(document.getElementById("addr-suggest-listbox"));
+      const invBefore = window.__hp.invokes.length;
+      inp.select();
+      H.typeChar(inp, "g");
+      await H.until(() => document.getElementById("addr-suggest-listbox") && inp.value.length > 1, 1500);
+      const inlineVal = inp.value, inlineSel = [inp.selectionStart, inp.selectionEnd];
+      await H.until(() => document.querySelector(".addr-snapshot-img"), 1500);
+      await H.sleep(150);
+      const inv = window.__hp.invokes.slice(invBefore);
+      const capIdx = inv.findIndex((x) => x.cmd === "capture_tab_snapshot");
+      const hideIdx = inv.findIndex((x, i) => i > capIdx && x.cmd === "sync_tab_webviews" && Array.isArray(x.args?.visible) && x.args.visible.length === 0);
+      const snapshotShown = Boolean(document.querySelector(".addr-snapshot-img"));
+      const ariaExpanded = inp.getAttribute("aria-expanded");
+      const role = inp.getAttribute("role");
+      H.typeChar(inp, "i");
+      await H.sleep(10);
+      const afterI = { v: inp.value, s: inp.selectionStart, e: inp.selectionEnd };
+      H.backspace(inp);
+      await H.sleep(150);
+      const afterBack = inp.value;
+      // IME: no inline while composing.
+      inp.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      inp.value = "gis"; inp.setSelectionRange(3, 3);
+      inp.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertCompositionText", data: "s", isComposing: true }));
+      await H.sleep(150);
+      const duringIme = { v: inp.value, s: inp.selectionStart, e: inp.selectionEnd };
+      inp.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "s" }));
+      await H.sleep(150);
+      const perf = [];
+      for (const w of ["gi", "rust", "gizmo", "satz", "gist"]) {
+        perf.push(...(await H.timedType(inp, w, "#addr-suggest-listbox")));
+      }
+      H.clear(inp);
+      for (const ch of "gist") H.typeChar(inp, ch);
+      await H.until(() => document.getElementById("addr-suggest-listbox")?.getAttribute("data-suggest-source") === "live");
+      const rowsBefore = document.querySelectorAll("#addr-suggest-listbox .suggest-row").length;
+      H.key(inp, "ArrowDown");
+      const selectedAria = inp.getAttribute("aria-activedescendant");
+      const selKind = document.querySelector('#addr-suggest-listbox .suggest-row[aria-selected="true"]')?.getAttribute("data-suggest-kind");
+      H.key(inp, "Delete", { shiftKey: true });
+      await H.sleep(60);
+      const rowsAfter = document.querySelectorAll("#addr-suggest-listbox .suggest-row").length;
+      const flatMax = rowsBefore <= 8 && !document.querySelector("#addr-suggest-listbox .suggest-section");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await H.sleep(80);
+      const closed = !document.getElementById("addr-suggest-listbox") && !document.querySelector(".addr-snapshot");
+      const reshown = window.__hp.invokes.slice(-6).some((x) => x.cmd === "sync_tab_webviews" && (x.args?.visible || []).length > 0);
+      const hideDelayMs = capIdx >= 0 && hideIdx > capIdx ? Number((inv[hideIdx].t - inv[capIdx].t).toFixed(1)) : null;
+      const invCmds = inv.slice(0, 12).map((x) => x.cmd + ":" + (Array.isArray(x.args?.visible) ? x.args.visible.length : ""));
+      return { hideDelayMs, invCmds, tabId, focusOnlyOpen, inlineVal, inlineSel, capIdx, hideIdx, snapshotShown, ariaExpanded, role, afterI, afterBack, duringIme, perf, rowsBefore, selectedAria, selKind, rowsAfter, flatMax, closed, reshown };
+    })()`);
+    const callsAfterAddr = await getCalls();
+
+    // ---- 5. Lock: nothing renders and no /history request is made -------------
+    await evalJs(`(async () => {
+      const H = window.__hpH;
+      const inp = document.querySelector("[data-address-tab]");
+      if (inp) { inp.focus(); inp.select(); H.typeChar(inp, "g"); await H.until(() => document.querySelector(".addr-snapshot"), 1500); }
+      H.mac ? H.mod("y") : H.mod("h");
+      await H.until(() => document.querySelector(".history-view"), 1500);
+      window.__hp.emitTauri("lock-imminent", { reason: "manual", token: "hist-lock-1", budget_ms: 500 });
+      await H.until(() => !document.getElementById("region-lock")?.classList.contains("hidden"), 3000);
+      await H.sleep(300);
+    })()`);
+    await setMock({ lockedPhase: true });
+    const lockRes = await evalJs(`(async () => {
+      const H = window.__hpH;
+      const lockedVisible = !document.getElementById("region-lock")?.classList.contains("hidden");
+      H.mod("k");
+      await H.sleep(60);
+      H.mac ? H.mod("y") : H.mod("h");
+      await H.sleep(60);
+      const ci = document.getElementById("command-bar-input");
+      if (ci) { for (const ch of "git") H.typeChar(ci, ch); }
+      await H.sleep(300);
+      return {
+        lockedVisible,
+        suggestRows: document.querySelectorAll(".suggest-row").length,
+        historyLayer: Boolean(document.getElementById("history-view-layer")),
+        addrSnapshot: Boolean(document.querySelector(".addr-snapshot")),
+        addrListbox: Boolean(document.getElementById("addr-suggest-listbox")),
+        cmdOverlay: Boolean(document.getElementById("command-bar-overlay")),
+      };
+    })()`);
+    const callsLocked = await getCalls();
+
+    // ---- 6. Guest: guest empty state, no history rows, no /history request ----
+    await setMock({ unlocked: false, lockReason: "startup", lockedPhase: false });
+    await client.navigateAndWait(`${baseUrl}/`);
+    await setMock({ lockedPhase: true });
+    const guestRes = await evalJs(`(async () => {
+      const H = window.__hpH || {};
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const until = async (fn, ms = 4000) => { const t0 = performance.now(); while (performance.now() - t0 < ms) { try { if (fn()) return true; } catch {} await sleep(20); } return false; };
+      await until(() => document.getElementById("lock-guest-btn"));
+      document.getElementById("lock-guest-btn")?.click();
+      const inGuest = await until(() => document.getElementById("rail-guest-signin-btn"));
+      const mac = /Mac/.test(navigator.platform);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: mac ? "y" : "h", code: mac ? "KeyY" : "KeyH", bubbles: true, cancelable: true, ...(mac ? { metaKey: true } : { ctrlKey: true }) }));
+      await until(() => document.querySelector(".history-view"), 1500);
+      const guestEmpty = Boolean(document.querySelector('.history-view [data-history-state="guest"]'));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await sleep(40);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", bubbles: true, cancelable: true, ...(mac ? { metaKey: true } : { ctrlKey: true }) }));
+      await until(() => document.getElementById("command-bar-input"), 1500);
+      const ci = document.getElementById("command-bar-input");
+      if (ci) { ci.value = "git"; ci.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "t" })); }
+      await sleep(300);
+      const historyRows = document.querySelectorAll('.suggest-row[data-suggest-kind="history_url"], .suggest-row[data-suggest-kind="history_query"], .suggest-row[data-suggest-kind="bookmark"]').length;
+      return { inGuest, guestEmpty, historyRows };
+    })()`);
+    const callsGuest = await getCalls();
+    const pageErrors = await evalJs(`([...(window.__hp?.errors || []), ...(window.__hp?.cspViolations || [])])`);
+
+    const p95 = (arr) => { const v = arr.filter((x) => typeof x === "number").sort((a, b) => a - b); if (!v.length) return null; return Number(v[Math.min(v.length - 1, Math.ceil(v.length * 0.95) - 1)].toFixed(2)); };
+    const allPerf = [...(cmdRes.perf || []), ...(addrRes.perf || [])];
+    const perfSummary = {
+      samples: allPerf.length,
+      command_sync_p95_ms: p95((cmdRes.perf || []).map((x) => x.syncMs)),
+      command_live_p95_ms: p95((cmdRes.perf || []).map((x) => x.liveMs)),
+      address_sync_p95_ms: p95((addrRes.perf || []).map((x) => x.syncMs)),
+      address_live_p95_ms: p95((addrRes.perf || []).map((x) => x.liveMs)),
+      keystroke_to_render_p95_ms: p95(allPerf.map((x) => x.liveMs)),
+      missing_live: allPerf.filter((x) => x.liveMs === null).length,
+    };
+    const checks = {
+      prefetchedTop: callsAfterCmd.calls.includes("/history/top"),
+      cmdSections: ["Top hit", "Requests and searches", "Pages", "Search suggestions", "Actions"].every((x) => cmdRes.sections.includes(x)),
+      cmdRoutesAfter: cmdRes.routesAfter,
+      cmdEscaped: cmdRes.escaped,
+      cmdMarks: cmdRes.marks > 0,
+      cmdCombobox: cmdRes.comboOk,
+      cmdShiftDelete: cmdRes.topTitle === "GitHub" && cmdRes.hasRemove && cmdRes.githubRowsAfter === 0 && callsAfterCmd.hidden.includes("url:1"),
+      cmdInline: cmdRes.startSingleNoInline && cmdRes.inlineVal === "github.com/" && cmdRes.inlineSel[0] === 2 && cmdRes.inlineSel[1] === 11,
+      cmdTabAccepts: cmdRes.afterTab.v === "github.com/" && cmdRes.afterTab.s === 11 && cmdRes.afterTab.e === 11,
+      cmdBackspaceNoInline: cmdRes.afterBack === "github.com",
+      cmdEnterNavSuggestion: cmdRes.topKind === "history_url" && cmdRes.navSuggestion,
+      historyAliasOpens: viewRes.opened,
+      commandQueryRecorded: callsAfterView.queries.some((q) => q.query === "history" && q.route === "command"),
+      viewDays: viewRes.dayLabels.includes("Today") && viewRes.pageRows >= 3,
+      viewSegments: viewRes.segs === 3 && viewRes.queryRows.includes("git rebase onto main") && viewRes.closedRows === 1,
+      clearDialog: /14 visits/.test(viewRes.clearCounts) && viewRes.clearKinds === 3 && viewRes.clearRanges === 5,
+      forgetSite: viewRes.forgetDialog && callsAfterView.queries.some((q) => q.forget),
+      viewEscCloses: viewRes.closedByEsc,
+      viewShortcut: viewRes.shortcutOpens,
+      matrix: matrix.every((x) => x.ok),
+      historyOffBanner: Boolean(offRes.offBanner) && offRes.rowsKept > 0,
+      reducedMotion: reducedMotion.ok,
+      cmdMobileNoOverflow: cmdMobile.ox === 0,
+      addrFocusDoesNotOpen: addrRes.focusOnlyOpen === false,
+      addrCombobox: addrRes.role === "combobox" && addrRes.ariaExpanded === "true",
+      addrInline: addrRes.inlineVal === "github.com/" && addrRes.inlineSel[0] === 1 && addrRes.inlineSel[1] === 11,
+      addrTypeOverInline: addrRes.afterI.v === "github.com/" && addrRes.afterI.s === 2,
+      addrBackspaceNoInline: addrRes.afterBack === "gi",
+      addrImeNoInline: addrRes.duringIme.v === "gis" && addrRes.duringIme.s === addrRes.duringIme.e,
+      addrSnapshotBeforeHide: addrRes.capIdx >= 0 && addrRes.hideIdx > addrRes.capIdx && addrRes.snapshotShown && addrRes.hideDelayMs !== null && addrRes.hideDelayMs < 50,
+      addrFlatList: addrRes.flatMax && addrRes.rowsBefore > 0,
+      addrShiftDelete: Boolean(addrRes.selectedAria) && (addrRes.selKind === "history_url" || addrRes.selKind === "history_query" ? addrRes.rowsAfter < addrRes.rowsBefore : true),
+      addrEscCloses: addrRes.closed && addrRes.reshown,
+      lockNothingRenders: lockRes.lockedVisible && lockRes.suggestRows === 0 && !lockRes.historyLayer && !lockRes.addrSnapshot && !lockRes.addrListbox && !lockRes.cmdOverlay,
+      lockNoRequests: callsLocked.afterLock === 0,
+      guestEmptyState: guestRes.inGuest && guestRes.guestEmpty,
+      guestNoHistoryRows: guestRes.historyRows === 0,
+      guestNoRequests: callsGuest.afterLock === 0,
+      perfTarget: perfSummary.keystroke_to_render_p95_ms !== null && perfSummary.keystroke_to_render_p95_ms < 60 && perfSummary.missing_live === 0,
+      noPageErrors: pageErrors.length === 0,
+    };
+    const ok = Object.values(checks).every(Boolean);
+    return {
+      ok,
+      failed: Object.entries(checks).filter(([, v]) => !v).map(([k]) => k),
+      checks,
+      perf: perfSummary,
+      matrixCount: matrix.length,
+      failedMatrix: matrix.filter((x) => !x.ok),
+      details: { cmd: { ...cmdRes, perf: undefined }, view: viewRes, off: offRes, reducedMotion, addr: { ...addrRes, perf: undefined }, lock: lockRes, guest: guestRes, lockedCalls: callsLocked.afterLock, guestCalls: callsGuest.afterLock },
+      pageErrors,
+    };
+  } finally {
+    client?.close();
+    chrome.kill("SIGKILL");
+    await new Promise((r) => { chrome.once("exit", r); setTimeout(r, 400); });
+    server.closeAllConnections?.();
+    server.close();
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+}
+
+
+// v0.42 --check-onboarding: onboarding flows (M1 fixes on the current flow + the flagged v2 registry flow).
+// Mock sidecar + Tauri stub; records every sidecar path and every resource URL the page loads.
+async function runOnboardingProbe({ chromeBin }) {
+  const nowIso = new Date().toISOString();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const mock = {
+    profiles: [],
+    unlocked: false,
+    activeProfileId: null,
+    lockReason: null,
+    guestCalls: [],
+    reqLog: [],
+    onboardingPosts: [],
+    onboardingRecord: null,
+    onboardingExists: false,
+    events: [],
+    interests: [],
+    personalization: { learn_from_activity: true, pause_learning: false, share_interest_summary_cloud: true, search_personalization: true, mail_notes_summary_mode: "selected_model", interest_count: 0, profile_age_days: 0 },
+    personalizationPosts: [],
+    history: { enabled: true, retention_days: 90, suggest_pages: true, suggest_queries: true, hide_sensitive: true, remote_suggest: false, search_engine: "duckduckgo" },
+    historyPosts: [],
+    cloudConfigured: false,
+    roleChat: "",
+    modelPosts: [],
+    pwPreviews: 0,
+  };
+  const cloudModels = [
+    { id: "gemini:gemini-pro-latest", slug: "gemini-pro-latest", label: "Gemini Pro", price_tier: 3, recommended: false },
+    { id: "gemini:gemini-3.5-flash", slug: "gemini-3.5-flash", label: "Gemini 3.5 Flash", price_tier: 2, recommended: true },
+    { id: "gemini:gemini-2.0-flash-lite", slug: "gemini-2.0-flash-lite", label: "Gemini 2.0 Flash Lite", price_tier: 1, recommended: false },
+  ];
+  const buildModelConfig = () => ({
+    ok: true,
+    roles: { chat: mock.roleChat || "planck3 (web)" },
+    available_models: ["planck3 (web)", ...(mock.cloudConfigured ? cloudModels.map((m) => m.id) : [])],
+    providers: [],
+    cloud_providers: [
+      {
+        id: "gemini", label: "Google Gemini API", env_key: "GEMINI_API_KEY", host: "generativelanguage.googleapis.com", placeholder: "AIzaSy...",
+        configured: mock.cloudConfigured, key_source: mock.cloudConfigured ? "vault" : "none", masked_key: mock.cloudConfigured ? "AIza...1234" : "",
+        models: mock.cloudConfigured ? cloudModels : [], recommended_model: mock.cloudConfigured ? "gemini:gemini-3.5-flash" : "",
+        privacy_disclosure: "English disclosure from the sidecar", disclosure_key: "settings.cloud_disclosure", disclosure_params: { host: "generativelanguage.googleapis.com", provider: "Google Gemini API" },
+      },
+      {
+        id: "anthropic", label: "Anthropic API (Claude)", env_key: "ANTHROPIC_API_KEY", host: "api.anthropic.com", placeholder: "sk-ant-...",
+        configured: false, key_source: "none", masked_key: "", models: [], recommended_model: "",
+        privacy_disclosure: "English disclosure from the sidecar", disclosure_key: "settings.cloud_disclosure", disclosure_params: { host: "api.anthropic.com", provider: "Anthropic API (Claude)" },
+      },
+    ],
+    local_models: { gemma_ready: false, custom_llms: [], downloads: [], hf_catalog: [] },
+    test_message: "Connected",
+  });
+  const jsonRes = (res, data, status = 200) => {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(data));
+  };
+  const readBody = (req) => new Promise((resolve) => {
+    let b = "";
+    req.on("data", (c) => (b += c));
+    req.on("end", () => { try { resolve(JSON.parse(b || "{}")); } catch { resolve({}); } });
+  });
+  const profList = () => mock.profiles.map((p) => ({ ...p, is_active: mock.unlocked && p.id === mock.activeProfileId, failed_attempts: 0, retry_after_seconds: 0 }));
+  const profPayload = () => {
+    const list = profList();
+    return {
+      profiles: list,
+      active_profile_id: mock.unlocked ? mock.activeProfileId : null,
+      unlocked: mock.unlocked,
+      active_profile: mock.unlocked ? list.find((x) => x.id === mock.activeProfileId) ?? null : null,
+      lock_reason: mock.unlocked ? null : mock.lockReason,
+      locked_at: null,
+    };
+  };
+  const sse = (res, payload) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    res.end();
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    const p = u.pathname;
+    if (!p.startsWith("/assets") && !p.startsWith("/fonts") && p !== "/" && !p.endsWith(".js") && !p.endsWith(".png") && !p.startsWith("/__ob")) {
+      mock.reqLog.push(`${req.method} ${p}`);
+    }
+    if (p === "/__ob_probe/mode" && req.method === "POST") {
+      const b = await readBody(req);
+      for (const k of Object.keys(b)) mock[k] = b[k];
+      jsonRes(res, { ok: true });
+      return;
+    }
+    if (p === "/__ob_probe/state") { jsonRes(res, mock); return; }
+    if (p === "/__ob_probe/mark_flow_end") { mock.flowEndReqIdx = mock.reqLog.length; jsonRes(res, { ok: true }); return; }
+    if (p === "/health") {
+      jsonRes(res, {
+        ok: true, online: true, ready: true, version: "0.7.8", profile_unlocked: mock.unlocked,
+        profile: { unlocked: mock.unlocked, active_profile_id: mock.unlocked ? mock.activeProfileId : null, lock_reason: mock.unlocked ? null : mock.lockReason },
+        models: [{ id: "planck3 (web)", state: "ready" }],
+        model_config: buildModelConfig(),
+        mail: { unlocked: mock.unlocked, accounts_count: 0, inbox_unread: 0 },
+        news: { clusters: 0, followed_stories: 0, topics: 0 }, drives: { total_files: 0, indexed_docs: 0 }, notes: { total_notes: 0 },
+      });
+      return;
+    }
+    if (p === "/knowledge") {
+      jsonRes(res, {
+        pause_learning: false, queue_len: 0, top_domains: [], top_topics: [], passages: [], this_week: [], bookmarks_indexed: [],
+        brain: { brain_dir: "~/.satz/brain", brain_md: "", entity_count: 0, locked: !mock.unlocked, entities: [] },
+        profile: profPayload(),
+        vault: { backend: "keychain", locked: !mock.unlocked, services: [] },
+      });
+      return;
+    }
+    if (p === "/profile/create") {
+      const b = await readBody(req);
+      const id = `prof-${mock.profiles.length + 1}`;
+      mock.profiles.push({ id, name: b.name || "New", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0 });
+      mock.pins = { ...(mock.pins || {}), [id]: String(b.pin || "") };
+      mock.unlocked = true;
+      mock.activeProfileId = id;
+      mock.lockReason = null;
+      mock.onboardingRecord = { version: 2, completed: ["ob.profile.create"], skipped: [], checklist: {}, tour: "", completed_at: 0 };
+      mock.onboardingExists = true;
+      const pp = profPayload();
+      sse(res, { done: true, ok: true, ...pp });
+      return;
+    }
+    if (p === "/profile/unlock") {
+      const b = await readBody(req);
+      if (b.pin === "123456" || b.pin === "246810" || (mock.pins && mock.pins[b.profile_id || mock.profiles[0]?.id] === b.pin)) {
+        mock.unlocked = true;
+        mock.activeProfileId = b.profile_id || mock.profiles[0]?.id;
+        mock.lockReason = null;
+        sse(res, { done: true, ok: true, ...profPayload() });
+      } else {
+        sse(res, { done: true, ok: false, error: "Incorrect PIN." });
+      }
+      return;
+    }
+    if (p === "/profile/lock") {
+      const b = await readBody(req);
+      mock.unlocked = false;
+      mock.lockReason = b.reason || "manual";
+      jsonRes(res, { ok: true, lock_reason: mock.lockReason });
+      return;
+    }
+    if (p === "/profile/guest") {
+      const b = await readBody(req);
+      mock.guestCalls.push(Boolean(b.guest ?? b.enabled));
+      jsonRes(res, { ok: true, guest_session: Boolean(b.guest ?? b.enabled) });
+      return;
+    }
+    if (p === "/profile/autolock") { jsonRes(res, { ok: true, autolock_minutes: 30, backstop_minutes: 35, lock_on_sleep: true, keep_unlocked_media: true }); return; }
+    if (p === "/profile/onboarding") {
+      if (req.method === "POST") {
+        const b = await readBody(req);
+        mock.onboardingPosts.push(b);
+        const rec = mock.onboardingRecord || { version: 1, completed: ["ob.profile.create"], skipped: [], checklist: {}, tour: "", completed_at: 0 };
+        if (b.reset) { rec.completed = rec.completed.filter((x) => x === "ob.profile.create" || x === "ob.profile.import"); rec.skipped = []; }
+        for (const id of b.completed || []) if (!rec.completed.includes(id)) rec.completed.push(id);
+        for (const id of b.skipped || []) if (!rec.skipped.includes(id) && !rec.completed.includes(id)) rec.skipped.push(id);
+        rec.skipped = rec.skipped.filter((x) => !rec.completed.includes(x));
+        for (const [k, v] of Object.entries(b.checklist || {})) { if (v) rec.checklist[k] = v; else delete rec.checklist[k]; }
+        if (b.tour) rec.tour = b.tour;
+        if (b.legacy_tour_done && !mock.onboardingExists) rec.tour = "done";
+        if (b.version) rec.version = Math.max(rec.version, b.version);
+        if (b.finished) rec.completed_at = nowSec;
+        mock.onboardingRecord = rec;
+        mock.onboardingExists = true;
+        jsonRes(res, { ok: true, migrated: false, onboarding: rec });
+        return;
+      }
+      if (!mock.unlocked) { jsonRes(res, { ok: true, available: false, reason: "locked", onboarding: null }); return; }
+      const rec = mock.onboardingRecord || { version: 1, completed: ["ob.profile.create"], skipped: [], checklist: {}, tour: "", completed_at: 0 };
+      jsonRes(res, { ok: true, available: true, exists: mock.onboardingExists, schema_version: 2, onboarding: rec, checklist_ids: ["finish_setup", "mail", "notes", "voice", "command_bar", "notifications", "history", "tour"] });
+      return;
+    }
+    if (p === "/profile/personalization") {
+      if (req.method === "POST") {
+        const b = await readBody(req);
+        mock.personalizationPosts.push(b);
+        Object.assign(mock.personalization, b);
+      }
+      jsonRes(res, { ok: true, ...mock.personalization });
+      return;
+    }
+    if (p === "/history/settings") {
+      if (req.method === "POST") {
+        const b = await readBody(req);
+        mock.historyPosts.push(b);
+        Object.assign(mock.history, b);
+      }
+      jsonRes(res, { ok: true, settings: mock.history, ...mock.history });
+      return;
+    }
+    if (p === "/history/import/sources") { jsonRes(res, { ok: true, sources: [{ id: "chrome:Default", browser: "Chrome", profile: "Default", readable: true, needs_picker: false }] }); return; }
+    if (p === "/history/import") { jsonRes(res, { ok: true, imported: { urls: 3, visits: 5, queries: 1 } }); return; }
+    if (p === "/bookmarks/import/sources") { jsonRes(res, { ok: true, sources: [{ id: "chrome:Default", browser: "chrome", label: "Chrome", profile: "Default", kind: "chromium", kinds: ["bookmarks"], readable: true, needs_picker: false }, { id: "safari:default", browser: "safari", label: "Safari", profile: "", kind: "safari", kinds: ["bookmarks"], readable: false, needs_picker: true }] }); return; }
+    if (p === "/bookmarks/import/parse") {
+      await readBody(req);
+      jsonRes(res, { ok: true, kind: "chromium", count: 2, items: [{ title: "Example Trail Maps", url: "https://trails.example.org/", folder_path: ["Outdoors"] }, { title: "Example Recipes", url: "https://recipes.example.net/", folder_path: [] }], default_folder: { i18n_key: "onboard.import.from_browser", params: { browser: "Chrome" } } });
+      return;
+    }
+    if (p === "/passwords/import/guide") { jsonRes(res, { ok: true, guides: [{ browser: "chrome", label: "Chrome", i18n_key: "onboard.import.pw_guide.chrome" }, { browser: "safari", label: "Safari", i18n_key: "onboard.import.pw_guide.safari" }, { browser: "other", label: "Other", i18n_key: "onboard.import.pw_guide.other" }] }); return; }
+    if (p === "/passwords/import/preview") { mock.pwPreviews += 1; await readBody(req); jsonRes(res, { ok: true, preview_id: "pv-1", format: "chrome", source_filename: "x.csv", has_source_file: false, counts: { total: 1, new: 1, conflicts: 0, duplicates: 0, skipped: 0 }, rows: [] }); return; }
+    if (p === "/passwords/import/commit") { jsonRes(res, { ok: true, added: 1, updated: 0, skipped: 0 }); return; }
+    if (p === "/onboarding/topics") {
+      const ids = ["technology", "science", "business", "design", "health", "sports", "travel", "food", "music", "film", "gaming", "climate", "politics", "finance", "education", "parenting", "books", "art", "cars", "space", "programming", "ai", "startups", "local_news"];
+      jsonRes(res, { ok: true, topics: ids.map((id) => ({ id, i18n_key: `onboard.topic.${id}`, en: id, query: id })) });
+      return;
+    }
+    if (p === "/onboarding/interests") { const b = await readBody(req); mock.interests.push(b); jsonRes(res, { ok: true, count: (b.topic_ids || []).length + (b.custom || []).length, followed: [] }); return; }
+    if (p === "/onboarding/event") { const b = await readBody(req); mock.events.push(b); jsonRes(res, { ok: true }); return; }
+    if (p === "/models/config") {
+      if (req.method === "POST") {
+        const b = await readBody(req);
+        mock.modelPosts.push(b);
+        if (b.api_key) mock.cloudConfigured = true;
+        if (b.role_chat) mock.roleChat = b.role_chat;
+      }
+      jsonRes(res, buildModelConfig());
+      return;
+    }
+    if (p === "/models/roles") { jsonRes(res, buildModelConfig()); return; }
+    if (p === "/routing/policy") { jsonRes(res, { ok: true, default_model: "planck3 (web)", stats: [], rules: [] }); return; }
+    if (p === "/doctor") { jsonRes(res, { roles: [] }); return; }
+    if (p === "/digest") { jsonRes(res, { entries: [] }); return; }
+    if (p.startsWith("/i18n")) { jsonRes(res, { ok: true, active_locale: "en", active_label: "English", active_dir: "ltr", default_model: "planck3 (web)", model_info: { model_id: "", local_only: true, provider_id: "", host: "", disclosure: "" }, target: { lang: "en", missing: 0, stale: 0 }, locales: [], job: { running: false }, entries: {} }); return; }
+    if (p === "/telemetry/summary") { jsonRes(res, { ok: true, total_events: 0, error_count: 0, pending_uploads: 0, dev_dir: "/tmp/satz-tel", instance: { instance_id: "probe-1", hosted_sync_enabled: false, hosted_endpoint: "" }, by_subsystem: [] }); return; }
+    if (p.startsWith("/mail") || p.startsWith("/notes") || p.startsWith("/evals") || p.startsWith("/telemetry") || p.startsWith("/passwords") || p.startsWith("/drives") || p.startsWith("/news") || p.startsWith("/providers") || p.startsWith("/content_translation") || p.startsWith("/audio") || p.startsWith("/feed") || p.startsWith("/history") || p.startsWith("/profile") || p.startsWith("/bookmarks")) {
+      jsonRes(res, { ok: true, unlocked: mock.unlocked, accounts: [], presets: [], items: [], logins: [], pending: [], primary: [], related: [], counts: {}, stories: [], topics: [], followed_stories: [], bundle: {}, languages: [], notes: [], entries: [] });
+      return;
+    }
+    const relPath = p === "/" ? "/index.html" : p;
+    const diskPath = path.join(DIST_DIR, decodeURIComponent(relPath));
+    if (diskPath.startsWith(DIST_DIR) && fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
+      const ext = path.extname(diskPath);
+      const headers = { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" };
+      if (ext === ".html") headers["Content-Security-Policy"] = TARGET_MAIN_UI_CSP;
+      res.writeHead(200, headers);
+      fs.createReadStream(diskPath).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-ob-probe-"));
+  const debugPort = await new Promise((resolve) => {
+    const tmp = http.createServer();
+    tmp.listen(0, "127.0.0.1", () => { const pt = tmp.address().port; tmp.close(() => resolve(pt)); });
+  });
+  const chrome = spawn(chromeBin, ["--headless=new", "--disable-gpu", "--no-sandbox", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`, "--window-size=1200,800", "about:blank"], { stdio: "ignore" });
+
+  const savedConvs = [
+    { id: "conv-secret", title: "Secret Trip Thread", origin: "chat", pinned: false, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 1, ephemeral: false },
+    { id: "conv-mail", title: "Mail", origin: "mail", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+    { id: "conv-news", title: "News", origin: "news", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+    { id: "conv-notes", title: "Notes", origin: "notes", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+    { id: "conv-settings", title: "Settings", origin: "settings", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+  ];
+  const initScript = `(() => {
+    let cfg = {};
+    try { cfg = JSON.parse(localStorage.getItem("__ob_probe_cfg") || "{}"); } catch {}
+    if (cfg.reset) {
+      const keep = localStorage.getItem("__ob_probe_cfg");
+      localStorage.clear();
+      localStorage.setItem("__ob_probe_cfg", JSON.stringify({ ...cfg, reset: false }));
+    }
+    for (const [k, v] of Object.entries(cfg.ls || {})) { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); }
+    if (cfg.lang) {
+      try { Object.defineProperty(navigator, "languages", { get: () => cfg.lang }); Object.defineProperty(navigator, "language", { get: () => cfg.lang[0] }); } catch {}
+    }
+    let cbId = 1, seq = 1;
+    const cbs = new Map(), listeners = new Map();
+    const dbConvs = ${JSON.stringify(savedConvs)}.filter((c) => !(cfg.emptyStore && c.id === "conv-secret"));
+    const bookmarks = cfg.emptyStore ? [] : [{ id: "bm-secret", title: "Private Vault Bookmark", url: "https://private.bm.example/", position: 0, created_at: ${JSON.stringify(nowIso)} }];
+    window.__ob = { invokes: [], sync: [], bookmarksAdded: [], enrolls: [], kept: 0, cspViolations: [] };
+    window.addEventListener("securitypolicyviolation", (e) => window.__ob.cspViolations.push(e.violatedDirective));
+    window.__ob.emit = (ev, pl) => { for (const h of listeners.get(ev) || []) { const e = cbs.get(h); if (e && typeof e.fn === "function") e.fn({ event: ev, payload: pl }); } };
+    window.__ob.wait = async (fn, ms = 3000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { try { if (fn()) return true; } catch {} await new Promise((r) => setTimeout(r, 30)); } return false; };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+      transformCallback(fn, once) { const id = cbId++; cbs.set(id, { fn, once }); return id; },
+      unregisterCallback(id) { cbs.delete(id); },
+      async invoke(cmd, args) {
+        window.__ob.invokes.push({ cmd, args: args ?? null });
+        if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe", verified: true };
+        if (cmd === "sync_tab_webviews") { window.__ob.sync.push(args?.visibleTabs || []); return null; }
+        if (cmd === "list_conversations") { const sc = args?.scope || "saved"; return dbConvs.filter((c) => (sc === "guest" ? Boolean(c.ephemeral) : !c.ephemeral)); }
+        if (cmd === "create_conversation") { const c = { id: "conv-new-" + (seq++), title: args?.title || "new", origin: args?.origin || "chat", pinned: false, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 0, ephemeral: Boolean(args?.ephemeral) }; dbConvs.push(c); return c; }
+        if (cmd === "delete_ephemeral_conversations") { let n = 0; for (let i = dbConvs.length - 1; i >= 0; i--) if (dbConvs[i].ephemeral) { dbConvs.splice(i, 1); n++; } return n; }
+        if (cmd === "keep_ephemeral_conversations") { let n = 0; for (const c of dbConvs) if (c.ephemeral) { c.ephemeral = false; n++; } window.__ob.kept += n; return n; }
+        if (cmd === "get_conversation" || cmd === "get_conversation_bundle") { const cid = args?.conversationId || args?.conversation_id; const c = dbConvs.find((x) => x.id === cid) || dbConvs[0]; return { conversation: c, tabs: [], sources: [], messages: [], history: [] }; }
+        if (cmd === "ensure_mail_conversation") return dbConvs[1];
+        if (cmd === "ensure_news_conversation") return dbConvs[2];
+        if (cmd === "ensure_notes_conversation") return dbConvs[3];
+        if (cmd.startsWith("ensure_")) return dbConvs[4];
+        if (cmd === "list_bookmarks") return bookmarks.slice();
+        if (cmd === "add_bookmark") { const ex = bookmarks.find((b) => b.url.replace(/\\/$/, "").toLowerCase() === String(args?.url || "").replace(/\\/$/, "").toLowerCase()); if (ex) return ex; const b = { id: "bm-" + (seq++), title: args?.title || "", url: args?.url || "", position: bookmarks.length, created_at: ${JSON.stringify(nowIso)} }; bookmarks.push(b); window.__ob.bookmarksAdded.push(b.url); return b; }
+        if (cmd === "notifications_settings_get") return { enabled: true, banners_enabled: true, os_enabled: true, badge_enabled: false, dnd_enabled: false, mail_enabled: true, mail_include_subject: true, system_enabled: true, retention_days: 30, os_permission_hint_dismissed: true };
+        if (cmd === "notifications_settings_set") return args?.settings ?? args ?? {};
+        if (cmd === "notifications_unread_count" || cmd === "notifications_set_active_profile" || cmd === "notifications_mark_read") return 0;
+        if (cmd === "notifications_list") return { items: [], next_cursor: null, has_more: false, unread_count: 0 };
+        if (cmd === "device_auth_status") return { available: cfg.deviceAuth !== false, enrolled: false, label: "Touch ID", kind: "touch_id" };
+        if (cmd === "device_auth_enroll") { window.__ob.enrolls.push({ profileId: args?.profileId, pinLen: String(args?.pin || "").length }); return { available: true, enrolled: true, label: "Touch ID", kind: "touch_id" }; }
+        if (cmd === "device_unlock") return { unlocked: false, code: "cancelled" };
+        if (cmd === "lock_monitor_config_set" || cmd === "lock_monitor_config_get") return args?.config ?? {};
+        if (cmd === "lock_app") { const reason = args?.reason || "manual"; setTimeout(() => window.__ob.emit("lock-imminent", { reason, token: "tok-" + (seq++), budget_ms: 800 }), 10); return true; }
+        if (cmd === "lock_monitor_ack_flush" || cmd === "lock_monitor_stay_unlocked" || cmd === "lock_monitor_set_locked") return true;
+        if (cmd === "get_audio_state") return { audible_tab_ids: [], audible_conversation_ids: [] };
+        if (cmd === "audio_check_capabilities") return { supported: false, reason: "probe" };
+        if (cmd.startsWith("plugin:event|listen")) { if (args?.event) { const arr = listeners.get(args.event) || []; arr.push(args.handler || 1); listeners.set(args.event, arr); } return args?.handler || 1; }
+        if (cmd.startsWith("plugin:app|version")) return "0.7.8";
+        return null;
+      },
+    };
+  })();`;
+
+  let client;
+  const report = { ok: false };
+  try {
+    const wsUrl = await waitForDevTools(debugPort);
+    client = new CdpClient(wsUrl);
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+    await client.send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
+    const evalJs = async (expression) => {
+      const r = await client.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || JSON.stringify(r.exceptionDetails));
+      return r.result?.value;
+    };
+    const setMode = async (patch) => {
+      await fetch(`${baseUrl}/__ob_probe/mode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
+    };
+    const getMock = async () => (await fetch(`${baseUrl}/__ob_probe/state`)).json();
+    const freshProfile = () => ({ profiles: [], unlocked: false, activeProfileId: null, lockReason: null, guestCalls: [], reqLog: [], onboardingPosts: [], onboardingRecord: null, onboardingExists: false, events: [], interests: [], personalizationPosts: [], historyPosts: [], cloudConfigured: false, roleChat: "", modelPosts: [], pwPreviews: 0, pins: {}, flowEndReqIdx: null });
+    const existingProfile = (unlocked) => ({ ...freshProfile(), profiles: [{ id: "prof-1", name: "Alex Mercer", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0 }], unlocked, activeProfileId: unlocked ? "prof-1" : null, lockReason: unlocked ? null : "startup" });
+    // Start each scenario on a clean origin state: cfg.ls are applied by the init script before the app boots.
+    const boot = async (cfg) => {
+      await client.navigateAndWait(`${baseUrl}/__blank`).catch(() => {});
+      await evalJs(`(() => { localStorage.clear(); localStorage.setItem("__ob_probe_cfg", ${JSON.stringify(JSON.stringify(cfg))}); })()`);
+      await client.navigateAndWait(`${baseUrl}/`);
+      await evalJs(`window.__ob.wait(() => document.getElementById("region-rail") && (document.getElementById("onboarding-modal") || !document.getElementById("region-lock")?.classList.contains("hidden") || document.querySelector(".nav-item, #rail-profile-btn")), 6000)`);
+      await new Promise((r) => setTimeout(r, 250));
+    };
+    const LEAK = `(() => { const txt = document.body.innerText; return txt.includes("Secret Trip Thread") || txt.includes("Private Vault Bookmark"); })()`;
+    const externalRequests = `performance.getEntriesByType("resource").map((e) => e.name).filter((u) => !u.startsWith(location.origin) && !u.startsWith("data:") && !u.startsWith("blob:"))`;
+
+    const safe = async (expr) => { try { return (await evalJs(expr)) ?? {}; } catch (e) { return { error: String(e?.message || e).slice(0, 300) }; } };
+    const pressKey = async (key, code, vk, shift = false) => {
+      await client.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk, modifiers: shift ? 8 : 0 });
+      await client.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers: shift ? 8 : 0 });
+    };
+    const m1 = {};
+    // ---- M1-a: 0 profiles, flag off: welcome a11y, focus trap, language, create -> models (primary, recommended, i18n disclosure), lock resume, tour.
+    await setMode(freshProfile());
+    await boot({ ls: { "onboarding.v2": "false", "satz.ui.onboardingTourDone": "1" }, lang: ["de-DE", "en"] });
+    m1.welcome = await safe(`(async () => {
+      await window.__ob.wait(() => document.getElementById("onboarding-modal"));
+      const modal = document.getElementById("onboarding-modal");
+      const lb = modal?.getAttribute("aria-labelledby");
+      const tabs = [...(modal?.querySelectorAll('[role="tab"]') || [])];
+      const panel = modal?.querySelector('[role="tabpanel"]');
+      const lang = document.getElementById("onboard-lang-select");
+      return {
+        visible: Boolean(modal),
+        labelledBy: Boolean(lb && document.getElementById(lb)),
+        tabsHaveControls: tabs.length === 3 && tabs.every((t) => t.getAttribute("aria-controls") && document.getElementById(t.getAttribute("aria-controls"))),
+        panelLabelled: Boolean(panel && panel.getAttribute("aria-labelledby")),
+        langDetected: lang?.value === "de",
+        leak: ${LEAK},
+      };
+    })()`);
+    for (let i = 0; i < 14; i++) await pressKey("Tab", "Tab", 9);
+    m1.focusTrap = await evalJs(`Boolean(document.getElementById("onboarding-modal")?.contains(document.activeElement))`);
+    m1.create = await safe(`(async () => {
+      const name = document.getElementById("onboard-create-name");
+      name.value = "Probe User"; name.dispatchEvent(new Event("input", { bubbles: true }));
+      const pin = document.getElementById("onboard-create-pin");
+      pin.value = "123456";
+      document.getElementById("onboard-create-submit-btn")?.click();
+      const ok = await window.__ob.wait(() => document.getElementById("onboard-models-finish-btn"), 6000);
+      const fin = document.getElementById("onboard-models-finish-btn");
+      const disc = document.querySelector(".onboard-disclosure")?.textContent || "";
+      return { modelsShown: ok, finishPrimary: Boolean(fin?.classList.contains("btn--primary")), disclosureLocalized: disc.length > 0 && !disc.includes("English disclosure from the sidecar"), tourFlagKept: localStorage.getItem("satz.ui.onboardingTourDone") === "1" };
+    })()`);
+    m1.lockDuringModels = await safe(`(async () => {
+      window.__ob.emit("lock-imminent", { reason: "inactivity", token: "ob-inact-1", budget_ms: 800 });
+      const locked = await window.__ob.wait(() => !document.getElementById("region-lock")?.classList.contains("hidden"), 3000);
+      const modalGoneWhileLocked = !document.getElementById("onboarding-modal");
+      const pin = document.getElementById("lock-pin-input");
+      if (pin) { pin.value = "123456"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
+      const unlocked = await window.__ob.wait(() => document.getElementById("region-lock")?.classList.contains("hidden"), 4000);
+      const resumed = await window.__ob.wait(() => document.getElementById("onboard-models-finish-btn"), 4000);
+      return { locked, modalGoneWhileLocked, unlocked, resumed };
+    })()`);
+    m1.cloud = await safe(`(async () => {
+      document.querySelector('[data-onboard-model-tab="cloud"]')?.click();
+      await window.__ob.wait(() => document.getElementById("onboard-cloud-key-input"));
+      const key = document.getElementById("onboard-cloud-key-input");
+      key.value = "AIzaProbeKey"; key.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("onboard-cloud-connect-btn")?.click();
+      const sel = await window.__ob.wait(() => document.getElementById("onboard-cloud-model-select"), 5000);
+      const s = document.getElementById("onboard-cloud-model-select");
+      return { selectVisible: sel, recommendedSelected: s?.value === "gemini:gemini-3.5-flash" };
+    })()`);
+    {
+      const st = await getMock();
+      m1.cloud.roleIsRecommended = st.modelPosts.some((b) => b.role_chat === "gemini:gemini-3.5-flash") && !st.modelPosts.some((b) => b.role_chat === "gemini:gemini-pro-latest");
+    }
+    m1.finish = await safe(`(async () => {
+      document.getElementById("onboard-models-finish-btn")?.click();
+      const closed = await window.__ob.wait(() => !document.getElementById("onboarding-overlay"), 3000);
+      return { closed, autoTour: Boolean(document.getElementById("onboard-tour-popover")) };
+    })()`);
+    m1.tour = await safe(`(async () => {
+      document.getElementById("rail-open-knowledge-btn")?.click();
+      await window.__ob.wait(() => document.querySelector('[data-tab-id="settings-manual"]'), 4000);
+      document.querySelector('[data-tab-id="settings-manual"]')?.click();
+      await window.__ob.wait(() => document.getElementById("kb-replay-tour-btn") || document.getElementById("kb-start-tour-btn"), 4000);
+      (document.getElementById("kb-replay-tour-btn") || document.getElementById("kb-start-tour-btn"))?.click();
+      const shown = [];
+      for (let i = 0; i < 12; i++) {
+        const ok = await window.__ob.wait(() => document.getElementById("onboard-tour-popover"), 1500);
+        if (!ok) break;
+        const a = document.querySelector(".onboard-anchor-active")?.getAttribute("data-onboard-anchor") || "";
+        shown.push(a);
+        const next = document.getElementById("onboard-tour-next-btn");
+        if (!next) break;
+        next.click();
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return { shown, endedClean: !document.getElementById("onboard-tour-popover") && !document.querySelector(".onboard-anchor-active") };
+    })()`);
+    m1.tour.syncAfterEnd = await evalJs(`window.__ob.sync.length > 0`);
+
+    // ---- M1-b (A4, SATZ-54): startup lock -> Create -> Demo tab; then -> Import -> Escape returns to the lock.
+    await setMode(existingProfile(false));
+    await boot({ ls: { "onboarding.v2": "false" } });
+    m1.startupDemo = await safe(`(async () => {
+      await window.__ob.wait(() => document.getElementById("lock-startup-create-btn"), 5000);
+      const lockedFirst = !document.getElementById("region-lock")?.classList.contains("hidden");
+      document.getElementById("lock-startup-create-btn")?.click();
+      await window.__ob.wait(() => document.getElementById("onboarding-modal"), 3000);
+      await new Promise((r) => setTimeout(r, 300));
+      const leakInModal = ${LEAK};
+      document.querySelector('[data-onboard-mode="demo"]')?.click();
+      await window.__ob.wait(() => document.getElementById("onboard-demo-start-btn"));
+      document.getElementById("onboard-demo-start-btn")?.click();
+      const guest = await window.__ob.wait(() => document.getElementById("rail-guest-signin-btn"), 3000);
+      await new Promise((r) => setTimeout(r, 400));
+      return { lockedFirst, leakInModal, guest, leakAfterDemo: ${LEAK} };
+    })()`);
+    await boot({ ls: { "onboarding.v2": "false" } });
+    m1.startupImport = await safe(`(async () => {
+      await window.__ob.wait(() => document.getElementById("lock-startup-import-btn"), 5000);
+      document.getElementById("lock-startup-import-btn")?.click();
+      await window.__ob.wait(() => document.getElementById("onboarding-modal"), 3000);
+      await new Promise((r) => setTimeout(r, 300));
+      return { leakInModal: ${LEAK} };
+    })()`);
+    await pressKey("Escape", "Escape", 27);
+    m1.startupImport.escapeBackToLock = await evalJs(`window.__ob.wait(() => !document.getElementById("region-lock")?.classList.contains("hidden") && !document.getElementById("onboarding-modal"), 3000)`);
+    m1.startupImport.leakAfterEscape = await evalJs(LEAK);
+
+    // ---- M1-c (A3, A11): startup lock -> Create -> create succeeds -> sidecar guest flag cleared; other profiles' tour flag untouched.
+    await setMode(existingProfile(false));
+    await boot({ ls: { "onboarding.v2": "false", "satz.ui.onboardingTourDone": "1" } });
+    m1.startupCreate = await safe(`(async () => {
+      await window.__ob.wait(() => document.getElementById("lock-startup-create-btn"), 5000);
+      document.getElementById("lock-startup-create-btn")?.click();
+      await window.__ob.wait(() => document.getElementById("onboard-create-name"), 3000);
+      const name = document.getElementById("onboard-create-name");
+      name.value = "Second"; name.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("onboard-create-pin").value = "246810";
+      document.getElementById("onboard-create-submit-btn")?.click();
+      const created = await window.__ob.wait(() => document.getElementById("onboard-models-finish-btn"), 6000);
+      return { created, tourFlagKept: localStorage.getItem("satz.ui.onboardingTourDone") === "1" };
+    })()`);
+    {
+      const st = await getMock();
+      const lastTrue = st.guestCalls.lastIndexOf(true);
+      m1.startupCreate.guestCalls = st.guestCalls;
+      m1.startupCreate.guestClearedAfterCreate = st.guestCalls.length > 0 && st.guestCalls[st.guestCalls.length - 1] === false && lastTrue >= 0;
+    }
+
+    // ---- M1-d (A12): 0 profiles, Try without a profile is a guest session; keep chats on create.
+    await setMode(freshProfile());
+    await boot({ ls: { "onboarding.v2": "false" } });
+    m1.demo = await safe(`(async () => {
+      await window.__ob.wait(() => document.getElementById("onboarding-modal"));
+      document.querySelector('[data-onboard-mode="demo"]')?.click();
+      await window.__ob.wait(() => document.getElementById("onboard-demo-start-btn"));
+      document.getElementById("onboard-demo-start-btn")?.click();
+      const guest = await window.__ob.wait(() => document.getElementById("rail-guest-signin-btn"), 3000);
+      const modalClosed = await window.__ob.wait(() => !document.getElementById("onboarding-modal"), 2000);
+      const leak = ${LEAK};
+      const inp = document.querySelector("#region-viewport .cmd-field input");
+      if (inp) {
+        inp.value = "https://guest.probe.example";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      }
+      await window.__ob.wait(() => window.__ob.invokes.some((x) => x.cmd === "create_conversation"), 3000);
+      const creates = window.__ob.invokes.filter((x) => x.cmd === "create_conversation");
+      const ephemeral = creates.length > 0 && creates.every((x) => x.args?.ephemeral === true);
+      await new Promise((r) => setTimeout(r, 300));
+      const guestBeforeSignin = Boolean(document.getElementById("rail-guest-signin-btn"));
+      const railText = (document.getElementById("region-rail")?.innerText || "").slice(0, 200);
+      document.getElementById("rail-guest-signin-btn")?.click();
+      const createShown = await window.__ob.wait(() => document.getElementById("onboard-create-name"), 3000);
+      await window.__ob.wait(() => document.getElementById("onboard-keep-chats"), 1500);
+      const keepBox = document.getElementById("onboard-keep-chats");
+      const keepOffered = Boolean(keepBox);
+      if (keepBox) keepBox.checked = true;
+      const name = document.getElementById("onboard-create-name");
+      if (name) { name.value = "Keeper"; name.dispatchEvent(new Event("input", { bubbles: true })); }
+      const pin = document.getElementById("onboard-create-pin");
+      if (pin) pin.value = "123456";
+      document.getElementById("onboard-create-submit-btn")?.click();
+      await window.__ob.wait(() => document.getElementById("onboard-models-finish-btn"), 6000);
+      const kept = window.__ob.invokes.some((x) => x.cmd === "keep_ephemeral_conversations");
+      const keepBeforeDelete = (() => { const ks = window.__ob.invokes.map((x) => x.cmd); const k = ks.lastIndexOf("keep_ephemeral_conversations"); const d = ks.lastIndexOf("delete_ephemeral_conversations"); return k >= 0 && (d < 0 || k < d || window.__ob.kept > 0); })();
+      return { guest, leak, ephemeral, createCount: creates.length, guestBeforeSignin, modalClosed: Boolean(inp), createShown, keepOffered, kept, keepBeforeDelete };
+    })()`);
+
+    // ---- M1-e (A1 skip-missing): guest session tour skips missing anchors and ends cleanly.
+    m1.guestTour = await safe(`(async () => {
+      document.getElementById("onboard-models-finish-btn")?.click();
+      await window.__ob.wait(() => !document.getElementById("onboarding-overlay"), 2000);
+      return true;
+    })()`);
+
+    const m1Ok =
+      m1.welcome.visible && m1.welcome.labelledBy && m1.welcome.tabsHaveControls && m1.welcome.panelLabelled && m1.welcome.langDetected && !m1.welcome.leak &&
+      m1.focusTrap &&
+      m1.create.modelsShown && m1.create.finishPrimary && m1.create.disclosureLocalized && m1.create.tourFlagKept &&
+      m1.lockDuringModels.locked && m1.lockDuringModels.modalGoneWhileLocked && m1.lockDuringModels.unlocked && m1.lockDuringModels.resumed &&
+      m1.cloud.selectVisible && m1.cloud.recommendedSelected && m1.cloud.roleIsRecommended &&
+      m1.finish.closed && !m1.finish.autoTour &&
+      ["feed", "mail", "news", "notes", "saved", "command_bar", "settings"].every((a) => m1.tour.shown.includes(a)) && m1.tour.endedClean &&
+      m1.startupDemo.lockedFirst && !m1.startupDemo.leakInModal && m1.startupDemo.guest && !m1.startupDemo.leakAfterDemo &&
+      !m1.startupImport.leakInModal && m1.startupImport.escapeBackToLock && !m1.startupImport.leakAfterEscape &&
+      m1.startupCreate.created && m1.startupCreate.tourFlagKept && m1.startupCreate.guestClearedAfterCreate &&
+      m1.demo.guest && m1.demo.modalClosed && !m1.demo.leak && m1.demo.ephemeral && m1.demo.createShown && m1.demo.keepOffered && m1.demo.kept;
+    report.m1 = { ok: Boolean(m1Ok), ...m1 };
+
+    // ---------------- v2 registry flow (flag onboarding.v2 on for these scenarios) ----------------
+    const catalogText = (() => {
+      const src = fs.readFileSync(path.join(ROOT, "src", "i18n", "catalog.ts"), "utf-8");
+      const map = {};
+      for (const m of src.matchAll(/^\s*"([a-z0-9_.]+)":\s*\{\s*text:\s*"((?:[^"\\]|\\.)*)"/gm)) map[m[1]] = m[2].replace(/\\"/g, '"');
+      return map;
+    })();
+    const defaultOnKeys = (() => {
+      const src = fs.readFileSync(path.join(ROOT, "src", "onboarding_steps.ts"), "utf-8");
+      const block = src.slice(src.indexOf("export const DEFAULT_ON_DATA_SETTINGS"));
+      return [...block.matchAll(/key:\s*"([a-z0-9_.]+)"/g)].map((m) => m[1]);
+    })();
+    const stepIs = (id) => `document.getElementById("onboarding-modal")?.getAttribute("data-ob-step") === ${JSON.stringify(id)}`;
+    const waitStep = (id, ms = 5000) => safe(`window.__ob.wait(() => ${stepIs(id)}, ${ms})`);
+    const clickNext = () => safe(`(() => { document.getElementById("ob-next-btn")?.click(); return true; })()`);
+    const PIN_SCAN = `(() => { const vals = []; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); vals.push(k + "=" + localStorage.getItem(k)); } const inputs = [...document.querySelectorAll('input[type="password"]')].map((x) => x.value).join(""); return { inLocalStorage: vals.some((v) => v.includes("135790")), inInputs: inputs.includes("135790") }; })()`;
+    const v2 = {};
+    const v2t0 = Date.now();
+    await setMode(freshProfile());
+    await boot({ ls: { "onboarding.v2": "true" }, lang: ["de-DE", "en"], emptyStore: true });
+    v2.welcome = await safe(`(async () => {
+      await window.__ob.wait(() => ${stepIs("ob.welcome")}, 5000);
+      const m = document.getElementById("onboarding-modal");
+      const lb = m?.getAttribute("aria-labelledby");
+      return {
+        shown: ${stepIs("ob.welcome")},
+        labelled: Boolean(lb && document.getElementById(lb)?.textContent?.trim()),
+        tabs: [...(m?.querySelectorAll('[role="tab"]') || [])].length,
+        panel: Boolean(m?.querySelector('[role="tabpanel"]:not([hidden])')),
+        langDetected: document.getElementById("onboard-lang-select")?.value === "de",
+        leak: ${LEAK},
+      };
+    })()`);
+    // Back and Escape on ob.profile.create return to Welcome.
+    v2.createNav = await safe(`(async () => {
+      document.getElementById("ob-get-started-btn")?.click();
+      const create1 = await window.__ob.wait(() => ${stepIs("ob.profile.create")}, 3000);
+      const progress = document.querySelector(".ob-progress")?.textContent?.trim() || "";
+      document.getElementById("ob-back-btn")?.click();
+      const backToWelcome = await window.__ob.wait(() => ${stepIs("ob.welcome")}, 2000);
+      document.getElementById("ob-get-started-btn")?.click();
+      await window.__ob.wait(() => ${stepIs("ob.profile.create")}, 2000);
+      return { create1, progress, backToWelcome };
+    })()`);
+    await pressKey("Escape", "Escape", 27);
+    v2.createNav.escapeToWelcome = await safe(`window.__ob.wait(() => ${stepIs("ob.welcome")}, 2000)`);
+    v2.create = await safe(`(async () => {
+      document.getElementById("ob-get-started-btn")?.click();
+      await window.__ob.wait(() => ${stepIs("ob.profile.create")}, 2000);
+      const n = document.getElementById("onboard-create-name");
+      n.value = "Probe V2"; n.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("onboard-create-pin").value = "135790";
+      document.getElementById("onboard-create-pin2").value = "135791";
+      document.getElementById("ob-next-btn")?.click();
+      await new Promise((r) => setTimeout(r, 150));
+      const mismatchShown = Boolean(document.querySelector("#onboarding-modal .banner.danger"));
+      document.getElementById("onboard-create-pin").value = "135790";
+      document.getElementById("onboard-create-pin2").value = "135790";
+      document.getElementById("ob-next-btn")?.click();
+      const atUnlock = await window.__ob.wait(() => ${stepIs("ob.unlock")}, 6000);
+      return { mismatchShown, atUnlock, progress: document.querySelector(".ob-progress")?.textContent?.trim() || "", noBackToCreate: !document.getElementById("ob-back-btn") };
+    })()`);
+    v2.pinAfterCreate = await safe(PIN_SCAN);
+    // Lock during ob.unlock: the dialog disappears, the PIN is dropped, unlock resumes at the same step.
+    v2.lockDuringUnlock = await safe(`(async () => {
+      window.__ob.emit("lock-imminent", { reason: "inactivity", token: "v2-inact", budget_ms: 800 });
+      const locked = await window.__ob.wait(() => !document.getElementById("region-lock")?.classList.contains("hidden"), 3000);
+      const hidden = !document.getElementById("onboarding-modal");
+      const pin = document.getElementById("lock-pin-input");
+      if (pin) { pin.value = "135790"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
+      await window.__ob.wait(() => document.getElementById("region-lock")?.classList.contains("hidden"), 4000);
+      const resumed = await window.__ob.wait(() => ${stepIs("ob.unlock")}, 4000);
+      return { locked, hidden, resumed, pinAskedAgain: Boolean(document.getElementById("ob-unlock-pin")) };
+    })()`);
+    v2.enroll = await safe(`(async () => {
+      const p = document.getElementById("ob-unlock-pin");
+      if (p) p.value = "135790";
+      document.getElementById("ob-unlock-enroll-btn")?.click();
+      await window.__ob.wait(() => window.__ob.enrolls.length > 0 && !document.getElementById("ob-unlock-enroll-btn"), 3000);
+      const enrolled = window.__ob.enrolls.length === 1 && window.__ob.enrolls[0].pinLen === 6;
+      document.getElementById("ob-next-btn")?.click();
+      const atModels = await window.__ob.wait(() => ${stepIs("ob.models")}, 3000);
+      return { enrolled, atModels };
+    })()`);
+    v2.pinAfterUnlock = await safe(PIN_SCAN);
+    v2.models = await safe(`(async () => {
+      const radios = document.querySelectorAll('[role="radiogroup"] [role="radio"]').length;
+      document.querySelector('[data-ob-model-choice="cloud"]')?.click();
+      await window.__ob.wait(() => document.getElementById("onboard-cloud-key-input"), 2000);
+      const k = document.getElementById("onboard-cloud-key-input");
+      k.value = "AIzaProbeV2"; k.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("onboard-cloud-connect-btn")?.click();
+      const sel = await window.__ob.wait(() => document.getElementById("onboard-cloud-model-select"), 5000);
+      const recommended = document.getElementById("onboard-cloud-model-select")?.value === "gemini:gemini-3.5-flash";
+      const disc = document.querySelector(".onboard-disclosure")?.textContent || "";
+      document.getElementById("ob-next-btn")?.click();
+      const atPrivacy = await window.__ob.wait(() => ${stepIs("ob.privacy")}, 3000);
+      return { radios, sel, recommended, disclosureLocalized: disc.includes("Opt-in cloud provider"), atPrivacy };
+    })()`);
+    v2.privacy = await safe(`(async () => {
+      await window.__ob.wait(() => document.querySelector('[data-ob-setting="history.enabled"]'), 3000);
+      const keys = ${JSON.stringify(defaultOnKeys)};
+      const missing = keys.filter((k) => !document.querySelector('[data-ob-setting="' + k + '"]'));
+      const txt = document.getElementById("onboarding-modal")?.innerText || "";
+      const want = ${JSON.stringify(["settings.pers_learn_label", "settings.pers_cloud_warn", "settings.pers_search_warn", "settings.pers_summary_mode_warn", "history.onboard_privacy_row", "history.onboard_privacy_remote_off", "notif.settings_master", "settings.app_auto_check_label"].map((k) => catalogText[k] || k))};
+      const missingText = want.filter((w) => !txt.includes(w));
+      const learn = document.getElementById("ob-set-learn");
+      if (learn) { learn.checked = false; learn.dispatchEvent(new Event("change", { bubbles: true })); }
+      await new Promise((r) => setTimeout(r, 250));
+      return { missing, missingText, keysChecked: keys.length };
+    })()`);
+    {
+      const st = await getMock();
+      v2.privacy.learnWroteSettingsKey = st.personalizationPosts.some((b) => b.learn_from_activity === false);
+    }
+    // Layout matrix on ob.privacy (the longest step): 390/1200, light/dark, LTR/RTL, reduced motion.
+    v2.matrix = [];
+    for (const vp of [{ name: "desktop-1200", w: 1200, h: 800 }, { name: "mobile-390", w: 390, h: 844 }]) {
+      await client.send("Emulation.setDeviceMetricsOverride", { width: vp.w, height: vp.h, deviceScaleFactor: 1, mobile: vp.w < 600 });
+      for (const theme of ["light", "dark"]) {
+        for (const dir of ["ltr", "rtl"]) {
+          await client.send("Emulation.setEmulatedMedia", { media: "screen", features: [{ name: "prefers-color-scheme", value: theme }, { name: "prefers-reduced-motion", value: "reduce" }] });
+          const m = await safe(`(() => {
+            document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)});
+            document.documentElement.setAttribute("dir", ${JSON.stringify(dir)});
+            const card = document.getElementById("onboarding-modal");
+            const r = card?.getBoundingClientRect();
+            const overflowing = [...(card?.querySelectorAll("*") || [])].filter((el) => { const b = el.getBoundingClientRect(); return b.width > 0 && (b.right > ${vp.w} + 1 || b.left < -1); }).length;
+            const bar = card?.querySelector(".ob-progress-bar > i");
+            return { fits: Boolean(r && r.left >= 0 && r.right <= ${vp.w} + 1), overflowing, pageOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth, reduced: bar ? getComputedStyle(bar).transitionDuration.split(",").every((d) => parseFloat(d) === 0) : true };
+          })()`);
+          v2.matrix.push({ vp: vp.name, theme, dir, ok: Boolean(m.fits && m.overflowing === 0 && m.pageOverflowX <= 0 && m.reduced), ...m });
+        }
+      }
+    }
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+    await safe(`(() => { document.documentElement.setAttribute("dir", "ltr"); document.documentElement.setAttribute("data-theme", "light"); return true; })()`);
+    await pressKey("Escape", "Escape", 27);
+    v2.privacyEscapeSkips = await waitStep("ob.import", 3000);
+    v2.import = await safe(`(async () => {
+      await window.__ob.wait(() => document.querySelector('[data-ob-import="bookmarks"]'), 4000);
+      document.getElementById("ob-back-btn")?.click();
+      const backToPrivacy = await window.__ob.wait(() => ${stepIs("ob.privacy")}, 2000);
+      document.getElementById("ob-next-btn")?.click();
+      await window.__ob.wait(() => ${stepIs("ob.import")}, 2000);
+      await window.__ob.wait(() => document.querySelector('[data-ob-import="bookmarks"]'), 3000);
+      const rows = document.querySelectorAll(".ob-src").length;
+      document.querySelector('[data-ob-import="bookmarks"][data-ob-browser-key="chrome"]')?.click();
+      await window.__ob.wait(() => window.__ob.bookmarksAdded.length >= 2, 4000);
+      const added = window.__ob.bookmarksAdded.length;
+      document.querySelector('[data-ob-import="passwords"][data-ob-browser-key="chrome"]')?.click();
+      await new Promise((r) => setTimeout(r, 100));
+      const guideShown = (document.getElementById("onboarding-modal")?.innerText || "").includes("Export passwords");
+      document.getElementById("ob-next-btn")?.click();
+      const atInterests = await window.__ob.wait(() => ${stepIs("ob.interests")}, 3000);
+      return { backToPrivacy, rows, added, guideShown, atInterests };
+    })()`);
+    v2.interests = await safe(`(async () => {
+      await window.__ob.wait(() => document.querySelectorAll("[data-ob-topic]").length >= 24, 3000);
+      const chips = document.querySelectorAll("[data-ob-topic]").length;
+      for (const id of ["ai", "space", "design"]) document.querySelector('[data-ob-topic="' + id + '"]')?.click();
+      const label = document.getElementById("ob-next-btn")?.textContent?.trim() || "";
+      window.__ob.externalDuringFlow = performance.getEntriesByType("resource").map((e) => e.name).filter((u) => !u.startsWith(location.origin) && !u.startsWith("data:") && !u.startsWith("blob:"));
+      await fetch("/__ob_probe/mark_flow_end", { method: "POST" }).catch(() => {});
+      document.getElementById("ob-next-btn")?.click();
+      const closed = await window.__ob.wait(() => !document.getElementById("onboarding-modal"), 4000);
+      const checklist = await window.__ob.wait(() => document.getElementById("ob-checklist-card"), 4000);
+      return { chips, label, closed, checklist, leak: ${LEAK} };
+    })()`);
+    v2.timeToHomeFullMs = Date.now() - v2t0;
+    {
+      const st = await getMock();
+      const last = st.onboardingRecord || {};
+      v2.interests.followPosted = st.interests.some((b) => (b.topic_ids || []).length === 3 && b.labels && Object.keys(b.labels).length === 3);
+      v2.record = { completed: last.completed, skipped: last.skipped, finished: st.onboardingPosts.some((b) => b.finished === true) };
+      const evJson = JSON.stringify(st.events);
+      v2.telemetry = {
+        count: st.events.length,
+        clean: !/Probe V2|135790|trails\.example|\/Users\/|Default|AIzaProbe/.test(evJson),
+        kinds: [...new Set(st.events.map((e) => e.event))],
+      };
+      // Requests the user did not start, recorded while the flow was open (bookmarks/sync is the local index call).
+      v2.reqLog = st.reqLog.slice(0, st.flowEndReqIdx ?? st.reqLog.length).filter((r) => /news\/refresh|mail\/sync|download|\/hf|update|news\/fetch|watch|digest\/refresh/i.test(r));
+    }
+    // External hosts loaded during the flow, minus favicons of bookmarks the user imported on purpose.
+    v2.externalRequests = await safe(`(window.__ob.externalDuringFlow || []).filter((u) => !/trails\\.example\\.org|recipes\\.example\\.net/.test(u))`);
+    // Checklist items complete from real events (History view open, command bar), not from card clicks.
+    v2.checklistEvents = await safe(`(async () => {
+      document.getElementById("rail-profile-btn")?.click();
+      await window.__ob.wait(() => document.querySelector('[data-prof-action="history"]'), 1500);
+      document.querySelector('[data-prof-action="history"]')?.click();
+      await new Promise((r) => setTimeout(r, 300));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 200));
+      return true;
+    })()`);
+    {
+      const st = await getMock();
+      v2.checklistEvents = { historyDone: st.onboardingRecord?.checklist?.history === "done" };
+    }
+    v2.tour = await safe(`(async () => {
+      document.getElementById("rail-brand-home-btn")?.click();
+      await window.__ob.wait(() => document.querySelector('[data-ob-check-action="tour"]'), 3000);
+      document.querySelector('[data-ob-check-action="tour"]')?.click();
+      const shown = [];
+      for (let i = 0; i < 12; i++) {
+        const ok = await window.__ob.wait(() => document.getElementById("onboard-tour-popover"), 1500);
+        if (!ok) break;
+        shown.push(document.getElementById("onboard-tour-popover")?.getAttribute("data-tour-stop") || "");
+        document.getElementById("onboard-tour-next-btn")?.click();
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      return { shown, ended: !document.getElementById("onboard-tour-popover") };
+    })()`);
+    {
+      const st = await getMock();
+      v2.tour.recordTourDone = st.onboardingRecord?.tour === "done" && st.onboardingRecord?.checklist?.tour === "done";
+      v2.tour.stopEvents = st.events.filter((e) => e.event === "tour_stop_shown").length;
+    }
+
+    // ---- v2 defaults run (time-to-Home): only name + PIN, then the primary button on every step.
+    await setMode(freshProfile());
+    const tDefaults0 = Date.now();
+    await boot({ ls: { "onboarding.v2": "true" }, deviceAuth: false, emptyStore: true });
+    v2.defaults = await safe(`(async () => {
+      const t0 = performance.now();
+      const welcome = await window.__ob.wait(() => ${stepIs("ob.welcome")}, 5000);
+      const startStep = document.getElementById("onboarding-modal")?.getAttribute("data-ob-step") || "none";
+      document.getElementById("ob-get-started-btn")?.click();
+      await window.__ob.wait(() => ${stepIs("ob.profile.create")}, 2000);
+      const n = document.getElementById("onboard-create-name");
+      n.value = "Defaults"; n.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("onboard-create-pin").value = "246802";
+      document.getElementById("onboard-create-pin2").value = "246802";
+      document.getElementById("ob-next-btn")?.click();
+      const steps = [];
+      for (let i = 0; i < 8; i++) {
+        await window.__ob.wait(() => { const mm = document.getElementById("onboarding-modal"); return mm && mm.getAttribute("data-ob-step") !== "ob.profile.create"; }, i === 0 ? 6000 : 1500);
+        const m = document.getElementById("onboarding-modal");
+        if (!m) break;
+        const id = m.getAttribute("data-ob-step");
+        steps.push(id + ":" + (document.querySelector(".ob-progress")?.textContent?.trim() || ""));
+        document.getElementById("ob-next-btn")?.click();
+        await window.__ob.wait(() => document.getElementById("onboarding-modal")?.getAttribute("data-ob-step") !== id, 4000);
+      }
+      const home = await window.__ob.wait(() => document.getElementById("ob-checklist-card"), 4000);
+      return { welcome, startStep, steps, home, scriptedMs: Math.round(performance.now() - t0), unlockHidden: !steps.some((s) => s.startsWith("ob.unlock")) };
+    })()`);
+    v2.defaults.wallMs = Date.now() - tDefaults0;
+    v2.defaults.externalRequests = await safe(externalRequests);
+
+    // ---- Second profile from Settings: the per-profile steps as a compact sheet (no language step).
+    v2.sheet = await safe(`(async () => {
+      document.getElementById("rail-open-knowledge-btn")?.click();
+      await window.__ob.wait(() => document.querySelector('[data-tab-id="settings-manual"]'), 4000);
+      document.querySelector('[data-tab-id="settings-manual"]')?.click();
+      await window.__ob.wait(() => document.querySelector('[data-settings-accordion="profiles"]'), 4000);
+      if (!document.getElementById("kb-new-profile-name")) document.querySelector('[data-settings-accordion="profiles"]')?.click();
+      await window.__ob.wait(() => document.getElementById("kb-new-profile-name"), 4000);
+      const setupAgain = Boolean(document.getElementById("kb-setup-again-btn")) && !document.getElementById("kb-replay-tour-btn");
+      document.getElementById("kb-new-profile-name").value = "Work";
+      document.getElementById("kb-new-profile-pin").value = "112233";
+      document.getElementById("kb-create-profile-btn")?.click();
+      const sheet = await window.__ob.wait(() => document.querySelector("#onboarding-modal.ob-sheet"), 6000);
+      const first = document.getElementById("onboarding-modal")?.getAttribute("data-ob-step") || "";
+      const noLanguage = !document.getElementById("onboard-lang-select");
+      const stepsList = document.querySelectorAll(".ob-sheet-steps li").length;
+      // Escape skips each step; Back returns one step.
+      const seen = [first];
+      for (let i = 0; i < 6; i++) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        const moved = await window.__ob.wait(() => !document.getElementById("onboarding-modal") || document.getElementById("onboarding-modal").getAttribute("data-ob-step") !== seen[seen.length - 1], 2500);
+        if (!moved || !document.getElementById("onboarding-modal")) break;
+        const id = document.getElementById("onboarding-modal").getAttribute("data-ob-step");
+        if (i === 0 && document.getElementById("ob-back-btn")) {
+          document.getElementById("ob-back-btn").click();
+          await window.__ob.wait(() => document.getElementById("onboarding-modal")?.getAttribute("data-ob-step") === seen[0], 2000);
+          seen.push("back:" + document.getElementById("onboarding-modal")?.getAttribute("data-ob-step"));
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await window.__ob.wait(() => document.getElementById("onboarding-modal")?.getAttribute("data-ob-step") === id, 2000);
+        }
+        seen.push(id);
+      }
+      const closed = await window.__ob.wait(() => !document.getElementById("onboarding-modal"), 3000);
+      return { setupAgain, sheet, first, noLanguage, stepsList, seen, closed };
+    })()`);
+
+    // ---- Existing profile (no record yet): "New to set up" lists exactly the steps newer than version 1.
+    await setMode({ ...existingProfile(true), onboardingRecord: null, onboardingExists: false });
+    await boot({ ls: { "onboarding.v2": "true", "satz.ui.onboardingTourDone": "1" } });
+    v2.whatsnew = await safe(`(async () => {
+      const card = await window.__ob.wait(() => document.getElementById("ob-whatsnew-card"), 5000);
+      const steps = [...document.querySelectorAll("[data-ob-whatsnew-step]")].map((li) => li.getAttribute("data-ob-whatsnew-step"));
+      return { card, steps, noFullFlow: !document.getElementById("onboarding-modal"), noChecklist: !document.getElementById("ob-checklist-card") };
+    })()`);
+    {
+      const st = await getMock();
+      v2.whatsnew.legacyTourSent = st.onboardingPosts.length > 0 && st.onboardingPosts[0].legacy_tour_done === true;
+    }
+    v2.whatsnew.flow = await safe(`(async () => {
+      document.getElementById("ob-whatsnew-start-btn")?.click();
+      const open = await window.__ob.wait(() => document.querySelector("#onboarding-modal.ob-sheet"), 3000);
+      return { open, first: document.getElementById("onboarding-modal")?.getAttribute("data-ob-step") || "" };
+    })()`);
+
+    // ---- Startup lock with v2: Create -> Try without a profile, and Import: no saved conversations or bookmarks.
+    await setMode(existingProfile(false));
+    await boot({ ls: { "onboarding.v2": "true" } });
+    v2.startup = await safe(`(async () => {
+      await window.__ob.wait(() => document.getElementById("lock-startup-create-btn"), 5000);
+      document.getElementById("lock-startup-create-btn")?.click();
+      await window.__ob.wait(() => ${stepIs("ob.welcome")}, 3000);
+      await new Promise((r) => setTimeout(r, 250));
+      const leakWelcome = ${LEAK};
+      document.querySelector('[data-onboard-mode="demo"]')?.click();
+      await window.__ob.wait(() => document.getElementById("onboard-demo-start-btn"), 2000);
+      document.getElementById("onboard-demo-start-btn")?.click();
+      const guest = await window.__ob.wait(() => document.getElementById("rail-guest-signin-btn"), 3000);
+      await new Promise((r) => setTimeout(r, 300));
+      return { leakWelcome, guest, leakGuest: ${LEAK} };
+    })()`);
+    await boot({ ls: { "onboarding.v2": "true" } });
+    v2.startupImport = await safe(`(async () => {
+      await window.__ob.wait(() => document.getElementById("lock-startup-import-btn"), 5000);
+      document.getElementById("lock-startup-import-btn")?.click();
+      await window.__ob.wait(() => ${stepIs("ob.welcome")}, 3000);
+      await new Promise((r) => setTimeout(r, 250));
+      return { importTab: document.querySelector('[data-onboard-mode="upload"]')?.getAttribute("aria-selected") === "true", leak: ${LEAK} };
+    })()`);
+    await pressKey("Escape", "Escape", 27);
+    v2.startupImport.backToLock = await safe(`window.__ob.wait(() => !document.getElementById("region-lock")?.classList.contains("hidden"), 3000)`);
+
+    const v2Ok =
+      v2.welcome.shown && v2.welcome.labelled && v2.welcome.tabs === 3 && v2.welcome.panel && v2.welcome.langDetected && !v2.welcome.leak &&
+      v2.createNav.create1 && /1\D+6/.test(v2.createNav.progress) && v2.createNav.backToWelcome && v2.createNav.escapeToWelcome &&
+      v2.create.mismatchShown && v2.create.atUnlock && v2.create.noBackToCreate &&
+      !v2.pinAfterCreate.inLocalStorage && !v2.pinAfterCreate.inInputs &&
+      v2.lockDuringUnlock.locked && v2.lockDuringUnlock.hidden && v2.lockDuringUnlock.resumed && v2.lockDuringUnlock.pinAskedAgain &&
+      v2.enroll.enrolled && v2.enroll.atModels && !v2.pinAfterUnlock.inLocalStorage && !v2.pinAfterUnlock.inInputs &&
+      v2.models.radios === 3 && v2.models.sel && v2.models.recommended && v2.models.disclosureLocalized && v2.models.atPrivacy &&
+      v2.privacy.missing?.length === 0 && v2.privacy.missingText?.length === 0 && v2.privacy.learnWroteSettingsKey &&
+      v2.matrix.every((x) => x.ok) &&
+      v2.privacyEscapeSkips &&
+      v2.import.backToPrivacy && v2.import.added === 2 && v2.import.guideShown && v2.import.atInterests &&
+      v2.interests.chips === 24 && /3/.test(v2.interests.label) && v2.interests.closed && v2.interests.checklist && v2.interests.followPosted && !v2.interests.leak &&
+      v2.record.finished && ["ob.unlock", "ob.models", "ob.privacy", "ob.import", "ob.interests"].every((id) => (v2.record.completed || []).includes(id)) &&
+      v2.telemetry.clean && v2.telemetry.count > 0 &&
+      v2.reqLog.length === 0 && Array.isArray(v2.externalRequests) && v2.externalRequests.length === 0 &&
+      v2.checklistEvents.historyDone &&
+      ["feed", "mail", "news", "notes", "saved", "command_bar", "settings"].every((s) => v2.tour.shown.includes(s)) && v2.tour.ended && v2.tour.recordTourDone &&
+      v2.defaults.welcome && v2.defaults.steps.length === 4 && v2.defaults.home && v2.defaults.unlockHidden && v2.defaults.scriptedMs < 60000 && Array.isArray(v2.defaults.externalRequests) && v2.defaults.externalRequests.length === 0 &&
+      v2.sheet.setupAgain && v2.sheet.sheet && v2.sheet.noLanguage && v2.sheet.closed &&
+      v2.whatsnew.card && JSON.stringify(v2.whatsnew.steps) === JSON.stringify(["ob.unlock", "ob.privacy", "ob.import", "ob.interests"]) && v2.whatsnew.noFullFlow && v2.whatsnew.legacyTourSent && v2.whatsnew.flow.open &&
+      !v2.startup.leakWelcome && v2.startup.guest && !v2.startup.leakGuest &&
+      v2.startupImport.importTab && !v2.startupImport.leak && v2.startupImport.backToLock;
+    report.v2 = { ok: Boolean(v2Ok), ...v2, failedMatrix: v2.matrix.filter((x) => !x.ok) };
+    report.timing = { timeToHomeDefaultsScriptedMs: v2.defaults.scriptedMs, timeToHomeDefaultsWallMs: v2.defaults.wallMs, fullFlowWallMs: v2.timeToHomeFullMs };
+    report.cspViolations = await safe(`window.__ob?.cspViolations || []`);
+    report.ok = Boolean(report.m1?.ok) && Boolean(report.v2?.ok) && (report.cspViolations || []).length === 0;
+  } finally {
+    client?.close();
+    chrome.kill("SIGKILL");
+    await new Promise((r) => { chrome.once("exit", r); setTimeout(r, 400); });
+    server.closeAllConnections?.();
+    server.close();
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+  return report;
 }
 
 run().catch((err) => {

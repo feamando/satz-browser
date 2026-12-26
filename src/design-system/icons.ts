@@ -43,6 +43,7 @@ image:'<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10"
 reply:'<path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 6 6v4"/>',
 cal:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
 doc:'<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',
+clock:'<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
 folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
 drive:'<path d="M6.5 18a4.5 4.5 0 0 1-.8-8.9A5.5 5.5 0 0 1 16.4 8a4 4 0 0 1 1.1 7.8H6.5z"/>',
 up:'<path d="m6 15 6-6 6 6"/>',

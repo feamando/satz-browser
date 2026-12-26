@@ -94,6 +94,27 @@ pub struct HistoryEntry {
     pub visited_at: String,
 }
 
+/// v0.41: the tab and conversation facts the history recorder needs (one indexed JOIN).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabHistoryContext {
+    pub conversation_id: String,
+    pub origin: String,
+    pub ephemeral: bool,
+    pub kind: String,
+    pub url: String,
+    pub title: String,
+}
+
+/// v0.41: one `history_log` row for the one-time legacy bootstrap (`export_legacy_history`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LegacyHistoryRow {
+    pub url: String,
+    pub title: String,
+    /// Epoch seconds.
+    pub visited_at: f64,
+    pub conversation_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NotificationRow {
     pub id: String,
@@ -210,6 +231,20 @@ pub struct ConversationDetail {
 pub struct DbState {
     pub conn: Mutex<Connection>,
     pub db_path: PathBuf,
+}
+
+/// True when the conversation is a guest/ephemeral one (missing rows count as not ephemeral,
+/// matching the legacy behaviour of writing the trail).
+fn conversation_is_ephemeral(conn: &Connection, conversation_id: &str) -> bool {
+    conn.query_row(
+        "SELECT COALESCE(ephemeral, 0) FROM conversations WHERE id = ?1",
+        params![conversation_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|v| v != 0)
 }
 
 pub fn now_epoch_secs_str() -> String {
@@ -1117,6 +1152,15 @@ impl DbState {
         )
     }
 
+    /// v0.42 D4 ("keep these chats"): turn the current guest session's ephemeral conversations into saved ones.
+    pub fn keep_ephemeral_conversations(&self) -> SqlResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE conversations SET ephemeral = 0 WHERE COALESCE(ephemeral, 0) = 1",
+            [],
+        )
+    }
+
     pub fn set_conversation_summary(
         &self,
         conversation_id: &str,
@@ -1361,12 +1405,15 @@ impl DbState {
                 params![src_id, conversation_id, tab_id, url, tab_title, domain, ts],
             )?;
 
-            let hist_id = gen_id("hist");
-            conn.execute(
-                "INSERT INTO history_log (id, conversation_id, tab_id, url, title, visited_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![hist_id, conversation_id, tab_id, url, tab_title, ts],
-            )?;
+            // v0.41: guest/ephemeral conversations never leave a legacy history trail.
+            if !conversation_is_ephemeral(&conn, conversation_id) {
+                let hist_id = gen_id("hist");
+                conn.execute(
+                    "INSERT INTO history_log (id, conversation_id, tab_id, url, title, visited_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![hist_id, conversation_id, tab_id, url, tab_title, ts],
+                )?;
+            }
         }
 
         conn.execute(
@@ -1547,12 +1594,15 @@ impl DbState {
                     ],
                 )?;
 
-                let hist_id = gen_id("hist");
-                conn.execute(
-                    "INSERT INTO history_log (id, conversation_id, tab_id, url, title, visited_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![hist_id, conv_id, tab_id, final_url, final_title, ts],
-                )?;
+                // v0.41: guest/ephemeral conversations never leave a legacy history trail.
+                if !conversation_is_ephemeral(&conn, &conv_id) {
+                    let hist_id = gen_id("hist");
+                    conn.execute(
+                        "INSERT INTO history_log (id, conversation_id, tab_id, url, title, visited_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![hist_id, conv_id, tab_id, final_url, final_title, ts],
+                    )?;
+                }
             }
 
             conn.execute(
@@ -1800,6 +1850,72 @@ impl DbState {
             |r| r.get(0),
         )
         .optional()
+    }
+
+    /// v0.41: tab + conversation facts for the history recorder (guards and payload).
+    pub fn get_tab_history_context(&self, tab_id: &str) -> SqlResult<Option<TabHistoryContext>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT t.conversation_id, c.origin, COALESCE(c.ephemeral, 0), COALESCE(t.kind, 'site'), t.url, t.title
+             FROM tabs t JOIN conversations c ON c.id = t.conversation_id
+             WHERE t.id = ?1",
+            params![tab_id],
+            |r| {
+                Ok(TabHistoryContext {
+                    conversation_id: r.get(0)?,
+                    origin: r.get(1)?,
+                    ephemeral: r.get::<_, i64>(2)? != 0,
+                    kind: r.get(3)?,
+                    url: r.get(4)?,
+                    title: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    /// v0.41 legacy bootstrap: the newest `limit` non-ephemeral `history_log` rows, returned
+    /// oldest first. Rows from guest/ephemeral conversations, the settings lanes and non-http(s)
+    /// URLs are never exported; rows whose `visited_at` is not epoch seconds are skipped.
+    pub fn export_legacy_history(&self, limit: usize) -> SqlResult<Vec<LegacyHistoryRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT url, title, visited_at, conversation_id FROM (
+                 SELECT h.id AS id, h.url AS url, h.title AS title, h.visited_at AS visited_at,
+                        h.conversation_id AS conversation_id
+                 FROM history_log h JOIN conversations c ON c.id = h.conversation_id
+                 WHERE COALESCE(c.ephemeral, 0) = 0
+                   AND c.origin NOT IN ('settings', 'news_settings')
+                   AND (lower(h.url) LIKE 'http://%' OR lower(h.url) LIKE 'https://%')
+                 ORDER BY CAST(h.visited_at AS REAL) DESC, h.id DESC
+                 LIMIT ?1
+             )
+             ORDER BY CAST(visited_at AS REAL) ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for (url, title, visited_at, conversation_id) in rows.flatten() {
+            let Ok(ts) = visited_at.trim().parse::<f64>() else {
+                continue;
+            };
+            if !ts.is_finite() || ts <= 0.0 {
+                continue;
+            }
+            out.push(LegacyHistoryRow {
+                url,
+                title,
+                visited_at: ts,
+                conversation_id,
+            });
+        }
+        Ok(out)
     }
 
     pub fn list_bookmarks(&self) -> SqlResult<Vec<BookmarkItem>> {
@@ -3451,5 +3567,159 @@ mod tests {
         let saved_after = state.list_conversations_scoped("saved").unwrap();
         assert_eq!(saved_after.len(), 1);
         assert_eq!(saved_after[0].id, "conv-saved-1");
+    }
+
+    #[test]
+    fn test_v042_keep_ephemeral_conversations_makes_them_saved() {
+        let state = v041_state();
+        let saved = state.create_conversation_with_ephemeral("Saved", "chat", false).unwrap();
+        let guest = state.create_conversation_with_ephemeral("Guest chat", "chat", true).unwrap();
+        assert_eq!(state.list_conversations_scoped("guest").unwrap().len(), 1);
+        let kept = state.keep_ephemeral_conversations().unwrap();
+        assert_eq!(kept, 1);
+        assert!(state.list_conversations_scoped("guest").unwrap().is_empty());
+        let saved_ids: Vec<String> = state
+            .list_conversations_scoped("saved")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(saved_ids.contains(&saved.id));
+        assert!(saved_ids.contains(&guest.id));
+        // A later cleanup no longer deletes the kept conversation.
+        assert_eq!(state.delete_ephemeral_conversations().unwrap(), 0);
+        assert!(state.get_conversation(&guest.id).is_ok());
+    }
+
+    fn v041_state() -> DbState {
+        let conn = Connection::open_in_memory().unwrap();
+        DbState::init_connection(&conn).unwrap();
+        DbState {
+            conn: Mutex::new(conn),
+            db_path: PathBuf::from(":memory:"),
+        }
+    }
+
+    fn history_log_count(state: &DbState, conversation_id: &str) -> i64 {
+        state
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM history_log WHERE conversation_id = ?1",
+                params![conversation_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn test_v041_ephemeral_conversations_write_no_history_log() {
+        let state = v041_state();
+        let guest = state
+            .create_conversation_with_ephemeral("Guest", "chat", true)
+            .unwrap();
+        let (tab, _) = state
+            .open_tab(&guest.id, "https://guest.example/a", Some("Guest A"))
+            .unwrap();
+        state
+            .record_tab_navigation_or_title(&tab.id, Some("https://guest.example/b"), Some("Guest B"))
+            .unwrap();
+        state
+            .record_tab_navigation_or_title(&tab.id, None, Some("Guest B retitled"))
+            .unwrap();
+        assert_eq!(history_log_count(&state, &guest.id), 0, "no legacy trail for guests");
+
+        // Tabs and sources still behave as before for the ephemeral conversation.
+        let detail = state.get_conversation(&guest.id).unwrap();
+        assert!(detail.history.is_empty());
+        assert_eq!(detail.tabs.len(), 1);
+        assert_eq!(detail.tabs[0].url, "https://guest.example/b");
+        assert_eq!(detail.tabs[0].title, "Guest B retitled");
+        assert_eq!(detail.sources.len(), 2);
+
+        // Saved conversations keep the ConversationDetail.history behaviour.
+        let saved = state.create_conversation("Saved", "chat").unwrap();
+        let (stab, _) = state
+            .open_tab(&saved.id, "https://saved.example/a", Some("Saved A"))
+            .unwrap();
+        state
+            .record_tab_navigation_or_title(&stab.id, Some("https://saved.example/b"), None)
+            .unwrap();
+        assert_eq!(history_log_count(&state, &saved.id), 2);
+        assert_eq!(state.get_conversation(&saved.id).unwrap().history.len(), 2);
+    }
+
+    #[test]
+    fn test_v041_tab_history_context() {
+        let state = v041_state();
+        let conv = state.create_conversation("Ctx", "direct").unwrap();
+        let (tab, _) = state
+            .open_tab(&conv.id, "https://ctx.example/", Some("Ctx Page"))
+            .unwrap();
+        let ctx = state.get_tab_history_context(&tab.id).unwrap().unwrap();
+        assert_eq!(ctx.conversation_id, conv.id);
+        assert_eq!(ctx.origin, "direct");
+        assert!(!ctx.ephemeral);
+        assert_eq!(ctx.kind, "site");
+        assert_eq!(ctx.url, "https://ctx.example/");
+        assert_eq!(ctx.title, "Ctx Page");
+        assert!(state.get_tab_history_context("tab-missing").unwrap().is_none());
+
+        let guest = state
+            .create_conversation_with_ephemeral("Guest", "chat", true)
+            .unwrap();
+        let (gtab, _) = state.open_tab(&guest.id, "https://g.example/", None).unwrap();
+        assert!(state.get_tab_history_context(&gtab.id).unwrap().unwrap().ephemeral);
+    }
+
+    #[test]
+    fn test_v041_export_legacy_history_filters_and_orders() {
+        let state = v041_state();
+        let saved = state.create_conversation("Saved", "chat").unwrap();
+        let guest = state
+            .create_conversation_with_ephemeral("Guest", "chat", true)
+            .unwrap();
+        let settings = state.ensure_settings_conversation().unwrap();
+        {
+            let conn = state.conn.lock().unwrap();
+            let rows: Vec<(&str, &str, &str, &str)> = vec![
+                ("h3", saved.id.as_str(), "https://c.example/", "1700000300"),
+                ("h1", saved.id.as_str(), "https://a.example/", "1700000100"),
+                ("h2", saved.id.as_str(), "http://b.example/", "1700000200"),
+                ("h4", saved.id.as_str(), "satzmail://message/1", "1700000400"),
+                ("h5", saved.id.as_str(), "https://bad-ts.example/", "not-a-number"),
+                ("h6", guest.id.as_str(), "https://guest.example/", "1700000150"),
+                ("h7", settings.id.as_str(), "https://settings.example/", "1700000160"),
+            ];
+            for (id, cid, url, ts) in rows {
+                conn.execute(
+                    "INSERT INTO history_log (id, conversation_id, tab_id, url, title, visited_at)
+                     VALUES (?1, ?2, NULL, ?3, 'T', ?4)",
+                    params![id, cid, url, ts],
+                )
+                .unwrap();
+            }
+        }
+        let all = state.export_legacy_history(50_000).unwrap();
+        let urls: Vec<&str> = all.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["https://a.example/", "http://b.example/", "https://c.example/"],
+            "non-ephemeral http(s) rows only, oldest first"
+        );
+        assert_eq!(all[0].visited_at, 1_700_000_100.0);
+        assert_eq!(all[0].conversation_id, saved.id);
+        assert_eq!(all[0].title, "T");
+
+        // The cap keeps the newest rows, still returned oldest first.
+        let capped = state.export_legacy_history(2).unwrap();
+        let capped_urls: Vec<&str> = capped.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(capped_urls, vec!["http://b.example/", "https://c.example/"]);
+
+        let json = serde_json::to_value(&all[0]).unwrap();
+        let mut keys: Vec<String> = json.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["conversation_id", "title", "url", "visited_at"]);
     }
 }

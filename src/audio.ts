@@ -17,7 +17,7 @@ import {
 import { icon } from "./design-system/icons";
 import { t } from "./i18n";
 import { appendLiveSegmentToNotesDom, refreshNotesWorkspace } from "./notes";
-import { escapeHtml, formatClockSecs, isAppLocked, isNotificationsV1Enabled, state } from "./state";
+import { escapeHtml, formatClockSecs, isAppLocked, isNotificationsV1Enabled, signalOnboardingChecklist, state } from "./state";
 import type { AudioLevelEvent, AudioRecordingMode, NoteDetail, NoteTranscriptSegment } from "./types";
 import type { PendingNoteSaveSnapshot } from "./notes_v2";
 
@@ -373,6 +373,8 @@ export async function startRecordingFlow(
 
       const sess = started.session;
       state.audioRecording = sess;
+      // v0.42 ob.checklist "Record a voice note": a meeting, thought or dictation recording counts.
+      signalOnboardingChecklist("voice");
       void apiLockMonitorSetRecording(true);
       state.audioMicRms = 0;
       state.audioSystemRms = 0;

@@ -8,6 +8,9 @@ import {
 import { captureAndFinalizeRecordingBeforeLock } from "./audio";
 import { setPendingChatScrollRestore } from "./chat";
 import { closeFindBar } from "./find_bar";
+import { clearHistorySuggestCaches } from "./history_suggest";
+import { resetHistoryViewForLock } from "./history_view";
+import { resetOnboardingV2ForLock } from "./onboarding_v2";
 import {
   formatLockReasonLabel,
   paintLockScreenWordmark,
@@ -460,26 +463,111 @@ export function enterGuestSessionFromStartupLock(): void {
   void sidecarSetGuestMode(true);
 }
 
+/**
+ * v0.42 M1 (A12, SATZ-54): "Try without a profile" is always a guest session, also with 0 profiles and also after
+ * onboarding was entered from the startup lock. Sets the guest flag directly instead of depending on `isAppLocked()`.
+ */
+export function enterGuestSessionWithoutProfile(): void {
+  if (isAppLocked()) {
+    enterGuestSessionFromStartupLock();
+    if (state.lock.guestSession) return;
+  }
+  if (state.knowledge.profile?.unlocked && state.knowledge.profile?.active_profile) return;
+  sessionSnapshot = null;
+  state.lock = {
+    ...createInitialLockState(),
+    locked: false,
+    guestSession: true,
+  };
+  setShellInert(false);
+  renderLockRegion();
+  void sidecarSetGuestMode(true);
+}
+
 export function exitStartupLockForOnboarding(): void {
   if (!isAppLocked() || state.lock.reason !== "startup" || state.lock.unlocking) return;
   sessionSnapshot = null;
   resetLockScreenRuntime();
-  state.lock = createInitialLockState();
+  // SATZ-54: keep an explicit "onboarding from the startup lock" marker so the shell stays in
+  // "no profile unlocked" mode (no saved conversations or bookmarks) until a profile is unlocked.
+  state.lock = { ...createInitialLockState(), onboardingFromStartup: true };
   setShellInert(false);
   renderLockRegion();
   void apiLockMonitorSetLocked(false);
   void sidecarSetGuestMode(true);
 }
 
+/** v0.42 A5: onboarding UI state saved in RAM while locked; restored after unlocking the same profile. */
+interface SavedOnboardingUi {
+  profileId: string | null;
+  step: typeof state.onboardingStep;
+  mode: typeof state.onboardingMode;
+  modelTab: typeof state.onboardingModelTab;
+  tourStep: number | null;
+  flow: typeof state.onboardingFlow;
+}
+let savedOnboardingUi: SavedOnboardingUi | null = null;
+
+function saveAndClearOnboardingUi(profileId: string | null): void {
+  const hasUi = state.onboardingStep !== null || state.onboardingTourStep !== null || state.onboardingFlow !== null;
+  if (hasUi && profileId) {
+    savedOnboardingUi = {
+      profileId,
+      step: state.onboardingStep,
+      mode: state.onboardingMode,
+      modelTab: state.onboardingModelTab,
+      tourStep: state.onboardingTourStep,
+      flow: state.onboardingFlow ? { ...state.onboardingFlow, stepIds: [...state.onboardingFlow.stepIds] } : null,
+    };
+  } else if (!profileId) {
+    savedOnboardingUi = null;
+  }
+  state.onboardingStep = null;
+  state.onboardingTourStep = null;
+  state.onboardingFlow = null;
+  state.onboardingValidationMsg = "";
+  // The onboarding PIN (held for ob.unlock) and the per-profile record never survive a lock.
+  resetOnboardingV2ForLock();
+}
+
+function restoreOnboardingUiAfterUnlock(profileId: string | null): void {
+  const saved = savedOnboardingUi;
+  savedOnboardingUi = null;
+  if (!saved || !profileId || saved.profileId !== profileId) return;
+  state.onboardingMode = saved.mode;
+  state.onboardingModelTab = saved.modelTab;
+  state.onboardingFlow = saved.flow;
+  state.onboardingStep = saved.step === "welcome" ? null : saved.step;
+  state.onboardingTourStep = saved.tourStep;
+  if (state.onboardingStep !== null) {
+    state.profilePromptOpen = true;
+    state.profilePromptDismissed = false;
+  }
+}
+
+export function hasSavedOnboardingUiForTest(): boolean {
+  return savedOnboardingUi !== null;
+}
+
 export function enterLockedState(reason: LockReason): void {
   if (!isLockScreenEnabled()) return;
 
   const wasGuestSession = Boolean(state.lock.guestSession);
+  const wasOnboardingFromStartup = Boolean(state.lock.onboardingFromStartup);
   if (!wasGuestSession) {
     captureSessionSnapshotIfUnlocked();
   }
 
   const wasLocked = state.lock.locked;
+  if (!wasLocked) {
+    const unlockedPid = state.knowledge.profile?.unlocked
+      ? state.knowledge.profile?.active_profile?.id ?? state.knowledge.profile?.active_profile_id ?? null
+      : null;
+    saveAndClearOnboardingUi(unlockedPid);
+  }
+  if (wasOnboardingFromStartup && !wasGuestSession) {
+    void sidecarSetGuestMode(false);
+  }
   if (wasGuestSession) {
     sessionSnapshot = null;
     state.activeDetail = null;
@@ -519,6 +607,7 @@ export function enterLockedState(reason: LockReason): void {
     lockoutUntil: wasLocked ? state.lock.lockoutUntil : null,
     guestSession: false,
     selectedProfileId: defaultSelectedProfileId,
+    onboardingFromStartup: false,
   };
   if (!wasLocked) {
     syncLockoutFromProfile(selectedProf);
@@ -552,6 +641,9 @@ export function enterLockedState(reason: LockReason): void {
   state.feedLearning = false;
   state.feedMenuOpenId = null;
   state.feedWhyOpenId = null;
+  // v0.41: drop the suggestion snapshot, remote cache, address snapshot image and History view.
+  clearHistorySuggestCaches();
+  resetHistoryViewForLock();
 
   setShellInert(true);
   clearTransientBodyOverlays();
@@ -587,6 +679,7 @@ export async function exitLockedState(profileId: string | null): Promise<void> {
   renderLockRegion();
   void apiLockMonitorSetLocked(false);
   void apiDeleteEphemeralConversations();
+  restoreOnboardingUiAfterUnlock(profileId);
 
   if (sameProfile && snap) {
     state.showKnowledgeView = snap.showKnowledgeView;

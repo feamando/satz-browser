@@ -17,6 +17,7 @@ import type {
   AudioRecordingSession,
   AudioStatusResponse,
   BookmarkItem,
+  HistorySettings,
   NoteAssistPreview,
   NoteAssistResult,
   NoteDetail,
@@ -324,6 +325,7 @@ export function createInitialLockState(): LockState {
     lockoutUntil: null,
     guestSession: false,
     selectedProfileId: null,
+    onboardingFromStartup: false,
   };
 }
 
@@ -399,6 +401,67 @@ export function setProfileModelEnabled(enabled: boolean): void {
   }
 }
 
+// v0.41 Browsing History & Autosuggest (CONTRACT.md §5). On by default since M10 (2026-12-26);
+// localStorage `history.v1 = "false"` turns it off for debugging (same pattern as `feed.v2`).
+const HISTORY_V1_FLAG_KEY = "history.v1";
+const HISTORY_V1_DEFAULT = true;
+let historyV1FlagOverride: boolean | null = null;
+
+export function isHistoryV1Enabled(): boolean {
+  if (historyV1FlagOverride !== null) return historyV1FlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(HISTORY_V1_FLAG_KEY);
+      if (raw === "true" || raw === "1") return true;
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return HISTORY_V1_DEFAULT;
+}
+
+export function setHistoryV1Enabled(enabled: boolean): void {
+  historyV1FlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(HISTORY_V1_FLAG_KEY, historyV1FlagOverride ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+/** v0.41 M8: default search engines (`search.engine`). DuckDuckGo keeps today's URLs unchanged. */
+export const SEARCH_ENGINE_IDS = ["duckduckgo", "google", "bing", "brave", "startpage", "ecosia", "kagi"] as const;
+export type SearchEngineId = (typeof SEARCH_ENGINE_IDS)[number];
+const SEARCH_ENGINE_TEMPLATES: Record<SearchEngineId, { label: string; search: string }> = {
+  duckduckgo: { label: "DuckDuckGo", search: "https://duckduckgo.com/?q=" },
+  google: { label: "Google", search: "https://www.google.com/search?q=" },
+  bing: { label: "Bing", search: "https://www.bing.com/search?q=" },
+  brave: { label: "Brave Search", search: "https://search.brave.com/search?q=" },
+  startpage: { label: "Startpage", search: "https://www.startpage.com/do/search?q=" },
+  ecosia: { label: "Ecosia", search: "https://www.ecosia.org/search?q=" },
+  kagi: { label: "Kagi", search: "https://kagi.com/search?q=" },
+};
+
+export function getSearchEngineId(): SearchEngineId {
+  const raw = state.historySettings?.search_engine;
+  if (isHistoryV1Enabled() && raw && (SEARCH_ENGINE_IDS as readonly string[]).includes(raw)) {
+    return raw as SearchEngineId;
+  }
+  return "duckduckgo";
+}
+
+export function getSearchEngineLabel(id: SearchEngineId = getSearchEngineId()): string {
+  return SEARCH_ENGINE_TEMPLATES[id]?.label ?? SEARCH_ENGINE_TEMPLATES.duckduckgo.label;
+}
+
+export function buildEngineSearchUrl(query: string, id: SearchEngineId = getSearchEngineId()): string {
+  const tpl = SEARCH_ENGINE_TEMPLATES[id] ?? SEARCH_ENGINE_TEMPLATES.duckduckgo;
+  return `${tpl.search}${encodeURIComponent(query)}`;
+}
+
 export function setLockScreenEnabled(enabled: boolean): void {
   lockScreenFlagOverride = Boolean(enabled);
   try {
@@ -416,6 +479,118 @@ export function isAppLocked(): boolean {
 
 export function isGuestSession(): boolean {
   return Boolean(state.lock.guestSession && !state.lock.locked);
+}
+
+/**
+ * v0.42 M1 (SATZ-54): the lock screen is on and no profile is unlocked (startup-lock onboarding, Welcome, guest,
+ * demo). Saved conversations and bookmarks must never be listed in this state.
+ */
+export function isNoProfileUnlockedShell(): boolean {
+  const prof = state.knowledge.profile;
+  const unlocked = Boolean(prof?.unlocked && prof?.active_profile);
+  if (unlocked) return false;
+  if (state.lock.onboardingFromStartup) return true;
+  // Profile state not known yet (sidecar offline, browser-only preview): keep the pre-v0.42 listing.
+  if (!prof) return false;
+  // With the lock screen on, nothing saved is listed before a profile is unlocked (0 profiles included: the
+  // install-wide conversation store may hold chats from an older demo session).
+  return isLockScreenEnabled();
+}
+
+// v0.42 Onboarding Refresh (v1.md §2.8). Gates the registry flow, checklist, whatsnew and the second-profile sheet.
+// M1 fixes are unflagged. On by default since M9 (2026-12-26); localStorage `onboarding.v2 = "false"`
+// turns it off for debugging.
+const ONBOARDING_V2_FLAG_KEY = "onboarding.v2";
+const ONBOARDING_V2_DEFAULT = true;
+let onboardingV2FlagOverride: boolean | null = null;
+
+export function isOnboardingV2Enabled(): boolean {
+  if (onboardingV2FlagOverride !== null) return onboardingV2FlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(ONBOARDING_V2_FLAG_KEY);
+      if (raw === "true" || raw === "1") return true;
+      if (raw === "false" || raw === "0") return false;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return ONBOARDING_V2_DEFAULT;
+}
+
+export function setOnboardingV2Enabled(enabled: boolean): void {
+  onboardingV2FlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(ONBOARDING_V2_FLAG_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+/** v0.42 `ob.checklist`: a real-use signal (e.g. "history", "command_bar", "voice"); src/onboarding_v2.ts listens. */
+export const ONBOARDING_CHECKLIST_EVENT = "satz:onboarding-checklist";
+
+export function signalOnboardingChecklist(item: string): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(ONBOARDING_CHECKLIST_EVENT, { detail: { item } }));
+    }
+  } catch {
+    // Ignore event dispatch errors
+  }
+}
+
+/**
+ * v0.42 invariant "no network the user did not start during onboarding": set while a v2 profile creation and its
+ * per-profile flow run; the first automatic news warm-up waits until the flow closes.
+ */
+let onboardingNetworkHold = false;
+
+export function setOnboardingNetworkHold(hold: boolean): void {
+  onboardingNetworkHold = Boolean(hold);
+}
+
+export function isOnboardingNetworkHold(): boolean {
+  return onboardingNetworkHold;
+}
+
+/** v0.42 install-wide onboarding state (`localStorage["satz.ui.onboarding"]`, v1.md §2.6). Never holds a PIN or a name. */
+export const ONBOARDING_INSTALL_KEY = "satz.ui.onboarding";
+export const ONBOARDING_SCHEMA_VERSION = 2;
+
+export interface OnboardingInstallState {
+  version: number;
+  language_done: boolean;
+}
+
+export function getOnboardingInstallState(): OnboardingInstallState {
+  try {
+    const raw = window.localStorage.getItem(ONBOARDING_INSTALL_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<OnboardingInstallState>;
+      return {
+        version: Number(parsed.version) || ONBOARDING_SCHEMA_VERSION,
+        language_done: Boolean(parsed.language_done),
+      };
+    }
+  } catch {
+    // Ignore storage / parse errors
+  }
+  return { version: ONBOARDING_SCHEMA_VERSION, language_done: false };
+}
+
+export function setOnboardingInstallState(patch: Partial<OnboardingInstallState>): void {
+  const next = { ...getOnboardingInstallState(), ...patch, version: ONBOARDING_SCHEMA_VERSION };
+  try {
+    window.localStorage.setItem(
+      ONBOARDING_INSTALL_KEY,
+      JSON.stringify({ version: next.version, language_done: Boolean(next.language_done) })
+    );
+  } catch {
+    // Ignore storage access errors
+  }
 }
 
 export function isNotifDndCurrentlyActive(settings?: NotificationSettings | null): boolean {
@@ -503,7 +678,18 @@ export function setAutoUpdateDownloadPref(enabled: boolean): void {
   }
 }
 
-export type OnboardingStep = "welcome" | "models" | null;
+export type OnboardingStep = "welcome" | "models" | "flow" | null;
+
+/** v0.42 registry flow position (flag `onboarding.v2`). `mode` "full" = first run, "sheet" = second profile, "whatsnew" = New to set up. */
+export interface OnboardingFlowState {
+  mode: "full" | "sheet" | "whatsnew";
+  stepIds: string[];
+  index: number;
+  profileId: string | null;
+  completed: string[];
+  skipped: string[];
+  stepShownAt: number;
+}
 export type OnboardingMode = "create" | "upload" | "demo";
 export type OnboardingModelTab = "cloud" | "local";
 
@@ -775,6 +961,12 @@ export interface AppState {
   commandBarOpen: boolean;
   commandBarInput: string;
   commandBarSelectedIdx: number;
+  /** v0.41 M5: address dropdown open; hides the native tab webview (D4). */
+  addressSuggestOpen: boolean;
+  /** v0.41 M6: History view layer open; hides the native tab webview. */
+  historyViewOpen: boolean;
+  /** v0.41: per-profile history settings from `GET /history/settings` (null until loaded or while locked). */
+  historySettings: HistorySettings | null;
   brainSearchQuery: string;
   brainSearchResults: BrainSearchResponse | null;
   highlightedBrainSlug: string | null;
@@ -1050,8 +1242,9 @@ export interface AppState {
   onboardingCloudProviderId: string;
   onboardingLocalRepoId: string;
   onboardingValidationMsg: string;
-  onboardingDemoMode: boolean;
   onboardingTourStep: number | null;
+  onboardingFlow: OnboardingFlowState | null;
+  profileOnboarding: import("./types").ProfileOnboardingRecord | null;
   profileUnlocking: boolean;
   profileUnlockLabel: string;
   profileImportDraft: {
@@ -1266,6 +1459,9 @@ export const state: AppState = {
   commandBarOpen: false,
   commandBarInput: "",
   commandBarSelectedIdx: 0,
+  addressSuggestOpen: false,
+  historyViewOpen: false,
+  historySettings: null,
   brainSearchQuery: "",
   brainSearchResults: null,
   highlightedBrainSlug: null,
@@ -1355,8 +1551,9 @@ export const state: AppState = {
   onboardingCloudProviderId: "gemini",
   onboardingLocalRepoId: "google/gemma-4-E4B-it",
   onboardingValidationMsg: "",
-  onboardingDemoMode: false,
   onboardingTourStep: null,
+  onboardingFlow: null,
+  profileOnboarding: null,
   profileUnlocking: false,
   profileUnlockLabel: "",
   profileImportDraft: null,
@@ -1480,6 +1677,7 @@ export const state: AppState = {
     translation: false,
     notifications: false,
     telemetry: false,
+    history: false,
   },
   contentTranslationConfig: null,
   contentTranslationStatusMsg: "",
@@ -1933,7 +2131,16 @@ export function normalizeUrl(raw: string): string {
   if (isLikelyUrlToken(trimmed)) {
     return `https://${trimmed}`;
   }
-  return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
+  return buildEngineSearchUrl(trimmed);
+}
+
+/** v0.41: true when `normalizeUrl(raw)` turns the input into an engine search (recorded as a web_search query). */
+export function isSearchLikeAddressInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^(?:https?:\/\/|about:)/i.test(trimmed)) return false;
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i.test(trimmed)) return false;
+  return !isLikelyUrlToken(trimmed);
 }
 
 export interface ParsedStartInput {
@@ -1990,6 +2197,13 @@ const COMMAND_ALIASES: Record<string, CommandBarActionId> = {
   "open brain": "brain",
   settings: "settings",
   "open settings": "settings",
+};
+
+/** v0.41: `history` alias opens the History view, only while `history.v1` is on. */
+const HISTORY_COMMAND_ALIASES: Record<string, CommandBarActionId> = {
+  history: "history",
+  "open history": "history",
+  "browsing history": "history",
 };
 
 const QUESTION_LEAD_RE =
@@ -2294,7 +2508,8 @@ export function rankCommandBarRoutes(
 
   // 1. Exact command match
   const cmdNorm = trimmed.toLowerCase().replace(/^\//, "").trim();
-  const matchedCmd = COMMAND_ALIASES[cmdNorm];
+  const matchedCmd =
+    COMMAND_ALIASES[cmdNorm] ?? (isHistoryV1Enabled() ? HISTORY_COMMAND_ALIASES[cmdNorm] : undefined);
   if (matchedCmd) {
     return [
       {
@@ -2835,7 +3050,7 @@ function buildSiteSearchUrl(
   if (key.includes(".")) {
     return `https://${key}/search?q=${q}`;
   }
-  return `https://duckduckgo.com/?q=${encodeURIComponent(`${siteKey} ${query}`.trim())}`;
+  return buildEngineSearchUrl(`${siteKey} ${query}`.trim());
 }
 
 export function resolveLiveNavigationTarget(

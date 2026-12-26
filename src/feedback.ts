@@ -661,7 +661,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
           <button
             id="feedback-send-satz-btn"
             type="button"
-            class="btn ${hasSatzMail && !draft.confirmOutboxId ?"primary" : ""}"
+            class="btn ${hasSatzMail && !draft.confirmOutboxId ?"btn--primary" : ""}"
             ${!hasSatzMail || draft.sending || draft.evalLoading || evalEmpty || Boolean(draft.confirmOutboxId) || Boolean(draft.queuedOutboxId) ? "disabled" : ""}
           >
             ${icon("mail", "ico-sm")}
@@ -676,7 +676,7 @@ export function renderFeedbackModalOverlay(actions: FeedbackModalActions): void 
           <button
             id="feedback-send-other-btn"
             type="button"
-            class="btn ${!hasSatzMail ?"primary" : ""}"
+            class="btn ${!hasSatzMail ?"btn--primary" : ""}"
             aria-expanded="${draft.externalPanelOpen ? "true" : "false"}"
           >
             ${icon("external", "ico-sm")}

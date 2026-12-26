@@ -32,6 +32,7 @@ import {
   formatRelativeTime,
   getResolvedTheme,
   isContentLanguageAllowed,
+  isOnboardingNetworkHold,
   state,
 } from "./state";
 import type { NewsLane, NewsStoryCluster } from "./types";
@@ -85,7 +86,7 @@ export async function refreshNewsState(
     };
 
     const initial = await fetchLane();
-    if (initial.length === 0 && !newsAutoWarmedThisSession) {
+    if (initial.length === 0 && !newsAutoWarmedThisSession && !isOnboardingNetworkHold()) {
       newsAutoWarmedThisSession = true;
       onProgress?.(t("profile.detail_news_update"), t("profile.status_updating_news"));
       await sidecarRefreshNews(false, false);

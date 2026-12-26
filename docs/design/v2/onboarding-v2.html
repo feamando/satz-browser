@@ -1,0 +1,685 @@
+<!doctype html>
+<html lang="en" data-theme="light" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Satz Onboarding Refresh v0.42 Prototype</title>
+<!-- Uses the real design system: tokens and component rules come from src/design-system. -->
+<link rel="stylesheet" href="../../../src/design-system/tokens.css">
+<link rel="stylesheet" href="../../../src/design-system/components.css">
+<style>
+  /* Prototype-only layout (tokens only: no raw colors, no gradients). */
+  html, body { height: auto; overflow: visible; }
+  body { margin: 0; background: var(--ground); color: var(--ink); font: var(--fs-base)/var(--lh-ui) var(--font-ui); }
+  .proto-page { max-width: 1200px; margin: 0 auto; padding: var(--sp-7) var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-9); box-sizing: border-box; }
+  .proto-page * { box-sizing: border-box; }
+  .proto-bar { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; }
+  .proto-bar h1 { margin: 0 var(--sp-4) 0 0; font: 700 var(--fs-xl) var(--font-display); }
+  .proto-bar .seg.seg-sm { width: auto; }
+  .proto-sec { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+  .proto-sec > h2 { margin: 0; font-size: var(--fs-lg); display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+  .proto-sec > h2 code { font: 500 var(--fs-xs) var(--font-mono); color: var(--muted); background: var(--field); padding: 2px var(--sp-2); border-radius: var(--r-chip); }
+  .proto-sec > p { margin: 0; color: var(--muted); max-width: 72ch; }
+  .proto-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: var(--sp-6); align-items: start; }
+  .proto-frame { position: relative; min-width: 0; }
+  .proto-cap { margin: 0 0 var(--sp-2); font: 500 var(--fs-micro)/1.4 var(--font-mono); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--faint); }
+  .proto-frame .modal-backdrop { position: relative; inset: auto; z-index: auto; padding: var(--sp-6) var(--sp-3); border-radius: var(--r-outer); }
+  .proto-frame .modal-backdrop > .card.profile-modal.onboard-modal { max-height: none; overflow: visible; }
+  .proto-note { margin: 0; font-size: var(--fs-xs); color: var(--faint); }
+  .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  [data-frame="390"] .proto-page { max-width: 390px; padding-left: var(--sp-5); padding-right: var(--sp-5); }
+  [data-motion="reduce"] * { transition: none !important; animation: none !important; }
+
+  /* Step shell (proposed component: onboard-step) */
+  .ob-head { display: flex; flex-direction: column; gap: var(--sp-2); }
+  .ob-progress { display: flex; align-items: center; gap: var(--sp-3); font: 500 var(--fs-micro)/1 var(--font-mono); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--faint); }
+  .ob-progress-bar { flex: 1; height: 3px; border-radius: var(--r-chip); background: var(--field); overflow: hidden; }
+  .ob-progress-bar > i { display: block; height: 100%; background: var(--accent); border-radius: var(--r-chip); }
+  .ob-title { margin: 0; font: 700 var(--fs-xl)/var(--lh-tight) var(--font-display); text-wrap: balance; }
+  .ob-lede { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
+  .ob-lang { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+  .ob-lang .select { width: auto; min-width: 150px; max-width: 100%; }
+  .ob-wordmark { display: inline-flex; align-items: center; gap: var(--sp-2); font: 700 var(--fs-lg) var(--font-display); }
+  .ob-mark { width: 12px; height: 12px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .ob-tabs { width: 100%; }
+  .ob-tabs > button { flex: 1 1 0; min-width: 0; white-space: normal; text-align: center; height: auto; min-height: var(--sz-24); padding: var(--sp-1) var(--sp-2); }
+  .ob-form { display: flex; flex-direction: column; gap: var(--sp-3); }
+  .ob-field-label { font-size: var(--fs-xs); color: var(--muted); }
+  .ob-field { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+  .ob-foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); padding-top: var(--sp-3); border-top: 1px solid var(--line); }
+  .ob-foot > .ob-foot-end { margin-inline-start: auto; display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .ob-hint { margin: 0; font-size: var(--fs-xs); color: var(--faint); }
+  .ob-hint .kbd { vertical-align: middle; }
+  .ob-link { color: var(--accent); background: none; border: 0; padding: 0; font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+  .ob-device { display: flex; flex-direction: column; align-items: stretch; gap: var(--sp-3); padding: var(--sp-6); border-radius: var(--r-inner); background: var(--field); text-align: center; }
+  .ob-device .ob-device-ico { margin: 0 auto; width: 40px; height: 40px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent); }
+  .ob-device .btn { width: 100%; white-space: normal; height: auto; min-height: var(--sz-32); }
+  .ob-lockline { display: flex; gap: var(--sp-3); align-items: flex-start; font-size: var(--fs-xs); color: var(--muted); }
+  .ob-lockline > .ico { margin-top: 1px; color: var(--faint); }
+
+  /* Model cards (proposed: onboard-model-card) */
+  .ob-cards { display: flex; flex-direction: column; gap: var(--sp-3); }
+  .ob-card { display: flex; flex-direction: column; gap: var(--sp-3); padding: var(--sp-5); border-radius: var(--r-inner); background: var(--field); box-shadow: inset 0 0 0 1px var(--line); cursor: pointer; min-width: 0; }
+  .ob-card[aria-checked="true"] { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+  .ob-card-h { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+  .ob-card-h > b { font-weight: 600; flex: 1; min-width: 0; }
+  .ob-radio { width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--faint); flex: none; }
+  .ob-card[aria-checked="true"] .ob-radio { box-shadow: inset 0 0 0 5px var(--accent); }
+  .ob-card p { margin: 0; font-size: var(--fs-xs); color: var(--muted); }
+  .ob-card-body { display: flex; flex-direction: column; gap: var(--sp-3); }
+
+  /* Privacy row group (proposed: onboard-privacy-group) */
+  .ob-group { display: flex; flex-direction: column; gap: var(--sp-1); }
+  .ob-group + .ob-group { padding-top: var(--sp-3); border-top: 1px solid var(--line); }
+  .ob-prow { display: flex; align-items: flex-start; gap: var(--sp-4); padding: var(--sp-3) 0; min-width: 0; }
+  .ob-prow-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .ob-prow-main > b { font-weight: 500; font-size: var(--fs-sm); }
+  .ob-prow-main > span { font-size: var(--fs-xs); color: var(--muted); }
+  .ob-warn { display: flex; gap: var(--sp-2); align-items: flex-start; font-size: var(--fs-xs); color: var(--warn); }
+  .ob-warn > .dot { margin-top: 5px; flex: none; }
+  .ob-prow .switch { flex: none; margin-top: 2px; }
+  .ob-prow .select { width: auto; flex: none; max-width: 130px; }
+  .ob-stated { font: 500 var(--fs-micro)/1 var(--font-mono); color: var(--faint); flex: none; margin-top: 4px; text-transform: uppercase; letter-spacing: var(--tracking-label); }
+  [dir="rtl"] .switch:checked::after { transform: translateX(-14px); }
+  [dir="rtl"] .switch::after { left: auto; right: 3px; }
+
+  /* Import source row (proposed: onboard-import-row) */
+  .ob-src { display: flex; flex-direction: column; gap: var(--sp-3); padding: var(--sp-4) var(--sp-5); border-radius: var(--r-inner); background: var(--field); min-width: 0; }
+  .ob-src-h { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+  .ob-src-h > b { flex: 1; min-width: 0; font-weight: 600; }
+  .ob-src-ico { width: 24px; height: 24px; border-radius: var(--r-6); background: var(--solid); display: inline-flex; align-items: center; justify-content: center; font: 600 var(--fs-xs) var(--font-mono); color: var(--muted); flex: none; }
+  .ob-src-items { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .ob-src-help { margin: 0; font-size: var(--fs-xs); color: var(--muted); }
+
+  /* Interests */
+  .ob-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .ob-chips .chip { white-space: normal; }
+  .ob-add { display: flex; gap: var(--sp-2); }
+  .ob-add .input { flex: 1; }
+
+  /* Home: shell mock, checklist card, whatsnew card, tour popover */
+  .ob-home { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: var(--sp-3); padding: var(--sp-3); border-radius: var(--r-outer); background: var(--ground); box-shadow: inset 0 0 0 1px var(--line); min-width: 0; position: relative; }
+  .ob-rail { display: flex; flex-direction: column; gap: 2px; padding: var(--sp-3); border-radius: var(--r-glass); background: var(--glass-fill); box-shadow: inset 0 0 0 1px var(--line); min-width: 0; }
+  .ob-rail .row { font-size: var(--fs-sm); }
+  .ob-rail .row.onboard-anchor-active { background: var(--accent-soft); }
+  .ob-main { display: flex; flex-direction: column; gap: var(--sp-4); padding: var(--sp-5); border-radius: var(--r-glass); background: var(--solid); min-width: 0; }
+  .ob-greet { margin: 0; font: 700 var(--fs-2xl)/var(--lh-tight) var(--font-display); }
+  .ob-home-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: var(--sp-4); }
+  .ob-check { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+  .ob-check li { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) 0; font-size: var(--fs-sm); min-width: 0; }
+  .ob-check li > span:not(.ob-tick) { flex: 1; min-width: 0; }
+  .ob-check li.is-done > span:not(.ob-tick) { color: var(--faint); text-decoration: line-through; }
+  .ob-tick { width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--faint); flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--accent-ink); }
+  .is-done .ob-tick { background: var(--good); box-shadow: none; }
+  .ob-meter { height: 4px; border-radius: var(--r-chip); background: var(--field); overflow: hidden; }
+  .ob-meter > i { display: block; height: 100%; background: var(--good); }
+  .proto-frame .onboard-tour-popover { position: absolute; top: 46px; inset-inline-start: 214px; width: min(300px, calc(100% - 228px)); min-width: 220px; z-index: 3; background: var(--glass-fill); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); border-radius: var(--r-glass); box-shadow: var(--shadow-pop), inset 0 0 0 1px var(--line); }
+  .proto-frame .onboard-tour-arrow { top: 18px; }
+  [dir="rtl"] .proto-frame .onboard-tour-arrow { left: auto; right: -6px; border-left: 0; border-bottom: 0; border-right: 1px solid var(--line); border-top: 1px solid var(--line); }
+  .ob-tour-dots { display: flex; gap: 4px; margin-inline-start: auto; }
+  .ob-tour-dots > i { width: 6px; height: 6px; border-radius: 50%; background: var(--line); }
+  .ob-tour-dots > i.on { background: var(--accent); }
+
+  /* Second profile compact sheet (proposed: onboard-sheet) */
+  .ob-sheet { width: min(440px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: var(--sp-4); padding: var(--sp-6); border-radius: var(--r-outer); background: var(--solid); box-shadow: var(--shadow-pop), inset 0 0 0 1px var(--line); }
+  .ob-sheet-steps { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin: 0; padding: 0; list-style: none; }
+  .ob-sheet-steps li { font: 500 var(--fs-micro)/1 var(--font-mono); padding: 4px var(--sp-2); border-radius: var(--r-chip); background: var(--field); color: var(--faint); }
+  .ob-sheet-steps li[aria-current="step"] { background: var(--accent-soft); color: var(--accent); }
+  .ob-sheet-steps li.is-done { color: var(--good); }
+
+  @media (max-width: 640px) {
+    .ob-home { grid-template-columns: minmax(0, 1fr); }
+    .ob-rail { flex-direction: row; flex-wrap: wrap; }
+    .ob-rail .row { flex: 1 1 40%; }
+    .proto-frame .onboard-tour-popover { position: relative; top: auto; inset-inline-start: auto; width: 100%; min-width: 0; margin-top: var(--sp-2); }
+    .proto-frame .onboard-tour-arrow { display: none; }
+    .ob-greet { font-size: var(--fs-xl); }
+  }
+</style>
+</head>
+<body>
+<main class="proto-page">
+  <div class="proto-bar">
+    <h1>Onboarding Refresh</h1>
+    <div class="seg seg-sm" role="group" aria-label="Theme">
+      <button type="button" data-set-theme="light" aria-pressed="true">Light</button>
+      <button type="button" data-set-theme="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="seg seg-sm" role="group" aria-label="Direction">
+      <button type="button" data-set-dir="ltr" aria-pressed="true">LTR</button>
+      <button type="button" data-set-dir="rtl" aria-pressed="false">RTL</button>
+    </div>
+    <div class="seg seg-sm" role="group" aria-label="Motion">
+      <button type="button" data-set-motion="full" aria-pressed="true">Motion</button>
+      <button type="button" data-set-motion="reduce" aria-pressed="false">Reduced</button>
+    </div>
+    <div class="seg seg-sm" role="group" aria-label="Frame">
+      <button type="button" data-set-frame="full" aria-pressed="true">1200</button>
+      <button type="button" data-set-frame="390" aria-pressed="false">390</button>
+    </div>
+  </div>
+  <p class="proto-note">v0.42 plan v1.md §2.1 and §2.2. Flow: Welcome (language inline), Create profile, Unlock, Models, Your defaults, Bring your stuff, Interests, then Home with the Get started checklist. Every step after the profile can be skipped (Escape) and keeps its default. "Step N of M" counts only the steps that will show.</p>
+
+  <!-- ob.welcome + ob.language -->
+  <section class="proto-sec" id="ob-welcome">
+    <h2>Welcome <code>ob.welcome</code> <code>ob.language</code></h2>
+    <p>The language select sits at the top, preselected from the system language. Switching re-renders the modal at once, with RTL applied. Tabs are a real tablist with tabpanels, and the dialog is labelled by its title.</p>
+    <div class="proto-grid">
+      <div class="proto-frame">
+        <p class="proto-cap">Create tab</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-w-title">
+            <div class="ob-lang">
+              <span class="ob-wordmark"><span class="ob-mark" aria-hidden="true"></span>Satz</span>
+              <label class="sr-only" for="ob-lang-sel">Language</label>
+              <select id="ob-lang-sel" class="select" aria-label="Language">
+                <option selected>English (detected)</option>
+                <option>Deutsch</option>
+                <option>العربية</option>
+              </select>
+            </div>
+            <div class="ob-head">
+              <h3 class="ob-title" id="ob-w-title">A browser that keeps your work on this device</h3>
+              <p class="ob-lede">Mail, news, notes and chat in one place. Your profile is encrypted with a PIN.</p>
+            </div>
+            <div class="seg seg-sm ob-tabs" role="tablist" aria-label="How to start">
+              <button type="button" role="tab" id="ob-tab-create" aria-selected="true" aria-controls="ob-panel-create">Create a profile</button>
+              <button type="button" role="tab" id="ob-tab-import" aria-selected="false" aria-controls="ob-panel-import" tabindex="-1">Import</button>
+              <button type="button" role="tab" id="ob-tab-try" aria-selected="false" aria-controls="ob-panel-try" tabindex="-1">Try without a profile</button>
+            </div>
+            <div class="ob-form" role="tabpanel" id="ob-panel-create" aria-labelledby="ob-tab-create">
+              <p class="ob-hint">Takes under a minute. Only a name and a PIN are required.</p>
+            </div>
+            <div class="ob-foot">
+              <div class="ob-foot-end"><button type="button" class="btn btn--primary">Get started</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="proto-frame">
+        <p class="proto-cap">Import tab</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-i-title">
+            <div class="ob-head"><h3 class="ob-title" id="ob-i-title">Import a profile</h3></div>
+            <div class="seg seg-sm ob-tabs" role="tablist" aria-label="How to start">
+              <button type="button" role="tab" aria-selected="false" tabindex="-1">Create a profile</button>
+              <button type="button" role="tab" id="ob-tab-import-2" aria-selected="true" aria-controls="ob-panel-import">Import</button>
+              <button type="button" role="tab" aria-selected="false" tabindex="-1">Try without a profile</button>
+            </div>
+            <div class="ob-form" role="tabpanel" id="ob-panel-import" aria-labelledby="ob-tab-import-2">
+              <p class="ob-lede">Choose a .satzprofile file exported from Satz on another computer.</p>
+              <button type="button" class="btn btn--secondary">Choose file</button>
+              <div class="ob-field">
+                <label class="ob-field-label" for="ob-imp-pin">Profile PIN</label>
+                <input id="ob-imp-pin" class="input pin" type="password" inputmode="numeric" maxlength="6" placeholder="6 digits">
+              </div>
+              <p class="ob-hint">Steps this profile has not done yet follow after the import.</p>
+            </div>
+            <div class="ob-foot"><div class="ob-foot-end"><button type="button" class="btn btn--primary" disabled>Import profile</button></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="proto-frame">
+        <p class="proto-cap">Try without a profile (guest session)</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-t-title">
+            <div class="ob-head"><h3 class="ob-title" id="ob-t-title">Try Satz first</h3></div>
+            <div class="seg seg-sm ob-tabs" role="tablist" aria-label="How to start">
+              <button type="button" role="tab" aria-selected="false" tabindex="-1">Create a profile</button>
+              <button type="button" role="tab" aria-selected="false" tabindex="-1">Import</button>
+              <button type="button" role="tab" id="ob-tab-try-3" aria-selected="true" aria-controls="ob-panel-try">Try without a profile</button>
+            </div>
+            <div class="ob-form" role="tabpanel" id="ob-panel-try" aria-labelledby="ob-tab-try-3">
+              <div class="banner"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16v.5"/></svg><span>A guest session. Nothing is saved when you close Satz. Create a profile later to keep this session's chats.</span></div>
+            </div>
+            <div class="ob-foot"><div class="ob-foot-end"><button type="button" class="btn btn--primary">Start guest session</button></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ob.profile.create + ob.unlock -->
+  <section class="proto-sec" id="ob-profile">
+    <h2>Create profile and unlock <code>ob.profile.create</code> <code>ob.unlock</code></h2>
+    <p>Name and a 6-digit PIN (unchanged validation). The unlock step only shows when Touch ID or Windows Hello is available; it enrolls while the PIN is still in memory, then the PIN is dropped. Otherwise the lock line moves to Your defaults.</p>
+    <div class="proto-grid">
+      <div class="proto-frame">
+        <p class="proto-cap">Step 1 of 6</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-c-title">
+            <div class="ob-head">
+              <div class="ob-progress"><span>Step 1 of 6</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 16%"></i></span></div>
+              <h3 class="ob-title" id="ob-c-title">Create your profile</h3>
+            </div>
+            <div class="ob-form">
+              <div class="ob-field"><label class="ob-field-label" for="ob-c-name">Name</label><input id="ob-c-name" class="input" value="Alex"></div>
+              <div class="ob-field"><label class="ob-field-label" for="ob-c-pin">6-digit PIN</label><input id="ob-c-pin" class="input pin" type="password" inputmode="numeric" maxlength="6" value="123456"></div>
+              <div class="ob-field"><label class="ob-field-label" for="ob-c-pin2">Repeat PIN</label><input id="ob-c-pin2" class="input pin" type="password" inputmode="numeric" maxlength="6" value="123456"></div>
+              <p class="ob-hint">The PIN encrypts your profile on this device. Satz cannot recover it.</p>
+            </div>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">Back</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--primary">Create profile</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="proto-frame">
+        <p class="proto-cap">Step 2 of 6 · device unlock available</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-u-title">
+            <div class="ob-head">
+              <div class="ob-progress"><span>Step 2 of 6</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 33%"></i></span></div>
+              <h3 class="ob-title" id="ob-u-title">Unlock faster</h3>
+              <p class="ob-lede">Use your fingerprint instead of typing the PIN every time.</p>
+            </div>
+            <div class="ob-device">
+              <span class="ob-device-ico" aria-hidden="true"><svg class="ico" viewBox="0 0 24 24"><path d="M12 11v3M8.5 8.5a5 5 0 0 1 7 0M6 6a8.5 8.5 0 0 1 12 0M9 13a3 3 0 0 1 6 0v2a6 6 0 0 1-1 3"/></svg></span>
+              <button type="button" class="btn btn--primary">Unlock with Touch ID</button>
+              <p class="ob-hint">On Windows: Unlock with Windows Hello.</p>
+            </div>
+            <div class="ob-lockline">
+              <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+              <span>Satz locks after 30 minutes of inactivity and when your computer sleeps. Lock now with <span class="kbd">Cmd+Option+L</span> / <span class="kbd">Ctrl+Alt+L</span>. <button type="button" class="ob-link">Change</button></span>
+            </div>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">Back</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--ghost">Skip this step</button><button type="button" class="btn btn--secondary">Continue</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ob.models -->
+  <section class="proto-sec" id="ob-models">
+    <h2>Models <code>ob.models</code></h2>
+    <p>Three cards. Cloud preselects the catalog's recommended model (or the cheapest general chat model), never the first in the list, and the model select is visible before Continue. The disclosure is the localized Settings text.</p>
+    <div class="proto-grid">
+      <div class="proto-frame">
+        <p class="proto-cap">Step 3 of 6 · Cloud selected</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-m-title">
+            <div class="ob-head">
+              <div class="ob-progress"><span>Step 3 of 6</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 50%"></i></span></div>
+              <h3 class="ob-title" id="ob-m-title">Choose how Satz thinks</h3>
+            </div>
+            <div class="ob-cards" role="radiogroup" aria-label="Model setup">
+              <div class="ob-card" role="radio" aria-checked="false" tabindex="-1">
+                <div class="ob-card-h"><span class="ob-radio" aria-hidden="true"></span><b>On this device</b><span class="badge soft">Private</span></div>
+                <p>Planck is always on for reading and search. Optionally download a local model from the presets or the catalog.</p>
+              </div>
+              <div class="ob-card" role="radio" aria-checked="true" tabindex="0">
+                <div class="ob-card-h"><span class="ob-radio" aria-hidden="true"></span><b>Cloud</b></div>
+                <div class="ob-card-body">
+                  <div class="ob-field"><label class="ob-field-label" for="ob-m-prov">Provider</label><select id="ob-m-prov" class="select"><option>Anthropic</option><option>OpenAI</option><option>Mistral</option></select></div>
+                  <div class="ob-field"><label class="ob-field-label" for="ob-m-key">API key</label><input id="ob-m-key" class="input" type="password" value="sk-placeholder-key"></div>
+                  <div class="ob-field"><label class="ob-field-label" for="ob-m-model">Chat model</label><select id="ob-m-model" class="select"><option selected>Recommended: balanced chat model</option><option>Fast, lower cost</option><option>Most capable, higher cost</option></select></div>
+                  <p>Your requests and the page text you ask about are sent to the provider you choose. Keys stay in your profile vault.</p>
+                </div>
+              </div>
+              <div class="ob-card" role="radio" aria-checked="false" tabindex="-1">
+                <div class="ob-card-h"><span class="ob-radio" aria-hidden="true"></span><b>Decide later</b></div>
+                <p>Keep Planck only. Add a model any time in Settings &gt; Models.</p>
+              </div>
+            </div>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">Back</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--ghost">Skip this step</button><button type="button" class="btn btn--primary">Continue</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="proto-frame">
+        <p class="proto-cap">On this device selected · downloading</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-m2-title">
+            <div class="ob-head"><h3 class="ob-title" id="ob-m2-title">Download a local model</h3></div>
+            <div class="ob-cards">
+              <div class="ob-card" role="radio" aria-checked="true" tabindex="0">
+                <div class="ob-card-h"><span class="ob-radio" aria-hidden="true"></span><b>On this device</b><span class="badge soft">Private</span></div>
+                <div class="ob-card-body">
+                  <div class="ob-field"><label class="ob-field-label" for="ob-m-local">Local model</label><select id="ob-m-local" class="select"><option>Small and fast (about 1 GB)</option><option>Balanced (about 3 GB)</option><option>From the catalog</option></select></div>
+                  <div class="unlock-loading-row"><span class="satz-spinner" aria-hidden="true"></span><span>Downloading 42%</span></div>
+                  <p>You can continue while it downloads.</p>
+                </div>
+              </div>
+            </div>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">Back</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--primary">Continue while downloading</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ob.privacy -->
+  <section class="proto-sec" id="ob-privacy">
+    <h2>Your defaults <code>ob.privacy</code></h2>
+    <p>Every on-by-default data or cloud setting, grouped. Each row is the Settings control with its Settings warning key (settings.pers_*, settings.history.*, updater and telemetry). Cloud rows show only when a cloud model is set. "Keep these" keeps the current defaults.</p>
+    <div class="proto-grid">
+      <div class="proto-frame">
+        <p class="proto-cap">Step 4 of 6 · cloud model set</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-p-title">
+            <div class="ob-head">
+              <div class="ob-progress"><span>Step 4 of 6</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 66%"></i></span></div>
+              <h3 class="ob-title" id="ob-p-title">Your defaults</h3>
+              <p class="ob-lede">This is what is on right now. Change anything here or later in Settings.</p>
+            </div>
+            <div class="ob-group" role="group" aria-labelledby="ob-g-learn">
+              <div class="label" id="ob-g-learn">Learning</div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Learn from my activity</b><span>Satz builds a profile of your interests on this device to sort your feed.</span></div><input type="checkbox" class="switch" checked aria-label="Learn from my activity"></div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Share an interest summary with the cloud model</b><div class="ob-warn"><span class="dot warn" aria-hidden="true"></span><span>A short summary of your interests is sent with cloud requests.</span></div></div><input type="checkbox" class="switch" checked aria-label="Share an interest summary"></div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Mail and notes summaries</b><div class="ob-warn"><span class="dot warn" aria-hidden="true"></span><span>Summaries use your cloud model, so message and note text leaves this device.</span></div></div><select class="select" aria-label="Summaries model"><option>Cloud model</option><option>On this device</option><option>Off</option></select></div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Personalize web searches</b><div class="ob-warn"><span class="dot warn" aria-hidden="true"></span><span>Search terms may include topics from your interest profile.</span></div></div><input type="checkbox" class="switch" checked aria-label="Personalize web searches"></div>
+            </div>
+            <div class="ob-group" role="group" aria-labelledby="ob-g-hist">
+              <div class="label" id="ob-g-hist">History</div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Keep browsing history</b><span>Stored only in your profile. Used for suggestions in the command bar.</span></div><input type="checkbox" class="switch" checked aria-label="Keep browsing history"></div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Keep history for</b></div><select class="select" aria-label="History retention"><option>90 days</option><option>30 days</option><option>1 year</option></select></div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Search suggestions from the web</b><span>Off. Typing is never sent to a search engine until you turn this on.</span></div><span class="ob-stated">Off</span></div>
+            </div>
+            <div class="ob-group" role="group" aria-labelledby="ob-g-app">
+              <div class="label" id="ob-g-app">App</div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Notifications</b><span>On. Your system asks for permission the first time Satz notifies you.</span></div><input type="checkbox" class="switch" checked aria-label="Notifications"></div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Check and download updates automatically</b><span>Satz checks its release server and installs after you restart.</span></div><input type="checkbox" class="switch" checked aria-label="Automatic updates"></div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Diagnostics</b><span>Counts stay on this device. Sending them is off.</span></div><span class="ob-stated">Local</span></div>
+            </div>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">Back</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--primary">Keep these</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="proto-frame">
+        <p class="proto-cap">Without a cloud model · no device unlock</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-p2-title">
+            <div class="ob-head">
+              <div class="ob-progress"><span>Step 3 of 5</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 60%"></i></span></div>
+              <h3 class="ob-title" id="ob-p2-title">Your defaults</h3>
+            </div>
+            <div class="ob-group" role="group" aria-labelledby="ob-g2-learn">
+              <div class="label" id="ob-g2-learn">Learning</div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>Learn from my activity</b><span>Satz builds a profile of your interests on this device to sort your feed.</span></div><input type="checkbox" class="switch" checked aria-label="Learn from my activity"></div>
+            </div>
+            <div class="ob-group" role="group" aria-labelledby="ob-g2-lock">
+              <div class="label" id="ob-g2-lock">Lock</div>
+              <div class="ob-lockline"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span>Satz locks after 30 minutes of inactivity and when your computer sleeps. <button type="button" class="ob-link">Change</button></span></div>
+            </div>
+            <p class="ob-hint">History and App rows as on the left.</p>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">Back</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--primary">Keep these</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ob.import + ob.interests -->
+  <section class="proto-sec" id="ob-import">
+    <h2>Bring your stuff and interests <code>ob.import</code> <code>ob.interests</code></h2>
+    <p>Detected browsers, one row each. Every item needs a click; nothing is automatic. Passwords come only from a CSV export (with per-browser instructions), never from another browser's encrypted store. Interests are news topic follows through the existing follow API.</p>
+    <div class="proto-grid">
+      <div class="proto-frame">
+        <p class="proto-cap">Step 5 of 6</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-im-title">
+            <div class="ob-head">
+              <div class="ob-progress"><span>Step 5 of 6</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 83%"></i></span></div>
+              <h3 class="ob-title" id="ob-im-title">Bring your stuff from another browser</h3>
+            </div>
+            <div class="ob-src">
+              <div class="ob-src-h"><span class="ob-src-ico" aria-hidden="true">C</span><b>Chrome · Personal</b><span class="badge good">Bookmarks imported</span></div>
+              <div class="ob-src-items">
+                <button type="button" class="btn btn--secondary btn--s">Passwords</button>
+                <button type="button" class="btn btn--s" disabled>Bookmarks</button>
+                <button type="button" class="btn btn--secondary btn--s">History</button>
+              </div>
+              <p class="ob-src-help">Passwords: in Chrome open Settings &gt; Passwords, choose Export, then pick the CSV file here.</p>
+            </div>
+            <div class="ob-src">
+              <div class="ob-src-h"><span class="ob-src-ico" aria-hidden="true">F</span><b>Firefox · default</b></div>
+              <div class="ob-src-items">
+                <button type="button" class="btn btn--secondary btn--s">Passwords</button>
+                <button type="button" class="btn btn--secondary btn--s">Bookmarks</button>
+                <button type="button" class="btn btn--secondary btn--s">History</button>
+              </div>
+            </div>
+            <div class="ob-src">
+              <div class="ob-src-h"><span class="ob-src-ico" aria-hidden="true">S</span><b>Safari</b></div>
+              <div class="ob-src-items">
+                <button type="button" class="btn btn--secondary btn--s">Passwords</button>
+                <button type="button" class="btn btn--secondary btn--s">Bookmarks</button>
+                <button type="button" class="btn btn--secondary btn--s">History</button>
+              </div>
+              <p class="ob-src-help">Safari needs Full Disk Access, or choose an exported bookmarks file.</p>
+            </div>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">Back</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--ghost">Skip this step</button><button type="button" class="btn btn--primary">Continue</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="proto-frame">
+        <p class="proto-cap">Step 6 of 6</p>
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-in-title">
+            <div class="ob-head">
+              <div class="ob-progress"><span>Step 6 of 6</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 100%"></i></span></div>
+              <h3 class="ob-title" id="ob-in-title">What do you want to follow?</h3>
+              <p class="ob-lede">Pick a few. The feed also learns from what you read.</p>
+            </div>
+            <div class="ob-chips" role="group" aria-label="Topics">
+              <button type="button" class="chip" aria-pressed="true">Technology</button>
+              <button type="button" class="chip" aria-pressed="false">Science</button>
+              <button type="button" class="chip" aria-pressed="false">Climate</button>
+              <button type="button" class="chip" aria-pressed="true">Economy</button>
+              <button type="button" class="chip" aria-pressed="false">Politics</button>
+              <button type="button" class="chip" aria-pressed="false">World</button>
+              <button type="button" class="chip" aria-pressed="false">Health</button>
+              <button type="button" class="chip" aria-pressed="false">Space</button>
+              <button type="button" class="chip" aria-pressed="true">Design</button>
+              <button type="button" class="chip" aria-pressed="false">Programming</button>
+              <button type="button" class="chip" aria-pressed="false">AI</button>
+              <button type="button" class="chip" aria-pressed="false">Startups</button>
+              <button type="button" class="chip" aria-pressed="false">Markets</button>
+              <button type="button" class="chip" aria-pressed="false">Energy</button>
+              <button type="button" class="chip" aria-pressed="false">Culture</button>
+              <button type="button" class="chip" aria-pressed="false">Books</button>
+              <button type="button" class="chip" aria-pressed="false">Film</button>
+              <button type="button" class="chip" aria-pressed="false">Music</button>
+              <button type="button" class="chip" aria-pressed="false">Football</button>
+              <button type="button" class="chip" aria-pressed="false">Travel</button>
+              <button type="button" class="chip" aria-pressed="false">Food</button>
+              <button type="button" class="chip" aria-pressed="false">Education</button>
+              <button type="button" class="chip" aria-pressed="false">Security</button>
+              <button type="button" class="chip" aria-pressed="false">Local news</button>
+            </div>
+            <div class="ob-add">
+              <label class="sr-only" for="ob-in-add">Add your own topic</label>
+              <input id="ob-in-add" class="input" placeholder="Add your own">
+              <button type="button" class="btn btn--secondary">Add</button>
+            </div>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">Back</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--ghost">Skip this step</button><button type="button" class="btn btn--primary">Follow 3 topics</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Home: ob.checklist, ob.whatsnew, ob.tour -->
+  <section class="proto-sec" id="ob-home">
+    <h2>Home <code>ob.checklist</code> <code>ob.whatsnew</code> <code>ob.tour</code></h2>
+    <p>Get started completes from real use, not from clicks on the card, and each item can be dismissed. New to set up appears for existing profiles with steps newer than their onboarding version. The tour is offered from the checklist; stops anchor on the current renderers (Home feed, Mail, News, Notes, Saved, command bar, Settings) and a missing anchor skips that stop.</p>
+    <div class="proto-frame">
+      <div class="ob-home">
+        <nav class="ob-rail" aria-label="Sidebar">
+          <div class="row" data-onboard-anchor="home"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9H4z"/></svg><span class="t">Home</span></div>
+          <div class="row onboard-anchor-active" data-onboard-anchor="mail"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg><span class="t">Mail</span><span class="meta">3</span></div>
+          <div class="row" data-onboard-anchor="news"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg><span class="t">News</span></div>
+          <div class="row" data-onboard-anchor="notes"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l3 3v15H6z"/><path d="M9 11h6M9 15h6"/></svg><span class="t">Notes</span></div>
+          <div class="row" data-onboard-anchor="saved"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v16l-5-4-5 4z"/></svg><span class="t">Saved</span></div>
+          <div class="row" data-onboard-anchor="settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg><span class="t">Settings</span></div>
+        </nav>
+        <div class="onboard-tour-popover glass" role="dialog" aria-labelledby="ob-tour-title" aria-describedby="ob-tour-body">
+          <span class="onboard-tour-arrow" aria-hidden="true"></span>
+          <div class="onboard-tour-head"><b id="ob-tour-title">Mail</b><span class="ob-tour-dots" aria-label="Stop 2 of 7"><i></i><i class="on"></i><i></i><i></i><i></i><i></i><i></i></span></div>
+          <p class="onboard-tour-body" id="ob-tour-body">Your accounts in one inbox, with summaries and sorting. Connect an account to start.</p>
+          <div class="onboard-tour-foot">
+            <button type="button" class="btn btn--ghost btn--s">Skip tour</button>
+            <div class="onboard-tour-nav" style="margin-inline-start: auto"><button type="button" class="btn btn--s">Back</button><button type="button" class="btn btn--primary btn--s">Next</button></div>
+          </div>
+        </div>
+        <div class="ob-main">
+          <h3 class="ob-greet">Good morning, Alex</h3>
+          <div class="ob-home-cards">
+            <div class="card" aria-labelledby="ob-cl-title">
+              <div class="card-h"><b id="ob-cl-title">Get started</b><span class="end"><span class="badge soft">3 of 8</span><button type="button" class="ibtn ibtn--s" aria-label="Dismiss Get started">x</button></span></div>
+              <div class="ob-meter" aria-hidden="true"><i style="width: 37%"></i></div>
+              <ul class="ob-check">
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Finish setting up (1 step skipped)</span><button type="button" class="btn btn--s">Resume</button></li>
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Connect your mail</span></li>
+                <li class="is-done"><span class="ob-tick" aria-hidden="true"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg></span><span>Write a note</span></li>
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Record a voice note</span></li>
+                <li class="is-done"><span class="ob-tick" aria-hidden="true"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg></span><span>Try the command bar <span class="kbd">Cmd+K</span></span></li>
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Allow notifications</span></li>
+                <li class="is-done"><span class="ob-tick" aria-hidden="true"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg></span><span>Find anything you visited</span></li>
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Take the tour</span><button type="button" class="btn btn--primary btn--s">Start</button></li>
+              </ul>
+            </div>
+            <div class="card" aria-labelledby="ob-wn-title">
+              <div class="card-h"><b id="ob-wn-title">New to set up</b><span class="end"><button type="button" class="ibtn ibtn--s" aria-label="Dismiss New to set up">x</button></span></div>
+              <p class="ob-lede">Added since you set up this profile. Each takes a few seconds.</p>
+              <ul class="ob-check">
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Unlock with Touch ID</span></li>
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Review your defaults</span></li>
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Bring your stuff from another browser</span></li>
+                <li><span class="ob-tick" aria-hidden="true"></span><span>Pick topics to follow</span></li>
+              </ul>
+              <div class="form-row"><button type="button" class="btn btn--primary">Set up 4 things</button><button type="button" class="btn btn--ghost">Not now</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Second profile compact sheet -->
+  <section class="proto-sec" id="ob-sheet">
+    <h2>Second profile sheet</h2>
+    <p>A profile created from Settings, the rail or the lock screen runs the same per-profile steps (Unlock to Interests) as a compact sheet. Language is install-wide and not repeated; other profiles' tour state is untouched.</p>
+    <div class="proto-frame">
+      <div class="ob-sheet" role="dialog" aria-modal="true" aria-labelledby="ob-sh-title">
+        <div class="ob-head">
+          <div class="ob-progress"><span>Work · Step 3 of 5</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 60%"></i></span></div>
+          <h3 class="ob-title" id="ob-sh-title">Your defaults for Work</h3>
+        </div>
+        <ol class="ob-sheet-steps" aria-label="Setup steps">
+          <li class="is-done">Unlock</li><li class="is-done">Models</li><li aria-current="step">Defaults</li><li>Import</li><li>Interests</li>
+        </ol>
+        <div class="ob-group">
+          <div class="ob-prow"><div class="ob-prow-main"><b>Learn from my activity</b><span>Satz builds a profile of your interests on this device to sort your feed.</span></div><input type="checkbox" class="switch" checked aria-label="Learn from my activity"></div>
+          <div class="ob-prow"><div class="ob-prow-main"><b>Keep browsing history</b><span>Stored only in this profile.</span></div><input type="checkbox" class="switch" checked aria-label="Keep browsing history"></div>
+        </div>
+        <div class="ob-foot">
+          <button type="button" class="btn btn--ghost">Back</button>
+          <div class="ob-foot-end"><button type="button" class="btn btn--ghost">Skip</button><button type="button" class="btn btn--primary">Keep these</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Arabic sample (always RTL) -->
+  <section class="proto-sec" id="ob-rtl" dir="rtl" lang="ar">
+    <h2>عينة عربية <code>ob.welcome</code> <code>ob.privacy</code></h2>
+    <p>يُعرض النموذج من اليمين إلى اليسار فور اختيار اللغة العربية.</p>
+    <div class="proto-grid">
+      <div class="proto-frame">
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-ar-title">
+            <div class="ob-lang">
+              <span class="ob-wordmark"><span class="ob-mark" aria-hidden="true"></span>Satz</span>
+              <select class="select" aria-label="اللغة"><option>العربية</option><option>English</option></select>
+            </div>
+            <div class="ob-head">
+              <h3 class="ob-title" id="ob-ar-title">متصفح يحفظ عملك على هذا الجهاز</h3>
+              <p class="ob-lede">البريد والأخبار والملاحظات والمحادثة في مكان واحد. ملفك الشخصي مشفّر برمز PIN.</p>
+            </div>
+            <div class="seg seg-sm ob-tabs" role="tablist" aria-label="طريقة البدء">
+              <button type="button" role="tab" id="ob-ar-tab1" aria-selected="true" aria-controls="ob-ar-panel">إنشاء ملف شخصي</button>
+              <button type="button" role="tab" aria-selected="false" tabindex="-1">استيراد</button>
+              <button type="button" role="tab" aria-selected="false" tabindex="-1">التجربة دون ملف شخصي</button>
+            </div>
+            <div class="ob-form" role="tabpanel" id="ob-ar-panel" aria-labelledby="ob-ar-tab1">
+              <div class="ob-field"><label class="ob-field-label" for="ob-ar-name">الاسم</label><input id="ob-ar-name" class="input" value="سارة"></div>
+              <div class="ob-field"><label class="ob-field-label" for="ob-ar-pin">رمز PIN من 6 أرقام</label><input id="ob-ar-pin" class="input pin" type="password" inputmode="numeric" maxlength="6" value="123456"></div>
+            </div>
+            <div class="ob-foot"><div class="ob-foot-end"><button type="button" class="btn btn--primary">إنشاء الملف الشخصي</button></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="proto-frame">
+        <div class="modal-backdrop">
+          <div class="card profile-modal onboard-modal glass" role="dialog" aria-modal="true" aria-labelledby="ob-ar2-title">
+            <div class="ob-head">
+              <div class="ob-progress"><span>الخطوة 4 من 6</span><span class="ob-progress-bar" aria-hidden="true"><i style="width: 66%"></i></span></div>
+              <h3 class="ob-title" id="ob-ar2-title">إعداداتك الافتراضية</h3>
+            </div>
+            <div class="ob-group" role="group" aria-labelledby="ob-ar-g1">
+              <div class="label" id="ob-ar-g1">التعلّم</div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>التعلّم من نشاطي</b><span>يبني Satz ملفًا لاهتماماتك على هذا الجهاز لترتيب الأخبار.</span></div><input type="checkbox" class="switch" checked aria-label="التعلّم من نشاطي"></div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>مشاركة ملخص الاهتمامات مع النموذج السحابي</b><div class="ob-warn"><span class="dot warn" aria-hidden="true"></span><span>يُرسل ملخص قصير لاهتماماتك مع الطلبات السحابية.</span></div></div><input type="checkbox" class="switch" checked aria-label="مشاركة ملخص الاهتمامات"></div>
+            </div>
+            <div class="ob-group" role="group" aria-labelledby="ob-ar-g2">
+              <div class="label" id="ob-ar-g2">السجل</div>
+              <div class="ob-prow"><div class="ob-prow-main"><b>الاحتفاظ بسجل التصفح</b><span>يُخزَّن في ملفك الشخصي فقط.</span></div><input type="checkbox" class="switch" checked aria-label="الاحتفاظ بسجل التصفح"></div>
+            </div>
+            <div class="ob-foot">
+              <button type="button" class="btn btn--ghost">رجوع</button>
+              <div class="ob-foot-end"><button type="button" class="btn btn--primary">الإبقاء على هذه الإعدادات</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  const root = document.documentElement;
+  const press = (attr, val) => document.querySelectorAll(`[${attr}]`).forEach((b) => b.setAttribute("aria-pressed", b.getAttribute(attr) === val ? "true" : "false"));
+  const bind = (attr, apply) => document.querySelectorAll(`[${attr}]`).forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute(attr); apply(v); press(attr, v); }));
+  bind("data-set-theme", (v) => root.setAttribute("data-theme", v));
+  bind("data-set-dir", (v) => root.setAttribute("dir", v));
+  bind("data-set-motion", (v) => root.setAttribute("data-motion", v));
+  bind("data-set-frame", (v) => root.setAttribute("data-frame", v));
+  document.querySelectorAll(".ob-chips .chip").forEach((c) => c.addEventListener("click", () => c.setAttribute("aria-pressed", c.getAttribute("aria-pressed") === "true" ? "false" : "true")));
+  document.querySelectorAll('[role="radiogroup"]').forEach((g) => g.querySelectorAll('[role="radio"]').forEach((r) => r.addEventListener("click", () => {
+    g.querySelectorAll('[role="radio"]').forEach((o) => { o.setAttribute("aria-checked", o === r ? "true" : "false"); o.tabIndex = o === r ? 0 : -1; });
+  })));
+  document.querySelectorAll('[role="tablist"]').forEach((list) => list.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+    const tabs = [...list.querySelectorAll('[role="tab"]')];
+    const i = tabs.indexOf(document.activeElement);
+    if (i < 0) return;
+    const rtl = getComputedStyle(list).direction === "rtl";
+    const step = (e.key === "ArrowRight") !== rtl ? 1 : -1;
+    tabs[(i + step + tabs.length) % tabs.length].focus();
+  }));
+})();
+</script>
+</body>
+</html>

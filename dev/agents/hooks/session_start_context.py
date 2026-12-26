@@ -137,6 +137,7 @@ def build_session_bootstrap() -> str:
         "- Release parity: keep package.json, src-tauri/Cargo.toml, and src-tauri/tauri.conf.json versions synchronized; run python dev/agents/hooks/release_gate.py before tagging.",
         "- Pre-push privacy & key scrubbing: never commit/push private keys, API tokens, real personal emails, or OS usernames (run python scripts/security_audit.py scan).",
         "- Lookup: run python scripts/dev_brain.py search \"<topic>\" --neighbors before non-trivial pipeline/UI/release changes.",
+        "- Onboarding: every plan from v0.41 on declares `## Onboarding impact` (affects|discovery|none) against dev/docs/ONBOARDING.md step ids (python dev/agents/hooks/plan_onboarding_check.py --changed).",
         f"Graph health: {_brain_status_line()}",
     ]
 

@@ -177,6 +177,19 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
             except Exception:
                 pass
 
+    try:
+        import plan_onboarding_check
+
+        plan_problems = plan_onboarding_check.check_changed()
+        if plan_problems:
+            issues.append(
+                "Plan onboarding gate failed: "
+                + "; ".join(plan_problems[:3])
+                + ". Add the 'Onboarding impact' section (dev/plans/_template/v1.md, dev/docs/ONBOARDING.md)."
+            )
+    except Exception:
+        pass
+
     if _git_dirty_paths(["package.json", "src-tauri/Cargo.toml", "src-tauri/tauri.conf.json"]):
         try:
             pre_commit_dev_sync.check_version_parity()

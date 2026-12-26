@@ -48,6 +48,22 @@ Nikita Gorshkov · 2026-11-03 · Living doc · SGS / Satz · Windows 11 (RTX 409
 4. `hf download google/gemma-4-E4B-it --local-dir ../sgs/models/gemma-4-e4b-it` (15 GB).
 5. Copy `reader.pt` for `xreader_hertz_rc` / `xreader_planck_rc` and `planck13/best.pt` + `data/wikipedia/tokenizer.model` from the Windows box if you need Planck web answers, readers and Brain ranking.
 
+## 3a. Browsing history recording, SPA observers and tab snapshots (v0.41)
+
+| Piece | macOS (WKWebView) | Windows (WebView2) | Code |
+| :--- | :--- | :--- | :--- |
+| Full-load visit | `on_page_load` Finished (wry `didFinishNavigation`) posts `POST /history/visit` on a worker thread, 600 ms connect timeout | Same, wry `NavigationCompleted` | `webview_manager.rs` `record_history_visit_on_load_finished`, `history.rs` |
+| Transition | Pending `nav_source` from `navigate_tab` / `open_tab` / `control_tab` / agent paths, else `performance.getEntriesByType('navigation')[0].type` evaluated in the isolated `satz-capture` world (`reload`, `back_forward`), else `link` | Same, `ExecuteScript` in the page world | `history::classify_load_transition` |
+| Redirects | Collapsed: wry reports Started at `didCommitNavigation`, after redirects, so only the final URL is sent (no `redirect_from`) | Collapsed: Started is `ContentLoading`, after redirects | n/a |
+| SPA (same-document) navigation | KVO on `WKWebView.URL` and `loading` (`SatzTabUrlObserver`, `objc2::define_class!`); a `URL` change while `isLoading` is false is a candidate; `loading = true` drops candidates. Observer removed in `teardown_tab_webview_native` before unload | `add_SourceChanged` with `IsNewDocument() == false` | `attach_tab_history_observers` |
+| SPA debounce | `spa` visit after the URL is stable for 1.5 s, fragment-only changes ignored, at most one per 1.5 s per tab; also emits `tab-page-event` `url_changed` | Same | `history::SpaNavTracker` |
+| Title | `on_document_title_changed` posts `POST /history/title`, trailing 2 s debounce per tab | Same | `history::TitleDebouncer` |
+| Closed tab | `close_tab` posts `POST /history/closed_tab` for `kind == "site"` | Same | `lib.rs` `close_tab` |
+| Snapshot `capture_tab_snapshot` | `takeSnapshotWithConfiguration` (width = viewport points), redrawn into a 1x `NSBitmapImageRep` of at most the viewport CSS size, PNG in memory | `CapturePreview(PNG)` into `CreateStreamOnHGlobal` (in memory); returned at device pixels (no WIC downscale) | `capture_tab_snapshot_impl` |
+| Guards (Rust side) | Locked (fail closed without `LockMonitor`), ephemeral conversation, incognito webview, `settings` / `news_settings` origin, non-http(s) scheme | Same | `history::history_skip_reason` |
+
+Windows code for the SPA observer and snapshot is written symmetric to macOS but was not built or run on the macOS host.
+
 ## 4. Change log
 
 | Date | Change |
@@ -67,3 +83,4 @@ Nikita Gorshkov · 2026-11-03 · Living doc · SGS / Satz · Windows 11 (RTX 409
 | 2026-12-21 | Notifications System (`v0.36`): additive SQLite `notifications` + `site_permissions` storage (`30d / 1,000`-row retention), `#rail-notifications-btn` bell + badge after `#rail-open-brain-btn`, bottom-left `#region-notif-banners` stack + rail feed popover, `#region-notif-perm-bar` + `.addr` quiet `bell-off` chip, macOS `WKWebView` page-world shim + `UNUserNotificationCenter` (`UserNotifications.framework`) + Dock badge, Windows WebView2 `ICoreWebView2_24` + WinRT Toast + taskbar overlay (Windows unbuilt on macOS host), mail `email`/`ping` batching, system update/download alerts, and `notifications.v1` enabled by default. |
 | 2026-12-24 | Proper Locked State (`v0.39`): opaque full-window `#region-lock` screen with `inert` `#region-shell`, RAM-only session snapshot + save replay queue, Rust `LockMonitor` (OS idle, focus, visible audible/fullscreen media & recording detection, `T-60` warning bar, sleep/screen-lock hooks, `Cmd+Option+L` / `Ctrl+Alt+L` + macOS `"Lock Satz"` menu, native popup close, redacted OS notifications while locked), sidecar global autolock + backstop + read/poll `touch_activity` audit + `settings_get_lock_settings` read-only tool, startup lock + ephemeral guest sessions (`conversations.ephemeral = 1`), and `security.lock_screen` enabled by default. (Windows build and physical hardware sleep/biometric prompts unverified on macOS host.) |
 | 2026-12-25 | Adaptive Profile Harness & Unified Feed (`v0.40`): content hygiene (`satz_text_clean.py`), human-reply classifier, order/code fixes, `satz_behavior_events` v2 signals with Rust tab dwell, per-profile `upm_*` profile model, mail agenda/trips (`satz_agenda.py`), Needs you / Coming up / Brief / For you feed (`satz_feed.py`), profile context for local and scrubbed cloud prompts (`satz_profile_context.py`), Settings > Profile & personalization, idle/power scheduler (`satz_scheduler.py`); `feed.v2` and `profile.model` on by default. (Windows runtime unverified on macOS host.) |
+| 2026-12-26 | Browsing History (`v0.41`, Rust half): `/history/visit`, `/history/title`, `/history/closed_tab` recording, `nav_source` transitions, WKWebView KVO / WebView2 `SourceChanged` SPA observers, `capture_tab_snapshot`, `export_legacy_history`, no `history_log` rows for ephemeral conversations (see section 3a). (Windows not built on macOS host.) |

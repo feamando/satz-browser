@@ -14,6 +14,14 @@ Cross-platform lifecycle automation hooks for Antigravity, Claude Code, and loca
 - [post_edit_brain_sync.py](post_edit_brain_sync.py) (`PostToolUse`) — Automatically reindexes `dev/brain/brain_index.sqlite` whenever files under `dev/` are modified and logs manifest version parity & scrubbed errors.
 - [stop_gate_check.py](stop_gate_check.py) (`Stop`) — Auto-reindexes stale `dev/` files and blocks completion once if broken Dev Brain links, dirty `src/` i18n mismatches, or dirty release manifest version mismatches exist (with `continuationActive`/`stop_hook_active` loop guard).
 
+## Planning Gates
+- [plan_onboarding_check.py](plan_onboarding_check.py): the onboarding-impact gate for plans from `v0.41` on. Each `v<N>.md` needs `## Onboarding impact` with `**Verdict:** affects|discovery|none` (none needs a reason; affects and discovery name step ids from `dev/docs/ONBOARDING.md` or `new step`). Each `EXECUTION_PROMPT.md` must mention it. Three wirings:
+  - `pre_invocation_context.py` adds an `[Onboarding Check]` reminder to planning prompts;
+  - `stop_gate_check.py` blocks once when changed plan files fail;
+  - `release_gate.py` runs `--all`.
+
+  CLI: `python dev/agents/hooks/plan_onboarding_check.py --changed | --all | <paths>`.
+
 ## Standalone Git / Security / Release Checks
 - [pre_commit_dev_sync.py](pre_commit_dev_sync.py) — Validates manifest version parity, UI dash/secret/privacy audit (`scripts/security_audit.py`), `<90 MB` Planck shard caps, and refreshes `dev/brain/brain_index.sqlite` (`--check-only` for `.git/hooks/pre-push`).
 - [release_gate.py](release_gate.py) — Full pre-release validator executed before tagging `v*` or running `build_preview`.

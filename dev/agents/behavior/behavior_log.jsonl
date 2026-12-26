@@ -600,3 +600,22 @@
 {"ts": "2026-12-25T07:55:04.711489+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
 {"ts": "2026-12-25T07:55:08.909013+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
 {"ts": "2026-12-25T08:57:34.515960+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-25T10:37:39.752144+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/hooks/pre_invocation_context.py"]}
+{"ts": "2026-12-25T10:37:43.474571+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/hooks/stop_gate_check.py"]}
+{"ts": "2026-12-25T10:37:53.941375+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/hooks/release_gate.py"]}
+{"ts": "2026-12-25T10:37:57.775837+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/plans/_template/v1.md"]}
+{"ts": "2026-12-25T10:58:03.354211+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/hooks/session_start_context.py"]}
+{"ts": "2026-12-25T10:58:06.732989+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/INSTRUCTIONS.md"]}
+{"ts": "2026-12-25T10:58:33.470055+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/core_dev_flows.md"]}
+{"ts": "2026-12-25T10:58:37.076067+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/skills/satz-feature-planner/SKILL.md"]}
+{"ts": "2026-12-25T10:58:40.679032+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/hooks/README.md"]}
+{"ts": "2026-12-25T10:58:43.518841+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/plans/README.md"]}
+{"ts": "2026-12-26T00:58:36.880613+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/docs/PLATFORMS.md"]}
+{"ts": "2026-12-26T00:58:39.960529+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/docs/PLATFORMS.md"]}
+{"ts": "2026-12-26T07:29:47.932910+00:00", "event": "stop_gate_block", "category": "stop_gate"}
+{"ts": "2026-12-26T08:35:35.137497+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/agents/hooks/release_gate.py"]}
+{"ts": "2026-12-26T09:20:19.993169+00:00", "event": "stop_gate_block", "category": "stop_gate"}
+{"ts": "2026-12-26T09:42:38.696825+00:00", "event": "stop_gate_block", "category": "stop_gate"}
+{"ts": "2026-12-26T09:43:00.179448+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-progress-check-on-v0-41"]}
+{"ts": "2026-12-26T10:01:47.302464+00:00", "event": "post_edit_brain_sync", "tool": "Edit", "paths": ["dev/versions/CHANGELOG.md"]}
+{"ts": "2026-12-26T10:02:40.271583+00:00", "event": "skills_synthesized", "auto_promote": false, "skills": ["auto-progress-check-on-v0-41"]}

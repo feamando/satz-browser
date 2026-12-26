@@ -11,6 +11,11 @@ Enforces the v2 UI invariants across `src/design-system/components.css` and
   5. undefined-css-var: var(--x) not declared in tokens.css, same file, or runtime
   6. css-gradient: linear/radial/conic gradients in components.css (except wordmark)
   7. hover-background-token: :hover background not using var(--hover)
+  8. legacy-class: removed DS v1 button modifiers (`primary`, `ghost`, `danger`) used as
+     bare class tokens inside `class="..."` attributes in TS templates, including tokens
+     produced by `${cond ? "primary" : ""}` expressions. DS v2 uses `btn--primary` etc.
+     A token is allowed when components.css still defines it standalone or as a compound
+     with another class in the same attribute (for example `.banner.danger`).
 """
 from __future__ import annotations
 
@@ -125,6 +130,18 @@ RE_TS_RUNTIME_VAR = re.compile(
 RE_SVG_COLOR_ATTR = re.compile(
     r"""\b(?:fill|stroke|stop-color)\s*=\s*["']([^"']+)["']""", re.I
 )
+
+
+# 8. legacy-class: DS v1 `.btn.primary` / `.btn.ghost` / `.btn.danger` were replaced by
+# `.btn--primary` / `.btn--ghost` / `.btn--danger` in DS v2.
+LEGACY_CLASS_TOKENS: dict[str, str] = {
+    "primary": "btn--primary",
+    "ghost": "btn--ghost",
+    "danger": "btn--danger",
+}
+RE_CLASS_ATTR_START = re.compile(r"""(?<![\w-])class\s*=\s*(["'])""")
+RE_CSS_COMPOUND = re.compile(r"(?:\.[A-Za-z0-9_-]+)+")
+_CLASS_ATTR_MAX = 4000
 
 
 @dataclass(frozen=True)
@@ -492,6 +509,7 @@ def lint_ts_file(
     css_vars: set[str],
     runtime_vars: set[str],
     repo_root: Path,
+    legacy_css: dict[str, tuple[bool, frozenset[str]]] | None = None,
 ) -> list[Violation]:
     raw = ts_path.read_text(encoding="utf-8")
     lines = raw.splitlines()
@@ -581,6 +599,19 @@ def lint_ts_file(
                     f"Raw functional color `{fm.group(0).rstrip('(')}()` in TS literal",
                 )
 
+    # 8. legacy-class (removed DS v1 button modifiers inside class="..." attributes)
+    if legacy_css is None:
+        legacy_css = legacy_class_css_context(COMPONENTS_CSS)
+    # Scan the raw text with only whole-line comments blanked: _scan_ts_tokens can drift on
+    # regex literals, and this rule needs exact line numbers.
+    legacy_src = _blank_line_comments(raw)
+    for off, tok in find_legacy_class_tokens(legacy_src, legacy_css):
+        add(
+            "legacy-class",
+            _line_of(legacy_src, off),
+            f"Removed DS v1 class `{tok}` in class attribute; use `{LEGACY_CLASS_TOKENS[tok]}`",
+        )
+
     # 5. undefined-css-var in TS
     for vm in RE_VAR_REF.finditer(code_nc):
         vname = vm.group(1)
@@ -595,11 +626,170 @@ def lint_ts_file(
     return violations
 
 
+def legacy_class_css_context(css_path: Path) -> dict[str, tuple[bool, frozenset[str]]]:
+    """For each legacy token: (defined standalone in CSS, classes it is compounded with)."""
+    standalone: dict[str, bool] = {tok: False for tok in LEGACY_CLASS_TOKENS}
+    partners: dict[str, set[str]] = {tok: set() for tok in LEGACY_CLASS_TOKENS}
+    if css_path.is_file():
+        css_nc = _strip_css_comments_keep_lines(css_path.read_text(encoding="utf-8"))
+        for sel, _s_off, _body, _b_off in _iter_css_blocks(css_nc):
+            if sel.lstrip().startswith("@"):
+                continue
+            sel_no_str = re.sub(r'"[^"]*"|\'[^\']*\'|\[[^\]]*\]', " ", sel)
+            for cm in RE_CSS_COMPOUND.finditer(sel_no_str):
+                classes = [c for c in cm.group(0).split(".") if c]
+                for tok in LEGACY_CLASS_TOKENS:
+                    if tok in classes:
+                        others = [c for c in classes if c != tok]
+                        if others:
+                            partners[tok].update(others)
+                        else:
+                            standalone[tok] = True
+    return {tok: (standalone[tok], frozenset(partners[tok])) for tok in LEGACY_CLASS_TOKENS}
+
+
+def _blank_line_comments(text: str) -> str:
+    """Blank `//` and `/* */` comments that start a line (length and newlines preserved)."""
+    blank = lambda m: re.sub(r"[^\n]", " ", m.group(0))  # noqa: E731
+    out = re.sub(r"(?m)^[ \t]*/\*.*?\*/", blank, text, flags=re.S)
+    return re.sub(r"(?m)^[ \t]*//[^\n]*", blank, out)
+
+
+def _skip_quoted(code: str, i: int, quote: str) -> int:
+    """i points just past an opening quote; return the index just past the closing quote."""
+    n = len(code)
+    while i < n:
+        c = code[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == quote or (c == "\n" and quote != "`"):
+            return i + 1
+        i += 1
+    return n
+
+
+def _read_template_expr(code: str, i: int, parts: list[tuple[int, str]]) -> int:
+    """i points just past `${`; collect plain string literals of the expression into parts.
+
+    Nested template literals contribute their text only when they hold no markup
+    (`<` or `=`), so `${on ? `primary` : ""}` counts but a nested `<button class=...>`
+    template does not (its own class attribute is scanned separately).
+    """
+    n = len(code)
+    depth = 1
+    while i < n:
+        c = code[i]
+        if c in ('"', "'"):
+            end = _skip_quoted(code, i + 1, c)
+            parts.append((i + 1, code[i + 1 : max(i + 1, end - 1)]))
+            i = end
+            continue
+        if c == "`":
+            end = _skip_template(code, i + 1)
+            inner = code[i + 1 : max(i + 1, end - 1)]
+            if "<" not in inner and "=" not in inner and "${" not in inner:
+                parts.append((i + 1, inner))
+            i = end
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _skip_template(code: str, i: int) -> int:
+    """i points just past an opening backtick; return the index just past the closing one."""
+    n = len(code)
+    while i < n:
+        c = code[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "`":
+            return i + 1
+        if c == "$" and i + 1 < n and code[i + 1] == "{":
+            i = _read_template_expr(code, i + 2, [])
+            continue
+        i += 1
+    return n
+
+
+def iter_class_attr_tokens(code: str) -> list[list[tuple[int, str]]]:
+    """Return the class tokens of every `class="..."` attribute as [(offset, token), ...].
+
+    Static text is split on whitespace; `${...}` expressions contribute the tokens of
+    their string literals (both branches of a ternary, for example).
+    """
+    attrs: list[list[tuple[int, str]]] = []
+    n = len(code)
+    for m in RE_CLASS_ATTR_START.finditer(code):
+        quote = m.group(1)
+        i = m.end()
+        limit = min(n, i + _CLASS_ATTR_MAX)
+        parts: list[tuple[int, str]] = []
+        seg_start = i
+        closed = False
+        while i < limit:
+            c = code[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                parts.append((seg_start, code[seg_start:i]))
+                closed = True
+                break
+            if c in ("`", "<", ">", "\n"):
+                break
+            if c == "$" and i + 1 < n and code[i + 1] == "{":
+                parts.append((seg_start, code[seg_start:i]))
+                i = _read_template_expr(code, i + 2, parts)
+                seg_start = i
+                continue
+            i += 1
+        if not closed:
+            continue
+        tokens = [
+            (off + tm.start(), tm.group(0))
+            for off, text in parts
+            for tm in re.finditer(r"[^\s\"'`]+", text)
+        ]
+        if tokens:
+            attrs.append(tokens)
+    return attrs
+
+
+def find_legacy_class_tokens(
+    code: str, css_ctx: dict[str, tuple[bool, frozenset[str]]]
+) -> list[tuple[int, str]]:
+    """Return (offset, token) for removed DS v1 class tokens in class attributes."""
+    hits: list[tuple[int, str]] = []
+    for tokens in iter_class_attr_tokens(code):
+        names = {tok for _off, tok in tokens}
+        for off, tok in tokens:
+            if tok not in LEGACY_CLASS_TOKENS:
+                continue
+            standalone, partners = css_ctx.get(tok, (False, frozenset()))
+            if standalone or names & partners:
+                continue
+            # Flag the removed v1 `.btn.<tok>` compound, and any use of a token that has
+            # no v2 meaning at all. `danger` keeps v2 compounds (.banner.danger, ...), so a
+            # stray `danger` next to an unrelated class is not reported here.
+            if "btn" in names or not partners:
+                hits.append((off, tok))
+    return hits
+
+
 def collect_violations(repo_root: Path = REPO_ROOT) -> list[Violation]:
     tokens_path = repo_root / "src" / "design-system" / "tokens.css"
     css_path = repo_root / "src" / "design-system" / "components.css"
     ts_paths = sorted((repo_root / "src").rglob("*.ts"))
     tokens_vars, css_vars, runtime_vars = _collect_declared_vars(tokens_path, css_path, ts_paths)
+    legacy_css = legacy_class_css_context(css_path)
 
     all_violations: list[Violation] = []
     if css_path.is_file():
@@ -608,7 +798,7 @@ def collect_violations(repo_root: Path = REPO_ROOT) -> list[Violation]:
         )
     for ts_path in ts_paths:
         all_violations.extend(
-            lint_ts_file(ts_path, tokens_vars, css_vars, runtime_vars, repo_root)
+            lint_ts_file(ts_path, tokens_vars, css_vars, runtime_vars, repo_root, legacy_css)
         )
     all_violations.sort(key=lambda v: (v.file, v.line, v.rule, v.message))
     return all_violations

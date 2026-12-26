@@ -93,6 +93,8 @@ def main() -> int:
     _run(["node", "scripts/i18n_extract.mjs", "--check"], "i18n catalog & AST check")
     _run([sys.executable, "scripts/design_lint.py"], "Design system lint")
     _run([sys.executable, "scripts/validate_components_registry.py"], "Component registry validation")
+    _run([sys.executable, "dev/agents/hooks/plan_onboarding_check.py", "--all"], "Plan onboarding-impact gate")
+    _run([sys.executable, "scripts/onboarding_surface_check.py"], "Onboarding registry, surface map and tour anchor parity")
     _run(["node", "scripts/shop_capture_check.mjs"], "Shop capture JS fixture check")
     _run(["node", "scripts/chat_artifacts_check.mjs"], "Chat artifacts JS fixture check")
     _run(["node", "scripts/chat_results_check.mjs"], "Chat results JS fixture check")
