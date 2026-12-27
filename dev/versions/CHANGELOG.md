@@ -2,6 +2,27 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.10] - 2026-12-26
+### Added
+- **Profile pictures (`v0.43`, see [`NOTES_v0.43.md`](NOTES_v0.43.md)):** Each profile can have a photo, added in Settings > Profiles, from the rail profile menu, or optionally while creating a profile.
+  - **Where it shows:** the sidebar, the profile switcher, the lock screen and every unlock panel, with the initial as fallback.
+  - **Upload limits:** PNG, JPEG and WebP only, up to 10 MB, detected from the file content. SVG and animated images are refused, and oversized or decompression-bomb images are rejected before decoding.
+  - **Saving:** a square crop and zoom in the app. The sidecar re-encodes the photo to WebP at 256 px and 64 px with all EXIF, GPS and other metadata removed.
+  - **Storage:** the photo is stored next to the profile, outside the encrypted vault, so the lock screen can show it. "Show my photo on the lock screen" (on by default) hides it while locked when turned off.
+  - **Portability:** photos travel in `.satzprofile` bundles.
+- **Shared unlock panel (`src/unlock_panel.ts`):** one component for the lock screen (every lock reason), the Home and first-run unlock, and the Mail, News, Drive and Notes gates. It brings one timing model to all of them: enter fade and scale, one shake per failed attempt, and a success check before fading out (about 460 ms; instant with reduced motion).
+
+### Fixed
+- **Touch ID / Windows Hello after autolock and at startup:**
+  - **Status cache:** the cached per-profile enrollment status was wiped by platform-only checks (since `0.7.9`), which hid the biometric button and suppressed the prompt. Refreshes no longer prune profiles unless the full profile list is known, and a stale reply can no longer overwrite a newer enrollment.
+  - **Re-reads:** every profile's status is re-read on each lock and at the startup lock.
+  - **Prompt trigger:** after an inactivity lock, the prompt is offered on the first key, click, real mouse movement or when the window becomes visible again, not only on window focus. A manual lock still never prompts right away (`src/device_unlock.ts`, `src/lock_screen.ts`, `src/lock.ts`, `src/onboarding_v2.ts`, `src/main.ts`).
+- **Notes screen:** the Notes main screen now sits on the dotted canvas like the other screens. The library shows the dots through its panel, and the note page is frosted glass. With reduced transparency both panels are solid.
+- **Notes editor (dark mode):** the active formatting chip in the toolbar is readable again.
+
+### Changed
+- **README:** new screenshots (Home, News, Notes, unlock panel, first run) and a description of `0.7.9` and `0.7.10`.
+
 ## [0.7.9] - 2026-12-26
 ### Added
 - **Browsing History & Autosuggest (`v0.41`, see [`NOTES_v0.41.md`](NOTES_v0.41.md)):** Satz now keeps a private, per-profile history of the pages you visit and the searches and requests you type. Nothing is recorded while locked, in guest or private sessions, or from Settings.

@@ -3,8 +3,9 @@ import {
   deviceAuthAvailable,
   deviceUnlockLabel,
   deviceUnlockReady,
+  refreshDeviceAuth,
 } from "./device_unlock";
-import { t, tCount } from "./i18n";
+import { t } from "./i18n";
 import {
   escapeHtml,
   getResolvedTheme,
@@ -13,6 +14,21 @@ import {
   state,
 } from "./state";
 import type { LockReason, UserProfileItem } from "./types";
+import {
+  biometricPromptDecision,
+  bindUnlockPanel,
+  consumeUnlockShake,
+  lockInteractionTrigger,
+  parseLockoutSecondsFromError,
+  playUnlockSuccess,
+  renderUnlockPanelHtml,
+  toUnlockPanelProfile,
+  requestUnlockShake,
+  resetUnlockShake,
+  stopUnlockLockoutTicker,
+  syncUnlockLockoutTicker,
+  type BiometricTrigger,
+} from "./unlock_panel";
 
 export interface LockScreenCallbacks {
   onUnlockSubmit: (opts: {
@@ -35,12 +51,18 @@ export interface LockScreenCallbacks {
   onStartupImportProfile?: () => void;
 }
 
+const LOCK_PANEL_PREFIX = "lock";
+/** A device-status refresh younger than this counts as fresh for the auto-prompt decision. */
+const BIO_STATUS_FRESH_MS = 2000;
+
 let globalListenersBound = false;
-let lockoutTickTimer: number | null = null;
 let soonTickTimer: number | null = null;
-let shakeSeqShown = 0;
-let currentShakeSeq = 0;
 let activeCallbacks: LockScreenCallbacks | null = null;
+/** True while the success transition plays; re-renders would wipe it, so they wait. */
+let successPlaying = false;
+let panelEnterPending = false;
+let lastBioStatusRefreshAt = 0;
+let bioStatusRefresh: Promise<boolean> | null = null;
 
 export function syncLockoutFromProfile(profile: UserProfileItem | null): void {
   const profileSecs = Number(profile?.retry_after_seconds ?? 0);
@@ -58,7 +80,7 @@ export function registerLockScreenCallbacks(cb: LockScreenCallbacks): void {
 }
 
 export function bumpLockPinShake(): void {
-  currentShakeSeq += 1;
+  requestUnlockShake(LOCK_PANEL_PREFIX);
 }
 
 export function paintLockScreenWordmark(): void {
@@ -112,20 +134,6 @@ function formatLockTime(tsMs: number | null): string {
   return t("lock.locked_at", { time: `${hh}:${mm}` });
 }
 
-function formatMmSs(totalSecs: number): string {
-  const clamped = Math.max(0, Math.ceil(totalSecs));
-  const m = Math.floor(clamped / 60);
-  const s = clamped % 60;
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
-
-function parseLockoutSecondsFromError(err: string): number {
-  const m = err.match(/(?:retry|try\s+again)\s+in\s+(\d+)\s*s?/i);
-  if (!m) return 0;
-  const n = Number(m[1]);
-  return Number.isFinite(n) && n > 0 ? Math.ceil(n) : 0;
-}
-
 function getSelectedProfile(profiles: UserProfileItem[]): UserProfileItem | null {
   const selectedId =
     state.lock.selectedProfileId ||
@@ -147,44 +155,6 @@ export function getActiveLockoutRemainingSecs(_profile: UserProfileItem | null):
   return Math.max(1, Math.ceil(remainingMs / 1000));
 }
 
-function stopLockoutCountdown(): void {
-  if (lockoutTickTimer !== null) {
-    window.clearInterval(lockoutTickTimer);
-    lockoutTickTimer = null;
-  }
-}
-
-function ensureLockoutCountdown(): void {
-  const profiles = state.knowledge.profile?.profiles ?? [];
-  const activeProf = getSelectedProfile(profiles);
-  if (!isAppLocked() || getActiveLockoutRemainingSecs(activeProf) <= 0) {
-    stopLockoutCountdown();
-    return;
-  }
-  if (lockoutTickTimer !== null) return;
-  lockoutTickTimer = window.setInterval(() => {
-    const curProfiles = state.knowledge.profile?.profiles ?? [];
-    const curProf = getSelectedProfile(curProfiles);
-    const rem = getActiveLockoutRemainingSecs(curProf);
-    const fbEl = document.getElementById("lock-feedback");
-    if (!isAppLocked() || rem <= 0) {
-      stopLockoutCountdown();
-      if (isAppLocked()) {
-        state.lock.lockoutUntil = null;
-        if (state.lock.error.toLowerCase().includes("retry in")) {
-          state.lock.error = "";
-        }
-        renderLockScreen();
-      }
-      return;
-    }
-    if (fbEl) {
-      fbEl.className = "lock-feedback is-lockout";
-      fbEl.textContent = t("lock.lockout_countdown", { time: formatMmSs(rem) });
-    }
-  }, 500);
-}
-
 function stopSoonTick(): void {
   if (soonTickTimer !== null) {
     window.clearInterval(soonTickTimer);
@@ -193,10 +163,33 @@ function stopSoonTick(): void {
 }
 
 export function resetLockScreenRuntime(): void {
-  stopLockoutCountdown();
+  stopUnlockLockoutTicker(LOCK_PANEL_PREFIX);
   stopSoonTick();
-  shakeSeqShown = 0;
-  currentShakeSeq = 0;
+  resetUnlockShake(LOCK_PANEL_PREFIX);
+  successPlaying = false;
+  lastBioStatusRefreshAt = 0;
+  const host = typeof document !== "undefined" ? document.getElementById("region-lock") : null;
+  host?.classList.remove("is-leaving", "lock-screen--enter");
+}
+
+function applyUnlockFailure(res: {
+  error: string;
+  cancelled?: boolean;
+  retryAfterSeconds?: number;
+  lockoutUntil?: number;
+}): void {
+  state.lock.unlocking = false;
+  if (res.cancelled) {
+    state.lock.error = "";
+    return;
+  }
+  const retrySecs = res.retryAfterSeconds ?? parseLockoutSecondsFromError(res.error);
+  if (res.lockoutUntil && res.lockoutUntil > Date.now()) {
+    state.lock.lockoutUntil = res.lockoutUntil;
+  } else if (retrySecs > 0) {
+    state.lock.lockoutUntil = Date.now() + retrySecs * 1000;
+  }
+  state.lock.error = res.error;
 }
 
 async function runBiometricUnlock(profileId: string): Promise<void> {
@@ -215,43 +208,95 @@ async function runBiometricUnlock(profileId: string): Promise<void> {
     mode: "keychain",
   });
   if (!res.ok) {
-    state.lock.unlocking = false;
-    if (res.cancelled) {
-      state.lock.error = "";
-    } else {
-      const retrySecs =
-        res.retryAfterSeconds ?? parseLockoutSecondsFromError(res.error);
-      if (res.lockoutUntil && res.lockoutUntil > Date.now()) {
-        state.lock.lockoutUntil = res.lockoutUntil;
-      } else if (retrySecs > 0) {
-        state.lock.lockoutUntil = Date.now() + retrySecs * 1000;
-      }
-      state.lock.error = res.error;
-    }
+    applyUnlockFailure(res);
     renderLockScreen();
     (document.getElementById("lock-pin-input") as HTMLInputElement | null)?.focus();
   }
 }
 
-export function maybeAutoPromptBiometric(trigger: "focus" | "interaction"): void {
-  if (!isAppLocked()) return;
-  if (state.lock.biometricOfferedThisLock) return;
-  if (state.lock.unlocking || state.lock.guestSession) return;
-  if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-  if (typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus()) {
+/**
+ * Plays the shared unlock success transition on the lock screen (check, then the lock screen fades and scales
+ * out). Called by the unlock flow right before `exitLockedState`; instant under reduced motion.
+ */
+export async function playLockScreenUnlockSuccess(): Promise<void> {
+  if (typeof document === "undefined") return;
+  const host = document.getElementById("region-lock");
+  if (!host || host.classList.contains("hidden") || !document.getElementById(`${LOCK_PANEL_PREFIX}-panel`)) return;
+  successPlaying = true;
+  try {
+    await playUnlockSuccess(LOCK_PANEL_PREFIX, host);
+  } finally {
+    successPlaying = false;
+  }
+}
+
+function lockProfileIds(): string[] {
+  return (state.knowledge.profile?.profiles ?? []).map((p) => p.id);
+}
+
+/**
+ * Re-reads Touch ID / Windows Hello status for every profile on the lock screen. The cached status can be stale
+ * after sleep or an OS screen lock (biometrics briefly unavailable, Hello "device busy"). Never prunes.
+ */
+export function refreshLockScreenDeviceAuth(): Promise<boolean> {
+  if (bioStatusRefresh) return bioStatusRefresh;
+  lastBioStatusRefreshAt = Date.now();
+  bioStatusRefresh = refreshDeviceAuth(lockProfileIds(), { prune: false })
+    .catch(() => false)
+    .then((changed) => {
+      bioStatusRefresh = null;
+      lastBioStatusRefreshAt = Date.now();
+      if (changed && isAppLocked() && !successPlaying) renderLockScreen();
+      return changed;
+    });
+  return bioStatusRefresh;
+}
+
+function selectedProfileBioReady(): boolean {
+  const prof = getSelectedProfile(state.knowledge.profile?.profiles ?? []);
+  return Boolean(prof?.id && deviceAuthAvailable() && deviceUnlockReady(prof.id));
+}
+
+/**
+ * D5 (v0.39): offer Touch ID / Windows Hello once per lock when the user comes back: window focus, or the first
+ * key, click or mouse movement on the lock screen (an inactivity lock keeps the window focused, so `focus` alone
+ * never fires). Never right after a manual lock, never while unfocused, startup waits for a real input event.
+ */
+export function maybeAutoPromptBiometric(trigger: BiometricTrigger, allowRefresh = true): void {
+  if (allowRefresh && bioStatusRefresh && isAppLocked() && !selectedProfileBioReady()) {
+    // A status read for this lock is still running (lock just started): decide once it lands.
+    void bioStatusRefresh.then(() => maybeAutoPromptBiometric(trigger, false));
     return;
   }
-  if (state.lock.reason === "startup" && trigger !== "interaction") {
-    return;
-  }
-  if (!deviceAuthAvailable()) return;
   const profiles = state.knowledge.profile?.profiles ?? [];
   const activeProf = getSelectedProfile(profiles);
-  if (!activeProf?.id || !deviceUnlockReady(activeProf.id)) return;
-  if (getActiveLockoutRemainingSecs(activeProf) > 0) return;
-
+  const decision = biometricPromptDecision({
+    trigger,
+    locked: isAppLocked(),
+    offeredThisLock: state.lock.biometricOfferedThisLock,
+    unlocking: state.lock.unlocking || successPlaying,
+    guestSession: state.lock.guestSession,
+    visible: typeof document === "undefined" || document.visibilityState === "visible",
+    focused: typeof document === "undefined" || typeof document.hasFocus !== "function" || document.hasFocus(),
+    reason: state.lock.reason,
+    lockedAtMs: state.lock.lockedAt,
+    nowMs: Date.now(),
+    lockedOut: getActiveLockoutRemainingSecs(activeProf) > 0,
+    deviceReady: selectedProfileBioReady(),
+    statusFresh: !allowRefresh || Date.now() - lastBioStatusRefreshAt < BIO_STATUS_FRESH_MS,
+  });
+  if (decision === "refresh") {
+    void refreshLockScreenDeviceAuth().then(() => maybeAutoPromptBiometric(trigger, false));
+    return;
+  }
+  if (decision !== "prompt" || !activeProf?.id) return;
   state.lock.biometricOfferedThisLock = true;
   void runBiometricUnlock(activeProf.id);
+}
+
+function lockHostVisible(): HTMLElement | null {
+  const host = document.getElementById("region-lock");
+  return host && !host.classList.contains("hidden") ? host : null;
 }
 
 function ensureGlobalListeners(): void {
@@ -261,11 +306,35 @@ function ensureGlobalListeners(): void {
   window.addEventListener("focus", () => {
     maybeAutoPromptBiometric("focus");
   });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") maybeAutoPromptBiometric("focus");
+  });
+
+  // "The user is back" on the lock screen: first key (not a PIN digit), click or real mouse movement.
+  const onLockInput = (ev: Event) => {
+    if (!isAppLocked() || state.lock.biometricOfferedThisLock || !lockHostVisible()) return;
+    const tgt = ev.target as HTMLElement | null;
+    const kev = ev as KeyboardEvent;
+    const pev = ev as PointerEvent;
+    const trigger = lockInteractionTrigger({
+      type: ev.type,
+      key: kev.key,
+      movementX: pev.movementX,
+      movementY: pev.movementY,
+      onOwnControl: Boolean(
+        tgt?.closest?.("#lock-bio-btn, [data-unlock-select-profile], .lock-link")
+      ),
+    });
+    if (trigger) maybeAutoPromptBiometric(trigger);
+  };
+  document.addEventListener("keydown", onLockInput, { capture: true });
+  document.addEventListener("pointerdown", onLockInput, { capture: true });
+  document.addEventListener("pointermove", onLockInput, { capture: true, passive: true });
 
   document.addEventListener("focusin", (e) => {
     if (!isAppLocked()) return;
-    const host = document.getElementById("region-lock");
-    if (!host || host.classList.contains("hidden")) return;
+    const host = lockHostVisible();
+    if (!host) return;
     const target = e.target as Node | null;
     if (target && !host.contains(target)) {
       const pin = document.getElementById("lock-pin-input") as HTMLElement | null;
@@ -318,90 +387,66 @@ export function renderLockScreen(): void {
     host.innerHTML = "";
     return;
   }
+  // The success transition owns the DOM until `exitLockedState` hides the host.
+  if (successPlaying) return;
 
-  host.classList.remove("hidden");
+  const firstPaint = host.classList.contains("hidden") || !document.getElementById(`${LOCK_PANEL_PREFIX}-panel`);
+  if (firstPaint) {
+    // Synchronous re-renders in the same frame (lock entry renders every region) keep the enter animation.
+    panelEnterPending = true;
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        panelEnterPending = false;
+      });
+    } else {
+      panelEnterPending = false;
+    }
+  }
+  host.classList.remove("hidden", "is-leaving");
   host.classList.add("lock-screen");
+  // The host persists across re-renders, so its fade-in keeps running; display:none on exit restarts it next time.
+  if (firstPaint) host.classList.add("lock-screen--enter");
   host.setAttribute("role", "dialog");
   host.setAttribute("aria-modal", "true");
   host.setAttribute("aria-labelledby", "lock-title");
 
   const profiles = state.knowledge.profile?.profiles ?? [];
   const activeProf = getSelectedProfile(profiles);
-  const displayName = activeProf?.name || t("lock.dialog_label");
-  const initial = displayName.trim().charAt(0).toUpperCase() || "S";
   const reasonText = formatLockReasonLabel(
     state.lock.reason,
     state.lockSettings.autolock_minutes
   );
   const timeText = formatLockTime(state.lock.lockedAt);
   const lockoutSecs = getActiveLockoutRemainingSecs(activeProf);
-  const isLockedOut = lockoutSecs > 0;
+  const errText = lockoutSecs > 0 ? "" : state.lock.error.trim();
   const bioReady = Boolean(
     deviceAuthAvailable() && activeProf?.id && deviceUnlockReady(activeProf.id)
   );
-  const bioLabel = deviceUnlockLabel();
-  const errText = state.lock.error.trim();
-  const shouldShake = Boolean(
-    !isLockedOut && errText && currentShakeSeq > shakeSeqShown
-  );
-  if (shouldShake) {
-    shakeSeqShown = currentShakeSeq;
-  }
-
-  const disabledAttr = state.lock.unlocking || isLockedOut ? "disabled" : "";
-  const feedbackClass = isLockedOut
-    ? "lock-feedback is-lockout"
-    : errText
-      ? "lock-feedback is-error"
-      : "lock-feedback";
-  const feedbackText = isLockedOut
-    ? t("lock.lockout_countdown", { time: formatMmSs(lockoutSecs) })
-    : errText ||
-      (bioReady
-        ? t("lock.hint_bio", { method: bioLabel })
-        : t("lock.hint_pin"));
-
-  const switchListHtml =
-    profiles.length > 1
-      ? `<div class="lock-switch-section">
-          <div class="lock-switch-head">
-            <span>${escapeHtml(t("lock.switch_head"))}</span>
-            <span>${escapeHtml(tCount("lock.profile_count", profiles.length))}</span>
-          </div>
-          <div class="lock-switch-list" role="list">
-            ${profiles
-              .map((p) => {
-                const isSel = p.id === (activeProf?.id ?? "");
-                const pInit = p.name.trim().charAt(0).toUpperCase() || "S";
-                return `<button
-                  class="lock-switch-item"
-                  type="button"
-                  data-lock-select-profile="${escapeHtml(p.id)}"
-                  aria-current="${isSel ? "true" : "false"}"
-                >
-                  <span class="lock-switch-badge" aria-hidden="true">${escapeHtml(pInit)}</span>
-                  <span>${escapeHtml(p.name)}</span>
-                </button>`;
-              })
-              .join("")}
-          </div>
-        </div>`
-      : "";
-
-  const bioButtonHtml = bioReady
-    ? `<button
-        id="lock-bio-btn"
-        class="btn btn--primary"
-        type="button"
-        ${disabledAttr}
-      >${escapeHtml(t("lock.bio_unlock_btn", { method: bioLabel }))}</button>`
-    : "";
 
   const activeBeforeId = (document.activeElement as HTMLElement | null)?.id || "";
   const prevPinVal =
     activeBeforeId === "lock-pin-input" && !errText && !state.lock.unlocking
       ? (document.getElementById("lock-pin-input") as HTMLInputElement | null)?.value ?? ""
       : "";
+
+  const panelHtml = renderUnlockPanelHtml({
+    prefix: LOCK_PANEL_PREFIX,
+    variant: "screen",
+    profiles: profiles.map(toUnlockPanelProfile),
+    selectedId: activeProf?.id ?? null,
+    fallbackName: t("lock.dialog_label"),
+    subtitle: reasonText,
+    busy: state.lock.unlocking,
+    busyLabel: state.profileUnlockLabel || t("lock.unlocking"),
+    error: errText,
+    shake: consumeUnlockShake(LOCK_PANEL_PREFIX, Boolean(errText)),
+    lockoutSecs,
+    bioReady,
+    bioLabel: deviceUnlockLabel(),
+    pinValue: prevPinVal,
+    enter: firstPaint || panelEnterPending,
+    showSwitch: true,
+  });
 
   host.innerHTML = `
     <section class="lock-screen-card" id="lock-card">
@@ -411,43 +456,7 @@ export function renderLockScreen(): void {
         </span>
         ${timeText ? `<span class="lock-time" id="lock-time">${escapeHtml(timeText)}</span>` : ""}
       </div>
-      <div class="lock-profile-row">
-        <div class="lock-avatar" id="lock-avatar" aria-hidden="true">${escapeHtml(initial)}</div>
-        <div class="lock-profile-meta">
-          <div class="lock-profile-name" id="lock-title">${escapeHtml(displayName)}</div>
-          <div class="lock-reason" id="lock-reason" aria-live="polite">${escapeHtml(reasonText)}</div>
-        </div>
-      </div>
-      <form id="lock-pin-form" class="lock-pin-group" novalidate>
-        <label class="lock-pin-label" for="lock-pin-input">${escapeHtml(t("lock.pin_label"))}</label>
-        <input
-          id="lock-pin-input"
-          class="lock-pin${errText && !isLockedOut ? " is-error" : ""}${shouldShake ? " shake" : ""}"
-          type="password"
-          inputmode="numeric"
-          maxlength="6"
-          autocomplete="current-password"
-          placeholder="${escapeHtml(t("lock.pin_placeholder"))}"
-          aria-label="${escapeHtml(t("lock.pin_label"))}"
-          value="${escapeHtml(prevPinVal)}"
-          ${disabledAttr}
-        />
-        <div class="${feedbackClass}" id="lock-feedback" aria-live="polite">
-          ${escapeHtml(feedbackText)}
-        </div>
-        <div class="lock-actions">
-          ${bioButtonHtml}
-          <button
-            id="lock-unlock-btn"
-            class="btn ${bioReady ? "btn--ghost" : "btn--primary"}"
-            type="submit"
-            ${disabledAttr}
-          >
-            ${escapeHtml(state.lock.unlocking ? t("lock.unlocking") : t("lock.unlock_btn"))}
-          </button>
-        </div>
-      </form>
-      ${switchListHtml}
+      ${panelHtml}
       ${
         state.lock.reason === "startup"
           ? `<div class="lock-startup-links" id="lock-startup-links">
@@ -461,7 +470,18 @@ export function renderLockScreen(): void {
   `;
 
   paintLockScreenWordmark();
-  ensureLockoutCountdown();
+  syncUnlockLockoutTicker(
+    LOCK_PANEL_PREFIX,
+    lockoutSecs > 0 ? state.lock.lockoutUntil : null,
+    () => {
+      if (!isAppLocked()) return;
+      state.lock.lockoutUntil = null;
+      if (state.lock.error.toLowerCase().includes("retry in") || state.lock.error.toLowerCase().includes("try again")) {
+        state.lock.error = "";
+      }
+      renderLockScreen();
+    }
+  );
 
   host.onkeydown = (e: KeyboardEvent) => {
     if (e.key === "Escape") {
@@ -487,32 +507,36 @@ export function renderLockScreen(): void {
         e.preventDefault();
         first.focus();
       }
-      return;
-    }
-    if (
-      !["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key) &&
-      !/^\d$/.test(e.key)
-    ) {
-      maybeAutoPromptBiometric("interaction");
     }
   };
 
-  host.onpointerdown = (e: PointerEvent) => {
-    const tgt = e.target as HTMLElement | null;
-    if (
-      tgt?.closest("#lock-bio-btn") ||
-      tgt?.closest("[data-lock-select-profile]") ||
-      tgt?.closest(".lock-link")
-    ) {
-      return;
+  const submitPin = async (pinVal: string) => {
+    if (!activeCallbacks || state.lock.unlocking || !activeProf?.id) return;
+    if (getActiveLockoutRemainingSecs(activeProf) > 0) return;
+    state.lock.unlocking = true;
+    state.lock.error = "";
+    renderLockScreen();
+    const res = await activeCallbacks.onUnlockSubmit({
+      profileId: activeProf.id,
+      pin: pinVal,
+      mode: "unlock",
+    });
+    if (!res.ok) {
+      applyUnlockFailure(res);
+      renderLockScreen();
+      (document.getElementById("lock-pin-input") as HTMLInputElement | null)?.focus();
     }
-    maybeAutoPromptBiometric("interaction");
   };
 
-  host.querySelectorAll<HTMLButtonElement>("[data-lock-select-profile]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const pid = btn.dataset.lockSelectProfile || null;
-      if (!pid || state.lock.unlocking) return;
+  bindUnlockPanel(host, LOCK_PANEL_PREFIX, {
+    isBlocked: () => state.lock.unlocking || successPlaying || getActiveLockoutRemainingSecs(activeProf) > 0,
+    onSubmitPin: (pin) => {
+      void submitPin(pin);
+    },
+    onBiometric: () => {
+      if (activeProf?.id) void runBiometricUnlock(activeProf.id);
+    },
+    onSelectProfile: (pid) => {
       state.lock.selectedProfileId = pid;
       state.lock.error = "";
       state.lock.lockoutUntil = null;
@@ -522,15 +546,10 @@ export function renderLockScreen(): void {
         state.lock.lockoutUntil = Date.now() + rem * 1000;
       }
       state.lock.biometricOfferedThisLock = false;
+      stopUnlockLockoutTicker(LOCK_PANEL_PREFIX);
       activeCallbacks?.onAfterStateChange();
       (document.getElementById("lock-pin-input") as HTMLInputElement | null)?.focus();
-    });
-  });
-
-  host.querySelector("#lock-bio-btn")?.addEventListener("click", () => {
-    if (activeProf?.id) {
-      void runBiometricUnlock(activeProf.id);
-    }
+    },
   });
 
   host.querySelector("#lock-guest-btn")?.addEventListener("click", () => {
@@ -549,61 +568,7 @@ export function renderLockScreen(): void {
   });
 
   const pinInput = host.querySelector("#lock-pin-input") as HTMLInputElement | null;
-  const submitUnlock = async () => {
-    if (!activeCallbacks || state.lock.unlocking || !activeProf?.id) return;
-    if (getActiveLockoutRemainingSecs(activeProf) > 0) return;
-    const pinVal = (pinInput?.value ?? "").trim();
-    if (!/^\d{6}$/.test(pinVal)) {
-      bumpLockPinShake();
-      state.lock.error = t("lock.pin_incomplete");
-      renderLockScreen();
-      (document.getElementById("lock-pin-input") as HTMLInputElement | null)?.focus();
-      return;
-    }
-    state.lock.unlocking = true;
-    state.lock.error = "";
-    renderLockScreen();
-    const res = await activeCallbacks.onUnlockSubmit({
-      profileId: activeProf.id,
-      pin: pinVal,
-      mode: "unlock",
-    });
-    if (!res.ok) {
-      state.lock.unlocking = false;
-      const retrySecs =
-        res.retryAfterSeconds ??
-        parseLockoutSecondsFromError(res.error) ??
-        0;
-      if (res.lockoutUntil && res.lockoutUntil > Date.now()) {
-        state.lock.lockoutUntil = res.lockoutUntil;
-      } else if (retrySecs > 0) {
-        state.lock.lockoutUntil = Date.now() + retrySecs * 1000;
-      }
-      if (state.lock.lockoutUntil === null) {
-        bumpLockPinShake();
-      }
-      state.lock.error = res.error;
-      renderLockScreen();
-      (document.getElementById("lock-pin-input") as HTMLInputElement | null)?.focus();
-    }
-  };
-
-  host.querySelector("#lock-pin-form")?.addEventListener("submit", (e) => {
-    e.preventDefault();
-    void submitUnlock();
-  });
-
-  pinInput?.addEventListener("input", () => {
-    const cleaned = pinInput.value.replace(/\D/g, "").slice(0, 6);
-    if (pinInput.value !== cleaned) {
-      pinInput.value = cleaned;
-    }
-    if (cleaned.length === 6) {
-      void submitUnlock();
-    }
-  });
-
-  if (!state.lock.unlocking && !isLockedOut && pinInput) {
+  if (!state.lock.unlocking && lockoutSecs <= 0 && pinInput) {
     const active = document.activeElement as HTMLElement | null;
     if (!active || !host.contains(active) || active === document.body) {
       pinInput.focus();

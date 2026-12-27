@@ -98,6 +98,7 @@ def main() -> int:
     _run(["node", "scripts/shop_capture_check.mjs"], "Shop capture JS fixture check")
     _run(["node", "scripts/chat_artifacts_check.mjs"], "Chat artifacts JS fixture check")
     _run(["node", "scripts/chat_results_check.mjs"], "Chat results JS fixture check")
+    _run(["node", "scripts/unlock_panel_check.mjs"], "Unlock panel and device unlock status check")
 
     if not args.quick:
         _check_runtime_imports()

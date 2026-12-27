@@ -27,8 +27,8 @@ Status `shipped` means the step is registered in `src/onboarding_steps.ts` and r
 |---|---|---|---|
 | `ob.gate` | Entry gate | shipped | 0 profiles: `ob.welcome`. Profiles exist + lock screen on: startup lock with Create / Import / Guest links; onboarding entered from there keeps the shell in "no profile unlocked" mode (no saved conversations or bookmarks) until a profile is unlocked (SATZ-54). |
 | `ob.welcome` | Welcome | shipped | Tabs Create a profile / Import / Try without a profile (ARIA tablist + tabpanels, `aria-labelledby`, focus trap, focus returns to the trigger). Escape = guest session with 0 profiles, back to the startup lock when profiles exist. |
-| `ob.profile.create` | Create profile | shipped | Name + 6-digit PIN (+ repeat in v2). Creates the vault; no longer resets other profiles' tour flag (A11). The PIN stays in module memory only until `ob.unlock` ends. Clears sidecar guest mode when started from the startup lock or a guest session (A3). Guest session: "Keep the N chats from this session" (`keep_ephemeral_conversations`). |
-| `ob.profile.import` | Import `.satzprofile` | shipped | Imports a bundle; v2 then runs only the per-profile steps the bundle has not done (`/profile/onboarding`). |
+| `ob.profile.create` | Create profile | shipped | Name + 6-digit PIN (+ repeat in v2). Creates the vault; no longer resets other profiles' tour flag (A11). The PIN stays in module memory only until `ob.unlock` ends. Clears sidecar guest mode when started from the startup lock or a guest session (A3). Guest session: "Keep the N chats from this session" (`keep_ephemeral_conversations`). Optional photo (v0.43), posted after create; lock-screen option shown with it (a refused photo never blocks creation; same field in the Settings create row that opens the second-profile sheet). |
+| `ob.profile.import` | Import `.satzprofile` | shipped | Imports a bundle; v2 then runs only the per-profile steps the bundle has not done (`/profile/onboarding`). Brings the profile photo (v0.43). |
 | `ob.demo` | Try without a profile | shipped | Always a guest session (ephemeral), with 0 profiles too (A12). |
 | `ob.models` | Models | shipped | v2: On this device / Cloud / Decide later cards. Cloud selects the sidecar's `recommended_model` (fallback: cheapest price tier, then first), the model select is visible before Continue (A8), the disclosure is `settings.cloud_disclosure` (A6). Tab copy "Download a local model" (A7). |
 | `ob.tour` | Tour | shipped | Re-anchored stops: `feed`, `mail`, `news`, `notes`, `saved`, `command_bar`, `settings` (`ONBOARDING_TOUR_STOPS`). Missing anchors are skipped; webviews are hidden only while a popover shows (A1). v2: offered from `ob.checklist`, never automatic; per-profile `tour` state. |
@@ -67,6 +67,7 @@ Status `shipped` means the step is registered in `src/onboarding_steps.ts` and r
 | Locked state, inactivity lock (v0.39) | `ob.gate`, `ob.unlock` | covered |
 | Adaptive profile, cloud summary, search personalization (v0.40) | `ob.privacy`, `ob.interests` | covered |
 | Browsing history and autosuggest (v0.41) | `ob.privacy`, `ob.import`, `ob.checklist` | covered (history row, history import, checklist item) |
+| Profile pictures (v0.43) | `ob.profile.create`, `ob.profile.import` | covered |
 
 ## 4. Rules for onboarding changes
 - Every step after `ob.profile.create` is skippable and has a default that is safe to keep.

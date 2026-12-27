@@ -1,7 +1,11 @@
 import { t } from "./i18n";
 import { icon } from "./design-system/icons";
-import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { escapeHtml, IS_MAC, state } from "./state";
+import {
+  bindPromptUnlockPanel,
+  promptErrorText,
+  renderPromptUnlockPanelHtml,
+} from "./unlock_panel";
 
 export interface ProfileGateActions {
   onUnlockProfile?: (profileId: string, pin: string) => void | Promise<void>;
@@ -195,6 +199,16 @@ export function bindProfileUploadSectionEvents(
   wireHost(false);
 }
 
+const INLINE_UNLOCK_PREFIX = "inline-unlock";
+
+function inlineUnlockOptions(): { subtitle: string; defaultProfileId: string } {
+  const prof = state.knowledge.profile;
+  return {
+    subtitle: t("profile.unlock_subtitle"),
+    defaultProfileId: prof?.active_profile_id || prof?.profiles?.[0]?.id || "",
+  };
+}
+
 export function renderInlineProfileGateHtml(opts: {
   iconName: "mail" | "news" | "drive" | "settings" | "doc";
   subtitle: string;
@@ -204,15 +218,6 @@ export function renderInlineProfileGateHtml(opts: {
   const hasProfiles = profiles.length > 0;
   const unlocking = state.profileUnlocking;
   const progressText = state.profileUnlockLabel || t("profile.unlocking_progress");
-
-  const defaultPid =
-    prof?.active_profile_id ||
-    profiles[0]?.id ||
-    "";
-  const selectedProfile =
-    profiles.find((p) => p.id === defaultPid) ?? profiles[0] ?? null;
-  const canKeychain = hasProfiles && Boolean(selectedProfile) && deviceUnlockReady(selectedProfile?.id ?? "");
-  const kcLabel = deviceUnlockLabel();
 
   const heading = hasProfiles
     ? t("profile.locked_title")
@@ -233,7 +238,7 @@ export function renderInlineProfileGateHtml(opts: {
         <div class="muted">${escapeHtml(opts.subtitle)}</div>
 
         ${
-          unlocking
+          unlocking && !hasProfiles
             ? `
               <div class="unlock-loading-row" role="status" aria-live="polite">
                 <span class="satz-spinner" aria-hidden="true"></span>
@@ -244,63 +249,14 @@ export function renderInlineProfileGateHtml(opts: {
         }
 
         ${
-          !unlocking && state.profileStatusMessage
+          !unlocking && state.profileStatusMessage && !(hasProfiles && promptErrorText())
             ? `<div class="banner"><span>${escapeHtml(state.profileStatusMessage)}</span></div>`
             : ""
         }
 
         ${
           hasProfiles
-            ? `
-              <div class="section">
-                <div class="form-row">
-                  <select id="inline-unlock-profile-select" class="input" ${unlocking ? "disabled" : ""}>
-                    ${profiles
-                      .map(
-                        (p) =>
-                          `<option value="${escapeHtml(p.id)}" ${p.id === selectedProfile?.id ? "selected" : ""}>${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`
-                      )
-                      .join("")}
-                  </select>
-                </div>
-                <div class="form-row">
-                  <input
-                    id="inline-unlock-pin-input"
-                    class="input mono"
-                    type="password"
-                    inputmode="numeric"
-                    maxlength="6"
-                    placeholder="${escapeHtml(t("profile.pin6_placeholder"))}"
-                    ${unlocking ? "disabled" : ""}
-                  />
-                  <button
-                    id="inline-unlock-submit-btn"
-                    type="button"
-                    class="btn btn--primary"
-                    ${unlocking ? "disabled" : ""}
-                  >
-                    ${unlocking ? `<span class="satz-spinner" aria-hidden="true"></span>` : ""}
-                    <span>${escapeHtml(unlocking ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</span>
-                  </button>
-                </div>
-                ${
-                  canKeychain
-                    ? `
-                      <div>
-                        <button
-                          id="inline-unlock-keychain-btn"
-                          type="button"
-                          class="btn"
-                          ${unlocking ? "disabled" : ""}
-                        >
-                          ${escapeHtml(kcLabel)}
-                        </button>
-                      </div>
-                    `
-                    : ""
-                }
-              </div>
-            `
+            ? `<div class="section">${renderPromptUnlockPanelHtml(INLINE_UNLOCK_PREFIX, "inline", inlineUnlockOptions())}</div>`
             : ""
         }
 
@@ -343,18 +299,11 @@ export function bindInlineProfileGateEvents(
   container: HTMLElement,
   actions: ProfileGateActions
 ): void {
-  const sel = container.querySelector(
-    "#inline-unlock-profile-select"
-  ) as HTMLSelectElement | null;
-  const pinInput = container.querySelector(
-    "#inline-unlock-pin-input"
-  ) as HTMLInputElement | null;
-  const unlockBtn = container.querySelector(
-    "#inline-unlock-submit-btn"
-  ) as HTMLButtonElement | null;
-  const kcBtn = container.querySelector(
-    "#inline-unlock-keychain-btn"
-  ) as HTMLButtonElement | null;
+  bindPromptUnlockPanel(container, INLINE_UNLOCK_PREFIX, "inline", inlineUnlockOptions(), {
+    onUnlockProfile: actions.onUnlockProfile,
+    onUnlockProfileKeychain: actions.onUnlockProfileKeychain,
+    onFallback: actions.onOpenSettings,
+  });
   const nameInput = container.querySelector(
     "#inline-create-name-input"
   ) as HTMLInputElement | null;
@@ -364,37 +313,6 @@ export function bindInlineProfileGateEvents(
   const createBtn = container.querySelector(
     "#inline-create-submit-btn"
   ) as HTMLButtonElement | null;
-
-  const submitUnlock = () => {
-    if (state.profileUnlocking) return;
-    const pid = sel?.value || "";
-    const pin = pinInput?.value.trim() || "";
-    if (!pid || !pin) return;
-    if (actions.onUnlockProfile) {
-      void actions.onUnlockProfile(pid, pin);
-    } else {
-      void actions.onOpenSettings?.();
-    }
-  };
-
-  unlockBtn?.addEventListener("click", submitUnlock);
-  pinInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      submitUnlock();
-    }
-  });
-
-  kcBtn?.addEventListener("click", () => {
-    if (state.profileUnlocking) return;
-    const pid = sel?.value || "";
-    if (!pid) return;
-    if (actions.onUnlockProfileKeychain) {
-      void actions.onUnlockProfileKeychain(pid);
-    } else {
-      void actions.onOpenSettings?.();
-    }
-  });
 
   const submitCreate = () => {
     if (state.profileUnlocking) return;

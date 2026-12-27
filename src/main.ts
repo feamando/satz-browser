@@ -36,7 +36,7 @@ import {
   renderLockRegion,
   replayPendingSavesOnUnlock,
 } from "./lock";
-import { renderLockSoonBar } from "./lock_screen";
+import { playLockScreenUnlockSuccess, renderLockSoonBar } from "./lock_screen";
 import {
   isOnboardingV2FlowOpen,
   loadProfileOnboardingState,
@@ -50,6 +50,14 @@ import {
   renderOnboardingV2Overlay,
   type OnboardingV2Host,
 } from "./onboarding_v2";
+import {
+  cancelProfilePhotoCropDialog,
+  disarmCreatePhoto,
+  hasArmedCreatePhoto,
+  postPendingCreatePhoto,
+  registerProfilePhotoHost,
+  requestProfilePhotoFocus,
+} from "./profile_photo_ui";
 import { syncChromeContainer } from "./tabs";
 import {
   type ClientTabCommand,
@@ -1608,6 +1616,14 @@ async function performProfileUnlockOrCreate(opts: {
         state.lock = { ...state.lock, guestSession: false, onboardingFromStartup: false };
       }
       state.knowledge = { ...state.knowledge, profile: res.profile };
+      if (opts.mode === "create" && hasArmedCreatePhoto()) {
+        // v0.43: the optional photo picked in the create form is posted once, now that the profile is unlocked.
+        // A refusal keeps the profile (the reason shows in Settings > Profiles and as a notice).
+        state.profileUnlockLabel = t("profile.avatar.saving");
+        await postPendingCreatePhoto();
+      } else if (opts.mode === "create") {
+        disarmCreatePhoto();
+      }
       state.profileImportDraft = null;
       state.onboardingValidationMsg = "";
       if (opts.mode === "create" && isOnboardingV2Enabled()) {
@@ -1673,10 +1689,13 @@ async function performProfileUnlockOrCreate(opts: {
         runDeferredStartupNewsSync();
       }
       if (isLockScreenEnabled() && state.lock.locked) {
+        // Same success transition as every unlock surface (check, then fade/scale out); instant with reduced motion.
+        await playLockScreenUnlockSuccess();
         await exitLockedState(unlockedPid);
         return { ok, error: errMsg, cancelled, retryAfterSeconds, lockoutUntil };
       }
     } else {
+      if (opts.mode === "create") disarmCreatePhoto();
       if (opts.mode === "create" && isOnboardingV2Enabled() && !isOnboardingV2FlowOpen()) {
         setOnboardingNetworkHold(false);
         deferredStartupNewsSync = false;
@@ -2387,9 +2406,12 @@ async function handleExportProfile(profileId: string, pin?: string): Promise<voi
 
 // v0.23 device unlock: refresh Touch ID / Windows Hello availability + per-profile enrollment for rendering.
 async function refreshDeviceAuthStatus(): Promise<void> {
-  const ids = (state.knowledge?.profile?.profiles ?? []).map((p) => p.id);
+  // Prune deleted profiles only when the profile list is actually loaded: an early call (sidecar not ready yet)
+  // must not wipe every enrollment and hide Touch ID / Windows Hello on the startup lock.
+  const profiles = state.knowledge?.profile?.profiles;
+  const ids = (profiles ?? []).map((p) => p.id);
   try {
-    if (await refreshDeviceAuth(ids)) renderAllRegions();
+    if (await refreshDeviceAuth(ids, { prune: Array.isArray(profiles) })) renderAllRegions();
     maybeAutoOfferDeviceUnlock();
   } catch {
     /* status is best-effort; buttons stay hidden on failure */
@@ -3873,6 +3895,14 @@ async function lockProfileFromUserAction(): Promise<void> {
 async function initApp(): Promise<void> {
   applyUiPreferences();
   mountShellSkeleton();
+  registerProfilePhotoHost({
+    onProfilesChanged: () => {
+      renderAllRegions();
+    },
+    onNotice: (text, tone) => {
+      showAppToast(text, tone === "danger" ? "danger" : "info", 6000);
+    },
+  });
   registerLockHooks({
     onRenderAllRegions: renderAllRegions,
     onRenderNotifBanners: renderNotifBanners,
@@ -4106,6 +4136,9 @@ async function initApp(): Promise<void> {
       }
     },
     onEscape: () => {
+      if (cancelProfilePhotoCropDialog()) {
+        return;
+      }
       if (state.addressSuggestOpen) {
         closeAddressSuggest({ revertInline: true });
         return;
@@ -6573,6 +6606,13 @@ function renderRailRegion(): void {
       state.profileMenuOpen = false;
       renderRailRegion();
       openHistoryView();
+    },
+    onOpenProfilePhotoSettings: () => {
+      // v0.43: rail profile menu "Add a photo" / "Change photo" opens Settings > Profiles at the photo control.
+      state.profileMenuOpen = false;
+      state.settingsAccordionOpen.profiles = true;
+      requestProfilePhotoFocus();
+      void openSettingsConversation("settings-manual");
     },
     onOpenBrainView: () => {
       void handleToggleBrainView();

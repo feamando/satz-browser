@@ -32,6 +32,7 @@ from satz_passwords import (
     decrypt_portable_bundle,
     encrypt_portable_bundle_v2,
 )
+from satz_profile_avatar import export_avatar_for_bundle, merge_avatar_from_bundle
 
 # Excludes bulky re-fetchable caches (mail bodies/HTML/attachments, drive file trees, news articles).
 SYNC_META_TABLES_CONFIG: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -1731,6 +1732,11 @@ def export_profile_bundle(
         finally:
             d_conn.close()
 
+    # v0.43: the profile picture (256 px WebP, already sanitized) and its lock-screen setting.
+    avatar_entry = export_avatar_for_bundle(runtime.passwords, pid)
+    if avatar_entry:
+        max_ts = max(max_ts, float(avatar_entry.get("updated_at") or 0.0), float(avatar_entry.get("settings_updated_at") or 0.0))
+
     eff_updated_iso = (
         datetime.fromtimestamp(max_ts, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         if max_ts > 0.0
@@ -1759,6 +1765,8 @@ def export_profile_bundle(
         "mail_store": mail_snap,
         "drives_store": drives_snap,
     }
+    if avatar_entry:
+        bundle_obj["avatar"] = avatar_entry
     payload_bytes = json.dumps(bundle_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     enc_bytes, recovery_code, secret_kind = encrypt_portable_bundle_v2(
         payload_bytes,
@@ -1924,9 +1932,20 @@ def import_profile_bundle(
 
     # 5. Seal OS-bound vault.enc & unlock/refresh active runtime
     res = runtime.passwords.finalize_profile_import(prepared, activate=activate)
+
+    # 6. v0.43 profile picture: newest side wins; incoming bytes are decoded and re-encoded again.
+    avatar_action = "none"
+    if isinstance(bundle_obj.get("avatar"), dict):
+        try:
+            avatar_action = merge_avatar_from_bundle(runtime.passwords, pid, bundle_obj["avatar"])
+        except Exception:
+            avatar_action = "none"
+        if avatar_action in ("set", "removed"):
+            res = {**res, **runtime.passwords.list_profiles()}
     runtime._relay_password_progress("vault", "done", None)
     return {
         **res,
+        "avatar_action": avatar_action,
         "import_action": prepared["action"],
         "imported_profile_id": pid,
         "imported_profile_uuid": prepared["uuid"],

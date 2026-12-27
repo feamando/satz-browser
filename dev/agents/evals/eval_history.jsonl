@@ -82,3 +82,4 @@
 {"ts": "2026-12-24T11:03:54Z", "checks_run": 3, "auto_cases_total": 35, "new_auto_cases": 2, "passed": true, "failed_ids": []}
 {"ts": "2026-12-24T11:32:25Z", "checks_run": 3, "auto_cases_total": 36, "new_auto_cases": 1, "passed": true, "failed_ids": []}
 {"ts": "2026-12-24T12:24:27Z", "checks_run": 3, "auto_cases_total": 37, "new_auto_cases": 1, "passed": true, "failed_ids": []}
+{"ts": "2026-12-26T11:50:06Z", "checks_run": 3, "auto_cases_total": 37, "new_auto_cases": 0, "passed": false, "failed_ids": ["dev-brain-broken-links"]}

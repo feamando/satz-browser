@@ -11,9 +11,9 @@
 ![Local first](https://img.shields.io/badge/AI-local%20first-2e7d5b)
 ![Built with Tauri v2](https://img.shields.io/badge/Tauri-v2-24c8db)
 
-[**Download**](https://github.com/feamando/satz-browser/releases/latest) · [What makes it different](#why-satz) · [What's new](#whats-new-in-056) · [Build from source](#build-from-source)
+[**Download**](https://github.com/feamando/satz-browser/releases/latest) · [What makes it different](#why-satz) · [What's new](#whats-new-in-0710) · [Build from source](#build-from-source)
 
-![Satz Home: one command bar for URLs, questions, mail, and your Brain](docs/screenshots/m1.png)
+![Satz Home: one command bar for URLs, questions, mail, notes, and your Brain](docs/screenshots/home.png)
 
 </div>
 
@@ -28,16 +28,18 @@ Most browsers bolt a chatbot onto a tab bar. Satz starts from the other end: **e
 | 🔌 **Your models, your call** | Every model role is selectable: bundled Planck, local Gemma / Qwen / any Hugging Face model, or bring-your-own-key cloud (Gemini, Claude, OpenAI, Mistral). Local by default; adaptive effort routing picks how hard each turn needs to think. |
 | ⚖️ **News with a 30% trust cap** | Satz News clusters stories across **independent source families**, collapses wire copies (AP, Reuters, AFP, DPA), and scores confidence. You can tune how much you trust a source, but your personal weight is hard-capped at 30% (`0.7 × system + 0.3 × personal`), so you can't tune the news into an echo chamber. |
 | 🗞️ **Follow stories, compare perspectives** | Pin an evolving story and Satz keeps its timeline updated from every synced source. Ask Perspectives how outlets in different countries frame the same event, and see who's missing from the conversation. |
+| 📝 **Notes that know your sources** | Rich Markdown notes with `[[wikilinks]]`, `#tags`, tables and checklists, voice and meeting recordings transcribed on-device (Whisper), and page captures that keep their source. Ask across all your notes and transcripts from one bar. |
+| 🕘 **History that finds things, privately** | A per-profile history of pages, searches and requests powers command bar and address bar suggestions with inline completion (`git` becomes `github.com/`). Open it with `Mod+Y` (`Ctrl+H` on Windows), forget a whole site, or clear a time range. Nothing is recorded while locked, in guest or private sessions. |
 | ✉️ **Mail that sorts itself** | A built-in client (IMAP + POP3) with an on-device classifier that sorts **Inbox · Pings · Orders · Promos**, learns from your corrections, extracts tracking numbers and promo codes, and resolves contacts. Sending always goes through a confirm-and-undo gate. |
 | 🛡️ **Agents that ask first** | Page, email, and drive text can never authorize an action. Every state-changing step (send, unsubscribe, delete) needs a single-use confirmation, and the agent stack is red-teamed against prompt injection. |
-| 🔐 **Encrypted, portable profiles** | Each profile is its own world: vault, mail, Brain, and browsing store, sealed with AES-256-GCM (Argon2id PIN + OS keychain, Touch ID on macOS). Export a PIN-encrypted `.satzprofile`, carry it to another machine, and merge. |
+| 🔐 **Encrypted, portable profiles** | Each profile is its own world: vault, passwords, mail, Brain, history, and browsing store, sealed with AES-256-GCM (Argon2id PIN + OS keychain). A full lock screen with Touch ID or Windows Hello, inactivity and sleep lock, and an optional profile photo. Export a PIN-encrypted `.satzprofile`, carry it to another machine, and merge. |
 | 🌍 **Speaks your language** | The whole UI translates with your chosen model, with RTL support. News, emails, and open pages translate on demand. |
 
 ## Satz News
 
 <div align="center">
 
-![Satz News: stories clustered by independent source families with corroborated confidence](docs/screenshots/news_preview.png)
+![Satz News: stories clustered by independent source families with corroborated confidence](docs/screenshots/news.png)
 
 </div>
 
@@ -47,12 +49,36 @@ Top Stories, For You, Followed Stories, Perspectives, and a chat-driven **News S
 
 Satz turns that into six tracked topics with their own keywords, discovers verified RSS feeds for each beat (from a curated directory or live on the web), and offers them with one-click enable. It all keeps working when your cloud model is down.
 
-## What's new in 0.5.6
+## What's new in 0.7.10
 
-- **Multi-intent News Settings.** One message can add topics, discover sources, set trust, follow a story, and open a perspective comparison. Typos like *"hitstory"* are handled.
-- **Dynamic source discovery.** Real RSS/Atom autodiscovery for any niche, behind a hardened SSRF guard (no private IPs, no cloud-metadata hosts, no DNS-rebinding, safe redirects) and strict 4s / 5.5s time budgets.
-- **Smarter For You.** Topic matching now uses word boundaries plus on-device semantic similarity with per-topic thresholds, so *"AI"* no longer matches *"said"* and a *Baldur's Gate* patch lands under your RPG topic.
-- **Followed stories, upgraded.** New coverage is matched with hybrid full-text + semantic search, and every Settings change refreshes the lanes immediately.
+- **One unlock, everywhere.** The lock screen, the startup unlock and the Mail, News, Drive and Notes gates now share one unlock panel, with the same animation, timing and error feedback.
+- **Touch ID and Windows Hello after autolock.** The fingerprint or Windows Hello prompt is offered again when you come back to a Satz that locked itself from inactivity, sleep or startup, not only after a manual unlock.
+- **Profile photos.** Add a photo to each profile (Settings > Profiles, or while creating a profile). It shows in the sidebar, the profile switcher and the lock screen; turn off "Show my photo on the lock screen" to keep it hidden while Satz is locked. Photos are cropped, resized and stripped of location and camera metadata before they are saved.
+- **Notes look like the rest of Satz.** The Notes screen now sits on the dotted canvas with a frosted note page, in light and dark.
+
+<div align="center">
+
+| | |
+| :---: | :---: |
+| ![Notes on the dotted canvas with a frosted note page](docs/screenshots/notes.png) | ![The shared unlock panel](docs/screenshots/unlock.png) |
+| **Notes** | **Unlock** |
+
+</div>
+
+### Also new in 0.7.9
+
+- **Browsing history and autosuggest.** Past pages, searches and requests in the command bar and the address bar, a History view, reopen closed tabs (`Mod+Shift+T`), Clear browsing data, and imports from Chrome, Edge, Brave, Arc, Vivaldi, Firefox and Safari. Search-engine suggestions are off unless you turn them on.
+- **A new first run.** Your language is detected, Touch ID or Windows Hello is offered right after you set a PIN, a recommended model is preselected, and one "Your defaults" screen shows every setting that learns from you or uses the cloud, with the same warnings as Settings. Bring passwords, bookmarks and history from your other browser, pick topics to follow, then finish with a Get started checklist.
+
+<div align="center">
+
+![First run: create a profile, import one, or try Satz without a profile](docs/screenshots/onboarding.png)
+
+</div>
+
+### Earlier in 0.7
+
+Proper locked state with inactivity and sleep lock (0.7.8), an adaptive start feed with Brief, Needs you and For you, each item explaining why it is there (0.7.8), a WYSIWYG notes editor (0.7.7), and a password vault with autofill, unified notifications and per-site permissions (0.7.6).
 
 Full history in [`dev/versions/CHANGELOG.md`](dev/versions/CHANGELOG.md).
 
@@ -76,6 +102,8 @@ Everything runs on your machine. No account and no cloud key are required, and n
 | `Mod+K` | Command Bar: URL, question, `mail:` search, `brain:` search, or command |
 | `Mod+B` | Satz Brain: entities, passages, timeline, domain trust |
 | `Mod+N` / `Mod+T` | New conversation / new tab in this conversation |
+| `Mod+Shift+T` | Reopen the last closed tab |
+| `Mod+Y` (`Ctrl+H` on Windows) | History |
 | `Mod+W` / `Mod+Shift+W` | Close tab / archive conversation |
 | `Mod+1` to `Mod+9` | Jump to tab 1 to 9 |
 | `Mod+L` | Focus the address bar |
@@ -85,6 +113,7 @@ Everything runs on your machine. No account and no cloud key are required, and n
 | `Mod+D` | Bookmark and index the current page |
 | `Mod+F` | Find in page |
 | `Mod+Shift+H` | Home |
+| `Cmd+Option+L` / `Ctrl+Alt+L` | Lock Satz |
 | `Esc` | Close overlay or exit Compare View |
 
 ### Mail (when no input is focused)
@@ -106,7 +135,7 @@ Everything runs on your machine. No account and no cloud key are required, and n
 | Boundary | Enforcement |
 | :--- | :--- |
 | **Local sidecar** (`127.0.0.1`) | Per-launch CSPRNG `X-Satz-Token`, strict `Host` and `Origin` allowlists. |
-| **Vault & exports** | `vault.enc` binds your PIN to an OS-keychain device key (AES-256-GCM, HKDF-SHA256 over Argon2id). `.satzprofile` exports use a standalone PIN-derived key with no plaintext headers. Wrong-PIN lockout and inactivity autolock. |
+| **Vault & exports** | `vault.enc` binds your PIN to an OS-keychain device key (AES-256-GCM, HKDF-SHA256 over Argon2id). `.satzprofile` exports use a standalone PIN-derived key with no plaintext headers. Wrong-PIN lockout, inactivity and sleep lock, Touch ID / Windows Hello re-unlock. |
 | **Zero-secret boundary** | API keys and app passwords are staged in RAM only, wiped on lock or profile switch, and never written to chat history, logs, or prompts. |
 | **Private by default** | Names, emails, and booking codes from your Brain are scrubbed before any external web query. Telemetry stays local unless you opt in, and is scrubbed of tokens, emails, IBANs, and home paths. |
 | **Safe fetching** | Dynamic feed discovery only reaches public hosts: private, loopback, link-local, and metadata addresses are blocked, DNS is checked fail-closed, and every redirect is re-validated. |

@@ -27,7 +27,15 @@ import {
   sidecarPreviewPasswordCsvImport,
 } from "./api";
 import { icon } from "./design-system/icons";
-import { deviceAuthAvailable, deviceAuthEnroll, deviceUnlockEnrolled, deviceUnlockLabel, refreshDeviceAuth } from "./device_unlock";
+import { armCreatePhoto, bindCreatePhotoField, renderCreatePhotoFieldHtml } from "./profile_photo_ui";
+import {
+  deviceAuthAvailable,
+  deviceAuthEnroll,
+  deviceUnlockEnrolled,
+  deviceUnlockLabel,
+  refreshDeviceAuth,
+  refreshPlatformDeviceAuth,
+} from "./device_unlock";
 import { importHistoryFromSource, loadHistorySettings } from "./history_view";
 import { t, tCount, tDynamic, type UiKey } from "./i18n";
 import {
@@ -141,8 +149,9 @@ export function registerOnboardingV2Host(h: OnboardingV2Host): void {
   host = h;
   if (!platformAuthChecked) {
     // Local host query (no network): lets "Step N of M" count ob.unlock before the profile exists.
+    // Platform availability only: this must never drop other profiles' cached enrollment (lock screen button).
     platformAuthChecked = true;
-    void refreshDeviceAuth([]).then((changed) => {
+    void refreshPlatformDeviceAuth().then((changed) => {
       if (changed && state.onboardingStep !== null) renderOnboardingV2Overlay();
     });
   }
@@ -401,7 +410,8 @@ export async function loadProfileOnboardingState(): Promise<void> {
   }
   let rec: ProfileOnboardingRecord = res.onboarding;
   const pid = activeProfileId();
-  if (pid) await refreshDeviceAuth([pid]);
+  // Refresh this profile only; other profiles keep their cached status (no pruning).
+  if (pid) await refreshDeviceAuth([pid], { prune: false });
   const enrolled = Boolean(pid && deviceUnlockEnrolled(pid));
   if (!res.exists) {
     const mig = await sidecarPostProfileOnboarding({
@@ -666,6 +676,7 @@ function renderCreateStep(): string {
       ${createError ? `<div class="banner danger" role="alert">${escapeHtml(createError)}</div>` : ""}
       <div class="ob-field"><label class="ob-field-label" for="onboard-create-name">${escapeHtml(t("onboard.v2.name_label"))}</label>
         <input id="onboard-create-name" class="input" type="text" spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" value="${escapeHtml(createNameDraft)}" placeholder="${escapeHtml(t("profile.name_placeholder"))}" ${dis} /></div>
+      ${renderCreatePhotoFieldHtml("onboard-create", { nameDraft: createNameDraft, disabled: busy })}
       <div class="ob-field"><label class="ob-field-label" for="onboard-create-pin">${escapeHtml(t("onboard.v2.pin_label"))}</label>
         <input id="onboard-create-pin" class="input pin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" spellcheck="false" ${dis} /></div>
       <div class="ob-field"><label class="ob-field-label" for="onboard-create-pin2">${escapeHtml(t("onboard.v2.pin_repeat_label"))}</label>
@@ -696,6 +707,8 @@ function submitCreate(root: HTMLElement): void {
   }
   const keep = Boolean((root.querySelector("#onboard-keep-chats") as HTMLInputElement | null)?.checked);
   createNameDraft = "";
+  // v0.43: the optional photo is posted by main right after `/profile/create` succeeds; it never blocks creation.
+  armCreatePhoto("onboard-create");
   void host.onCreateProfile(name, pin, keep);
 }
 
@@ -705,6 +718,7 @@ function bindCreateStep(root: HTMLElement): void {
     createNameDraft = nameEl.value;
   });
   refreshGuestChatCount(() => renderOnboardingV2Overlay());
+  bindCreatePhotoField(root, "onboard-create", { nameInputId: "onboard-create-name" });
   root.querySelectorAll<HTMLInputElement>("#onboard-create-name, #onboard-create-pin, #onboard-create-pin2").forEach((el) => {
     el.addEventListener("keydown", (e) => {
       if (e.key !== "Enter") return;

@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-12-26T10:22:54Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-27T00:06:25Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -22,7 +22,7 @@ dev-agents-skills-satz-tools-safety-boundary-skill|skill|satz-tools-safety-bound
 dev-agents-skills-satz-ui-design-i18n-skill|skill|satz-ui-design-i18n|active|Use this skill for any edit to src/*.ts, src/design-system/*, CSS components, UI copy, localization strings, or RTL layout in satz-browser.|dev_kind:skill,area:agents/skills,path:dev/agents/skills/satz-ui-design-i18n/SKILL.md,content_hash:ef96080834e3
 dev-docs-architecture|note|Satz Browser Architecture (`v0.5+`)|active|See also: [SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md) · [PLATFORMS.md](PLATFORMS.md) · [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md) · [../agents/IN|dev_kind:doc,area:docs,path:dev/docs/ARCHITECTURE.md,content_hash:e96672ffc1e5
 dev-docs-decision-v0-27-browser-render-capture|note|Decision: Shopping Capture Is Browser Rendering (v0.27)|active|Decided by:** Nikita Gorshkov (owner)|dev_kind:doc,area:docs,path:dev/docs/DECISION_v0.27_browser_render_capture.md,content_hash:b9cb48e43f28
-dev-docs-onboarding|note|Onboarding Surface Map|active|Canonical list of first-run onboarding steps, their ids, and which product features each one sets up or surfaces. Plans from v0.41 on must n|dev_kind:doc,area:docs,path:dev/docs/ONBOARDING.md,content_hash:c16c37215604
+dev-docs-onboarding|note|Onboarding Surface Map|active|Canonical list of first-run onboarding steps, their ids, and which product features each one sets up or surfaces. Plans from v0.41 on must n|dev_kind:doc,area:docs,path:dev/docs/ONBOARDING.md,content_hash:8dfa5f65316f
 dev-docs-platforms|note|Satz Platforms: Windows vs macOS|active|Nikita Gorshkov · 2026-11-03 · Living doc · SGS / Satz · Windows 11 (RTX 4090 box) + macOS (M3 Pro, 18 GB)|dev_kind:doc,area:docs,path:dev/docs/PLATFORMS.md,content_hash:25eb79c69857
 dev-docs-release-runbook|note|Release Runbook (Windows & macOS Standalone Previews)|active|Links: [[../agents/INSTRUCTIONS.md]] · [[../plans/v0.10-standalone-packaging/v1.md]] · [PLATFORMS.md](PLATFORMS.md)|dev_kind:doc,area:docs,path:dev/docs/RELEASE_RUNBOOK.md,content_hash:0a3b6cb50ca0
 dev-docs-research-satz-news-reader|note|Research Notes: Satz / Planck 3.0 News & Knowledge Reader|active|Scope: Read-only synthesis of recent Planck 3.0 and Satz work in `../sgs` (`SETUP_092026_planck3.md`, `SETUP_planck_20261008.md`, `SETUP_pla|dev_kind:doc,area:docs,path:dev/docs/RESEARCH_satz_news_reader.md,content_hash:e950adc0b524
@@ -68,7 +68,7 @@ dev-plans-v0-3-working-browser-v1|project|Satz v0.3: Working Browser Plan (for G
 id|type|name|status|path|summary
 dev-agents-behavior-behavior-log-jsonl|note|behavior_log|active|../agents/behavior/behavior_log.jsonl|{"ts": "2026-11-26T17:28:00Z", "event": "preference_captured", "id": "standalone-packager-
 dev-agents-behavior-developer-patterns-yaml|note|developer_patterns|active|../agents/behavior/developer_patterns.yaml|rule: "Develop primarily on Windows (RTX 4090) and test/ship cleanly on macOS Apple Silico
-dev-agents-behavior-proposals-auto-progress-check-on-v0-41-skill|note|auto-progress-check-on-v0-41|Proposal (Pending Review)|../agents/behavior/proposals/auto-progress-check-on-v0-41/SKILL.md|Workflow skill synthesized from 3 structured developer session(s) covering topic 'auto-pro
+dev-agents-behavior-proposals-auto-progress-check-on-v0-41-skill|note|auto-progress-check-on-v0-41|Proposal (Pending Review)|../agents/behavior/proposals/auto-progress-check-on-v0-41/SKILL.md|Workflow skill synthesized from 9 structured developer session(s) covering topic 'auto-pro
 dev-agents-behavior-proposals-auto-web-search-be-enabled-by-skil|note|auto-web-search-be-enabled-by|Proposal (Pending Review)|../agents/behavior/proposals/auto-web-search-be-enabled-by/SKILL.md|Workflow skill distilled from 3 developer prompt(s) covering: Web search should be enabled
 dev-agents-behavior-readme|note|Developer Behavior Analysis (`dev/agents/behavior/`)|active|../agents/behavior/README.md|Captures Nikita Gorshkov's verified engineering preferences, recurring friction patterns, 
 dev-agents-behavior-rule-candidates-json|note|rule_candidates|active|../agents/behavior/rule_candidates.json|"ts": "2026-11-27T10:00:41Z",
@@ -135,6 +135,7 @@ dev-plans-v0-4-core-shell-tasks|project|Tasks: `v0.4-core-shell`|Complete (Histo
 dev-plans-v0-40-profile-harness-unified-feed-tasks|project|v0.40 Adaptive User Profile Harness & Unified Feed Tasks (tracks v2.md)|active|../plans/v0.40-profile-harness-unified-feed/tasks.md|[x] **M0a - Plan & spec:** `v1.md`, final `v2.md`, `tasks.md`, `EXECUTION_PROMPT.md`; Dev 
 dev-plans-v0-41-browsing-history-autosuggest-tasks|project|v0.41 Browsing History & Autosuggest Tasks|Complete (sidecar, Rust and frontend passes done; `history.v1` on by default since M10, 2026-12-26; see [NOTES_v0.41.md](../../versions/NOTES_v0.41.md)). Not verified: Windows build and runtime, live WKWebView observer and snapshot in a running app.|../plans/v0.41-browsing-history-autosuggest/tasks.md|Status:** Complete (sidecar, Rust and frontend passes done; `history.v1` on by default sin
 dev-plans-v0-42-onboarding-refresh-tasks|project|v0.42 Onboarding Refresh Tasks|Complete (sidecar, tooling and frontend passes done; `onboarding.v2` on by default since M9, 2026-12-26; see [NOTES_v0.42.md](../../versions/NOTES_v0.42.md)). Not verified: real device enrollment, Windows runtime, real Safari Full Disk Access.|../plans/v0.42-onboarding-refresh/tasks.md|Status:** Complete (sidecar, tooling and frontend passes done; `onboarding.v2` on by defau
+dev-plans-v0-43-profile-pictures-tasks|project|v0.43 Profile Pictures Tasks|Complete (backend and frontend passes done 2026-12-26; shipped in `0.7.10`; see [NOTES_v0.43.md](../../versions/NOTES_v0.43.md))|../plans/v0.43-profile-pictures/tasks.md|Status:** Complete (backend and frontend passes done 2026-12-26; shipped in `0.7.10`; see 
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5p-action-providers-tasks|project|Tasks: `v0.5p-action-providers`|Complete (Historical Baseline)|../plans/v0.5p-action-providers/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-6-satz-news-tasks|project|Tasks: `v0.6-satz-news`|Complete (Historical Baseline)|../plans/v0.6-satz-news/tasks.md|Status:** Complete (Historical Baseline)
@@ -145,4 +146,3 @@ dev-readme|note|Satz Browser Development Hub (`dev/`)|active|../README.md|Centra
 dev-versions-snapshots-v0-5-0-3e7ed6c-json|decision|v0.5.0_3e7ed6c|active|../versions/snapshots/v0.5.0_3e7ed6c.json|"captured_at": "2026-11-27T09:02:48Z",
 dev-versions-snapshots-v0-5-0-a5cc359-json|decision|v0.5.0_a5cc359|active|../versions/snapshots/v0.5.0_a5cc359.json|"captured_at": "2026-11-27T20:54:05Z",
 dev-versions-snapshots-v0-5-0-a5cc359-macos-json|decision|v0.5.0_a5cc359_macos|active|../versions/snapshots/v0.5.0_a5cc359_macos.json|"captured_at": "2026-11-27T20:52:00Z",
-dev-versions-snapshots-v0-5-1-8cb4f64-json|decision|v0.5.1_8cb4f64|active|../versions/snapshots/v0.5.1_8cb4f64.json|"captured_at": "2026-11-27T22:51:04Z",

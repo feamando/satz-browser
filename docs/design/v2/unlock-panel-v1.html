@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en" data-theme="light" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Satz Unlock Panel v0.7.10 Prototype</title>
+<!-- Uses the real design system: tokens and component rules come from src/design-system. -->
+<link rel="stylesheet" href="../../../src/design-system/tokens.css">
+<link rel="stylesheet" href="../../../src/design-system/components.css">
+<style>
+  /* Prototype-only layout (tokens only, no raw colors). */
+  body { margin: 0; background: var(--ground); color: var(--ink); font: var(--fs-base) var(--font-ui); }
+  .proto-page { max-width: 1200px; margin: 0 auto; padding: var(--sp-7) var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-8); }
+  .proto-bar { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; }
+  .proto-bar h1 { margin: 0 var(--sp-4) 0 0; font: 600 var(--fs-xl) var(--font-display); }
+  .proto-sec { display: flex; flex-direction: column; gap: var(--sp-4); }
+  .proto-sec > h2 { margin: 0; font-size: var(--fs-lg); }
+  .proto-sec > p { margin: 0; color: var(--muted); max-width: 72ch; }
+  .proto-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: var(--sp-6); }
+  .proto-card { background: var(--solid); border: 1px solid var(--line); border-radius: var(--r-glass); padding: var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-3); }
+  .proto-label { font-size: var(--fs-xs); color: var(--faint); }
+  .proto-row { display: flex; gap: var(--sp-5); align-items: center; }
+  .proto-frame { position: relative; min-height: 560px; border-radius: var(--r-glass); overflow: hidden; }
+  .proto-frame .lock-screen { position: absolute; inset: 0; z-index: auto; }
+  .proto-note { font-size: var(--fs-xs); color: var(--faint); }
+  [data-motion="reduce"] * { transition: none !important; animation: none !important; }
+</style>
+</head>
+<body>
+<div class="proto-page">
+  <div class="proto-bar" role="group" aria-label="Prototype controls">
+    <h1>Unlock panel</h1>
+    <button class="btn btn--s" type="button" data-set-theme="light" aria-pressed="true">Light</button>
+    <button class="btn btn--s" type="button" data-set-theme="dark" aria-pressed="false">Dark</button>
+    <button class="btn btn--s" type="button" data-set-dir="ltr" aria-pressed="true">LTR</button>
+    <button class="btn btn--s" type="button" data-set-dir="rtl" aria-pressed="false">RTL</button>
+    <button class="btn btn--s" type="button" data-set-motion="normal" aria-pressed="true">Motion</button>
+    <button class="btn btn--s" type="button" data-set-motion="reduce" aria-pressed="false">Reduced motion</button>
+    <button class="btn btn--s btn--primary" type="button" id="proto-replay">Replay enter, shake and success</button>
+  </div>
+
+  <section class="proto-sec" id="proto-avatar">
+    <h2>Profile avatar (atom.profile_avatar)</h2>
+    <p>Rendered only by <code>renderProfileAvatar(profile, size)</code> in <code>src/profile_avatar.ts</code>. Today it shows the initial; profile pictures plug in there later without touching callers.</p>
+    <div class="proto-row">
+      <span class="profile-avatar profile-avatar--s" aria-hidden="true">A</span>
+      <span class="profile-avatar profile-avatar--m" aria-hidden="true">A</span>
+      <span class="profile-avatar profile-avatar--l" aria-hidden="true">A</span>
+    </div>
+  </section>
+
+  <section class="proto-sec" id="proto-unlock-panel">
+    <h2>Unlock panel (molecule.unlock_panel)</h2>
+    <p>One component for every unlock: the lock screen (screen variant, all lock reasons) and the Home card, first-run modal and Mail, News, Drive and Notes gates (inline variant). One motion model: enter fade and scale (--dur-2), one shake per failed attempt (--dur-2), success check (--dur-1) then fade and scale out (--dur-2). Reduced motion makes every step instant.</p>
+    <div class="proto-grid">
+      <div class="proto-card">
+        <span class="proto-label">Idle, Touch ID enrolled</span>
+        <div class="unlock-panel unlock-panel--inline unlock-panel--enter" id="p1-panel">
+          <div class="unlock-head">
+            <span class="unlock-avatar"><span class="profile-avatar profile-avatar--m" aria-hidden="true">A</span><span class="unlock-avatar-check" aria-hidden="true"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg></span></span>
+            <div class="unlock-meta"><div class="unlock-name">Alex Mercer</div><div class="unlock-subtitle">Unlock Brain, Mail &amp; Password Vault</div></div>
+          </div>
+          <form class="unlock-form" novalidate>
+            <label class="unlock-pin-label" for="p1-pin">6-digit PIN</label>
+            <input id="p1-pin" class="unlock-pin" type="password" inputmode="numeric" maxlength="6" placeholder="6-digit PIN" />
+            <div class="unlock-feedback">Enter your PIN or use Touch ID to return where you left off.</div>
+            <div class="unlock-actions">
+              <button class="btn btn--primary unlock-bio-btn" type="button">Unlock with Touch ID</button>
+              <button class="btn btn--ghost unlock-submit-btn" type="submit"><span>Unlock</span></button>
+            </div>
+          </form>
+        </div>
+      </div>
+      <div class="proto-card">
+        <span class="proto-label">Busy</span>
+        <div class="unlock-panel unlock-panel--inline is-busy" aria-busy="true">
+          <div class="unlock-head">
+            <span class="unlock-avatar"><span class="profile-avatar profile-avatar--m" aria-hidden="true">A</span><span class="unlock-avatar-check" aria-hidden="true"></span></span>
+            <div class="unlock-meta"><div class="unlock-name">Alex Mercer</div><div class="unlock-subtitle">Unlock Brain, Mail &amp; Password Vault</div></div>
+          </div>
+          <form class="unlock-form" novalidate>
+            <label class="unlock-pin-label" for="p2-pin">6-digit PIN</label>
+            <input id="p2-pin" class="unlock-pin" type="password" value="123456" disabled />
+            <div class="unlock-feedback is-busy">Verifying PIN...</div>
+            <div class="unlock-actions"><button class="btn btn--primary unlock-submit-btn" type="submit" disabled><span class="satz-spinner" aria-hidden="true"></span><span>Unlocking...</span></button></div>
+          </form>
+        </div>
+      </div>
+      <div class="proto-card">
+        <span class="proto-label">Wrong PIN (shakes once)</span>
+        <div class="unlock-panel unlock-panel--inline">
+          <div class="unlock-head">
+            <span class="unlock-avatar"><span class="profile-avatar profile-avatar--m" aria-hidden="true">A</span><span class="unlock-avatar-check" aria-hidden="true"></span></span>
+            <div class="unlock-meta"><div class="unlock-name">Alex Mercer</div><div class="unlock-subtitle">Unlock Brain, Mail &amp; Password Vault</div></div>
+          </div>
+          <form class="unlock-form" novalidate>
+            <label class="unlock-pin-label" for="p3-pin">6-digit PIN</label>
+            <input id="p3-pin" class="unlock-pin is-error shake" type="password" />
+            <div class="unlock-feedback is-error">Error: Incorrect PIN.</div>
+            <div class="unlock-actions"><button class="btn btn--primary unlock-submit-btn" type="submit"><span>Unlock</span></button></div>
+          </form>
+        </div>
+      </div>
+      <div class="proto-card">
+        <span class="proto-label">Lockout countdown</span>
+        <div class="unlock-panel unlock-panel--inline">
+          <div class="unlock-head">
+            <span class="unlock-avatar"><span class="profile-avatar profile-avatar--m" aria-hidden="true">A</span><span class="unlock-avatar-check" aria-hidden="true"></span></span>
+            <div class="unlock-meta"><div class="unlock-name">Alex Mercer</div><div class="unlock-subtitle">Unlock Brain, Mail &amp; Password Vault</div></div>
+          </div>
+          <form class="unlock-form" novalidate>
+            <label class="unlock-pin-label" for="p4-pin">6-digit PIN</label>
+            <input id="p4-pin" class="unlock-pin" type="password" disabled />
+            <div class="unlock-feedback is-lockout">Too many attempts. Try again in 0:28</div>
+            <div class="unlock-actions"><button class="btn btn--primary unlock-submit-btn" type="submit" disabled><span>Unlock</span></button></div>
+          </form>
+        </div>
+      </div>
+      <div class="proto-card">
+        <span class="proto-label">Success</span>
+        <div class="unlock-panel unlock-panel--inline is-success" id="p5-panel">
+          <div class="unlock-head">
+            <span class="unlock-avatar"><span class="profile-avatar profile-avatar--m" aria-hidden="true">A</span><span class="unlock-avatar-check" aria-hidden="true"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg></span></span>
+            <div class="unlock-meta"><div class="unlock-name">Alex Mercer</div><div class="unlock-subtitle">Unlock Brain, Mail &amp; Password Vault</div></div>
+          </div>
+          <form class="unlock-form" novalidate>
+            <label class="unlock-pin-label" for="p5-pin">6-digit PIN</label>
+            <input id="p5-pin" class="unlock-pin" type="password" value="123456" disabled />
+            <div class="unlock-feedback is-success">Unlocked</div>
+            <div class="unlock-actions"><button class="btn btn--primary unlock-submit-btn" type="submit" disabled><span>Unlock</span></button></div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="proto-sec" id="proto-lock-screen">
+    <h2>Lock screen (organism.lock_screen) with the screen variant</h2>
+    <p>Same panel, large avatar and stacked actions, plus the brand row, the switch list and the startup links. Inactivity, sleep, screen lock and backstop locks offer Touch ID or Windows Hello on the first focus, key, click or mouse movement; manual locks wait 4 s and ignore mouse drift; startup waits for a real input event.</p>
+    <div class="proto-frame">
+      <main class="lock-screen lock-screen--enter" role="dialog" aria-modal="true" aria-labelledby="lock-title">
+        <section class="lock-screen-card">
+          <div class="lock-brand-row">
+            <span class="lock-wordmark"><span class="lock-mark-dot" aria-hidden="true"></span><span>Satz</span></span>
+            <span class="lock-time">Locked at 13:45</span>
+          </div>
+          <div class="unlock-panel unlock-panel--screen unlock-panel--enter" id="lock-panel">
+            <div class="unlock-head">
+              <span class="unlock-avatar"><span class="profile-avatar profile-avatar--l" aria-hidden="true">A</span><span class="unlock-avatar-check" aria-hidden="true"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg></span></span>
+              <div class="unlock-meta"><div class="unlock-name" id="lock-title">Alex Mercer</div><div class="unlock-subtitle" aria-live="polite">Locked after 30 minutes of inactivity</div></div>
+            </div>
+            <form class="unlock-form" novalidate>
+              <label class="unlock-pin-label" for="lock-pin-input">6-digit PIN</label>
+              <input id="lock-pin-input" class="unlock-pin" type="password" inputmode="numeric" maxlength="6" placeholder="6-digit PIN" />
+              <div class="unlock-feedback" id="lock-feedback" aria-live="polite">Enter your PIN or use Touch ID to return where you left off.</div>
+              <div class="unlock-actions">
+                <button class="btn btn--primary unlock-bio-btn" type="button">Unlock with Touch ID</button>
+                <button class="btn btn--ghost unlock-submit-btn" type="submit"><span>Unlock</span></button>
+              </div>
+            </form>
+            <div class="unlock-switch">
+              <div class="unlock-switch-head"><span>Switch profile</span><span>2 profiles</span></div>
+              <div class="unlock-switch-list" role="list">
+                <button class="unlock-switch-item" type="button" role="listitem" aria-current="true"><span class="profile-avatar profile-avatar--s" aria-hidden="true">A</span><span class="unlock-switch-name">Alex Mercer</span></button>
+                <button class="unlock-switch-item" type="button" role="listitem" aria-current="false"><span class="profile-avatar profile-avatar--s" aria-hidden="true">W</span><span class="unlock-switch-name">Work Sandbox</span></button>
+              </div>
+            </div>
+          </div>
+          <div class="lock-startup-links">
+            <button class="lock-link" type="button">Browse without a profile</button>
+            <button class="lock-link" type="button">Create profile</button>
+            <button class="lock-link" type="button">Import profile</button>
+          </div>
+        </section>
+      </main>
+    </div>
+    <p class="proto-note">Startup links render only for the startup lock. No Skip, Esc does nothing, Tab stays inside the card, the shell behind is inert.</p>
+  </section>
+</div>
+<script>
+(() => {
+  const root = document.documentElement;
+  const press = (attr, val) => document.querySelectorAll(`[${attr}]`).forEach((b) => b.setAttribute("aria-pressed", b.getAttribute(attr) === val ? "true" : "false"));
+  document.querySelectorAll("[data-set-theme]").forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute("data-set-theme"); root.setAttribute("data-theme", v); press("data-set-theme", v); }));
+  document.querySelectorAll("[data-set-dir]").forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute("data-set-dir"); root.setAttribute("dir", v); press("data-set-dir", v); }));
+  document.querySelectorAll("[data-set-motion]").forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute("data-set-motion"); root.setAttribute("data-motion", v); press("data-set-motion", v); }));
+  const restart = (el, cls) => { if (!el) return; el.classList.remove(cls); void el.offsetWidth; el.classList.add(cls); };
+  document.getElementById("proto-replay")?.addEventListener("click", () => {
+    restart(document.getElementById("p1-panel"), "unlock-panel--enter");
+    restart(document.getElementById("lock-panel"), "unlock-panel--enter");
+    restart(document.getElementById("p3-pin"), "shake");
+    const ok = document.getElementById("p5-panel");
+    if (ok) { ok.classList.remove("is-success", "is-leaving"); void ok.offsetWidth; setTimeout(() => ok.classList.add("is-success"), 200); setTimeout(() => ok.classList.add("is-leaving"), 600); setTimeout(() => ok.classList.remove("is-leaving"), 1400); }
+  });
+})();
+</script>
+</body>
+</html>

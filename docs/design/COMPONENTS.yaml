@@ -1591,7 +1591,9 @@ components:
   status: v2-done
   states:
   - name: default
-    label: Notes v2 library, glass command/ask bar, solid single-page editor, blocks and disclosures
+    label: Notes v2 translucent library rail, command/ask bar, frosted single-page editor sheet over the stage dot grid, blocks and disclosures
+  - name: stage-glass
+    label: Shell inset on the .stage dot grid; library is unblurred --glass-fill so dots show through; note sheet is frosted --glass-fill + --glass-blur so dots diffuse behind text for legibility; nested insert bar is solid (no glass on glass); both panels fall back to --solid under prefers-reduced-transparency
 
 - id: organism.pw_save_bar
   layer: molecule
@@ -1805,6 +1807,144 @@ components:
   - .lock-wordmark
   - .lock-mark-dot
   - .lock-time
+  - .lock-startup-links
+  - .lock-link
+  - .lock-screen--enter
+  - .is-leaving
+  - .is-error
+  - .shake
+  - .is-lockout
+  prototype: docs/design/v2/unlock-panel-v1.html#proto-lock-screen
+  owner: security
+  status: v2-done
+  states:
+  - name: locked
+    label: Full-window opaque lock screen hosting molecule.unlock_panel (screen variant) for every lock reason
+  - name: error
+    label: Inline PIN validation error with shake animation (from the unlock panel)
+  - name: lockout
+    label: Active rate-limit countdown disabling PIN input (from the unlock panel)
+  - name: startup
+    label: Cold start lock with Browse without a profile, Create profile, and Import profile
+  - name: leaving
+    label: Success transition, the lock screen fades and scales out after the unlock panel check
+- id: atom.profile_avatar
+  layer: atom
+  classes:
+  - .profile-avatar
+  - .profile-avatar--s
+  - .profile-avatar--m
+  - .profile-avatar--l
+  - .profile-avatar__img
+  - .has-photo
+  prototype: docs/design/v2/unlock-panel-v1.html#proto-avatar
+  owner: security
+  status: v2-done
+  states:
+  - name: initial
+    label: Initial on the accent-soft disc, rendered only by renderProfileAvatar() in src/profile_avatar.ts
+  - name: photo
+    label: v0.43 profile photo (64 px file for s, 256 px for m and l) over the initial; initial returns on image error, missing data, or locked with the lock-screen option off
+- id: molecule.profile_photo
+  layer: molecule
+  classes:
+  - .profile-photo-card
+  - .profile-photo-row
+  - .profile-photo-preview
+  - .profile-photo-spinner
+  - .profile-photo-body
+  - .profile-photo-acts
+  - .profile-photo-confirm
+  - .profile-photo-pick
+  - .profile-photo-status
+  - .profile-photo-switch
+  - .profile-photo-switch-text
+  - .profile-row-name
+  prototype: docs/design/v2/profile-photo-v1.html#proto-photo-settings
+  owner: security
+  status: v2-done
+  states:
+  - name: empty
+    label: No photo, Add a photo button and formats hint
+  - name: set
+    label: Photo preview, Change photo, Remove photo with inline confirm, Show my photo on the lock screen switch with its unencrypted-storage hint
+  - name: busy
+    label: Spinner over the avatar while saving; the old photo stays until the new one is saved
+  - name: error
+    label: Localized sidecar reason (too large, unsupported format, HEIC, SVG, animated, too small, damaged, locked, guest)
+  - name: create
+    label: Optional photo field in ob.profile.create and the Settings create row (posted after /profile/create succeeds)
+- id: molecule.profile_photo_crop
+  layer: molecule
+  classes:
+  - .avatar-crop-layer
+  - .avatar-crop-dialog
+  - .avatar-crop-stage
+  - .avatar-crop-img
+  - .avatar-crop-mask
+  - .avatar-crop-hint
+  - .avatar-crop-zoom
+  - .avatar-crop-range
+  - .avatar-crop-acts
+  - .is-dragging
+  prototype: docs/design/v2/profile-photo-v1.html#proto-photo-crop
+  owner: security
+  status: v2-done
+  states:
+  - name: default
+    label: Square crop dialog (dialog pattern), drag or arrow keys to position, labelled zoom slider, Cancel and Use this photo
+- id: molecule.unlock_panel
+  layer: molecule
+  classes:
+  - .unlock-panel
+  - .unlock-panel--screen
+  - .unlock-panel--inline
+  - .unlock-panel--enter
+  - .unlock-head
+  - .unlock-avatar
+  - .unlock-avatar-check
+  - .unlock-meta
+  - .unlock-name
+  - .unlock-subtitle
+  - .unlock-form
+  - .unlock-pin-label
+  - .unlock-pin
+  - .unlock-feedback
+  - .unlock-actions
+  - .unlock-bio-btn
+  - .unlock-submit-btn
+  - .unlock-switch
+  - .unlock-switch-head
+  - .unlock-switch-list
+  - .unlock-switch-item
+  - .unlock-switch-name
+  - .is-busy
+  - .is-success
+  - .is-leaving
+  - .is-error
+  - .is-lockout
+  - .shake
+  prototype: docs/design/v2/unlock-panel-v1.html#proto-unlock-panel
+  owner: security
+  status: v2-done
+  states:
+  - name: idle
+    label: Avatar, name, subtitle, 6-digit PIN, hint and Unlock button (biometric button first when the profile is enrolled)
+  - name: busy
+    label: Inputs disabled, spinner in the Unlock button, progress label in the feedback line
+  - name: error
+    label: Danger border and one shake per failed attempt, message in the feedback line
+  - name: lockout
+    label: Countdown in the feedback line, inputs disabled until it expires
+  - name: success
+    label: Avatar turns into a check, Unlocked in the feedback line, then fade and scale out
+  - name: switch
+    label: Profile switch list below the form when more than one profile exists
+  - name: inline
+    label: Compact variant for Home, the first-run modal and the Mail/News/Drive/Notes gates
+- id: deprecated.lock_panel_v039
+  layer: molecule
+  classes:
   - .lock-profile-row
   - .lock-avatar
   - .lock-profile-meta
@@ -1820,23 +1960,12 @@ components:
   - .lock-switch-list
   - .lock-switch-item
   - .lock-switch-badge
-  - .lock-startup-links
-  - .lock-link
-  - .is-error
-  - .shake
-  - .is-lockout
   prototype: docs/design/v2/lock-screen-v1.html#region-lock
   owner: security
-  status: v2-done
+  status: deprecated
   states:
-  - name: locked
-    label: Full-window opaque lock screen with PIN input and biometric unlock
-  - name: error
-    label: Inline PIN validation error with shake animation
-  - name: lockout
-    label: Active rate-limit countdown disabling PIN input
-  - name: startup
-    label: Cold start lock with Browse without a profile, Create profile, and Import profile
+  - name: replaced
+    label: Replaced in v0.7.10 by molecule.unlock_panel and atom.profile_avatar (one component for lock screen and unlock prompts)
 - id: molecule.lock_soon_bar
   layer: molecule
   classes:

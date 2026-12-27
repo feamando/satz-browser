@@ -28,6 +28,7 @@ import {
   state,
   type RailAccordionKey,
 } from "./state";
+import { renderProfileAvatar } from "./profile_avatar";
 import { renderStatusLine } from "./status";
 import { scheduleWebviewLayoutSync } from "./tabs";
 import type { BookmarkItem, Conversation } from "./types";
@@ -53,6 +54,8 @@ export interface RailActions {
   onOpenBrainView?: () => void;
   /** v0.41: rail menu item "History". */
   onOpenHistoryView?: () => void;
+  /** v0.43: opens Settings > Profiles at the photo control. */
+  onOpenProfilePhotoSettings?: () => void;
   onOpenCommandBar?: () => void;
   onOpenProfileUnlock?: () => void;
   onLockProfile?: () => void;
@@ -205,6 +208,14 @@ export function renderRail(actions: RailActions): void {
       : !hasProfiles
         ? "D"
         : "L";
+  // v0.43: the rail button goes through the shared renderer (photo when the active profile has one, else the initial).
+  const activeProfileItem = isUnlocked
+    ? profile?.profiles.find((p) => p.id === profile?.active_profile?.id) ?? profile?.active_profile ?? null
+    : null;
+  const railAvatarHtml = activeProfileItem
+    ? renderProfileAvatar(activeProfileItem, "s", { fallbackName: avatarInitial, extraClass: "prof-avatar" })
+    : renderProfileAvatar(null, "s", { fallbackName: avatarInitial, extraClass: "prof-avatar" });
+  const canEditPhoto = isUnlocked && !guestActive;
 
   const totalMailUnread =
     state.mailAccounts.length > 0
@@ -569,6 +580,16 @@ export function renderRail(actions: RailActions): void {
                   `
                   : ""
               }
+              ${
+                canEditPhoto && actions.onOpenProfilePhotoSettings
+                  ? `
+                    <button class="menu-item" type="button" data-prof-action="change-photo">
+                      ${icon("image", "ico-sm")}
+                      <span>${escapeHtml(activeProfileItem?.has_avatar ? t("profile.avatar.change_photo") : t("profile.avatar.add_photo"))}</span>
+                    </button>
+                  `
+                  : ""
+              }
               <button class="menu-item" type="button" data-prof-action="toggle-lock" ${state.profileUnlocking ? "disabled" : ""}>
                 ${icon("lock", "ico-sm")}
                 <span>${escapeHtml(state.profileUnlocking ? t("profile.unlocking_short") : isUnlocked ? t("rail.lock_profile") : !hasProfiles ? t("settings.setup_profile_btn") : t("rail.unlock_profile"))}</span>
@@ -672,7 +693,7 @@ export function renderRail(actions: RailActions): void {
           title="${escapeHtml(state.profileUnlocking ? (state.profileUnlockLabel || t("profile.unlocking_progress")) : t("rail.profile_title", { name: profileName }))}"
           aria-expanded="${state.profileMenuOpen ? "true" : "false"}"
         >
-          ${state.profileUnlocking ? `<span class="satz-spinner" aria-hidden="true"></span>` : `<span class="avatar">${escapeHtml(avatarInitial)}</span>`}
+          ${state.profileUnlocking ? `<span class="satz-spinner" aria-hidden="true"></span>` : railAvatarHtml}
         </button>
       </div>
     `;
@@ -1002,6 +1023,8 @@ function bindRailEvents(container: HTMLElement, actions: RailActions): void {
         actions.onInstallAppUpdate?.();
       } else if (action === "history") {
         actions.onOpenHistoryView?.();
+      } else if (action === "change-photo") {
+        actions.onOpenProfilePhotoSettings?.();
       } else if (action === "replay-tour") {
         actions.onReplayOnboardingTour?.();
       } else if (action === "toggle-lock") {

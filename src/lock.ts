@@ -14,6 +14,7 @@ import { resetOnboardingV2ForLock } from "./onboarding_v2";
 import {
   formatLockReasonLabel,
   paintLockScreenWordmark,
+  refreshLockScreenDeviceAuth,
   registerLockScreenCallbacks,
   renderLockScreen,
   renderLockSoonBar,
@@ -22,6 +23,8 @@ import {
 } from "./lock_screen";
 import { t } from "./i18n";
 import { capturePendingNoteSave, type PendingNoteSaveSnapshot, updateNotesSaveStatusPill } from "./notes_v2";
+import { pruneProfileAvatarCacheOnLock } from "./profile_avatar";
+import { clearPendingCreatePhotos } from "./profile_photo_ui";
 import {
   createInitialLockState,
   isAppLocked,
@@ -644,6 +647,9 @@ export function enterLockedState(reason: LockReason): void {
   // v0.41: drop the suggestion snapshot, remote cache, address snapshot image and History view.
   clearHistorySuggestCaches();
   resetHistoryViewForLock();
+  // v0.43: photos whose "Show my photo on the lock screen" option is off leave the in-memory cache on lock.
+  pruneProfileAvatarCacheOnLock(profiles);
+  clearPendingCreatePhotos();
 
   setShellInert(true);
   clearTransientBodyOverlays();
@@ -657,6 +663,11 @@ export function enterLockedState(reason: LockReason): void {
   const pinInput = document.getElementById("lock-pin-input") as HTMLInputElement | null;
   if (pinInput && !pinInput.disabled && !wasLocked) {
     pinInput.focus();
+  }
+  // Touch ID / Windows Hello: re-read every profile's enrollment for this lock (all reasons, incl. startup), so the
+  // biometric button and the auto-prompt never depend on a partial refresh from elsewhere. Never prunes.
+  if (!wasLocked || reason === "startup") {
+    void refreshLockScreenDeviceAuth();
   }
 
   if (!wasLocked && hooks) {

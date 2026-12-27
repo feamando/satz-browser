@@ -1,8 +1,13 @@
 import { startDitherLoaderAnimation } from "./design-system/brand";
 import { icon, type IconName } from "./design-system/icons";
-import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { formatLocaleDateLine, t, tCount } from "./i18n";
 import { bindOnboardingHomeCards, renderOnboardingHomeCardsHtml } from "./onboarding_v2";
+import {
+  bindPromptUnlockPanel,
+  preferredPromptProfileId,
+  promptErrorText,
+  renderPromptUnlockPanelHtml,
+} from "./unlock_panel";
 import {
   bindProfileUploadSectionEvents,
   renderProfileUploadSectionHtml,
@@ -1135,35 +1140,10 @@ export function renderBigBarHtml(
   `;
 }
 
-// v0.23 device unlock: preferred profile (an enrolled one first) and a Touch ID / Windows Hello button bound to a
-// profile <select>, hidden whenever the selected profile has no device enrollment.
+// v0.23 device unlock: preferred profile (an enrolled one first). The Touch ID / Windows Hello button itself lives
+// in the shared unlock panel (`unlock_panel.ts`).
 function preferredUnlockProfileId(profiles: Array<{ id: string }>): string {
-  const active = state.knowledge.profile?.active_profile_id ?? "";
-  const enrolled = profiles.find((p) => deviceUnlockReady(p.id));
-  return enrolled?.id || (profiles.some((p) => p.id === active) ? active : profiles[0]?.id || "");
-}
-
-function deviceUnlockButtonHtml(btnId: string, pid: string, disabledAttr: string): string {
-  return `<button id="${btnId}" class="btn" type="button" ${deviceUnlockReady(pid) ? "" : "hidden"} ${disabledAttr}>${escapeHtml(deviceUnlockLabel())}</button>`;
-}
-
-function bindDeviceUnlockButton(
-  root: ParentNode,
-  selectId: string,
-  btnId: string,
-  onUnlock: ((profileId: string) => void) | undefined
-): void {
-  const sel = root.querySelector(`#${selectId}`) as HTMLSelectElement | null;
-  const btn = root.querySelector(`#${btnId}`) as HTMLButtonElement | null;
-  if (!btn) return;
-  sel?.addEventListener("change", () => {
-    btn.hidden = !deviceUnlockReady(sel.value);
-  });
-  btn.addEventListener("click", () => {
-    if (state.profileUnlocking) return;
-    const pid = sel?.value || "";
-    if (pid && onUnlock) onUnlock(pid);
-  });
+  return preferredPromptProfileId(profiles);
 }
 
 export function renderStartScreen(
@@ -1218,42 +1198,13 @@ export function renderStartScreen(
         <div class="card-h">
           ${icon("lock", "ico-sm")}
           <b>${escapeHtml(t("profile.locked_title"))}</b>
-          <span class="end muted">${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_subtitle"))}</span>
         </div>
         ${
-          unlockBusy
-            ? `<div class="unlock-loading-row" role="status" aria-live="polite"><span class="satz-spinner" aria-hidden="true"></span><span>${escapeHtml(state.profileUnlockLabel || t("profile.unlocking_long"))}</span></div>`
-            : ""
-        }
-        ${
-          !unlockBusy && state.profileStatusMessage
+          !unlockBusy && state.profileStatusMessage && !promptErrorText()
             ? `<div class="${renderBannerClass(state.profileStatusMessage)}">${escapeHtml(state.profileStatusMessage)}</div>`
             : ""
         }
-        <div class="form-row">
-          <select id="start-unlock-profile-select" class="select" ${unlockDisabledAttr}>
-            ${profilesList
-              .map(
-                (p) =>
-                  `<option value="${escapeHtml(p.id)}" ${p.id === startUnlockDefaultPid ? "selected" : ""}>${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`
-              )
-              .join("")}
-          </select>
-          <input
-            id="start-unlock-pin-input"
-            class="input pin"
-            type="password"
-            inputmode="numeric"
-            maxlength="6"
-            spellcheck="false"
-            autocorrect="off"
-            autocapitalize="off"
-            placeholder="${escapeHtml(t("profile.pin_placeholder"))}"
-            ${unlockDisabledAttr}
-          />
-          <button id="start-unlock-profile-btn" class="btn btn--primary" type="button" ${unlockDisabledAttr}>${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
-          ${deviceUnlockButtonHtml("start-unlock-device-btn", startUnlockDefaultPid, unlockDisabledAttr)}
-        </div>
+        ${renderPromptUnlockPanelHtml("start-unlock", "inline", { subtitle: t("profile.unlock_subtitle"), defaultProfileId: startUnlockDefaultPid })}
         <div class="sep"></div>
         <div class="section">
           <div class="muted">${escapeHtml(t("profile.or_create_new"))}</div>
@@ -1357,35 +1308,16 @@ export function renderStartScreen(
     () => renderStartScreen(container, actions, false)
   );
 
-  const startPinInput = container.querySelector(
-    "#start-unlock-pin-input"
-  ) as HTMLInputElement | null;
-  if (autoFocusInput && !isUnlocked && startPinInput) {
-    startPinInput.focus();
+  if (!isUnlocked && profilesList.length > 0) {
+    bindPromptUnlockPanel(
+      container,
+      "start-unlock",
+      "inline",
+      { subtitle: t("profile.unlock_subtitle"), defaultProfileId: startUnlockDefaultPid },
+      { onUnlockProfile: actions.onUnlockProfile, onUnlockProfileKeychain: actions.onUnlockProfileKeychain },
+      { autoFocus: autoFocusInput && !unlockBusy }
+    );
   }
-
-  const triggerStartUnlock = () => {
-    if (state.profileUnlocking) return;
-    const sel = container.querySelector(
-      "#start-unlock-profile-select"
-    ) as HTMLSelectElement | null;
-    const pid = sel?.value || profilesList[0]?.id || "";
-    const pin = startPinInput?.value.trim() ?? "";
-    if (pid && pin && actions.onUnlockProfile) {
-      actions.onUnlockProfile(pid, pin);
-    }
-  };
-
-  container
-    .querySelector("#start-unlock-profile-btn")
-    ?.addEventListener("click", triggerStartUnlock);
-  bindDeviceUnlockButton(container, "start-unlock-profile-select", "start-unlock-device-btn", actions.onUnlockProfileKeychain);
-  startPinInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      triggerStartUnlock();
-    }
-  });
 
   const triggerStartCreate = () => {
     if (state.profileUnlocking) return;
@@ -1972,12 +1904,12 @@ export function renderProfileUnlockOverlay(actions: {
         <button id="profile-modal-dismiss-btn" class="btn btn--ghost btn--s end" type="button" ${disabledAttr}>${escapeHtml(t("profile.skip"))}</button>
       </div>
       ${
-        unlockBusy
+        unlockBusy && profilesList.length === 0
           ? `<div class="unlock-loading-row" role="status" aria-live="polite"><span class="satz-spinner" aria-hidden="true"></span><span>${escapeHtml(state.profileUnlockLabel || t("profile.unlocking_long"))}</span></div>`
           : ""
       }
       ${
-        !unlockBusy && state.profileStatusMessage
+        !unlockBusy && state.profileStatusMessage && !(profilesList.length > 0 && promptErrorText())
           ? `<div class="${renderBannerClass(state.profileStatusMessage)}">${escapeHtml(state.profileStatusMessage)}</div>`
           : ""
       }
@@ -1985,31 +1917,7 @@ export function renderProfileUnlockOverlay(actions: {
         profilesList.length > 0
           ? `
             <div class="section">
-              <div class="muted">${escapeHtml(t("profile.unlock_modal_hint"))}</div>
-              <div class="form-row">
-                <select id="profile-modal-select" class="select" ${disabledAttr}>
-                  ${profilesList
-                    .map(
-                      (p) =>
-                        `<option value="${escapeHtml(p.id)}" ${p.id === modalUnlockDefaultPid ? "selected" : ""}>${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`
-                    )
-                    .join("")}
-                </select>
-                <input
-                  id="profile-modal-pin"
-                  class="input pin"
-                  type="password"
-                  inputmode="numeric"
-                  maxlength="6"
-                  spellcheck="false"
-                  autocorrect="off"
-                  autocapitalize="off"
-                  placeholder="${escapeHtml(t("profile.pin_placeholder"))}"
-                  ${disabledAttr}
-                />
-                <button id="profile-modal-unlock-btn" class="btn btn--primary" type="button" ${disabledAttr}>${escapeHtml(unlockBusy ? t("profile.unlocking_short") : t("profile.unlock_btn"))}</button>
-                ${deviceUnlockButtonHtml("profile-modal-device-btn", modalUnlockDefaultPid, disabledAttr)}
-              </div>
+              ${renderPromptUnlockPanelHtml("profile-modal", "inline", { subtitle: t("profile.unlock_modal_hint"), defaultProfileId: modalUnlockDefaultPid })}
             </div>
             <div class="sep"></div>
           `
@@ -2048,7 +1956,7 @@ export function renderProfileUnlockOverlay(actions: {
   `;
 
   const pinEl = overlay.querySelector(
-    "#profile-modal-pin"
+    "#profile-modal-pin-input"
   ) as HTMLInputElement | null;
   const createNameEl = overlay.querySelector(
     "#profile-modal-create-name"
@@ -2068,27 +1976,17 @@ export function renderProfileUnlockOverlay(actions: {
       actions.onDismissProfilePrompt?.();
     });
 
-  const doUnlock = () => {
-    if (state.profileUnlocking) return;
-    const sel = overlay?.querySelector(
-      "#profile-modal-select"
-    ) as HTMLSelectElement | null;
-    const pid = sel?.value || profilesList[0]?.id || "";
-    const pin = pinEl?.value.trim() ?? "";
-    if (pid && pin && actions.onUnlockProfile) {
-      actions.onUnlockProfile(pid, pin);
-    }
-  };
-
-  overlay
-    .querySelector("#profile-modal-unlock-btn")
-    ?.addEventListener("click", doUnlock);
-  bindDeviceUnlockButton(overlay, "profile-modal-select", "profile-modal-device-btn", actions.onUnlockProfileKeychain);
+  if (profilesList.length > 0) {
+    bindPromptUnlockPanel(
+      overlay,
+      "profile-modal",
+      "inline",
+      { subtitle: t("profile.unlock_modal_hint"), defaultProfileId: modalUnlockDefaultPid },
+      { onUnlockProfile: actions.onUnlockProfile, onUnlockProfileKeychain: actions.onUnlockProfileKeychain }
+    );
+  }
   pinEl?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      doUnlock();
-    } else if (e.key === "Escape") {
+    if (e.key === "Escape") {
       e.preventDefault();
       if (!state.profileUnlocking) {
         actions.onDismissProfilePrompt?.();

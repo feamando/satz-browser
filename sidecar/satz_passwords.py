@@ -418,6 +418,8 @@ PORTABLE_BUNDLE_V2_AAD = b"satz-profile-export-v2"
 VAULT_META_TS_PREFIX = "# @satz-meta-ts "
 VAULT_V2_FORMAT = "satz-vault/2"
 VAULT_V1_BACKUP_NAME = "vault.v1.bak.enc"
+#: v0.43 profile pictures: plaintext WebP files in `profiles/<id>/`, outside the vault (see satz_profile_avatar).
+AVATAR_FILENAMES: dict[int, str] = {256: "avatar.webp", 64: "avatar_64.webp"}
 PSL_DAT_PATH = Path(__file__).resolve().parent / "data" / "public_suffix_list.dat"
 
 _NON_LOGIN_OAUTH_PREFIXES = frozenset({"GOOGLE_OAUTH", "ONEDRIVE_OAUTH"})
@@ -2022,6 +2024,55 @@ class ProfilePasswordManager:
             return None
         return self.get_profile_dir(pid) / ".env"
 
+    def _avatar_public_fields(self, entry: dict[str, Any], pid: str, is_active: bool) -> dict[str, Any]:
+        """v0.43: `has_avatar` / `avatar_version` only when the picture may be shown (lock-screen option on, or active)."""
+        meta = entry.get("avatar") if isinstance(entry.get("avatar"), dict) else {}
+        show = bool(meta.get("show_on_lock_screen", True))
+        version = str(meta.get("version") or "")
+        visible = bool(version) and (show or is_active)
+        if visible and (not pid or not (self.profiles_dir / pid / AVATAR_FILENAMES[256]).is_file()):
+            visible = False
+        return {
+            "has_avatar": visible,
+            "avatar_version": version if visible else None,
+            "avatar_on_lock_screen": show,
+        }
+
+    def has_profile(self, profile_id: str) -> bool:
+        clean = str(profile_id or "").strip()
+        if not clean:
+            return False
+        with self.lock:
+            return any(str(p.get("id") or "") == clean for p in self._load_registry().get("profiles", []))
+
+    def get_profile_avatar_meta(self, profile_id: str) -> dict[str, Any] | None:
+        """v0.43: the registry `avatar` dict (`version`, `updated_at`, `show_on_lock_screen`, `settings_updated_at`)."""
+        clean = str(profile_id or "").strip()
+        with self.lock:
+            for p in self._load_registry().get("profiles", []):
+                if str(p.get("id") or "") == clean:
+                    meta = p.get("avatar")
+                    return dict(meta) if isinstance(meta, dict) else None
+        return None
+
+    def update_profile_avatar_meta(self, profile_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        """v0.43: merges `updates` into the registry `avatar` dict and saves the registry. Returns the new dict."""
+        clean = str(profile_id or "").strip()
+        allowed = {"version", "updated_at", "show_on_lock_screen", "settings_updated_at"}
+        with self.lock:
+            reg = self._load_registry()
+            target = next((p for p in reg.get("profiles", []) if str(p.get("id") or "") == clean), None)
+            if target is None:
+                raise ValueError("Profile not found.")
+            meta = dict(target.get("avatar")) if isinstance(target.get("avatar"), dict) else {}
+            for key, val in (updates or {}).items():
+                if key in allowed:
+                    meta[key] = val
+            meta.setdefault("show_on_lock_screen", True)
+            target["avatar"] = meta
+            self._save_registry(reg)
+            return dict(meta)
+
     def list_profiles(self) -> dict[str, Any]:
         did_lock = False
         with self.lock:
@@ -2053,6 +2104,7 @@ class ProfilePasswordManager:
                     "is_active": is_act,
                     "failed_attempts": int(p.get("failed_attempts") or 0),
                     "retry_after_seconds": retry_after,
+                    **self._avatar_public_fields(p, pid, is_act),
                 }
                 profiles_public.append(item)
                 if is_act:

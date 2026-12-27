@@ -74,6 +74,7 @@ function parseArgs(argv) {
     else if (a === "--check-feed-v2") opts.checkFeedV2 = true;
     else if (a === "--check-history-suggest") opts.checkHistorySuggest = true;
     else if (a === "--check-onboarding") opts.checkOnboarding = true;
+    else if (a === "--check-profile-avatar") opts.checkProfileAvatar = true;
     else if (a === "--vp") { const v = argv[++i]; opts.viewports = opts.viewports.filter((x) => x.name === v); }
     else if (a === "--theme") { const th = argv[++i]; opts.themes = opts.themes.filter((x) => x === th); }
   }
@@ -1378,6 +1379,15 @@ async function run() {
     }
     console.log(JSON.stringify(lockReport, null, 2));
     if (!lockReport.ok) process.exitCode = 1;
+    return;
+  }
+  if (opts.checkProfileAvatar) {
+    const avReport = await runProfileAvatarProbe({ chromeBin, opts });
+    if (opts.out) {
+      fs.writeFileSync(opts.out, JSON.stringify(avReport, null, 2) + "\n", "utf-8");
+    }
+    console.log(JSON.stringify(avReport, null, 2));
+    if (!avReport.ok) process.exitCode = 1;
     return;
   }
   if (opts.checkOnboarding) {
@@ -2887,7 +2897,7 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
     await clickSel('[data-prof-action="toggle-lock"]');
     screens.push(await auditScreen("12_profile_modals", "Profile unlock and create modals", ".profile-modal"));
     await evalJs(`(() => {
-      const pin = document.getElementById("profile-modal-pin");
+      const pin = document.getElementById("profile-modal-pin-input");
       if (pin) { pin.value = "1234"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
       document.getElementById("profile-modal-unlock-btn")?.click();
     })()`);
@@ -3987,6 +3997,17 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       });
       return;
     }
+    if (reqUrl === "/profile/onboarding") {
+      // v0.42 per-profile record: makes loadProfileOnboardingState refresh device status for the unlocked profile
+      // only (the v0.7.9 regression pruned every other profile's Touch ID enrollment here).
+      jsonRes(res, {
+        ok: true,
+        available: true,
+        exists: true,
+        onboarding: { version: 1, completed: ["ob.profile.create", "ob.unlock"], skipped: [], checklist: {}, tour: "done", completed_at: nowSec },
+      });
+      return;
+    }
     if (reqUrl === "/profile/autolock") {
       if (req.method === "POST") {
         let b = "";
@@ -4268,10 +4289,12 @@ async function runLockScreenProbe({ chromeBin, opts }) {
           if (cmd === "notifications_unread_count" || cmd === "notifications_set_active_profile") return 1;
           if (cmd === "notifications_list") return { items: [{ id: "n-1", profile_id: "prof-1", title: "Payroll Wire Transfer", body: "Secret notif", origin: "https://mail.example", source_kind: "mail", is_read: false, created_at: ${JSON.stringify(nowIso)} }], next_cursor: null, has_more: false, unread_count: 1 };
           if (cmd === "device_auth_status") {
-            const p = args?.profileId || "prof-1";
-            return { available: true, enrolled: p === "prof-1", label: "Touch ID" };
+            // v0.7.10: a platform-only query (profileId null) reports enrolled false, like the real host.
+            const p = args?.profileId || "";
+            return { available: true, enrolled: p === "prof-1", kind: "touch_id", reason: "" };
           }
-          if (cmd === "device_unlock") { window.__lp.bioCalls += 1; return { unlocked: false, code: "cancelled" }; }
+          // The real host rejects on cancel; it never resolves with a PIN-less object.
+          if (cmd === "device_unlock") { window.__lp.bioCalls += 1; throw "device_auth_cancelled"; }
           if (cmd === "lock_monitor_config_set" || cmd === "lock_monitor_config_get") return args?.config ?? {};
           if (cmd === "lock_app") {
             const reason = args?.reason || "manual";
@@ -4363,8 +4386,16 @@ async function runLockScreenProbe({ chromeBin, opts }) {
         await new Promise((r) => setTimeout(r, 10));
       }
       const paintMs = Number((performance.now() - t0).toFixed(2));
+      const enterAnimated = Boolean(document.querySelector("#region-lock.lock-screen--enter #lock-panel.unlock-panel--enter"));
+      // v0.39 rule kept in v0.7.10: never pop the OS prompt right after a manual lock (focus, key or mouse drift).
       window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, movementX: 6, movementY: 2 }));
+      document.getElementById("lock-card")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
       await new Promise((r) => setTimeout(r, 60));
+      for (let i = 0; i < 40; i++) {
+        if (document.getElementById("lock-bio-btn")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
       const shellText = document.getElementById("region-shell")?.innerText || "";
       const seededLeak = ["Secret Trip Thread", "Secret Chat Answer", "Alpine Secret Gear", "Payroll Wire Transfer", "secret.alpha.example"].some((s) => shellText.includes(s));
       return {
@@ -4376,7 +4407,10 @@ async function runLockScreenProbe({ chromeBin, opts }) {
         seededLeak,
         roleDialog: document.getElementById("region-lock")?.getAttribute("role") === "dialog",
         noSkip: !document.getElementById("region-lock")?.innerText.toLowerCase().includes("skip"),
-        bioPromptedOnce: window.__lp.bioCalls === 1,
+        manualNoAutoPrompt: window.__lp.bioCalls === 0,
+        bioButtonOnManual: Boolean(document.getElementById("lock-bio-btn")),
+        sharedPanel: Boolean(document.querySelector("#region-lock #lock-panel.unlock-panel.unlock-panel--screen #lock-avatar .profile-avatar")),
+        enterAnimated,
       };
     })()`);
 
@@ -4391,6 +4425,7 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       pin.dispatchEvent(new Event("input", { bubbles: true }));
       await new Promise((r) => setTimeout(r, 100));
       const wrong1 = document.getElementById("lock-feedback")?.textContent?.trim() || "";
+      const shakeOnWrong = Boolean(document.getElementById("lock-pin-input")?.classList.contains("shake"));
 
       const pin2 = document.getElementById("lock-pin-input");
       pin2.value = "999999";
@@ -4408,15 +4443,19 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       const pinOk = document.getElementById("lock-pin-input");
       pinOk.value = "123456";
       pinOk.dispatchEvent(new Event("input", { bubbles: true }));
-      for (let i = 0; i < 60; i++) {
+      let sawSuccess = false;
+      for (let i = 0; i < 240; i++) {
+        if (document.querySelector("#lock-panel.is-success")) sawSuccess = true;
         if (document.getElementById("region-lock")?.classList.contains("hidden")) break;
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 10));
       }
       await new Promise((r) => setTimeout(r, 120));
       const unlockToReadyClientMs = Number((performance.now() - tUnlock0).toFixed(2));
       return {
         stayedLockedOnEsc,
         wrong1HasErr: wrong1.length > 0,
+        shakeOnWrong,
+        sawSuccess,
         disabledDuringLockout,
         lockoutHasCountdown: /0:\\d\\d/.test(lockoutMsg),
         reenabledAfterLockout,
@@ -4506,7 +4545,7 @@ async function runLockScreenProbe({ chromeBin, opts }) {
         if (!document.getElementById("region-lock")?.classList.contains("hidden")) break;
         await new Promise((r) => setTimeout(r, 30));
       }
-      document.querySelector('[data-lock-select-profile="prof-2"]')?.click();
+      document.querySelector('[data-unlock-select-profile="prof-2"]')?.click();
       await new Promise((r) => setTimeout(r, 40));
       const pinW = document.getElementById("lock-pin-input");
       pinW.value = "654321";
@@ -4521,6 +4560,54 @@ async function runLockScreenProbe({ chromeBin, opts }) {
         notesListRestored,
         switchedToHome: Boolean(document.getElementById("start-view-root") || !document.getElementById("notes-body-editor")),
       };
+    })()`);
+
+    // 3c. v0.7.10 biometric: enrollment survives partial refreshes (onboarding record load for prof-2 used to
+    // prune prof-1), the button renders on an inactivity lock, and the auto-prompt fires on the first mouse movement
+    // (the window stays focused through an inactivity lock, so no focus event arrives), once per lock.
+    const bioRes = await evalJs(`(async () => {
+      const waitFor = async (fn, ms = 2400) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await new Promise((r) => setTimeout(r, 25)); } return Boolean(fn()); };
+      const lockNow = async (reason, token) => {
+        window.__lp.emitTauri("lock-imminent", { reason, token, budget_ms: 800 });
+        return await waitFor(() => !document.getElementById("region-lock")?.classList.contains("hidden"));
+      };
+      const unlockWith = async (pin) => {
+        await waitFor(() => { const x = document.getElementById("lock-pin-input"); return Boolean(x && !x.disabled); });
+        const el = document.getElementById("lock-pin-input");
+        el.value = pin;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        return await waitFor(() => document.getElementById("region-lock")?.classList.contains("hidden"));
+      };
+      const move = () => document.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, movementX: 5, movementY: 3 }));
+      // Active profile is prof-2 (not enrolled) after the previous step.
+      await new Promise((r) => setTimeout(r, 200));
+      const lockedA = await lockNow("inactivity", "bio-a");
+      await new Promise((r) => setTimeout(r, 150));
+      const bioAbsentForProf2 = !document.getElementById("lock-bio-btn");
+      document.querySelector('[data-unlock-select-profile="prof-1"]')?.click();
+      const bioAfterSwitch = await waitFor(() => Boolean(document.getElementById("lock-bio-btn")), 1500);
+      const calls0 = window.__lp.bioCalls;
+      move();
+      const autoPromptOnMove = await waitFor(() => window.__lp.bioCalls === calls0 + 1, 1500);
+      await new Promise((r) => setTimeout(r, 80));
+      move();
+      document.getElementById("lock-card")?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 120));
+      const oncePerLock = window.__lp.bioCalls === calls0 + 1;
+      const pinFocusedAfterCancel = document.activeElement?.id === "lock-pin-input";
+      const unlockedA = await unlockWith("123456");
+      // Plain inactivity lock while prof-1 is active: button + prompt on first movement.
+      await new Promise((r) => setTimeout(r, 200));
+      const lockedB = await lockNow("inactivity", "bio-b");
+      const bioOnAutolock = await waitFor(() => Boolean(document.getElementById("lock-bio-btn")), 1500);
+      const calls1 = window.__lp.bioCalls;
+      document.getElementById("lock-pin-input")?.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+      const digitDoesNotPrompt = window.__lp.bioCalls === calls1;
+      move();
+      const autoPromptOnAutolockMove = await waitFor(() => window.__lp.bioCalls === calls1 + 1, 1500);
+      const unlockedB = await unlockWith("123456");
+      return { lockedA, bioAbsentForProf2, bioAfterSwitch, autoPromptOnMove, oncePerLock, pinFocusedAfterCancel, unlockedA, lockedB, bioOnAutolock, digitDoesNotPrompt, autoPromptOnAutolockMove, unlockedB };
     })()`);
 
     // 4. Layout matrix (desktop-1200 / mobile-390 x light / dark x ltr / rtl + reduced-motion) while locked
@@ -4569,12 +4656,34 @@ async function runLockScreenProbe({ chromeBin, opts }) {
         await new Promise((r) => setTimeout(r, 40));
       }
       const startupLocked = !document.getElementById("region-lock")?.classList.contains("hidden");
+      let bioOnStartup = false;
+      for (let i = 0; i < 100; i++) {
+        if (document.getElementById("lock-bio-btn")) { bioOnStartup = true; break; }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const callsS = window.__lp.bioCalls;
+      window.dispatchEvent(new Event("focus"));
+      await new Promise((r) => setTimeout(r, 60));
+      const startupNoPromptOnFocus = window.__lp.bioCalls === callsS;
+      document.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, movementX: 4, movementY: 1 }));
+      let startupPromptOnMove = false;
+      for (let i = 0; i < 60; i++) {
+        if (window.__lp.bioCalls === callsS + 1) { startupPromptOnMove = true; break; }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      for (let i = 0; i < 40; i++) {
+        if (!document.getElementById("lock-guest-btn")?.disabled) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
       document.getElementById("lock-guest-btn")?.click();
       for (let i = 0; i < 40; i++) {
         if (document.getElementById("rail-guest-signin-btn")) break;
         await new Promise((r) => setTimeout(r, 40));
       }
       const guestSavedHidden = !document.body.innerText.includes("Secret Trip Thread") && !document.body.innerText.includes("Private Vault Bookmark");
+      // Guest Home: the unlock card is the same shared panel (inline variant), Touch ID offered for the enrolled profile.
+      const guestHomePanel = Boolean(document.querySelector("#start-unlock-panel.unlock-panel.unlock-panel--inline #start-unlock-avatar .profile-avatar"));
+      const guestHomeBio = Boolean(document.getElementById("start-unlock-bio-btn"));
       const inp = document.querySelector("#region-viewport .cmd-field input");
       if (inp) {
         inp.value = "https://guest.probe.example";
@@ -4589,7 +4698,7 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       document.getElementById("rail-guest-signin-btn")?.click();
       await new Promise((r) => setTimeout(r, 60));
       const deletedAfterReturn = window.__lp.invokes.some((x) => x.cmd === "delete_ephemeral_conversations");
-      return { startupLocked, guestSavedHidden, ephemCreated, deletedAfterReturn };
+      return { startupLocked, bioOnStartup, startupNoPromptOnFocus, startupPromptOnMove, guestSavedHidden, guestHomePanel, guestHomeBio, ephemCreated, deletedAfterReturn };
     })()`);
 
     await fetch(`${baseUrl}/__lock_probe/mode`, {
@@ -4618,10 +4727,15 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       !manualRes.seededLeak &&
       manualRes.roleDialog &&
       manualRes.noSkip &&
-      manualRes.bioPromptedOnce &&
+      manualRes.manualNoAutoPrompt &&
+      manualRes.bioButtonOnManual &&
+      manualRes.sharedPanel &&
+      manualRes.enterAnimated &&
       manualRes.paintMs < 150 &&
       pinLockoutRestoreRes.stayedLockedOnEsc &&
       pinLockoutRestoreRes.wrong1HasErr &&
+      pinLockoutRestoreRes.shakeOnWrong &&
+      pinLockoutRestoreRes.sawSuccess &&
       pinLockoutRestoreRes.disabledDuringLockout &&
       pinLockoutRestoreRes.lockoutHasCountdown &&
       pinLockoutRestoreRes.reenabledAfterLockout &&
@@ -4636,9 +4750,15 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       replayAndSwitchRes.notesListRestored &&
       notesPlainUnlockRes.notesAfterPlainUnlock &&
       replayAndSwitchRes.switchedToHome &&
+      Object.values(bioRes).every(Boolean) &&
       matrixResults.every((x) => x.ok) &&
       coldGuestRes.startupLocked &&
+      coldGuestRes.bioOnStartup &&
+      coldGuestRes.startupNoPromptOnFocus &&
+      coldGuestRes.startupPromptOnMove &&
       coldGuestRes.guestSavedHidden &&
+      coldGuestRes.guestHomePanel &&
+      coldGuestRes.guestHomeBio &&
       coldGuestRes.ephemCreated &&
       coldGuestRes.deletedAfterReturn &&
       zeroProfRes.lockHidden &&
@@ -4656,6 +4776,7 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       warningNoteSwitchRes,
       replayAndSwitchRes,
       notesPlainUnlockRes,
+      bioRes,
       matrixCount: matrixResults.length,
       failedMatrix: matrixResults.filter((x) => !x.ok),
       coldGuestRes,
@@ -6578,6 +6699,528 @@ async function runOnboardingProbe({ chromeBin }) {
     report.timing = { timeToHomeDefaultsScriptedMs: v2.defaults.scriptedMs, timeToHomeDefaultsWallMs: v2.defaults.wallMs, fullFlowWallMs: v2.timeToHomeFullMs };
     report.cspViolations = await safe(`window.__ob?.cspViolations || []`);
     report.ok = Boolean(report.m1?.ok) && Boolean(report.v2?.ok) && (report.cspViolations || []).length === 0;
+  } finally {
+    client?.close();
+    chrome.kill("SIGKILL");
+    await new Promise((r) => { chrome.once("exit", r); setTimeout(r, 400); });
+    server.closeAllConnections?.();
+    server.close();
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+  return report;
+}
+
+// v0.43 Profile pictures probe (`--check-profile-avatar`): photo in the rail, Settings > Profiles, the lock screen and
+// its unlock panel and switch list; initial fallback when there is no photo, when the lock-screen option is off and the
+// app is locked, and when the image fails; no request for a hidden photo; client and sidecar upload errors; crop
+// dialog (dialog pattern, labelled slider); remove; the optional photo in ob.profile.create (posted after create,
+// a refusal never blocks creation); 390/1200, light/dark, LTR/RTL and reduced motion.
+async function runProfileAvatarProbe({ chromeBin }) {
+  const nowIso = new Date().toISOString();
+  const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  const BROKEN_URL = "data:image/png;base64,AAAA";
+  let verSeq = 1;
+  const newVersion = () => (String(verSeq++).padStart(4, "0") + "abcdef0123456789").slice(0, 16);
+  const baseProfiles = () => [
+    { id: "prof-1", name: "Alex Mercer", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0, avatar: { version: newVersion(), show: true } },
+    { id: "prof-2", name: "Work Sandbox", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0, avatar: { version: newVersion(), show: true } },
+    { id: "prof-3", name: "Kai Broken", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0, avatar: { version: newVersion(), show: true, broken: true } },
+  ];
+  const mock = { profiles: baseProfiles(), unlocked: true, activeProfileId: "prof-1", lockReason: null, refuse: null, avatarReq: [], avatarPosts: [], order: [], onboardingRecord: null };
+  const visible = (p) => Boolean(p.avatar?.version) && (p.avatar.show || (mock.unlocked && p.id === mock.activeProfileId));
+  const profList = () => mock.profiles.map((p) => {
+    const vis = visible(p);
+    const { avatar, ...rest } = p;
+    return { ...rest, is_active: mock.unlocked && p.id === mock.activeProfileId, failed_attempts: 0, retry_after_seconds: 0, has_avatar: vis, avatar_version: vis ? avatar.version : null, avatar_on_lock_screen: avatar ? avatar.show !== false : true };
+  });
+  const profPayload = () => {
+    const list = profList();
+    return { profiles: list, active_profile_id: mock.unlocked ? mock.activeProfileId : null, unlocked: mock.unlocked, active_profile: mock.unlocked ? list.find((x) => x.id === mock.activeProfileId) ?? null : null, lock_reason: mock.unlocked ? null : mock.lockReason, locked_at: null };
+  };
+  const avatarView = (p, size) => {
+    const vis = p && visible(p);
+    return { profile_id: p?.id ?? "", has_avatar: Boolean(vis), avatar_version: vis ? p.avatar.version : null, show_on_lock_screen: p?.avatar ? p.avatar.show !== false : true, size, mime: "image/webp", data_url: vis ? (p.avatar.broken ? BROKEN_URL : PNG_URL) : null };
+  };
+  const jsonRes = (res, data, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(data)); };
+  const readBody = (req) => new Promise((resolve) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { try { resolve(JSON.parse(b || "{}")); } catch { resolve({}); } }); });
+  const sse = (res, payload) => { res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" }); res.write(`data: ${JSON.stringify(payload)}\n\n`); res.end(); };
+  const REASON_STATUS = { too_large: 413 };
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    const p = u.pathname;
+    if (p === "/__av_probe/mode" && req.method === "POST") {
+      const b = await readBody(req);
+      if (b.reset) { mock.profiles = baseProfiles(); mock.avatarReq = []; mock.avatarPosts = []; mock.order = []; mock.onboardingRecord = null; }
+      if (b.noProfiles) mock.profiles = [];
+      for (const k of ["unlocked", "activeProfileId", "lockReason", "refuse"]) if (k in b) mock[k] = b[k];
+      jsonRes(res, { ok: true });
+      return;
+    }
+    if (p === "/__av_probe/state") { jsonRes(res, { ...mock, list: profList() }); return; }
+    if (p === "/profile/avatar" && req.method === "GET") {
+      const pid = u.searchParams.get("profile_id") || (mock.unlocked ? mock.activeProfileId : "");
+      const size = Number(u.searchParams.get("size") || 256) <= 64 ? 64 : 256;
+      mock.avatarReq.push({ kind: "one", pid, size, unlocked: mock.unlocked });
+      const prof = mock.profiles.find((x) => x.id === pid);
+      if (!prof) { jsonRes(res, { ok: false, error: "Profile not found." }, 404); return; }
+      jsonRes(res, { ok: true, ...avatarView(prof, size) });
+      return;
+    }
+    if (p === "/profile/avatars") {
+      const size = Number(u.searchParams.get("size") || 64) <= 64 ? 64 : 256;
+      mock.avatarReq.push({ kind: "all", size, unlocked: mock.unlocked });
+      const out = {};
+      for (const prof of mock.profiles) { const v = avatarView(prof, size); if (v.has_avatar) out[prof.id] = { avatar_version: v.avatar_version, data_url: v.data_url }; }
+      jsonRes(res, { ok: true, size, avatars: out });
+      return;
+    }
+    if (p === "/profile/avatar" || p === "/profile/avatar/delete" || p === "/profile/avatar/settings") {
+      const b = await readBody(req);
+      mock.avatarPosts.push({ path: p, crop: b.crop ?? null, show: "show_on_lock_screen" in b ? b.show_on_lock_screen : undefined, hasData: typeof b.data_url === "string" && b.data_url.length > 10 });
+      mock.order.push(`POST ${p}`);
+      const prof = mock.profiles.find((x) => x.id === mock.activeProfileId);
+      if (!mock.unlocked || !prof) { jsonRes(res, { ok: false, reason: "locked", error: "unavailable (locked)" }, 403); return; }
+      if (p === "/profile/avatar") {
+        if (mock.refuse) { jsonRes(res, { ok: false, reason: mock.refuse, error: mock.refuse }, REASON_STATUS[mock.refuse] || 400); return; }
+        prof.avatar = { version: newVersion(), show: typeof b.show_on_lock_screen === "boolean" ? b.show_on_lock_screen : (prof.avatar?.show ?? true) };
+      } else if (p === "/profile/avatar/delete") {
+        prof.avatar = { version: null, show: prof.avatar?.show ?? true };
+      } else {
+        prof.avatar = { ...(prof.avatar || { version: null }), show: Boolean(b.show_on_lock_screen) };
+      }
+      jsonRes(res, { ok: true, ...avatarView(prof, 256), profiles: profPayload() });
+      return;
+    }
+    if (p === "/health") {
+      jsonRes(res, { ok: true, online: true, ready: true, version: "0.7.9", profile_unlocked: mock.unlocked, profile: { unlocked: mock.unlocked, active_profile_id: mock.unlocked ? mock.activeProfileId : null, lock_reason: mock.unlocked ? null : mock.lockReason }, models: [{ id: "planck3 (web)", state: "ready" }], mail: { unlocked: mock.unlocked, accounts_count: 0, inbox_unread: 0 }, news: { clusters: 0, followed_stories: 0, topics: 0 }, drives: { total_files: 0, indexed_docs: 0 }, notes: { total_notes: 0 } });
+      return;
+    }
+    if (p === "/knowledge") {
+      jsonRes(res, { pause_learning: false, queue_len: 0, top_domains: [], top_topics: [], passages: [], this_week: [], bookmarks_indexed: [], brain: { brain_dir: "~/.satz/brain", brain_md: "", entity_count: 0, locked: !mock.unlocked, entities: [] }, profile: profPayload(), vault: { backend: "keychain", locked: !mock.unlocked, services: [] } });
+      return;
+    }
+    if (p === "/profile/create") {
+      const b = await readBody(req);
+      const id = `prof-new-${mock.profiles.length + 1}`;
+      mock.order.push("POST /profile/create");
+      mock.profiles.push({ id, name: b.name || "New", created_at: nowIso, last_active_at: nowIso, credential_services_count: 0, avatar: null });
+      mock.unlocked = true;
+      mock.activeProfileId = id;
+      mock.lockReason = null;
+      mock.onboardingRecord = { version: 2, completed: ["ob.profile.create"], skipped: [], checklist: {}, tour: "", completed_at: 0 };
+      sse(res, { done: true, ok: true, ...profPayload() });
+      return;
+    }
+    if (p === "/profile/unlock") {
+      const b = await readBody(req);
+      if (b.pin === "123456") { mock.unlocked = true; mock.activeProfileId = b.profile_id || "prof-1"; mock.lockReason = null; sse(res, { done: true, ok: true, ...profPayload() }); }
+      else sse(res, { done: true, ok: false, error: "Incorrect PIN." });
+      return;
+    }
+    if (p === "/profile/lock") {
+      const b = await readBody(req);
+      mock.unlocked = false;
+      mock.lockReason = b.reason || "manual";
+      jsonRes(res, { ok: true, lock_reason: mock.lockReason });
+      return;
+    }
+    if (p === "/profile/autolock") { jsonRes(res, { ok: true, autolock_minutes: 30, backstop_minutes: 35, lock_on_sleep: true, keep_unlocked_media: true }); return; }
+    if (p === "/profile/onboarding") {
+      if (req.method === "POST") { const b = await readBody(req); const rec = mock.onboardingRecord || { version: 2, completed: [], skipped: [], checklist: {}, tour: "", completed_at: 0 }; for (const id of b.completed || []) if (!rec.completed.includes(id)) rec.completed.push(id); for (const id of b.skipped || []) if (!rec.skipped.includes(id)) rec.skipped.push(id); mock.onboardingRecord = rec; jsonRes(res, { ok: true, onboarding: rec }); return; }
+      if (!mock.unlocked) { jsonRes(res, { ok: true, available: false, reason: "locked", onboarding: null }); return; }
+      const rec = mock.onboardingRecord || { version: 2, completed: ["ob.profile.create", "ob.unlock", "ob.language", "ob.models", "ob.privacy", "ob.import", "ob.interests"], skipped: [], checklist: {}, tour: "done", completed_at: 1 };
+      jsonRes(res, { ok: true, available: true, exists: true, schema_version: 2, onboarding: rec, checklist_ids: [] });
+      return;
+    }
+    if (p === "/models/config" || p === "/models/roles") { jsonRes(res, { ok: true, roles: { chat: "planck3 (web)" }, available_models: ["planck3 (web)"], providers: [], cloud_providers: [], local_models: { gemma_ready: false, custom_llms: [], downloads: [], hf_catalog: [] } }); return; }
+    if (p === "/routing/policy") { jsonRes(res, { ok: true, default_model: "planck3 (web)", stats: [], rules: [] }); return; }
+    if (p === "/doctor") { jsonRes(res, { roles: [] }); return; }
+    if (p === "/digest") { jsonRes(res, { entries: [] }); return; }
+    if (p === "/onboarding/topics") { jsonRes(res, { ok: true, topics: [] }); return; }
+    if (p.startsWith("/i18n")) { jsonRes(res, { ok: true, active_locale: "en", active_label: "English", active_dir: "ltr", default_model: "planck3 (web)", model_info: { model_id: "", local_only: true, provider_id: "", host: "", disclosure: "" }, target: { lang: "en", missing: 0, stale: 0 }, locales: [], job: { running: false }, entries: {} }); return; }
+    if (p === "/telemetry/summary") { jsonRes(res, { ok: true, total_events: 0, error_count: 0, pending_uploads: 0, dev_dir: "/tmp/satz-tel", instance: { instance_id: "probe-1", hosted_sync_enabled: false, hosted_endpoint: "" }, by_subsystem: [] }); return; }
+    if (p.startsWith("/mail") || p.startsWith("/notes") || p.startsWith("/evals") || p.startsWith("/telemetry") || p.startsWith("/passwords") || p.startsWith("/drives") || p.startsWith("/news") || p.startsWith("/providers") || p.startsWith("/content_translation") || p.startsWith("/audio") || p.startsWith("/feed") || p.startsWith("/history") || p.startsWith("/profile") || p.startsWith("/bookmarks") || p.startsWith("/onboarding")) {
+      jsonRes(res, { ok: true, unlocked: mock.unlocked, accounts: [], presets: [], items: [], logins: [], pending: [], primary: [], related: [], counts: {}, stories: [], topics: [], followed_stories: [], bundle: {}, languages: [], notes: [], entries: [], sources: [] });
+      return;
+    }
+    const relPath = p === "/" ? "/index.html" : p;
+    const diskPath = path.join(DIST_DIR, decodeURIComponent(relPath));
+    if (diskPath.startsWith(DIST_DIR) && fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
+      const ext = path.extname(diskPath);
+      const headers = { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" };
+      if (ext === ".html") headers["Content-Security-Policy"] = TARGET_MAIN_UI_CSP;
+      res.writeHead(200, headers);
+      fs.createReadStream(diskPath).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "satz-av-probe-"));
+  const debugPort = await new Promise((resolve) => { const tmp = http.createServer(); tmp.listen(0, "127.0.0.1", () => { const pt = tmp.address().port; tmp.close(() => resolve(pt)); }); });
+  const chrome = spawn(chromeBin, ["--headless=new", "--disable-gpu", "--no-sandbox", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`, "--window-size=1200,800", "about:blank"], { stdio: "ignore" });
+
+  const savedConvs = [
+    { id: "conv-mail", title: "Mail", origin: "mail", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+    { id: "conv-news", title: "News", origin: "news", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+    { id: "conv-notes", title: "Notes", origin: "notes", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+    { id: "conv-settings", title: "Settings", origin: "settings", pinned: true, status: "active", created_at: nowIso, last_active_at: nowIso, source_count: 0, ephemeral: false },
+  ];
+  const initScript = `(() => {
+    let cfg = {};
+    try { cfg = JSON.parse(localStorage.getItem("__av_probe_cfg") || "{}"); } catch {}
+    for (const [k, v] of Object.entries(cfg.ls || {})) { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); }
+    let cbId = 1, seq = 1;
+    const cbs = new Map(), listeners = new Map();
+    const dbConvs = ${JSON.stringify(savedConvs)};
+    window.__av = { cspViolations: [] };
+    window.addEventListener("securitypolicyviolation", (e) => window.__av.cspViolations.push(e.violatedDirective));
+    window.__av.emit = (ev, pl) => { for (const h of listeners.get(ev) || []) { const e = cbs.get(h); if (e && typeof e.fn === "function") e.fn({ event: ev, payload: pl }); } };
+    window.__av.wait = async (fn, ms = 3000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { try { if (fn()) return true; } catch {} await new Promise((r) => setTimeout(r, 30)); } return false; };
+    window.__av.png = (w, h) => new Promise((resolve) => { const c = document.createElement("canvas"); c.width = w; c.height = h; const x = c.getContext("2d"); x.fillRect(0, 0, w / 2, h); c.toBlob((b) => resolve(new File([b], "photo.png", { type: "image/png" })), "image/png"); });
+    window.__av.pick = (sel, file) => { const inp = document.querySelector(sel); if (!inp) return false; const dt = new DataTransfer(); dt.items.add(file); inp.files = dt.files; inp.dispatchEvent(new Event("change", { bubbles: true })); return true; };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+      transformCallback(fn, once) { const id = cbId++; cbs.set(id, { fn, once }); return id; },
+      unregisterCallback(id) { cbs.delete(id); },
+      async invoke(cmd, args) {
+        if (cmd === "get_sidecar_config") return { base_url: ${JSON.stringify(baseUrl)}, token: "probe", verified: true };
+        if (cmd === "sync_tab_webviews") return null;
+        if (cmd === "list_conversations") { const sc = args?.scope || "saved"; return dbConvs.filter((c) => (sc === "guest" ? Boolean(c.ephemeral) : !c.ephemeral)); }
+        if (cmd === "create_conversation") { const c = { id: "conv-new-" + (seq++), title: args?.title || "new", origin: args?.origin || "chat", pinned: false, status: "active", created_at: ${JSON.stringify(nowIso)}, last_active_at: ${JSON.stringify(nowIso)}, source_count: 0, ephemeral: Boolean(args?.ephemeral) }; dbConvs.push(c); return c; }
+        if (cmd === "delete_ephemeral_conversations" || cmd === "keep_ephemeral_conversations") return 0;
+        if (cmd === "get_conversation" || cmd === "get_conversation_bundle") { const cid = args?.conversationId || args?.conversation_id; const c = dbConvs.find((x) => x.id === cid) || dbConvs[0]; return { conversation: c, tabs: [], sources: [], messages: [], history: [] }; }
+        if (cmd === "ensure_mail_conversation") return dbConvs[0];
+        if (cmd === "ensure_news_conversation") return dbConvs[1];
+        if (cmd === "ensure_notes_conversation") return dbConvs[2];
+        if (cmd.startsWith("ensure_")) return dbConvs[3];
+        if (cmd === "list_bookmarks") return [];
+        if (cmd === "notifications_settings_get") return { enabled: true, banners_enabled: true, os_enabled: false, badge_enabled: false, dnd_enabled: false, mail_enabled: true, mail_include_subject: true, system_enabled: true, retention_days: 30, os_permission_hint_dismissed: true };
+        if (cmd === "notifications_unread_count" || cmd === "notifications_set_active_profile" || cmd === "notifications_mark_read") return 0;
+        if (cmd === "notifications_list") return { items: [], next_cursor: null, has_more: false, unread_count: 0 };
+        if (cmd === "device_auth_status") return { available: false, enrolled: false, label: "Touch ID", kind: "touch_id" };
+        if (cmd === "lock_monitor_config_set" || cmd === "lock_monitor_config_get") return args?.config ?? {};
+        if (cmd === "lock_app") { const reason = args?.reason || "manual"; setTimeout(() => window.__av.emit("lock-imminent", { reason, token: "tok-" + (seq++), budget_ms: 800 }), 10); return true; }
+        if (cmd === "lock_monitor_ack_flush" || cmd === "lock_monitor_stay_unlocked" || cmd === "lock_monitor_set_locked") return true;
+        if (cmd === "get_audio_state") return { audible_tab_ids: [], audible_conversation_ids: [] };
+        if (cmd === "audio_check_capabilities") return { supported: false, reason: "probe" };
+        if (cmd.startsWith("plugin:event|listen")) { if (args?.event) { const arr = listeners.get(args.event) || []; arr.push(args.handler || 1); listeners.set(args.event, arr); } return args?.handler || 1; }
+        if (cmd.startsWith("plugin:app|version")) return "0.7.9";
+        return null;
+      },
+    };
+  })();`;
+
+  let client;
+  const report = { ok: false };
+  try {
+    const wsUrl = await waitForDevTools(debugPort);
+    client = new CdpClient(wsUrl);
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+    await client.send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
+    const evalJs = async (expression) => {
+      const r = await client.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || JSON.stringify(r.exceptionDetails));
+      return r.result?.value;
+    };
+    const safe = async (expr) => { try { return (await evalJs(expr)) ?? {}; } catch (e) { return { error: String(e?.message || e).slice(0, 300) }; } };
+    const setMode = async (patch) => { await fetch(`${baseUrl}/__av_probe/mode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) }); };
+    const getMock = async () => (await fetch(`${baseUrl}/__av_probe/state`)).json();
+    const pressKey = async (key, code, vk) => {
+      await client.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk });
+      await client.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk });
+    };
+    const boot = async (ls) => {
+      await client.navigateAndWait(`${baseUrl}/__blank`).catch(() => {});
+      await evalJs(`(() => { localStorage.clear(); localStorage.setItem("__av_probe_cfg", ${JSON.stringify(JSON.stringify({ ls }))}); })()`);
+      await client.navigateAndWait(`${baseUrl}/`);
+      await evalJs(`window.__av.wait(() => document.getElementById("region-rail") && (document.getElementById("onboarding-modal") || document.getElementById("rail-profile-btn")), 6000)`);
+      await new Promise((r) => setTimeout(r, 300));
+    };
+    const LS_EXISTING = { "onboarding.v2": "false", "satz.ui.onboardingTourDone": "1" };
+    const CROP_APPLY = `(async () => {
+      const shown = await window.__av.wait(() => document.querySelector("#profile-photo-crop-layer [role=dialog]"), 3000);
+      const dlg = document.querySelector("#profile-photo-crop-layer [role=dialog]");
+      const lb = dlg?.getAttribute("aria-labelledby");
+      const labelled = Boolean(lb && document.getElementById(lb)?.textContent?.trim());
+      const modal = dlg?.getAttribute("aria-modal") === "true";
+      const range = document.getElementById("avatar-crop-zoom-input");
+      const zoomLabelled = Boolean(range && document.querySelector('label[for="avatar-crop-zoom-input"]')?.textContent?.trim());
+      const focusInside = Boolean(dlg && dlg.contains(document.activeElement));
+      if (range) { range.value = "2"; range.dispatchEvent(new Event("input", { bubbles: true })); }
+      document.getElementById("avatar-crop-stage")?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      document.getElementById("avatar-crop-apply-btn")?.click();
+      const closed = await window.__av.wait(() => !document.getElementById("profile-photo-crop-layer"), 2000);
+      return { shown, modal, labelled, zoomLabelled, focusInside, closed };
+    })()`;
+    const SHOW_ON_LOCK_HINT = "stored on this device without encryption";
+
+    // ---- A. Unlocked: rail photo (64 px file), Settings > Profiles via the rail menu entry.
+    await setMode({ reset: true, unlocked: true, activeProfileId: "prof-1", refuse: null });
+    await boot(LS_EXISTING);
+    report.rail = await safe(`(async () => {
+      const ok = await window.__av.wait(() => document.querySelector("#rail-profile-btn .profile-avatar.has-photo img.profile-avatar__img"), 4000);
+      const av = document.querySelector("#rail-profile-btn .profile-avatar");
+      const r = av?.getBoundingClientRect();
+      const img = av?.querySelector("img");
+      return { photo: ok, size: r ? [Math.round(r.width), Math.round(r.height)] : null, altEmpty: img?.getAttribute("alt") === "", decoding: img?.getAttribute("decoding") === "async", hidden: av?.getAttribute("aria-hidden") === "true" };
+    })()`);
+    report.rail.ok = Boolean(report.rail.photo && report.rail.size?.[0] === 24 && report.rail.size?.[1] === 24 && report.rail.altEmpty && report.rail.decoding && report.rail.hidden);
+    report.railReq = (await getMock()).avatarReq.slice();
+    report.rail.used64 = report.railReq.some((x) => x.pid === "prof-1" && x.size === 64);
+    report.rail.ok = report.rail.ok && report.rail.used64;
+
+    report.settings = await safe(`(async () => {
+      document.getElementById("rail-profile-btn")?.click();
+      await window.__av.wait(() => document.querySelector('[data-prof-action="change-photo"]'), 2000);
+      const entry = document.querySelector('[data-prof-action="change-photo"]');
+      const entryText = entry?.textContent?.trim() || "";
+      entry?.click();
+      const card = await window.__av.wait(() => document.getElementById("kb-profile-photo"), 5000);
+      await window.__av.wait(() => document.activeElement?.id === "kb-photo-change-btn", 1500);
+      const focused = document.activeElement?.id === "kb-photo-change-btn";
+      const preview = await window.__av.wait(() => document.querySelector("#kb-profile-photo .profile-avatar--l.has-photo img"), 3000);
+      const sw = document.getElementById("kb-photo-lock-toggle");
+      const hint = document.getElementById(sw?.getAttribute("aria-describedby") || "-")?.textContent || "";
+      const fileInput = document.getElementById("kb-photo-file");
+      await window.__av.wait(() => document.querySelectorAll(".profile-row-name .profile-avatar img").length >= 2, 2000);
+      return {
+        entryText, card, focused, preview,
+        switchRole: sw?.getAttribute("role") === "switch" && sw?.checked === true,
+        hintOk: hint.includes(${JSON.stringify(SHOW_ON_LOCK_HINT)}),
+        accept: fileInput?.getAttribute("accept") === "image/png,image/jpeg,image/webp",
+        listAvatars: document.querySelectorAll(".profile-row-name .profile-avatar").length,
+        listPhotos: document.querySelectorAll(".profile-row-name .profile-avatar img").length,
+      };
+    })()`);
+    const s = report.settings;
+    s.ok = Boolean(s.entryText === "Change photo" && s.card && s.focused && s.preview && s.switchRole && s.hintOk && s.accept && s.listAvatars === 3 && s.listPhotos >= 2);
+
+    // ---- B. Upload errors: client 10 MB check (no request), sidecar refusal shown with friendly copy.
+    report.errors = await safe(`(async () => {
+      const big = new File([new Uint8Array(10 * 1024 * 1024 + 1)], "big.jpg", { type: "image/jpeg" });
+      window.__av.pick("#kb-photo-file", big);
+      await window.__av.wait(() => document.getElementById("kb-photo-error"), 3000);
+      const tooLarge = document.getElementById("kb-photo-error")?.textContent?.trim() || "";
+      const role = document.getElementById("kb-photo-error")?.getAttribute("role") || "";
+      return { tooLarge, role };
+    })()`);
+    const postsAfterBig = (await getMock()).avatarPosts.length;
+    await setMode({ refuse: "heic_unsupported" });
+    Object.assign(report.errors, await safe(`(async () => {
+      const heic = new File([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 104, 101, 105, 99, 0, 0, 0, 0, 0, 0, 0, 0])], "IMG_0001.HEIC", { type: "" });
+      window.__av.pick("#kb-photo-file", heic);
+      await window.__av.wait(() => (document.getElementById("kb-photo-error")?.textContent || "").includes("HEIC"), 4000);
+      return { heic: document.getElementById("kb-photo-error")?.textContent?.trim() || "" };
+    })()`));
+    const mAfterHeic = await getMock();
+    report.errors.noRequestForTooLarge = postsAfterBig === 0;
+    report.errors.heicPostedWithoutCrop = mAfterHeic.avatarPosts.length === 1 && mAfterHeic.avatarPosts[0].crop === null;
+    report.errors.ok = report.errors.tooLarge === "This image is larger than 10 MB. Choose a smaller one." && report.errors.role === "alert" &&
+      report.errors.heic === "HEIC photos are not supported yet. Export it as JPEG and try again." && report.errors.noRequestForTooLarge && report.errors.heicPostedWithoutCrop;
+
+    // ---- C. Change photo with the crop dialog; Escape cancels a second one; remove with confirm.
+    await setMode({ refuse: null });
+    const railVerBefore = await safe(`document.querySelector("#rail-profile-btn .profile-avatar")?.dataset.avatarVersion || ""`);
+    await safe(`(async () => { window.__av.pick("#kb-photo-file", await window.__av.png(96, 64)); return true; })()`);
+    report.crop = await safe(CROP_APPLY);
+    Object.assign(report.crop, await safe(`(async () => {
+      await window.__av.wait(() => (document.getElementById("kb-photo-status")?.textContent || "").includes("Photo updated"), 4000);
+      const ver = document.querySelector("#rail-profile-btn .profile-avatar")?.dataset.avatarVersion || "";
+      return { status: document.getElementById("kb-photo-status")?.textContent?.trim() || "", railVer: ver, railPhoto: Boolean(document.querySelector("#rail-profile-btn .profile-avatar img")) };
+    })()`));
+    const mAfterCrop = await getMock();
+    const cropPost = mAfterCrop.avatarPosts[mAfterCrop.avatarPosts.length - 1];
+    report.crop.cropSent = cropPost?.crop ?? null;
+    report.crop.cropValid = Boolean(cropPost?.crop && Math.abs(cropPost.crop.size - 0.5) < 0.01 && cropPost.crop.x >= 0 && cropPost.crop.x <= 1 && cropPost.crop.y >= 0 && cropPost.crop.y <= 1);
+    report.crop.ok = Boolean(report.crop.shown && report.crop.modal && report.crop.labelled && report.crop.zoomLabelled && report.crop.focusInside && report.crop.closed && report.crop.cropValid && report.crop.status === "Photo updated" && report.crop.railPhoto && report.crop.railVer && report.crop.railVer !== railVerBefore);
+    await safe(`(async () => { document.getElementById("kb-photo-change-btn")?.focus(); window.__av.pick("#kb-photo-file", await window.__av.png(80, 80)); return window.__av.wait(() => document.getElementById("profile-photo-crop-layer"), 3000); })()`);
+    await pressKey("Escape", "Escape", 27);
+    report.cropEscape = await safe(`(async () => ({ closed: await window.__av.wait(() => !document.getElementById("profile-photo-crop-layer"), 2000), focusBack: document.activeElement?.id === "kb-photo-change-btn" }))()`);
+    report.cropEscape.noPost = (await getMock()).avatarPosts.length === mAfterCrop.avatarPosts.length;
+    report.cropEscape.ok = Boolean(report.cropEscape.closed && report.cropEscape.noPost);
+
+    report.remove = await safe(`(async () => {
+      document.getElementById("kb-photo-remove-btn")?.click();
+      const confirmShown = await window.__av.wait(() => document.getElementById("kb-photo-remove-confirm-btn"), 2000);
+      document.getElementById("kb-photo-remove-confirm-btn")?.click();
+      await window.__av.wait(() => (document.getElementById("kb-photo-status")?.textContent || "").includes("Photo removed"), 4000);
+      const av = document.querySelector("#rail-profile-btn .profile-avatar");
+      return { confirmShown, status: document.getElementById("kb-photo-status")?.textContent?.trim() || "", railInitial: Boolean(av && !av.querySelector("img") && av.textContent.trim() === "A"), addLabel: document.getElementById("kb-photo-change-btn")?.textContent?.trim() || "" };
+    })()`);
+    report.remove.deletePosted = (await getMock()).avatarPosts.some((x) => x.path === "/profile/avatar/delete");
+    report.remove.ok = Boolean(report.remove.confirmShown && report.remove.status === "Photo removed" && report.remove.railInitial && report.remove.addLabel === "Add a photo" && report.remove.deletePosted);
+
+    // ---- D. Lock-screen option off + lock: initial on the lock screen for prof-1, no request for its photo; switch
+    // list shows prof-2's photo (batch /profile/avatars) and the initial for prof-3 whose image fails to decode.
+    await safe(`(async () => { window.__av.pick("#kb-photo-file", await window.__av.png(64, 64)); return true; })()`);
+    await safe(CROP_APPLY);
+    await safe(`window.__av.wait(() => document.querySelector("#rail-profile-btn .profile-avatar img"), 4000)`);
+    report.optionOff = await safe(`(async () => {
+      const sw = document.getElementById("kb-photo-lock-toggle");
+      if (sw) { sw.checked = false; sw.dispatchEvent(new Event("change", { bubbles: true })); }
+      await window.__av.wait(() => document.getElementById("kb-photo-lock-toggle")?.checked === false && !document.getElementById("kb-photo-lock-toggle")?.disabled, 3000);
+      return { railStillPhoto: Boolean(document.querySelector("#rail-profile-btn .profile-avatar img")) };
+    })()`);
+    const reqBeforeLock = (await getMock()).avatarReq.length;
+    report.lockedOff = await safe(`(async () => {
+      document.getElementById("rail-profile-btn")?.click();
+      await window.__av.wait(() => document.querySelector('[data-prof-action="toggle-lock"]'), 2000);
+      document.querySelector('[data-prof-action="toggle-lock"]')?.click();
+      const locked = await window.__av.wait(() => !document.getElementById("region-lock")?.classList.contains("hidden") && document.getElementById("lock-panel"), 4000);
+      await window.__av.wait(() => document.querySelector('[data-unlock-select-profile="prof-2"] .profile-avatar img'), 3000);
+      await new Promise((r) => setTimeout(r, 300));
+      const big = document.querySelector("#lock-panel.unlock-panel #lock-avatar .profile-avatar");
+      const p2 = document.querySelector('[data-unlock-select-profile="prof-2"] .profile-avatar');
+      const p3 = document.querySelector('[data-unlock-select-profile="prof-3"] .profile-avatar');
+      const p1 = document.querySelector('[data-unlock-select-profile="prof-1"] .profile-avatar');
+      return {
+        locked: Boolean(locked),
+        bigInitial: Boolean(big && !big.querySelector("img") && big.textContent.trim() === "A"),
+        p1Initial: Boolean(p1 && !p1.querySelector("img")),
+        p2Photo: Boolean(p2?.querySelector("img.profile-avatar__img")),
+        p3Fallback: Boolean(p3 && !p3.querySelector("img") && p3.textContent.trim() === "K"),
+      };
+    })()`);
+    const lockReqs = (await getMock()).avatarReq.slice(reqBeforeLock);
+    report.lockedOff.requests = lockReqs;
+    report.lockedOff.noHiddenRequest = lockReqs.every((x) => x.pid !== "prof-1");
+    // Lists batch-load the 64 px files with one /profile/avatars call (Settings list here; the lock screen then reuses the cache).
+    report.lockedOff.batchUsed = (await getMock()).avatarReq.some((x) => x.kind === "all" && x.size === 64);
+    report.lockedOff.ok = Boolean(report.lockedOff.locked && report.lockedOff.bigInitial && report.lockedOff.p1Initial && report.lockedOff.p2Photo && report.lockedOff.p3Fallback && report.lockedOff.noHiddenRequest && report.lockedOff.batchUsed && report.optionOff.railStillPhoto);
+
+    // ---- E. Unlock (own photo back while the option is off), option on, lock again: photo on the lock screen.
+    report.lockedOn = await safe(`(async () => {
+      const pin = document.getElementById("lock-pin-input");
+      if (pin) { pin.value = "123456"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
+      const unlocked = await window.__av.wait(() => document.getElementById("region-lock")?.classList.contains("hidden"), 5000);
+      const ownBack = await window.__av.wait(() => document.querySelector("#rail-profile-btn .profile-avatar img"), 4000);
+      document.getElementById("rail-profile-btn")?.click();
+      await window.__av.wait(() => document.querySelector('[data-prof-action="change-photo"]'), 2000);
+      document.querySelector('[data-prof-action="change-photo"]')?.click();
+      await window.__av.wait(() => document.getElementById("kb-photo-lock-toggle"), 4000);
+      const sw = document.getElementById("kb-photo-lock-toggle");
+      if (sw) { sw.checked = true; sw.dispatchEvent(new Event("change", { bubbles: true })); }
+      await window.__av.wait(() => document.getElementById("kb-photo-lock-toggle")?.checked === true && !document.getElementById("kb-photo-lock-toggle")?.disabled, 3000);
+      document.getElementById("rail-profile-btn")?.click();
+      await window.__av.wait(() => document.querySelector('[data-prof-action="toggle-lock"]'), 2000);
+      document.querySelector('[data-prof-action="toggle-lock"]')?.click();
+      const locked = await window.__av.wait(() => !document.getElementById("region-lock")?.classList.contains("hidden") && document.getElementById("lock-panel"), 4000);
+      const bigPhoto = await window.__av.wait(() => document.querySelector("#lock-panel.unlock-panel #lock-avatar .profile-avatar--l.has-photo img"), 4000);
+      const r = document.querySelector("#lock-avatar .profile-avatar")?.getBoundingClientRect();
+      return { unlocked, ownBack, locked, bigPhoto, size: r ? [Math.round(r.width), Math.round(r.height)] : null };
+    })()`);
+    report.lockedOn.ok = Boolean(report.lockedOn.unlocked && report.lockedOn.ownBack && report.lockedOn.locked && report.lockedOn.bigPhoto && report.lockedOn.size?.[0] >= 54 && report.lockedOn.size?.[0] <= 56);
+
+    // ---- F. Layout matrix (unlocked, Settings photo card + crop dialog): 390/1200, light/dark, LTR/RTL.
+    await setMode({ reset: true, unlocked: true, activeProfileId: "prof-1", refuse: null });
+    await boot(LS_EXISTING);
+    await safe(`(async () => {
+      document.getElementById("rail-profile-btn")?.click();
+      await window.__av.wait(() => document.querySelector('[data-prof-action="change-photo"]'), 2000);
+      document.querySelector('[data-prof-action="change-photo"]')?.click();
+      return window.__av.wait(() => document.querySelector("#kb-profile-photo .profile-avatar img"), 5000);
+    })()`);
+    report.matrix = [];
+    for (const vp of [{ w: 390, h: 844 }, { w: 1200, h: 800 }]) {
+      await client.send("Emulation.setDeviceMetricsOverride", { width: vp.w, height: vp.h, deviceScaleFactor: 1, mobile: vp.w < 600 });
+      for (const theme of ["light", "dark"]) {
+        for (const dir of ["ltr", "rtl"]) {
+          const row = await safe(`(async () => {
+            document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)});
+            document.documentElement.setAttribute("dir", ${JSON.stringify(dir)});
+            await new Promise((r) => setTimeout(r, 120));
+            const card = document.getElementById("kb-profile-photo");
+            const cardOk = Boolean(card) && card.scrollWidth <= card.clientWidth + 1;
+            const cr = card?.getBoundingClientRect();
+            const inView = Boolean(cr && cr.left >= -1 && cr.right <= window.innerWidth + 1);
+            const av = document.querySelector("#kb-profile-photo .profile-avatar");
+            const ar = av?.getBoundingClientRect();
+            window.__av.pick("#kb-photo-file", await window.__av.png(120, 90));
+            await window.__av.wait(() => document.querySelector("#profile-photo-crop-layer .avatar-crop-dialog"), 3000);
+            const dlg = document.querySelector("#profile-photo-crop-layer .avatar-crop-dialog");
+            const dr = dlg?.getBoundingClientRect();
+            const dlgFits = Boolean(dr && dr.left >= 0 && dr.right <= window.innerWidth && dr.bottom <= window.innerHeight + 1);
+            document.getElementById("avatar-crop-cancel-btn")?.click();
+            await window.__av.wait(() => !document.getElementById("profile-photo-crop-layer"), 1500);
+            return { cardOk, inView, avatarSquare: Boolean(ar && Math.round(ar.width) === 56 && Math.round(ar.height) === 56), dlgFits };
+          })()`);
+          row.vp = vp.w; row.theme = theme; row.dir = dir;
+          row.ok = Boolean(row.cardOk && row.inView && row.avatarSquare && row.dlgFits);
+          report.matrix.push(row);
+        }
+      }
+    }
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+    await client.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    report.reducedMotion = await safe(`(async () => {
+      document.documentElement.setAttribute("data-theme", "light");
+      document.documentElement.setAttribute("dir", "ltr");
+      await new Promise((r) => setTimeout(r, 120));
+      const sw = document.getElementById("kb-photo-lock-toggle");
+      const dur = (v) => (v || "0s").split(",").map((x) => parseFloat(x) || 0).reduce((a, b) => Math.max(a, b), 0);
+      const switchDur = sw ? dur(getComputedStyle(sw).transitionDuration) : -1;
+      window.__av.pick("#kb-photo-file", await window.__av.png(64, 64));
+      await window.__av.wait(() => document.getElementById("profile-photo-crop-layer"), 3000);
+      const anims = document.getAnimations().filter((a) => a.effect?.target?.closest?.("#profile-photo-crop-layer, #kb-profile-photo") && a.playState === "running").length;
+      document.getElementById("avatar-crop-cancel-btn")?.click();
+      return { switchDur, anims };
+    })()`);
+    report.reducedMotion.ok = report.reducedMotion.switchDur === 0 && report.reducedMotion.anims === 0;
+    await client.send("Emulation.setEmulatedMedia", { features: [] });
+
+    // ---- G. Onboarding ob.profile.create: optional photo, kept in memory, posted right after /profile/create.
+    const obRun = async (refuse) => {
+      await setMode({ reset: true, noProfiles: true, unlocked: false, activeProfileId: null, lockReason: "startup", refuse });
+      await boot({ "onboarding.v2": "true" });
+      const r = await safe(`(async () => {
+        await window.__av.wait(() => document.getElementById("ob-get-started-btn"), 5000);
+        document.getElementById("ob-get-started-btn")?.click();
+        const atCreate = await window.__av.wait(() => document.getElementById("onboard-create-photo-field"), 4000);
+        const field = document.getElementById("onboard-create-photo-field");
+        const label = document.getElementById("onboard-create-photo-label")?.textContent?.trim() || "";
+        const addText = document.getElementById("onboard-create-photo-add-btn")?.textContent?.trim() || "";
+        const n = document.getElementById("onboard-create-name");
+        if (n) { n.value = "Probe Photo"; n.dispatchEvent(new Event("input", { bubbles: true })); }
+        window.__av.pick("#onboard-create-photo-file", await window.__av.png(100, 100));
+        await window.__av.wait(() => document.getElementById("profile-photo-crop-layer"), 3000);
+        document.getElementById("avatar-crop-apply-btn")?.click();
+        const preview = await window.__av.wait(() => document.querySelector("#onboard-create-photo-field .profile-avatar.has-photo img"), 3000);
+        const sw = document.getElementById("onboard-create-photo-lock-toggle");
+        const hint = document.getElementById(sw?.getAttribute("aria-describedby") || "-")?.textContent || "";
+        const changeText = document.getElementById("onboard-create-photo-add-btn")?.textContent?.trim() || "";
+        document.getElementById("onboard-create-pin").value = "135790";
+        document.getElementById("onboard-create-pin2").value = "135790";
+        const prePosts = await (await fetch(${JSON.stringify(baseUrl)} + "/__av_probe/state")).json();
+        document.getElementById("ob-next-btn")?.click();
+        const advanced = await window.__av.wait(() => document.getElementById("onboarding-modal") && document.getElementById("onboarding-modal").getAttribute("data-ob-step") !== "ob.profile.create", 8000);
+        await new Promise((r) => setTimeout(r, 400));
+        return { atCreate: Boolean(atCreate && field), label, addText, preview, switchOn: sw?.checked === true && sw?.getAttribute("role") === "switch", hintOk: hint.includes(${JSON.stringify(SHOW_ON_LOCK_HINT)}), changeText, postsBeforeCreate: prePosts.avatarPosts.length, advanced, toast: [...document.querySelectorAll(".toast.danger")].map((x) => x.textContent.trim()).join(" | ") };
+      })()`);
+      const m = await getMock();
+      r.order = m.order.slice();
+      r.postedAfterCreate = m.order[0] === "POST /profile/create" && m.order[1] === "POST /profile/avatar";
+      r.showSent = m.avatarPosts[0]?.show === true;
+      r.created = m.profiles.some((x) => x.name === "Probe Photo");
+      r.photoSaved = Boolean(m.profiles.find((x) => x.name === "Probe Photo")?.avatar?.version);
+      return r;
+    };
+    report.onboarding = await obRun(null);
+    const ob = report.onboarding;
+    ob.ok = Boolean(ob.atCreate && ob.label === "Photo (optional)" && ob.addText === "Add a photo" && ob.preview && ob.switchOn && ob.hintOk && ob.changeText === "Change" && ob.postsBeforeCreate === 0 && ob.advanced && ob.postedAfterCreate && ob.showSent && ob.created && ob.photoSaved);
+    report.onboardingRefused = await obRun("too_small");
+    const obr = report.onboardingRefused;
+    obr.ok = Boolean(obr.atCreate && obr.advanced && obr.postedAfterCreate && obr.created && !obr.photoSaved && obr.toast.includes("This image is too small. Use one at least 32 by 32 pixels."));
+
+    report.cspViolations = await safe(`window.__av?.cspViolations || []`);
+    report.ok = [report.rail, report.settings, report.errors, report.crop, report.cropEscape, report.remove, report.lockedOff, report.lockedOn, report.reducedMotion, report.onboarding, report.onboardingRefused].every((x) => x?.ok) &&
+      report.matrix.every((x) => x.ok) && Array.isArray(report.cspViolations) && report.cspViolations.length === 0;
+    report.failedMatrix = report.matrix.filter((x) => !x.ok);
   } finally {
     client?.close();
     chrome.kill("SIGKILL");

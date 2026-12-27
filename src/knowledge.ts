@@ -1,4 +1,12 @@
 import { apiSetNotificationSettings } from "./api";
+import {
+  armCreatePhoto,
+  bindCreatePhotoField,
+  bindProfilePhotoSettings,
+  renderCreatePhotoFieldHtml,
+  renderProfilePhotoSettingsHtml,
+} from "./profile_photo_ui";
+import { renderProfileAvatar } from "./profile_avatar";
 import { bindHistorySettingsListeners, renderHistorySettingsSectionHtml } from "./history_view";
 import { icon } from "./design-system/icons";
 import { renderDisclosureHtml } from "./design-system/disclosure";
@@ -1838,6 +1846,7 @@ export function renderKnowledgeView(
                 ? `<div class="unlock-loading-row" role="status" aria-live="polite"><span class="satz-spinner" aria-hidden="true"></span><span>${escapeHtml(state.profileUnlockLabel || t("profile.unlocking_long"))}</span></div>`
                 : ""
             }
+            ${renderProfilePhotoSettingsHtml()}
             <div class="form-row">
               <input
                 id="kb-new-profile-name"
@@ -1863,6 +1872,7 @@ export function renderKnowledgeView(
               />
               <button id="kb-create-profile-btn" type="button" class="btn btn--primary" ${state.profileUnlocking ? "disabled" : ""}>${icon("plus", "ico-sm")}<span>${escapeHtml(state.profileUnlocking ? t("profile.creating") : t("settings.create_profile_btn"))}</span></button>
             </div>
+            ${renderCreatePhotoFieldHtml("kb-create", { disabled: Boolean(state.profileUnlocking) })}
             ${renderProfileUploadSectionHtml("kb")}
             ${
               profilesList.length === 0
@@ -1872,7 +1882,8 @@ export function renderKnowledgeView(
                       (p) => `
                   <div class="source-row">
                     <div class="source-row-top">
-                      <span class="t">
+                      <span class="t profile-row-name">
+                        ${renderProfileAvatar(p, "s")}
                         ${p.is_active ? `<span class="dot"></span> ` : ""}
                         <b>${escapeHtml(p.name)}</b>
                         <span class="muted">${escapeHtml(t("settings.profile_meta", { id: p.id, count: p.credential_services_count }))}</span>
@@ -2736,9 +2747,13 @@ export function renderKnowledgeView(
     const name = nameEl?.value.trim() ?? "";
     const pin = pinEl?.value.trim() ?? "";
     if (actions.onCreateProfile) {
+      armCreatePhoto("kb-create");
       actions.onCreateProfile(name, pin);
     }
   });
+  // v0.43: photo card (active profile) and the optional photo for a new profile.
+  bindProfilePhotoSettings(container);
+  bindCreatePhotoField(container, "kb-create", { nameInputId: "kb-new-profile-name" });
 
   container.querySelector("#kb-lock-profile-btn")?.addEventListener("click", () => {
     if (actions.onLockProfile) {

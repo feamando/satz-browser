@@ -1055,6 +1055,138 @@ export async function sidecarFetchDigestV2(opts?: {
   }
 }
 
+/** v0.43: profile photo fields from a raw `list_profiles()` item (hidden photos read as "no photo"). */
+function _avatarFields(p: Record<string, unknown> | null | undefined): {
+  has_avatar: boolean;
+  avatar_version: string | null;
+  avatar_on_lock_screen: boolean;
+} {
+  const has = Boolean(p?.has_avatar) && typeof p?.avatar_version === "string" && Boolean(p.avatar_version);
+  return {
+    has_avatar: has,
+    avatar_version: has ? String(p?.avatar_version) : null,
+    avatar_on_lock_screen: p?.avatar_on_lock_screen !== false,
+  };
+}
+
+// ---------- v0.43 profile photos (CONTRACT.md §2-3) ----------
+
+export type ProfileAvatarFetchSize = 64 | 256;
+
+export interface ProfileAvatarRead {
+  profile_id: string;
+  has_avatar: boolean;
+  avatar_version: string | null;
+  show_on_lock_screen: boolean;
+  data_url: string | null;
+}
+
+export interface ProfileAvatarWriteResult extends Partial<ProfileAvatarRead> {
+  ok: boolean;
+  /** Sidecar refusal reason (`too_large`, `unsupported_format`, `locked`, `guest`, ...); `network` when unreachable. */
+  reason?: string;
+  error?: string;
+  profile?: ProfileStatusSummary;
+}
+
+export interface ProfileAvatarCrop {
+  x: number;
+  y: number;
+  size: number;
+}
+
+/** `GET /profile/avatar`: one photo (allowed while locked when its lock-screen option is on). */
+export async function sidecarGetProfileAvatar(
+  profileId: string,
+  size: ProfileAvatarFetchSize
+): Promise<ProfileAvatarRead | null> {
+  try {
+    const q = new URLSearchParams({ profile_id: profileId, size: String(size) });
+    const res = await sidecarFetch(`/profile/avatar?${q.toString()}`, { method: "GET" }, 8000);
+    if (!res.ok) return null;
+    const body = (await res.json()) as Record<string, unknown>;
+    if (body.ok === false) return null;
+    const dataUrl = typeof body.data_url === "string" && body.data_url.startsWith("data:image/") ? body.data_url : null;
+    return {
+      profile_id: String(body.profile_id ?? profileId),
+      has_avatar: Boolean(body.has_avatar) && Boolean(dataUrl),
+      avatar_version: typeof body.avatar_version === "string" ? body.avatar_version : null,
+      show_on_lock_screen: body.show_on_lock_screen !== false,
+      data_url: dataUrl,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** `GET /profile/avatars`: every visible photo in one call (lock screen, switch lists). */
+export async function sidecarGetProfileAvatars(
+  size: ProfileAvatarFetchSize
+): Promise<Record<string, { avatar_version: string; data_url: string }> | null> {
+  try {
+    const res = await sidecarFetch(`/profile/avatars?size=${size}`, { method: "GET" }, 8000);
+    if (!res.ok) return null;
+    const body = (await res.json()) as { ok?: boolean; avatars?: Record<string, { avatar_version?: unknown; data_url?: unknown }> };
+    if (body.ok === false || !body.avatars || typeof body.avatars !== "object") return null;
+    const out: Record<string, { avatar_version: string; data_url: string }> = {};
+    for (const [pid, v] of Object.entries(body.avatars)) {
+      if (typeof v?.avatar_version === "string" && typeof v?.data_url === "string" && v.data_url.startsWith("data:image/")) {
+        out[pid] = { avatar_version: v.avatar_version, data_url: v.data_url };
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function postProfileAvatar(path: string, payload: Record<string, unknown>): Promise<ProfileAvatarWriteResult> {
+  try {
+    const res = await sidecarFetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }, 60000);
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok || body.ok === false) {
+      const reason = typeof body.reason === "string" && body.reason ? body.reason : res.status === 413 ? "too_large" : "";
+      return { ok: false, reason, error: typeof body.error === "string" ? body.error : `HTTP ${res.status}` };
+    }
+    const dataUrl = typeof body.data_url === "string" && body.data_url.startsWith("data:image/") ? body.data_url : null;
+    const rawProfiles = body.profiles as Parameters<typeof _normalizeProfileSummary>[0] | undefined;
+    return {
+      ok: true,
+      profile_id: String(body.profile_id ?? ""),
+      has_avatar: Boolean(body.has_avatar) && Boolean(dataUrl),
+      avatar_version: typeof body.avatar_version === "string" ? body.avatar_version : null,
+      show_on_lock_screen: body.show_on_lock_screen !== false,
+      data_url: dataUrl,
+      profile: rawProfiles && typeof rawProfiles === "object" ? _normalizeProfileSummary(rawProfiles) : undefined,
+    };
+  } catch (err) {
+    return { ok: false, reason: "network", error: String(err) };
+  }
+}
+
+/** `POST /profile/avatar`: the sidecar sniffs, crops, resizes and strips metadata. */
+export function sidecarSetProfileAvatar(
+  dataUrl: string,
+  opts: { crop?: ProfileAvatarCrop | null; showOnLockScreen?: boolean } = {}
+): Promise<ProfileAvatarWriteResult> {
+  const payload: Record<string, unknown> = { data_url: dataUrl };
+  if (opts.crop) payload.crop = opts.crop;
+  if (typeof opts.showOnLockScreen === "boolean") payload.show_on_lock_screen = opts.showOnLockScreen;
+  return postProfileAvatar("/profile/avatar", payload);
+}
+
+export function sidecarRemoveProfileAvatar(): Promise<ProfileAvatarWriteResult> {
+  return postProfileAvatar("/profile/avatar/delete", {});
+}
+
+export function sidecarSetProfileAvatarLockScreen(show: boolean): Promise<ProfileAvatarWriteResult> {
+  return postProfileAvatar("/profile/avatar/settings", { show_on_lock_screen: show });
+}
+
 export async function sidecarFetchKnowledge(timeoutMs?: number): Promise<KnowledgeSummary | null> {
   try {
     const res = await sidecarFetch("/knowledge", {}, timeoutMs);
@@ -1131,6 +1263,7 @@ export async function sidecarFetchKnowledge(timeoutMs?: number): Promise<Knowled
                 is_active: Boolean(p.is_active),
                 failed_attempts: Number(p.failed_attempts ?? 0),
                 retry_after_seconds: Number(p.retry_after_seconds ?? 0),
+                ..._avatarFields(p),
               })
             ),
             active_profile_id: rawProfile.active_profile_id
@@ -1152,6 +1285,7 @@ export async function sidecarFetchKnowledge(timeoutMs?: number): Promise<Knowled
                       .credential_services_count ?? 0
                   ),
                   is_active: true,
+                  ..._avatarFields(rawProfile.active_profile as Record<string, unknown>),
                 }
               : null,
           }

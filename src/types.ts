@@ -1172,6 +1172,12 @@ export interface UserProfileItem {
   is_active: boolean;
   failed_attempts?: number;
   retry_after_seconds?: number;
+  /** v0.43: a photo exists and may be shown now (sidecar applies the lock-screen rule). */
+  has_avatar?: boolean;
+  /** v0.43: 16 hex chars, changes with every new photo; null when `has_avatar` is false. */
+  avatar_version?: string | null;
+  /** v0.43: "Show my photo on the lock screen" (default on). */
+  avatar_on_lock_screen?: boolean;
 }
 
 export type LockReason =

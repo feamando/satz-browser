@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en" data-theme="light" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Satz Profile Photo v0.43 Prototype</title>
+<!-- Uses the real design system: tokens and component rules come from src/design-system. -->
+<link rel="stylesheet" href="../../../src/design-system/tokens.css">
+<link rel="stylesheet" href="../../../src/design-system/components.css">
+<style>
+  /* Prototype-only layout (tokens only, no raw colors). */
+  body { margin: 0; background: var(--ground); color: var(--ink); font: var(--fs-base) var(--font-ui); }
+  .proto-page { max-width: 1100px; margin: 0 auto; padding: var(--sp-7) var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-8); }
+  .proto-bar { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; }
+  .proto-bar h1 { margin: 0 var(--sp-4) 0 0; font: 600 var(--fs-xl) var(--font-display); }
+  .proto-sec { display: flex; flex-direction: column; gap: var(--sp-4); }
+  .proto-sec > h2 { margin: 0; font-size: var(--fs-lg); }
+  .proto-sec > p { margin: 0; color: var(--muted); max-width: 72ch; }
+  .proto-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: var(--sp-6); }
+  .proto-card { background: var(--solid); border: 1px solid var(--line); border-radius: var(--r-glass); padding: var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-3); }
+  .proto-label { font-size: var(--fs-xs); color: var(--faint); }
+  .proto-row { display: flex; gap: var(--sp-5); align-items: center; }
+  .proto-static { position: static; }
+</style>
+</head>
+<body>
+<div class="proto-page">
+  <div class="proto-bar" role="group" aria-label="Prototype controls">
+    <h1>Profile photo</h1>
+    <button class="btn btn--s" type="button" data-set-theme="light" aria-pressed="true">Light</button>
+    <button class="btn btn--s" type="button" data-set-theme="dark" aria-pressed="false">Dark</button>
+    <button class="btn btn--s" type="button" data-set-dir="ltr" aria-pressed="true">LTR</button>
+    <button class="btn btn--s" type="button" data-set-dir="rtl" aria-pressed="false">RTL</button>
+  </div>
+
+  <section class="proto-sec" id="proto-photo-avatar">
+    <h2>Avatar with photo (atom.profile_avatar)</h2>
+    <p>The image covers the disc; the initial stays underneath (transparent text) and returns when the image fails or the photo is hidden on the lock screen.</p>
+    <div class="proto-row">
+      <span class="profile-avatar profile-avatar--s has-photo" aria-hidden="true">A<img class="profile-avatar__img" src="../../../src-tauri/icons/64x64.png" alt=""></span>
+      <span class="profile-avatar profile-avatar--m has-photo" aria-hidden="true">A<img class="profile-avatar__img" src="../../../src-tauri/icons/128x128.png" alt=""></span>
+      <span class="profile-avatar profile-avatar--l has-photo" aria-hidden="true">A<img class="profile-avatar__img" src="../../../src-tauri/icons/128x128.png" alt=""></span>
+      <span class="profile-avatar profile-avatar--l" aria-hidden="true">A</span>
+    </div>
+  </section>
+
+  <section class="proto-sec" id="proto-photo-settings">
+    <h2>Settings > Profiles photo card (molecule.profile_photo)</h2>
+    <div class="proto-grid">
+      <div class="proto-card">
+        <span class="proto-label">Photo set, remove confirm open</span>
+        <div class="card inset profile-photo-card">
+          <div class="card-h"><b>Photo</b></div>
+          <div class="profile-photo-row">
+            <span class="profile-photo-preview"><span class="profile-avatar profile-avatar--l has-photo" aria-hidden="true">A<img class="profile-avatar__img" src="../../../src-tauri/icons/128x128.png" alt=""></span></span>
+            <div class="profile-photo-body">
+              <div class="profile-photo-acts"><button class="btn" type="button">Change photo</button><button class="btn btn--ghost" type="button" aria-expanded="true">Remove photo</button></div>
+              <div class="muted">PNG, JPEG or WebP, up to 10 MB.</div>
+              <div class="profile-photo-confirm" role="group"><span>Remove your photo? Your initial is shown instead.</span><button class="btn btn--ghost btn--s" type="button">Cancel</button><button class="btn btn--danger btn--s" type="button">Remove photo</button></div>
+              <div class="profile-photo-status" role="status">Photo updated</div>
+            </div>
+          </div>
+          <label class="profile-photo-switch"><input class="switch" type="checkbox" role="switch" checked><span class="profile-photo-switch-text"><span>Show my photo on the lock screen</span><span class="muted">Anyone who can see this screen sees your photo before you unlock. When this is off, your initial is shown until you unlock. The photo is stored on this device without encryption.</span></span></label>
+        </div>
+      </div>
+      <div class="proto-card">
+        <span class="proto-label">Saving, then a refused file</span>
+        <div class="card inset profile-photo-card">
+          <div class="card-h"><b>Photo</b></div>
+          <div class="profile-photo-row">
+            <span class="profile-photo-preview is-busy"><span class="profile-avatar profile-avatar--l" aria-hidden="true">A</span><span class="profile-photo-spinner"><span class="satz-spinner" aria-hidden="true"></span></span></span>
+            <div class="profile-photo-body">
+              <div class="profile-photo-acts"><button class="btn" type="button" disabled>Add a photo</button></div>
+              <div class="muted">PNG, JPEG or WebP, up to 10 MB.</div>
+              <div class="banner danger profile-photo-error" role="alert">HEIC photos are not supported yet. Export it as JPEG and try again.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="proto-sec" id="proto-photo-create">
+    <h2>Optional photo in profile creation</h2>
+    <div class="proto-card">
+      <div class="ob-field profile-photo-field">
+        <span class="ob-field-label">Photo (optional)</span>
+        <div class="profile-photo-pick">
+          <span class="profile-photo-preview"><span class="profile-avatar profile-avatar--m has-photo" aria-hidden="true">A<img class="profile-avatar__img" src="../../../src-tauri/icons/128x128.png" alt=""></span></span>
+          <button class="btn btn--secondary btn--s" type="button">Change</button>
+          <button class="btn btn--ghost btn--s" type="button">Remove</button>
+        </div>
+        <label class="profile-photo-switch"><input class="switch" type="checkbox" role="switch" checked><span class="profile-photo-switch-text"><span>Show my photo on the lock screen</span><span class="muted">The photo is stored on this device without encryption.</span></span></label>
+      </div>
+    </div>
+  </section>
+
+  <section class="proto-sec" id="proto-photo-crop">
+    <h2>Crop dialog (molecule.profile_photo_crop)</h2>
+    <p>Dialog pattern: focus moves in, Tab stays inside, Escape cancels, focus returns to the button that opened it. Drag or arrow keys move the photo; the labelled slider zooms.</p>
+    <div class="avatar-crop-layer proto-static">
+      <div class="card avatar-crop-dialog" role="dialog" aria-modal="false" aria-labelledby="proto-crop-title">
+        <div class="card-h"><b id="proto-crop-title">Adjust your photo</b></div>
+        <div class="avatar-crop-stage" tabindex="0" role="group" aria-label="Photo position" dir="ltr">
+          <img class="avatar-crop-img" src="../../../src-tauri/icons/128x128@2x.png" alt="" style="width: 240px; height: 240px;">
+          <span class="avatar-crop-mask" aria-hidden="true"></span>
+        </div>
+        <p class="muted avatar-crop-hint">Drag the photo or use the arrow keys to position it.</p>
+        <div class="avatar-crop-zoom"><label for="proto-zoom">Zoom</label><input id="proto-zoom" class="avatar-crop-range" type="range" min="1" max="4" step="0.01" value="1"></div>
+        <div class="form-row avatar-crop-acts"><button class="btn btn--ghost" type="button">Cancel</button><button class="btn btn--primary" type="button">Use this photo</button></div>
+      </div>
+    </div>
+  </section>
+</div>
+<script>
+(() => {
+  const root = document.documentElement;
+  const press = (attr, val) => document.querySelectorAll(`[${attr}]`).forEach((b) => b.setAttribute("aria-pressed", b.getAttribute(attr) === val ? "true" : "false"));
+  document.querySelectorAll("[data-set-theme]").forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute("data-set-theme"); root.setAttribute("data-theme", v); press("data-set-theme", v); }));
+  document.querySelectorAll("[data-set-dir]").forEach((b) => b.addEventListener("click", () => { const v = b.getAttribute("data-set-dir"); root.setAttribute("dir", v); press("data-set-dir", v); }));
+})();
+</script>
+</body>
+</html>

@@ -29,6 +29,7 @@ import base64
 import html as html_lib
 import satz_text_clean as stc
 import satz_onboarding
+import satz_profile_avatar
 import io
 import ipaddress
 import json
@@ -14358,6 +14359,11 @@ def make_sidecar_server(
                 o_obj, o_code = satz_onboarding.handle_get(runtime, route_path, query_params)
                 return self._json(o_obj, o_code)
 
+            if route_path in satz_profile_avatar.GET_ROUTES:
+                # v0.43: readable while locked, but only pictures whose profile shows them on the lock screen.
+                a_obj, a_code = satz_profile_avatar.handle_get(runtime, route_path, query_params)
+                return self._json(a_obj, a_code)
+
             if route_path == "/doctor":
                 return self._json(runtime.get_doctor())
             if route_path == "/telemetry/summary":
@@ -14823,6 +14829,8 @@ def make_sidecar_server(
             length = int(self.headers.get("Content-Length", 0))
             if length > 128 * 1024 * 1024:
                 return self._json({"error": "request body too large"}, 413)
+            if post_route in satz_profile_avatar.POST_ROUTES and length > satz_profile_avatar.MAX_AVATAR_B64_CHARS + 4096:
+                return self._json({"ok": False, "reason": "too_large", "error": "Image is larger than 10 MB."}, 413)
             raw_body = self.rfile.read(length) if length > 0 else b"{}"
             ctype = str(self.headers.get("Content-Type") or "").lower()
             if post_route == "/audio/session/chunk" and "application/json" not in ctype and "octet-stream" in ctype:
@@ -14847,6 +14855,11 @@ def make_sidecar_server(
             if post_route in satz_onboarding.POST_ROUTES:
                 o_obj, o_code = satz_onboarding.handle_post(runtime, post_route, data if isinstance(data, dict) else {})
                 return self._json(o_obj, o_code)
+
+            if post_route in satz_profile_avatar.POST_ROUTES:
+                # v0.43: unlocked, non-guest active profile only.
+                a_obj, a_code = satz_profile_avatar.handle_post(runtime, post_route, data if isinstance(data, dict) else {})
+                return self._json(a_obj, a_code)
 
             if post_route == "/audio/session/start":
                 try:

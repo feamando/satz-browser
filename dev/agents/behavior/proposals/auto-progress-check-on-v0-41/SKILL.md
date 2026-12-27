@@ -1,17 +1,17 @@
 ---
 name: auto-progress-check-on-v0-41
 description: >-
-  Workflow skill synthesized from 3 structured developer session(s) covering topic 'auto-progress-check-on-v0-41'.
+  Workflow skill synthesized from 9 structured developer session(s) covering topic 'auto-progress-check-on-v0-41'.
 ---
 
 # Synthesized Workflow: `auto-progress-check-on-v0-41`
 
-- **Captured:** 2026-12-26T10:02:40Z
-- **Evidence Count:** 3 prompt(s) across 1 session(s)
+- **Captured:** 2026-12-26T14:09:15Z
+- **Evidence Count:** 9 prompt(s) across 1 session(s)
 - **Status:** Proposal (Pending Review)
 
 ## Topic Keywords
-- Keywords: `20-minute, agent, api, call, changed, check, checks, compare, continue, crondelete`
+- Keywords: `20-minute, agent, all, api, are, area, avatars, backend, background, biometrics`
 
 ## Frequently Touched Files / Scopes
 - `dev/agents/INSTRUCTIONS.md`
