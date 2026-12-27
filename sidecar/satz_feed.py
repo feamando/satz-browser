@@ -143,10 +143,14 @@ class FeedEngine:
         self.runtime = runtime
         self._lock = threading.RLock()
         self._cache: dict[str, Any] = {"revision": "", "built_at": 0.0, "payload": None}
+        # v0.46 E3: last successfully built payload, served when a rebuild fails.
+        self._last_good: dict[str, Any] | None = None
 
-    def invalidate_cache(self) -> None:
+    def invalidate_cache(self, *, keep_last_good: bool = False) -> None:
         with self._lock:
             self._cache = {"revision": "", "built_at": 0.0, "payload": None}
+            if not keep_last_good:
+                self._last_good = None
 
     def _is_unlocked(self) -> bool:
         pm = getattr(self.runtime, "passwords", None)
@@ -272,7 +276,7 @@ class FeedEngine:
             self.runtime.store.db.commit()
         if iid.startswith(("ag_", "trip_")) and act in ("done", "undone") and getattr(self.runtime, "agenda", None) is not None:
             self.runtime.agenda.mark_done(iid, done=(act == "done"))
-        self.invalidate_cache()
+        self.invalidate_cache(keep_last_good=True)
         return {"ok": True, "item_id": iid, "action": act}
 
     def _record_impressions_locked(self, conn: sqlite3.Connection, top_items: list[dict[str, Any]], now_ts: float) -> None:
@@ -783,12 +787,29 @@ class FeedEngine:
         candidates = [c for c in candidates if not c.get("sensitive")]
         if not candidates:
             return []
+        # v0.46 E3: planck3 `store.trust` reads the shared sqlite connection, so it must run under
+        # `store_lock` like every other store call (it used to run unlocked in the loop below, and a
+        # concurrent mail sync / drive index on the same connection raised
+        # `sqlite3.InterfaceError: bad parameter or other API misuse`). Only plain str domains are bound.
+        trust_domains = sorted(
+            {
+                str(c.get("domain") or "")
+                for c in candidates
+                if c.get("source_quality_hint") is None and isinstance(c.get("domain"), str) and "." in str(c.get("domain"))
+            }
+        )
         with self.runtime.store_lock:
             weights = self._load_weights_locked(self.runtime.store.db)
             fb_map = {
                 str(r["item_id"]): dict(r)
                 for r in self.runtime.store.db.execute("SELECT item_id, impressions, opened FROM upm_feed_feedback").fetchall()
             }
+            trust_map: dict[str, dict[str, Any]] = {}
+            for t_dom in trust_domains:
+                try:
+                    trust_map[t_dom] = dict(self.runtime.store.trust(t_dom) or {})
+                except Exception:
+                    trust_map[t_dom] = {}
 
         sess_list = [(x, _hashed_fallback_vec(x["label"])) for x in (snap.get("session_focus") or []) if not x.get("sensitive")]
         short_list = [(x, _hashed_fallback_vec(x["label"])) for x in (snap.get("top_short") or []) if not x.get("sensitive")]
@@ -830,7 +851,7 @@ class FeedEngine:
             if cand.get("source_quality_hint") is not None:
                 src_q = float(cand["source_quality_hint"])
             elif dom and "." in dom:
-                t_rec = self.runtime.store.trust(dom)
+                t_rec = trust_map.get(dom) or {}
                 src_q = max(0.0, min(1.0, float(t_rec.get("effective") or 5.0) / 10.0))
             else:
                 src_q = 0.6
@@ -1086,6 +1107,52 @@ class FeedEngine:
             out["score_debug"] = raw["score_debug"]
         return out
 
+    def _build_digest_payload(
+        self, *, cur_now: float, refresh_brief: bool, allow_llm: bool, debug_flag: bool
+    ) -> dict[str, Any]:
+        snap = self.runtime.profile_model.get_snapshot(now=cur_now, allow_rebuild=True)
+        needs_raw, coming_raw, fy_candidates = self._build_all_candidates(cur_now=cur_now)
+        fy_ranked = self._score_and_rank_for_you(fy_candidates, snap=snap, cur_now=cur_now, debug=debug_flag)
+        brief = self.build_daily_brief(
+            needs_you=needs_raw,
+            coming_up=coming_raw,
+            for_you=fy_ranked,
+            force_refresh=refresh_brief,
+            cur_now=cur_now,
+            allow_llm=allow_llm,
+        )
+        return {
+            "needs_you": [self._to_public_entry(x, debug=debug_flag) for x in needs_raw],
+            "coming_up": coming_raw,
+            "brief": brief,
+            "for_you_all": [self._to_public_entry(x, debug=debug_flag) for x in fy_ranked],
+            "profile_age_days": float(snap.get("profile_age_days") or 0.0),
+            "learning": float(snap.get("profile_age_days") or 0.0) < 3.0,
+            "_ranked_raw": fy_ranked,
+        }
+
+    def _report_build_failure(self, exc: BaseException, *, has_fallback: bool) -> None:
+        """One log line plus a telemetry event; never raises."""
+        err = f"{type(exc).__name__}: {str(exc)[:160]}"
+        try:
+            import sys as _sys
+
+            print(f"[satz-feed] digest build failed ({err}); serving {'last good digest' if has_fallback else 'error'}", file=_sys.stderr)
+        except Exception:
+            pass
+        tel = getattr(self.runtime, "telemetry", None)
+        if tel is not None and hasattr(tel, "record"):
+            try:
+                tel.record(
+                    "feed",
+                    "digest_build",
+                    ok=False,
+                    error_code=type(exc).__name__,
+                    metrics={"fallback": "last_good" if has_fallback else "none"},
+                )
+            except Exception:
+                pass
+
     def get_digest_v2(
         self,
         *,
@@ -1119,30 +1186,25 @@ class FeedEngine:
                 if self._cache["revision"] == rev and self._cache["payload"] is not None:
                     cached_payload = self._cache["payload"]
 
+        degraded = False
         if cached_payload is None:
-            snap = self.runtime.profile_model.get_snapshot(now=cur_now, allow_rebuild=True)
-            needs_raw, coming_raw, fy_candidates = self._build_all_candidates(cur_now=cur_now)
-            fy_ranked = self._score_and_rank_for_you(fy_candidates, snap=snap, cur_now=cur_now, debug=debug_flag)
-            brief = self.build_daily_brief(
-                needs_you=needs_raw,
-                coming_up=coming_raw,
-                for_you=fy_ranked,
-                force_refresh=refresh_brief,
-                cur_now=cur_now,
-                allow_llm=allow_llm,
-            )
-            cached_payload = {
-                "needs_you": [self._to_public_entry(x, debug=debug_flag) for x in needs_raw],
-                "coming_up": coming_raw,
-                "brief": brief,
-                "for_you_all": [self._to_public_entry(x, debug=debug_flag) for x in fy_ranked],
-                "profile_age_days": float(snap.get("profile_age_days") or 0.0),
-                "learning": float(snap.get("profile_age_days") or 0.0) < 3.0,
-                "_ranked_raw": fy_ranked,
-            }
-            if not debug_flag:
+            try:
+                cached_payload = self._build_digest_payload(
+                    cur_now=cur_now, refresh_brief=refresh_brief, allow_llm=allow_llm, debug_flag=debug_flag
+                )
+            except Exception as exc:
+                # v0.46 E3: a failed rebuild serves the last good digest instead of an error.
+                with self._lock:
+                    last_good = self._last_good
+                self._report_build_failure(exc, has_fallback=last_good is not None)
+                if last_good is None:
+                    raise
+                cached_payload = last_good
+                degraded = True
+            if not debug_flag and not degraded:
                 with self._lock:
                     self._cache = {"revision": rev, "built_at": cur_now, "payload": cached_payload}
+                    self._last_good = cached_payload
 
         all_fy = cached_payload["for_you_all"]
         off = max(0, int(cursor or 0))
@@ -1159,6 +1221,7 @@ class FeedEngine:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "ok": True,
+            **({"degraded": True, "error_code": "feed_build_failed"} if degraded else {}),
             "revision": rev,
             "elapsed_ms": elapsed_ms,
             "learning": cached_payload["learning"],

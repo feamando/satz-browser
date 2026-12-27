@@ -66,6 +66,34 @@ CORE_INDEX_WINDOW_SECS = 90 * 86_400
 MAX_EXTRACT_BYTES = 15 * 1024 * 1024
 MAX_INDEX_DOCS_PER_PASS = 40
 
+# v0.46 E6: HTTP codes that mean "this item is gone or not ours to read". They are
+# not retried every pass; the item is marked unavailable and re-checked after
+# 1 h, 6 h, 24 h, then weekly. Timeouts, 429 and 5xx stay transient.
+DRIVE_PERMANENT_HTTP_CODES = frozenset({401, 403, 404, 410})
+DRIVE_UNAVAILABLE_RECHECK_SECS = (3_600, 6 * 3_600, 24 * 3_600, 7 * 86_400)
+
+
+def drive_http_status_of(exc: BaseException | None) -> int:
+    """Best-effort HTTP status of a drive fetch error (HTTPError, wrapped RuntimeError, cause chain)."""
+    seen = 0
+    cur: BaseException | None = exc
+    while cur is not None and seen < 4:
+        code = getattr(cur, "code", None)
+        if isinstance(code, int) and 100 <= code <= 599:
+            return code
+        m = re.search(r"\bHTTP(?: Error)?\s*(\d{3})\b", str(cur))
+        if m:
+            return int(m.group(1))
+        cur = cur.__cause__ or cur.__context__
+        seen += 1
+    return 0
+
+
+def drive_unavailable_recheck_delay(strikes: int) -> float:
+    """Re-check delay after the Nth consecutive permanent failure (1-based)."""
+    idx = min(max(int(strikes), 1), len(DRIVE_UNAVAILABLE_RECHECK_SECS)) - 1
+    return float(DRIVE_UNAVAILABLE_RECHECK_SECS[idx])
+
 GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
 GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
@@ -1144,6 +1172,15 @@ class SatzDrivesManager:
         ds_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(drive_sync_state)").fetchall()}
         if "updated_at" not in ds_cols:
             conn.execute("ALTER TABLE drive_sync_state ADD COLUMN updated_at REAL NOT NULL DEFAULT 0.0")
+        # v0.46 E6: additive per-item backoff state for permanent fetch errors (survives restarts).
+        di_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(drive_items)").fetchall()}
+        for col_name, col_ddl in (
+            ("unavailable_code", "INTEGER NOT NULL DEFAULT 0"),
+            ("unavailable_strikes", "INTEGER NOT NULL DEFAULT 0"),
+            ("recheck_after", "REAL NOT NULL DEFAULT 0.0"),
+        ):
+            if col_name not in di_cols:
+                conn.execute(f"ALTER TABLE drive_items ADD COLUMN {col_name} {col_ddl}")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS drive_sync_tombstones (
@@ -2160,7 +2197,8 @@ class SatzDrivesManager:
         if expected_profile_id and expected_profile_id != active_pid:
             return 0
 
-        cutoff_ts = time.time() - CORE_INDEX_WINDOW_SECS
+        now_ts = time.time()
+        cutoff_ts = now_ts - CORE_INDEX_WINDOW_SECS
         with self._db_lock:
             conn = self._get_conn()
             candidates = [
@@ -2173,10 +2211,11 @@ class SatzDrivesManager:
                       AND is_folder = 0
                       AND (modified_at >= ? OR viewed_at >= ?)
                       AND (indexed_at = 0 OR indexed_revision != revision_id)
+                      AND COALESCE(recheck_after, 0.0) <= ?
                     ORDER BY modified_at DESC
                     LIMIT ?
                     """,
-                    (cutoff_ts, cutoff_ts, max(1, int(limit) * 2)),
+                    (cutoff_ts, cutoff_ts, now_ts, max(1, int(limit) * 2)),
                 ).fetchall()
             ]
 
@@ -2197,6 +2236,9 @@ class SatzDrivesManager:
                 continue
             try:
                 raw_text = self._fetch_and_extract_item_in_memory(row)
+                if int(row.get("unavailable_code") or 0):
+                    # Fetch works again: one state-change event; columns reset in _mark_item_indexed.
+                    self._emit_item_state_telemetry(row, available=True, status=0, strikes=0, recheck_secs=0.0)
                 if not raw_text or not raw_text.strip():
                     # Mark revision checked so empty/unreadable docs do not spin every cycle
                     self._mark_item_indexed(
@@ -2209,7 +2251,12 @@ class SatzDrivesManager:
                 self._store_extracted_doc_in_brain(row, raw_text)
                 indexed_ok += 1
             except Exception as exc:
-                self.runtime.record_error("drives_core_index", f"{row.get('name')}: {exc}")
+                status = drive_http_status_of(exc)
+                if status in DRIVE_PERMANENT_HTTP_CODES:
+                    self._mark_item_unavailable(row, status)
+                else:
+                    self.runtime.record_error("drives_core_index", f"{row.get('name')}: {exc}")
+                continue
 
         if indexed_ok > 0:
             with self._db_lock:
@@ -2391,12 +2438,64 @@ class SatzDrivesManager:
                 SET core_summary = ?,
                     brain_slug = ?,
                     indexed_revision = ?,
-                    indexed_at = ?
+                    indexed_at = ?,
+                    unavailable_code = 0,
+                    unavailable_strikes = 0,
+                    recheck_after = 0.0
                 WHERE item_key = ?
                 """,
                 (core_summary, brain_slug, revision_id, now, item_key),
             )
             conn.commit()
+
+    def _mark_item_unavailable(self, row: dict[str, Any], status: int) -> None:
+        """v0.46 E6: permanent HTTP error -> exponential re-check, telemetry once per state change."""
+        prev_code = int(row.get("unavailable_code") or 0)
+        strikes = int(row.get("unavailable_strikes") or 0) + 1
+        delay = drive_unavailable_recheck_delay(strikes)
+        with self._db_lock:
+            conn = self._get_conn()
+            conn.execute(
+                """
+                UPDATE drive_items
+                SET unavailable_code = ?,
+                    unavailable_strikes = ?,
+                    recheck_after = ?
+                WHERE item_key = ?
+                """,
+                (int(status), strikes, time.time() + delay, str(row["item_key"])),
+            )
+            conn.commit()
+        if prev_code != int(status):
+            self._emit_item_state_telemetry(row, available=False, status=status, strikes=strikes, recheck_secs=delay)
+
+    def _emit_item_state_telemetry(
+        self,
+        row: dict[str, Any],
+        *,
+        available: bool,
+        status: int,
+        strikes: int,
+        recheck_secs: float,
+    ) -> None:
+        # Counts and codes only: no item names, ids or paths.
+        tel = getattr(self.runtime, "telemetry", None)
+        if tel is None:
+            return
+        try:
+            tel.record(
+                "drives",
+                "core_index_item_available" if available else "core_index_item_unavailable",
+                ok=bool(available),
+                error_code="" if available else f"http_{int(status)}",
+                metrics={
+                    "provider": str(row.get("provider") or ""),
+                    "strikes": int(strikes),
+                    "recheck_secs": int(recheck_secs),
+                },
+            )
+        except Exception:
+            pass
 
     # ── Explorer Listing, Breadcrumbs, Filters, Search & Create Menu ─────
 

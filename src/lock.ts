@@ -1,3 +1,4 @@
+import { abortUnlockTail } from "./unlock_panel";
 import {
   apiDeleteEphemeralConversations,
   apiLockMonitorSetLocked,
@@ -210,7 +211,6 @@ function clearTransientBodyOverlays(): void {
     "profile-unlock-overlay",
     "onboarding-overlay",
     "onboard-tour-popover",
-    "post-unlock-glass-overlay",
     "feedback-modal-overlay",
     "mail-compose-overlay",
     "whisper-setup-overlay",
@@ -635,6 +635,10 @@ export function enterLockedState(reason: LockReason): void {
   state.loginChooserOpen = false;
   state.chatImagePreview = null;
   state.postUnlockLoading = false;
+  // v0.45 (v0.39 rule): locking again aborts the unlock run and the shell chip tail.
+  state.unlockRunGen += 1;
+  abortUnlockTail();
+  state.unlockSteps = [];
   state.digestItems = [];
   state.digestSections = null;
   state.digestNextCursor = null;

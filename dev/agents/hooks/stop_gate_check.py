@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,86 @@ def _git_dirty_paths(pathspecs: list[str]) -> list[str]:
         return [line[3:].strip() for line in res.stdout.splitlines() if line.strip()]
     except Exception:
         return []
+
+
+# Repo-wide checks (tsc, i18n, Dev Brain links) also see files that a background agent is still writing
+# (error_log: err-stop-gate-midedit-false-block). Attribution rule:
+#   1. a failure in a file this session edited during the current turn always blocks (it is ours);
+#   2. otherwise, if any changed file in that check's area was modified within ACTIVE_WINDOW_S, someone else is
+#      still working: report it as "in progress" (logged, not blocking);
+#   3. otherwise (settled breakage) block.
+# Without a readable transcript (other hosts) only the short IN_PROGRESS_WINDOW_S mtime rule applies.
+IN_PROGRESS_WINDOW_S = 120.0
+ACTIVE_WINDOW_S = 900.0
+_EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "write_file", "edit_file", "write_to_file",
+               "replace_file_content", "multi_replace_file_content"}
+
+
+def _session_turn_edits(payload: dict[str, Any]) -> set[str] | None:
+    """Repo-relative paths this session edited since the user's latest prompt, or None when unknown."""
+    tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+    if not tp:
+        return None
+    try:
+        path = Path(tp)
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            fh.seek(max(0, size - 4_000_000))
+            raw = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    edits: set[str] = set()
+    root = str(REPO_ROOT.resolve())
+    for line in raw.splitlines():
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        msg = entry.get("message") if isinstance(entry, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if entry.get("type") == "user":
+            genuine = isinstance(content, str) or (
+                isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "text" for b in content)
+            )
+            if genuine:
+                edits = set()
+            continue
+        if entry.get("type") != "assistant" or not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("name") not in _EDIT_TOOLS:
+                continue
+            inp = block.get("input") or {}
+            fp = str(inp.get("file_path") or inp.get("notebook_path") or inp.get("TargetFile") or inp.get("path") or "")
+            if fp.startswith(root):
+                edits.add(fp[len(root):].lstrip("/\\").replace("\\", "/"))
+    return edits
+
+
+def _classify_failure(
+    error_files: list[str], area_paths: list[str], turn_edits: set[str] | None
+) -> str:
+    """'block' or 'in_progress' for one failing check (see the attribution rule above)."""
+    if turn_edits is None:
+        return "in_progress" if _recently_modified(area_paths or error_files) else "block"
+    if any(f in turn_edits for f in error_files):
+        return "block"
+    if _recently_modified(area_paths or error_files, window_s=ACTIVE_WINDOW_S):
+        return "in_progress"
+    return "block"
+
+
+def _recently_modified(rel_paths: list[str], window_s: float = IN_PROGRESS_WINDOW_S) -> bool:
+    import time
+
+    now = time.time()
+    for rel in rel_paths:
+        try:
+            if now - (REPO_ROOT / rel).stat().st_mtime < window_s:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _capture_turn_telemetry(payload: dict[str, Any]) -> None:
@@ -105,6 +186,8 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
             return None
 
     issues: list[str] = []
+    in_progress: list[str] = []
+    turn_edits = _session_turn_edits(payload) if is_claude_payload(payload) else None
 
     try:
         from dev_brain import DevBrain
@@ -121,9 +204,12 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
             preview = ", ".join(
                 f"{b.get('source')} -> {b.get('target')}" for b in broken_links[:4]
             )
-            issues.append(
-                f"Dev Brain detected {broken_count} broken graph link(s) in dev/ ({preview}). Fix broken references before finishing."
-            )
+            msg = f"Dev Brain detected {broken_count} broken graph link(s) in dev/ ({preview}). Fix broken references before finishing."
+            sources = [str(b.get("source") or "") for b in broken_links if b.get("source")]
+            if _classify_failure(sources, sources, turn_edits) == "in_progress":
+                in_progress.append(msg)
+            else:
+                issues.append(msg)
     except Exception:
         pass
 
@@ -145,7 +231,8 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
         except Exception:
             pass
 
-    if _git_dirty_paths(["src"]):
+    dirty_src = _git_dirty_paths(["src"])
+    if dirty_src:
         try:
             i18n_res = subprocess.run(
                 ["node", "scripts/i18n_extract.mjs", "--check"],
@@ -157,7 +244,11 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
             if i18n_res.returncode != 0:
                 detail = (i18n_res.stdout or i18n_res.stderr or "").strip().splitlines()
                 msg = detail[-1] if detail else "i18n catalog out of sync"
-                issues.append(f"i18n check failed (`node scripts/i18n_extract.mjs --check`): {msg}")
+                i18n_files = sorted(set(re.findall(r"(src/[\w./-]+\.ts)", i18n_res.stdout or "")))
+                kind = _classify_failure(i18n_files or ["src/i18n/catalog.ts"], dirty_src, turn_edits)
+                (in_progress if kind == "in_progress" else issues).append(
+                    f"i18n check failed (`node scripts/i18n_extract.mjs --check`): {msg}"
+                )
         except Exception:
             pass
 
@@ -173,7 +264,11 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
                 )
                 if tsc_res.returncode != 0:
                     detail = (tsc_res.stdout or tsc_res.stderr or "").strip().splitlines()
-                    issues.append(f"TypeScript check failed (`tsc --noEmit`): {detail[0] if detail else 'errors'}")
+                    tsc_files = sorted(set(re.findall(r"^(src/[^\s(]+)\(", tsc_res.stdout or "", flags=re.MULTILINE)))
+                    kind = _classify_failure(tsc_files, dirty_src, turn_edits)
+                    (in_progress if kind == "in_progress" else issues).append(
+                        f"TypeScript check failed (`tsc --noEmit`): {detail[0] if detail else 'errors'}"
+                    )
             except Exception:
                 pass
 
@@ -198,6 +293,10 @@ def evaluate_stop(payload: dict[str, Any]) -> str | None:
                 f"Release manifest version mismatch ({exc}). Sync package.json, src-tauri/Cargo.toml, and src-tauri/tauri.conf.json."
             )
 
+    if in_progress:
+        append_behavior_log(
+            {"event": "stop_gate_in_progress", "category": "stop_gate", "reason": " | ".join(in_progress)[:400]}
+        )
     if issues:
         return " | ".join(issues)
     return None

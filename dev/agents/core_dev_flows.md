@@ -51,3 +51,4 @@ When modifying frontend or Rust code locally on Windows:
   python scripts/dev_brain.py eval --min-mrr 0.80 --min-recall5 0.90
   ```
 - **Error Logging:** Record non-trivial root causes and fixes into [evals/error_log.jsonl](evals/error_log.jsonl) via [satz-eval-auditor](skills/satz-eval-auditor/SKILL.md).
+- **Autonomous agent runs (time-box):** Execution prompts and agent briefs must time-box tuning: one tuning pass per metric, then record the best value and the reason and move on; a missed target is an owner decision, not a reason to keep iterating (`err-agent-tuning-loop`). Keep tool calls small (long single calls hit API timeouts), and let the orchestrating session check progress on a timer: no file change for 40 minutes with nothing running means a hung call, so stop and resume the agent (`err-agent-hung-api-call`).

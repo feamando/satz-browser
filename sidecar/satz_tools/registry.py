@@ -147,6 +147,15 @@ class ToolRegistry:
             if rk in clean_args and clean_args[rk]:
                 clean_args.pop(rk, None)
 
+        # v0.7.11 claimed-card guard: a deterministic rerun after the model already ran tools may only surface cards
+        # (read / ui_prompt / confirm_gate). Direct writes are skipped so a guard rerun never applies a change twice.
+        if (
+            session is not None
+            and getattr(session, "fallback_card_only", False) is True
+            and spec.mode in ("write", "staged_write")
+        ):
+            return {"ok": False, "skipped_write": True, "error": "Skipped: card-only fallback cannot apply changes."}
+
         if (
             session is not None
             and spec.domain in SETTINGS_UNIFIED_DOMAINS

@@ -41,6 +41,16 @@ function prepare(cv: HTMLCanvasElement, w: number, h: number): CanvasRenderingCo
   return g;
 }
 
+/** v0.45 progress options: `fill` 0..1 share of lit dots (centre first, Bayer order), `dissolve` 0..1 (outer rings
+ * first), `unlit` colour for dots not lit yet (the `--dot` token, read by the caller). */
+export interface DiscProgressOpts {
+  fill?: number;
+  dissolve?: number;
+  unlit?: string;
+}
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
 /** Ordered-dither dot disc. Gradient runs along `angleRad` (default top-left purple to bottom-right grey). */
 function drawDisc(
   g: CanvasRenderingContext2D,
@@ -50,6 +60,7 @@ function drawDisc(
   step: number,
   angleRad = Math.PI * 0.25,
   wavePhase = 0,
+  o: DiscProgressOpts = {},
 ): void {
   const n = Math.ceil((2 * r) / step);
   const x0 = cx - r;
@@ -57,27 +68,44 @@ function drawDisc(
   const ux = Math.cos(angleRad);
   const uy = Math.sin(angleRad);
   const hasWave = wavePhase !== 0;
+  const fill = o.fill === undefined ? 1 : o.fill;
+  const dis = o.dissolve ?? 0;
   for (let gy = 0; gy < n; gy++) {
     for (let gx = 0; gx < n; gx++) {
       const x = x0 + (gx + 0.5) * step;
       const y = y0 + (gy + 0.5) * step;
       const d = Math.hypot(x - cx, y - cy) / r;
       if (d > 0.98) continue;
-      const proj = ((x - cx) * ux + (y - cy) * uy) / (2 * r) + 0.5;
-      const ripple = hasWave ? 0.14 * Math.sin(d * 6.5 - wavePhase * 2.0) : 0;
-      const t = Math.min(1, Math.max(0, (proj + ripple) * 1.3 - 0.28));
-      const v = t * (DITHER_STOPS.length - 1);
-      const i = Math.floor(v);
       const threshold = (BAYER4[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16;
-      const pulse = hasWave ? 0.88 + 0.22 * (0.5 + 0.5 * Math.sin(wavePhase * 1.6 - d * 5.0)) : 1;
-      let rad = step * 0.42 * pulse;
-      if (d > 0.9) rad *= 1 - (d - 0.9) * 5;
-      g.fillStyle = DITHER_STOPS[Math.min(DITHER_STOPS.length - 1, v - i > threshold ? i + 1 : i)];
+      // Lighting order: centre first, Bayer order inside each ring.
+      const score = 0.62 * d + 0.36 * threshold;
+      const lit = fill >= 0.999 || score < fill;
+      const alpha = dis > 0 ? 1 - clamp01((dis * 1.6 - (1 - score)) / 0.6) : 1;
+      if (alpha <= 0) continue;
+      let rad: number;
+      if (lit) {
+        const proj = ((x - cx) * ux + (y - cy) * uy) / (2 * r) + 0.5;
+        const ripple = hasWave ? 0.14 * Math.sin(d * 6.5 - wavePhase * 2.0) : 0;
+        const t = clamp01((proj + ripple) * 1.3 - 0.28);
+        const v = t * (DITHER_STOPS.length - 1);
+        const i = Math.floor(v);
+        const pulse = hasWave ? 0.88 + 0.22 * (0.5 + 0.5 * Math.sin(wavePhase * 1.6 - d * 5.0)) : 1;
+        rad = step * 0.42 * pulse;
+        if (d > 0.9) rad *= 1 - (d - 0.9) * 5;
+        g.fillStyle = DITHER_STOPS[Math.min(DITHER_STOPS.length - 1, v - i > threshold ? i + 1 : i)];
+      } else {
+        if (!o.unlit) continue;
+        rad = step * 0.2;
+        g.fillStyle = o.unlit;
+      }
+      rad *= 1 - dis * 0.5;
+      g.globalAlpha = alpha;
       g.beginPath();
       g.arc(x, y, Math.max(0.35, rad), 0, Math.PI * 2);
       g.fill();
     }
   }
+  g.globalAlpha = 1;
 }
 
 /**
@@ -141,62 +169,165 @@ export function drawIcon(cv: HTMLCanvasElement, opts: { size: number; tile?: boo
   g.fillText("S", c, c + (s.actualBoundingBoxAscent - s.actualBoundingBoxDescent) / 2);
 }
 
+function drawDiscS(g: CanvasRenderingContext2D, c: number, r: number, theme: MarkTheme, alpha: number): void {
+  if (alpha <= 0) return;
+  g.save();
+  g.globalAlpha = alpha;
+  g.font = font(r * 1.38);
+  g.textAlign = "center";
+  g.textBaseline = "alphabetic";
+  g.lineJoin = "round";
+  const s = g.measureText("S");
+  const yBase = c + (s.actualBoundingBoxAscent - s.actualBoundingBoxDescent) / 2;
+  if (theme === "light") {
+    g.globalCompositeOperation = "destination-out";
+    g.lineWidth = Math.max(1.8, r * 0.14);
+    g.strokeText("S", c, yBase);
+    g.globalCompositeOperation = "source-over";
+  }
+  g.fillStyle = INK[theme];
+  g.fillText("S", c, yBase);
+  g.restore();
+}
+
+export interface DitherProgressOptions {
+  size: number;
+  theme: MarkTheme;
+  /** Reduced motion: no ripple, no easing, no dissolve; the disc redraws once per call. */
+  reduced: () => boolean;
+  /** Fill easing time constant (ms); the `--dur-3` token / 3. */
+  tauMs: () => number;
+  /** Ripple period (ms); the `--dur-pulse` token. */
+  pulseMs: () => number;
+  /** Dissolve duration (ms); the `--dur-3` token. */
+  dissolveMs: () => number;
+  /** Colour of dots not lit yet; the `--dot` token. */
+  unlit: () => string;
+}
+
+export interface DitherProgressController {
+  /** Target share of lit dots (0..1); the drawn fill eases towards it. */
+  setFill(v: number): void;
+  /** True while a row runs: the ripple plays. */
+  setActive(on: boolean): void;
+  /** Outer rings first, over `dissolveMs`. */
+  dissolve(): void;
+  stop(): void;
+  /** Current drawn and target fill (probe and tests). */
+  readonly fill: number;
+  readonly target: number;
+  readonly looping: boolean;
+}
+
 /**
- * Animated post-unlock emblem using the logo's Bayer ordered-dither dot matrix.
- * Returns a cleanup callback to stop the `requestAnimationFrame` loop.
+ * v0.45 unlock disc (Direction A): the brand disc with the S whose dots light up, centre first in Bayer order, as
+ * real unlock rows settle. One `requestAnimationFrame` loop runs only while a row runs, the fill eases or the disc
+ * dissolves, and never while the document is hidden.
  */
-export function startDitherLoaderAnimation(
-  cv: HTMLCanvasElement,
-  opts: { size: number; theme: MarkTheme },
-): () => void {
+export function startDitherProgress(cv: HTMLCanvasElement, opts: DitherProgressOptions): DitherProgressController {
   const px = opts.size;
-  const g = prepare(cv, px, px);
   const c = px / 2;
   const r = px * 0.47;
-  const step = Math.max(1.5, (2 * r) / 19);
-  const reducedMotion =
-    typeof window !== "undefined" &&
-    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const step = Math.max(1.5, (2 * r) / (px < 40 ? 11 : 19));
+  let target = 0;
+  let shown = 0;
+  let active = false;
+  let dissolveAt = 0;
+  let dissolve = 0;
+  let dissolving = false;
   let rafId = 0;
+  let last = 0;
   let stopped = false;
   const t0 = performance.now();
 
-  const renderFrame = (nowMs: number) => {
+  const draw = (nowMs: number) => {
+    const g = prepare(cv, px, px);
+    const anim = active && !opts.reduced();
     const secs = Math.max(0, (nowMs - t0) / 1000);
-    const angle = reducedMotion ? Math.PI * 0.25 : Math.PI * 0.25 + secs * 1.45;
-    const wave = reducedMotion ? 0 : secs * 2.4;
-    g.clearRect(0, 0, px, px);
-    drawDisc(g, c, c, r, step, angle, wave);
-    g.font = font(r * 1.38);
-    g.textAlign = "center";
-    g.textBaseline = "alphabetic";
-    g.lineJoin = "round";
-    g.globalCompositeOperation = "destination-out";
-    g.lineWidth = Math.max(1.8, r * 0.14);
-    const s = g.measureText("S");
-    const yBase = c + (s.actualBoundingBoxAscent - s.actualBoundingBoxDescent) / 2;
-    if (opts.theme === "light") g.strokeText("S", c, yBase);
-    g.globalCompositeOperation = "source-over";
-    g.fillStyle = INK[opts.theme];
-    g.fillText("S", c, yBase);
+    // Pulse term period equals the --dur-pulse token: sin(wave * 1.6 - ...) with wave = secs * 2pi / (1.6 * T).
+    const pulse = Math.max(1, opts.pulseMs());
+    const wave = anim ? (secs * 2 * Math.PI * 1000) / (1.6 * pulse) : 0;
+    const angle = Math.PI * 0.25 + (anim ? secs * 0.6 : 0);
+    drawDisc(g, c, c, r, step, angle, wave, { fill: shown, dissolve, unlit: opts.unlit() });
+    drawDiscS(g, c, r, opts.theme, 1 - dissolve);
+    cv.dataset.fill = shown.toFixed(3);
   };
 
-  renderFrame(t0);
+  const needsLoop = () =>
+    !stopped && !opts.reduced() && (active || shown !== target || (dissolving && dissolve < 1));
+
+  const frame = (nowMs: number) => {
+    rafId = 0;
+    if (stopped) return;
+    const dt = Math.max(0, nowMs - last);
+    last = nowMs;
+    const tau = Math.max(1, opts.tauMs());
+    shown += (target - shown) * (1 - Math.exp(-dt / tau));
+    if (Math.abs(target - shown) < 0.002) shown = target;
+    if (dissolving) dissolve = clamp01((nowMs - dissolveAt) / Math.max(1, opts.dissolveMs()));
+    draw(nowMs);
+    if (needsLoop() && !document.hidden) rafId = window.requestAnimationFrame(frame);
+  };
+
+  const kick = () => {
+    if (stopped) return;
+    if (opts.reduced()) {
+      shown = target;
+      if (dissolving) dissolve = 1;
+      draw(performance.now());
+      return;
+    }
+    if (!rafId && !document.hidden) {
+      last = performance.now();
+      rafId = window.requestAnimationFrame(frame);
+    }
+  };
+
+  const onVisibility = () => {
+    if (!document.hidden) kick();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
+
+  draw(t0);
   void fontsReady().then(() => {
-    if (!stopped) renderFrame(performance.now());
+    if (!stopped) draw(performance.now());
   });
 
-  if (!reducedMotion) {
-    const tick = (nowMs: number) => {
-      if (stopped) return;
-      renderFrame(nowMs);
-      rafId = window.requestAnimationFrame(tick);
-    };
-    rafId = window.requestAnimationFrame(tick);
-  }
-
-  return () => {
-    stopped = true;
-    if (rafId) window.cancelAnimationFrame(rafId);
+  return {
+    setFill(v: number) {
+      const next = clamp01(v);
+      if (next === target) return;
+      target = next;
+      kick();
+    },
+    setActive(on: boolean) {
+      if (on === active) return;
+      active = on;
+      if (on) kick();
+      else draw(performance.now());
+    },
+    dissolve() {
+      target = 1;
+      shown = 1;
+      active = false;
+      dissolving = true;
+      dissolveAt = performance.now();
+      kick();
+    },
+    stop() {
+      stopped = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = 0;
+      document.removeEventListener("visibilitychange", onVisibility);
+    },
+    get fill() {
+      return shown;
+    },
+    get target() {
+      return target;
+    },
+    get looping() {
+      return rafId !== 0;
+    },
   };
 }

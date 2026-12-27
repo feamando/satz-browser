@@ -1,7 +1,7 @@
 import { icon, type IconName } from "./design-system/icons";
 import { t } from "./i18n";
 import { shouldActivateOnClick } from "./keys";
-import { escapeHtml, formatRelativeTime, state } from "./state";
+import { escapeHtml, formatRelativeTime, state, unlockProgressHoldsPrompt } from "./state";
 import type {
   DriveFileTypeFilter,
   DriveItem,
@@ -158,9 +158,10 @@ export function renderDrivesView(
   container: HTMLElement,
   actions: DrivesViewActions
 ): void {
+  // v0.45: the gate keeps streaming the unlock rows until the hand-off rule fires.
   const isUnlocked = Boolean(
     state.knowledge.profile?.unlocked && state.knowledge.profile?.active_profile
-  );
+  ) && !unlockProgressHoldsPrompt();
 
   const hasProfiles = (state.knowledge.profile?.profiles.length ?? 0) > 0;
   if (!isUnlocked || !hasProfiles) {

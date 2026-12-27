@@ -1,4 +1,4 @@
-import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
+import { deviceAuthAvailable, deviceUnlockEnrolled, deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { sidecarEnrichUrlPreviews } from "./api";
 import { icon } from "./design-system/icons";
 import { renderDisclosureHtml } from "./design-system/disclosure";
@@ -48,6 +48,9 @@ import {
   state,
   type UiLayoutPref,
   type UiThemePref,
+  getSearchEngineLabel,
+  SEARCH_ENGINE_IDS,
+  type SearchEngineId,
 } from "./state";
 import type {
   AgentTaskCard,
@@ -1113,6 +1116,9 @@ export interface ChatActions {
   onSettingsCardTelemetrySync?: (msgId: string, cardId: string, action: "refresh" | "sync" | "disable") => Promise<void> | void;
   onSettingsCardUpdateContentTranslation?: (msgId: string, cardId: string, patch: { auto_translate_mail?: boolean; mail_include_promos_pings?: boolean; auto_translate_news?: boolean }) => Promise<void> | void;
   onSettingsCardOpenLockSettings?: () => void;
+  onSettingsCardOpenDeviceUnlock?: (profileId: string) => void;
+  /** v0.7.11: generic Settings deep link (accordion key + scroll / focus target id) for chat cards. */
+  onSettingsCardOpenSettingsSection?: (section: string, target: string) => void;
   onChangeModel: (model: LocalModelId) => void;
   onUsePlanckInstead?: (text: string, msgId?: string) => void;
   onApplyRoutingSuggestion?: (
@@ -1615,7 +1621,8 @@ export function renderChatPanel(
                       m.chat_artifacts ?? state.messageArtifacts[m.id],
                       m.cloud_private_disclosure ?? state.messageCloudDisclosures[m.id],
                       m.routing_suggestions ?? state.messageRoutingSuggestions[m.id],
-                      m.search_rewrites ?? state.messageSearchRewrites[m.id]
+                      m.search_rewrites ?? state.messageSearchRewrites[m.id],
+                      m.search_backends ?? state.messageSearchBackends[m.id]
                     )
                   )
                   .join("")
@@ -2050,6 +2057,110 @@ function renderSettingsUiCardsHtml(
                 : ""
             }
           </div>
+        </div>
+      `;
+    }
+
+    if (c.kind === "device_unlock_card") {
+      // v0.7.11: state comes from the live device-auth cache (Rust host), never from the model. Enrollment itself
+      // happens in Settings > Profiles with the PIN and the OS prompt; this card only deep-links there.
+      const pid = String(d.profile_id ?? "");
+      const pname = String(d.profile_name ?? pid);
+      const method = deviceUnlockLabel();
+      const isUnlockedHere = Boolean(pid && activeProfileId === pid && state.knowledge.profile?.unlocked);
+      const available = deviceAuthAvailable();
+      const enrolled = isUnlockedHere && deviceUnlockEnrolled(pid);
+      const duTitle = !isUnlockedHere
+        ? t("chat.sc_device_unlock_locked_title", { name: pname })
+        : !available
+          ? t("chat.sc_device_unlock_unavailable_title")
+          : enrolled
+            ? t("chat.sc_device_unlock_on_title", { method, name: pname })
+            : t("chat.sc_device_unlock_setup_title", { method });
+      const duNote = !isUnlockedHere
+        ? t("chat.sc_device_unlock_locked_note", { method })
+        : !available
+          ? t("chat.sc_device_unlock_unavailable_note")
+          : enrolled
+            ? t("chat.sc_device_unlock_on_note", { method })
+            : t("chat.sc_device_unlock_setup_note", { method });
+      const duBtn = enrolled
+        ? t("chat.sc_device_unlock_off_btn")
+        : available && isUnlockedHere
+          ? t("chat.sc_device_unlock_setup_btn", { method })
+          : t("chat.sc_device_unlock_open_btn");
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="device_unlock_card" data-sc-du-state="${!isUnlockedHere ? "locked" : !available ? "unavailable" : enrolled ? "on" : "off"}">
+          <div class="card-h">
+            <b>${escapeHtml(duTitle)}</b>
+            ${enrolled ? `<span class="badge good end">${escapeHtml(t("chat.sc_device_unlock_on_badge"))}</span>` : ""}
+          </div>
+          <div class="settings-card-note">${escapeHtml(duNote)}</div>
+          <div class="clarify-actions"><button type="button" class="btn btn--s" data-sc-open-device-unlock="${escapeHtml(pid)}" ${isUnlockedHere ? "" : "disabled"}>${escapeHtml(duBtn)}</button></div>
+        </div>
+      `;
+    }
+
+    if (c.kind === "profile_photo_card") {
+      // v0.7.11: state comes from the live profile list (`has_avatar`, `avatar_on_lock_screen`), never from the model.
+      // Adding, changing or removing the photo happens in Settings > Profiles (file picker and crop dialog).
+      const pid = String(d.profile_id ?? "");
+      const pname = String(d.profile_name ?? pid);
+      const isUnlockedHere = Boolean(pid && activeProfileId === pid && state.knowledge.profile?.unlocked);
+      const liveProf = (state.knowledge.profile?.profiles ?? []).find((p) => p.id === pid);
+      const hasPhoto = isUnlockedHere && Boolean(liveProf?.has_avatar ?? d.has_photo);
+      const onLock = (liveProf?.avatar_on_lock_screen ?? d.show_on_lock_screen) !== false;
+      const phState = !isUnlockedHere ? "locked" : hasPhoto ? "has_photo" : "no_photo";
+      const phTitle =
+        phState === "locked"
+          ? t("chat.sc_photo_locked_title", { name: pname })
+          : phState === "has_photo"
+            ? t("chat.sc_photo_has_title", { name: pname })
+            : t("chat.sc_photo_add_title");
+      const phNote =
+        phState === "locked"
+          ? t("chat.sc_photo_locked_note")
+          : phState === "has_photo"
+            ? onLock
+              ? t("chat.sc_photo_lock_on_note")
+              : t("chat.sc_photo_lock_off_note")
+            : t("chat.sc_photo_add_note");
+      const linkAttrs = `data-sc-open-settings-section="profiles" data-sc-open-settings-target="kb-profile-photo"`;
+      const phButtons =
+        phState === "locked"
+          ? `<button type="button" class="btn btn--s" ${linkAttrs} disabled>${escapeHtml(t("chat.sc_device_unlock_open_btn"))}</button>`
+          : phState === "has_photo"
+            ? `<button type="button" class="btn btn--s" ${linkAttrs}>${escapeHtml(t("profile.avatar.change_photo"))}</button><button type="button" class="btn btn--s btn--ghost" ${linkAttrs}>${escapeHtml(t("profile.avatar.remove_photo"))}</button>`
+            : `<button type="button" class="btn btn--s" ${linkAttrs}>${escapeHtml(t("profile.avatar.add_photo"))}</button>`;
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-msg="${escapeHtml(msgId)}" data-settings-card-kind="profile_photo_card" data-sc-photo-state="${phState}">
+          <div class="card-h">
+            <b>${escapeHtml(phTitle)}</b>
+            ${phState === "locked" ? "" : `<span class="badge soft end" data-sc-photo-lock="${onLock ? "on" : "off"}">${escapeHtml(onLock ? t("chat.sc_photo_on_lock_badge") : t("chat.sc_photo_off_lock_badge"))}</span>`}
+          </div>
+          <div class="settings-card-note">${escapeHtml(phNote)}</div>
+          <div class="clarify-actions">${phButtons}</div>
+        </div>
+      `;
+    }
+
+    if (c.kind === "shortcuts_card") {
+      // v0.7.11: shortcut rows come from the sidecar list (checked against src/keys.ts handlers by the coverage gate).
+      const rows = Array.isArray(d.shortcuts) ? (d.shortcuts as Array<Record<string, unknown>>) : [];
+      const hl = new Set(Array.isArray(d.highlight) ? (d.highlight as unknown[]).map((x) => String(x)) : []);
+      const ordered = [...rows.filter((r) => hl.has(String(r.id))), ...rows.filter((r) => !hl.has(String(r.id)))];
+      const rowsHtml = ordered
+        .map((r) => {
+          const keysTxt = String((IS_MAC ? r.mac : r.win) ?? "");
+          const isHl = hl.has(String(r.id));
+          return `<div class="kb-kv-row" data-sc-shortcut="${escapeHtml(String(r.id ?? ""))}"><span>${escapeHtml(String(r.label ?? ""))}</span><span class="${isHl ? "badge good" : "muted"}">${escapeHtml(keysTxt)}</span></div>`;
+        })
+        .join("");
+      return `
+        <div class="card inset" data-settings-card-id="${escapeHtml(c.id)}" data-settings-card-kind="shortcuts_card">
+          <div class="card-h"><b>${escapeHtml(t("chat.sc_shortcuts_title"))}</b></div>
+          ${rowsHtml}
+          <div class="settings-card-note">${escapeHtml(t("chat.sc_shortcuts_note"))}</div>
         </div>
       `;
     }
@@ -2987,7 +3098,11 @@ function renderSettingsUiCardsHtml(
         ${
           c.kind === "settings_status_card" && Boolean(d.open_lock_settings)
             ? `<div class="clarify-actions"><button type="button" class="btn btn--s" data-sc-open-lock-settings="1">${escapeHtml(t("settings.open_lock_settings_btn"))}</button></div>`
-            : ""
+            : c.kind === "settings_status_card" &&
+                ((typeof d.scroll_target === "string" && SETTINGS_LINK_ID_RE.test(d.scroll_target)) ||
+                  (Boolean(d.open_section) && SETTINGS_LINK_ID_RE.test(String(d.section ?? ""))))
+              ? `<div class="clarify-actions"><button type="button" class="btn btn--s" data-sc-open-settings-section="${escapeHtml(String(d.section ?? ""))}" data-sc-open-settings-target="${escapeHtml(String(d.scroll_target ?? ""))}">${escapeHtml(t("chat.sc_open_settings_btn"))}</button></div>`
+              : ""
         }
       </div>
     `;
@@ -3038,6 +3153,27 @@ function renderChatNewsStoriesSectionHtml(
   });
 }
 
+/** v0.44: readable name for a `search_backend` value ("browser:google" -> "Google (private tab)"). */
+export function formatSearchBackendLabel(backend: string): string {
+  const b = String(backend || "").trim().toLowerCase();
+  if (b.startsWith("browser:")) {
+    const id = b.slice("browser:".length);
+    const engine = (SEARCH_ENGINE_IDS as readonly string[]).includes(id) ? getSearchEngineLabel(id as SearchEngineId) : id;
+    return t("chat.search_backend_browser", { engine });
+  }
+  const apiNames: Record<string, string> = {
+    brave: "Brave Search API",
+    kagi: "Kagi API",
+    serper: "Serper API",
+    wikipedia_api: "Wikipedia",
+    wikipedia: "Wikipedia",
+    nominatim: "OpenStreetMap",
+    mapbox: "Mapbox",
+  };
+  if (!b || b === "ddgs" || b === "none" || b === "duckduckgo") return t("chat.search_backend_basic");
+  return apiNames[b] ?? b;
+}
+
 export function renderMessageBlock(
   msgId: string,
   role: string,
@@ -3061,7 +3197,8 @@ export function renderMessageBlock(
   chatArtifacts?: ChatArtifact[],
   cloudDisclosure?: import("./types").CloudPrivateDisclosure,
   routingSuggestions?: RoutingSuggestionItem[],
-  searchRewrites?: import("./types").SearchRewriteEntry[]
+  searchRewrites?: import("./types").SearchRewriteEntry[],
+  searchBackends?: string[]
 ): string {
   let sourceIds: string[] = [];
   if (sourceIdsJson) {
@@ -3596,10 +3733,17 @@ export function renderMessageBlock(
   }
   if (!regenPrompt) regenPrompt = lastPromptHere;
 
+  const searchedWithLabel =
+    role === "assistant" && searchBackends && searchBackends.length > 0
+      ? t("chat.searched_with", {
+          backends: Array.from(new Set(searchBackends.slice(0, 4).map(formatSearchBackendLabel))).join(", "),
+        })
+      : "";
   const metaParts = [
     escapeHtml(modelLabel || t("chat.assistant")),
     srcCountLabel ? escapeHtml(srcCountLabel) : "",
     citeStatsLabel ? escapeHtml(citeStatsLabel) : "",
+    searchedWithLabel ? `<span data-search-backends="${escapeHtml(searchBackends?.join(",") ?? "")}">${escapeHtml(searchedWithLabel)}</span>` : "",
   ].filter(Boolean);
 
   const moreOpen = state.openMsgMoreId === msgId;
@@ -4761,6 +4905,39 @@ export function formatCitationsInText(
   return formatStructuredEmailRepliesInHtml(withTables);
 }
 
+/** v0.7.11: Settings deep-link ids and accordion keys allowed from chat cards (letters, digits, dash, underscore). */
+const SETTINGS_LINK_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+
+/** v0.7.11: generic Settings deep link used by profile photo and status cards (exported for `scripts/chat_results_check.mjs`). */
+export function bindSettingsSectionLinkEvents(
+  container: ParentNode,
+  actions: Pick<ChatActions, "onSettingsCardOpenSettingsSection">
+): void {
+  container.querySelectorAll("[data-sc-open-settings-target]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const section = el.getAttribute("data-sc-open-settings-section") ?? "";
+      const target = el.getAttribute("data-sc-open-settings-target") ?? "";
+      const targetOk = target ? SETTINGS_LINK_ID_RE.test(target) : SETTINGS_LINK_ID_RE.test(section);
+      if (!targetOk || (section && !SETTINGS_LINK_ID_RE.test(section))) return;
+      actions.onSettingsCardOpenSettingsSection?.(section, target);
+    });
+  });
+}
+
+/** v0.7.11: device unlock card deep link (exported for `scripts/chat_results_check.mjs`). */
+export function bindDeviceUnlockCardEvents(
+  container: ParentNode,
+  actions: Pick<ChatActions, "onSettingsCardOpenDeviceUnlock">
+): void {
+  container.querySelectorAll("[data-sc-open-device-unlock]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = (btn as HTMLElement).getAttribute("data-sc-open-device-unlock") ?? "";
+      actions.onSettingsCardOpenDeviceUnlock?.(pid);
+    });
+  });
+}
+
 function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
   const activeConvId = state.activeDetail?.conversation.id ?? "";
   const originNow = state.activeDetail?.conversation.origin ?? "chat";
@@ -5594,6 +5771,9 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
       actions.onSettingsCardOpenLockSettings?.();
     });
   });
+
+  bindDeviceUnlockCardEvents(container, actions);
+  bindSettingsSectionLinkEvents(container, actions);
 
   container.querySelectorAll("[data-sc-tel-action]").forEach((btn) => {
     btn.addEventListener("click", () => {

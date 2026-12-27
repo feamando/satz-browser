@@ -1,0 +1,1268 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Unlock Animation Proposal</title>
+<!--
+  Satz v0.7.11 proposal: unlock animation with streamed real steps. Self-contained: tokens are copied from
+  src/design-system/tokens.css (v2), no external requests, system font fallbacks only (Inter, Besley and
+  JetBrains Mono are bundled in the app but not loaded here).
+-->
+<style>
+:root {
+  --violet-900: #3f2775; --violet-700: #5b3f99; --violet-500: #8466c2; --violet-400: #ad95de;
+  --violet-300: #cdbdec; --dither-200: #ddd6e8; --dither-100: #e7e5eb;
+  --font-ui: -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Clarendon", Georgia, serif;
+  --font-mono: "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  --fs-micro: 10.5px; --fs-xs: 11.5px; --fs-sm: 12.5px; --fs-base: 13px; --fs-md: 13.5px;
+  --fs-lg: 15px; --fs-xl: 20px; --fs-2xl: 30px;
+  --lh-tight: 1.25; --lh-ui: 1.45; --lh-read: 1.6; --tracking-label: 0.08em;
+  --sp-1: 4px; --sp-2: 6px; --sp-3: 8px; --sp-4: 10px; --sp-5: 12px; --sp-6: 14px; --sp-7: 18px; --sp-8: 22px; --sp-9: 28px;
+  --r-6: 6px; --r-8: 8px; --r-10: 10px; --r-12: 12px; --r-16: 16px; --r-18: 18px;
+  --r-chip: var(--r-6); --r-sm: var(--r-8); --r-ctl: var(--r-10); --r-inner: var(--r-12); --r-glass: var(--r-16); --r-outer: var(--r-18);
+  --sz-22: 22px; --sz-24: 24px; --sz-28: 28px; --sz-32: 32px;
+  --dur-1: 180ms; --dur-2: 280ms; --dur-3: 420ms; --dur-pulse: 1400ms;
+  --ease-out: cubic-bezier(.22, .61, .36, 1);
+  --ease-emph: cubic-bezier(.4, 0, .2, 1);
+  --white: #fffefe; --ink: #1a1a20; --muted: #5a5a66; --faint: #8c8c98;
+  --line: rgba(20, 20, 30, .09); --ground: #e6e6ea; --dot: rgba(40, 40, 52, .16);
+  --solid: #f8f8fa; --field: rgba(20, 20, 30, .05);
+  --accent: #4d4173; --accent-ink: #fffefe; --accent-soft: rgba(77, 65, 115, .1);
+  --hover: #e9e4f4; --lilac: #b8afd0;
+  --good: #2f8a5b; --warn: #a86f14; --danger: #c04848;
+  --glass-fill: rgba(255, 255, 255, .42); --glass-blur: blur(28px) saturate(170%);
+  --glass-inner: rgba(255, 255, 255, .55); --glass-shadow: rgba(20, 20, 30, .16);
+  --rim-top: rgba(255, 255, 255, .85); --rim-bot: rgba(20, 20, 30, .14);
+  --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
+  --disc-ink: #1f1b22;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ink: #ececf0; --muted: #a2a2ad; --faint: #6c6c78; --line: rgba(255, 255, 255, .08);
+    --ground: #0b0b0e; --dot: rgba(255, 255, 255, .1); --solid: #151519; --field: rgba(255, 255, 255, .06);
+    --accent: #5a4a8a; --accent-ink: #f6f4fb; --accent-soft: rgba(157, 144, 196, .14);
+    --hover: rgba(122, 104, 170, .24); --lilac: #7a68aa;
+    --good: #5fc28d; --warn: #e0a94a; --danger: #ef7d7d;
+    --glass-fill: rgba(255, 255, 255, .07); --glass-inner: rgba(255, 255, 255, .05); --glass-shadow: rgba(0, 0, 0, .55);
+    --rim-top: rgba(255, 255, 255, .22); --rim-bot: rgba(255, 255, 255, .04);
+    --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
+    --disc-ink: #f4f1f8;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --ink: #ececf0; --muted: #a2a2ad; --faint: #6c6c78; --line: rgba(255, 255, 255, .08);
+  --ground: #0b0b0e; --dot: rgba(255, 255, 255, .1); --solid: #151519; --field: rgba(255, 255, 255, .06);
+  --accent: #5a4a8a; --accent-ink: #f6f4fb; --accent-soft: rgba(157, 144, 196, .14);
+  --hover: rgba(122, 104, 170, .24); --lilac: #7a68aa;
+  --good: #5fc28d; --warn: #e0a94a; --danger: #ef7d7d;
+  --glass-fill: rgba(255, 255, 255, .07); --glass-inner: rgba(255, 255, 255, .05); --glass-shadow: rgba(0, 0, 0, .55);
+  --rim-top: rgba(255, 255, 255, .22); --rim-bot: rgba(255, 255, 255, .04);
+  --shadow-pop: inset 0 1px 0 var(--glass-inner), 0 18px 36px -16px var(--glass-shadow);
+  --disc-ink: #f4f1f8;
+  color-scheme: dark;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; --dur-pulse: 0ms; }
+}
+:root[data-motion="reduce"] { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; --dur-pulse: 0ms; }
+
+/* ---------- Page ---------- */
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--ground); color: var(--ink);
+  font: var(--fs-base)/var(--lh-ui) var(--font-ui);
+  overflow-x: hidden;
+}
+.page { max-width: 1200px; margin: 0 auto; padding: var(--sp-8) 16px var(--sp-9); display: flex; flex-direction: column; gap: var(--sp-9); }
+h1, h2, h3 { font-family: var(--font-display); font-weight: 700; letter-spacing: -0.01em; margin: 0; }
+h1 { font-size: var(--fs-2xl); line-height: 1.1; }
+h2 { font-size: var(--fs-xl); }
+h3 { font-size: var(--fs-lg); }
+p { margin: 0; max-width: 78ch; }
+code { font-family: var(--font-mono); font-size: 0.92em; background: var(--field); border-radius: var(--r-chip); padding: 1px 4px; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.kicker { font-family: var(--font-mono); font-size: var(--fs-micro); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--faint); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+.hero { display: flex; flex-direction: column; gap: var(--sp-5); }
+.toolbar { display: flex; flex-wrap: wrap; gap: var(--sp-5); align-items: center; }
+.seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--field); border: 1px solid var(--line); border-radius: var(--r-ctl); padding: 2px; gap: 2px; }
+.seg button {
+  font: 500 var(--fs-sm) var(--font-ui); color: var(--muted); background: transparent; border: 0; border-radius: var(--r-sm);
+  padding: var(--sp-1) var(--sp-4); cursor: pointer; min-height: var(--sz-24);
+  transition: background-color var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out);
+}
+.seg button[aria-pressed="true"] { background: var(--solid); color: var(--ink); box-shadow: 0 1px 2px var(--glass-shadow); }
+.seg button:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn {
+  font: 600 var(--fs-sm) var(--font-ui); border-radius: var(--r-ctl); border: 1px solid var(--line);
+  background: var(--solid); color: var(--ink); padding: var(--sp-2) var(--sp-5); min-height: var(--sz-28); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-2);
+  transition: transform var(--dur-1) var(--ease-out), background-color var(--dur-2) var(--ease-out);
+}
+.btn:active { transform: scale(.97); }
+.btn--primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.btn[disabled] { opacity: .55; cursor: default; }
+.card { background: var(--solid); border: 1px solid var(--line); border-radius: var(--r-glass); padding: var(--sp-7); display: flex; flex-direction: column; gap: var(--sp-5); min-width: 0; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: var(--sp-6); }
+.section { display: flex; flex-direction: column; gap: var(--sp-6); }
+.section > header { display: flex; flex-direction: column; gap: var(--sp-3); }
+ul.plain, ol.plain { margin: 0; padding-inline-start: 1.2em; display: flex; flex-direction: column; gap: var(--sp-2); max-width: 82ch; }
+.tablewrap { width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-inner); background: var(--solid); }
+table { border-collapse: collapse; width: 100%; font-size: var(--fs-sm); }
+th, td { text-align: start; vertical-align: top; padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--line); }
+th { font-weight: 600; color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td code { white-space: normal; }
+@media (max-width: 640px) {
+  table.stack thead { display: none; }
+  table.stack, table.stack tbody, table.stack tr, table.stack td { display: block; width: 100%; }
+  table.stack tr { border-bottom: 1px solid var(--line); padding: var(--sp-3) 0; }
+  table.stack tr:last-child { border-bottom: 0; }
+  table.stack td { border: 0; padding: 2px var(--sp-4); }
+  table.stack td::before { content: attr(data-h); display: block; font-size: var(--fs-micro); color: var(--faint); font-family: var(--font-mono); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+}
+.pill { display: inline-block; font: 600 var(--fs-micro) var(--font-mono); letter-spacing: var(--tracking-label); text-transform: uppercase; padding: 2px 6px; border-radius: var(--r-chip); background: var(--accent-soft); color: var(--ink); }
+.pill--opt { background: var(--field); color: var(--muted); }
+.rec { border-color: var(--accent); }
+
+/* ---------- Direction layout ---------- */
+.dir { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-6); }
+@media (min-width: 980px) { .dir { grid-template-columns: minmax(0, 520px) minmax(0, 1fr); align-items: start; } }
+.demo { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.demo-controls { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; }
+.demo-clock { font: var(--fs-xs) var(--font-mono); color: var(--faint); margin-inline-start: auto; }
+.notes { display: flex; flex-direction: column; gap: var(--sp-5); min-width: 0; }
+.notes h3 { font-family: var(--font-ui); font-size: var(--fs-sm); font-weight: 600; color: var(--muted); }
+.notes section { display: flex; flex-direction: column; gap: var(--sp-2); }
+
+/* ---------- Stage: mock app shell under a mock lock screen ---------- */
+.stage {
+  position: relative; height: 540px; border-radius: var(--r-outer); overflow: hidden;
+  border: 1px solid var(--line); background: var(--ground); isolation: isolate; contain: layout paint;
+}
+.stage.is-resetting, .stage.is-resetting * { transition: none !important; animation: none !important; }
+.dotgrid { background-image: radial-gradient(var(--dot) 1px, transparent 1.25px); background-size: 16px 16px; background-position: 0 0; }
+.shell { position: absolute; inset: 0; display: flex; gap: 8px; padding: 8px; }
+.shell-rail { width: 150px; flex: none; border-radius: var(--r-glass); background: var(--glass-fill); border: 1px solid var(--line); padding: var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-4); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); }
+.shell-rail b { font: 700 var(--fs-lg) var(--font-display); }
+.shell-rail i { display: block; height: 10px; border-radius: var(--r-chip); background: var(--field); }
+.shell-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--sp-5); padding: var(--sp-5); }
+.shell-bar { height: 32px; border-radius: var(--r-ctl); background: var(--glass-fill); border: 1px solid var(--line); }
+.shell-greet { font: 700 var(--fs-xl) var(--font-display); }
+.shell-cards { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-5); }
+.shell-card { background: var(--solid); border: 1px solid var(--line); border-radius: var(--r-inner); padding: var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-3); min-height: 92px; }
+.shell-card b { font-size: var(--fs-xs); color: var(--muted); font-weight: 600; }
+.shell-card i { display: block; height: 8px; border-radius: var(--r-chip); background: var(--field); }
+.shell-card i:nth-child(3) { width: 70%; }
+.stage.is-app .shell-card, .stage.is-app .shell-greet { animation: rise var(--dur-2) var(--ease-emph) both; }
+.stage.is-app .shell-card:nth-child(1) { animation-delay: 60ms; }
+.stage.is-app .shell-card:nth-child(2) { animation-delay: 120ms; }
+.stage.is-app .shell-card:nth-child(3) { animation-delay: 180ms; }
+.stage.is-app .shell-card:nth-child(4) { animation-delay: 240ms; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.chips { position: absolute; inset-block-end: 14px; inset-inline-end: 14px; display: flex; flex-direction: column; gap: var(--sp-2); align-items: flex-end; max-width: calc(100% - 28px); }
+.chip {
+  display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--ink);
+  background: var(--solid); border: 1px solid var(--line); border-radius: var(--r-ctl); padding: var(--sp-2) var(--sp-4);
+  box-shadow: var(--shadow-pop); animation: rise var(--dur-2) var(--ease-out) both; max-width: 100%;
+}
+.chip.is-out { opacity: 0; transform: translateY(4px); transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out); }
+.chip .det { font-family: var(--font-mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.lock { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 14px; background: var(--ground); z-index: 2; }
+.lock.is-leaving { opacity: 0; pointer-events: none; transition: opacity var(--dur-2) var(--ease-out) var(--leave-delay, 0ms); }
+.lock.is-leaving .lock-card { transform: scale(.98); transition: transform var(--dur-2) var(--ease-out) var(--leave-delay, 0ms); }
+.lock.is-gone { visibility: hidden; }
+.lock-card {
+  position: relative; z-index: 1; width: min(400px, 100%); background: var(--solid); border: 1px solid var(--line);
+  border-radius: var(--r-glass); padding: var(--sp-7); display: flex; flex-direction: column; gap: var(--sp-5); box-shadow: var(--shadow-pop);
+}
+.lock-brand { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+.wordmark { display: inline-flex; align-items: center; gap: var(--sp-2); font: 700 var(--fs-lg) var(--font-display); letter-spacing: -0.02em; }
+.lock-time { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+
+.panel { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.panel.is-enter { animation: panel-in var(--dur-2) var(--ease-out) both; }
+@keyframes panel-in { from { opacity: 0; transform: translateY(4px) scale(.98); } to { opacity: 1; transform: none; } }
+.head { display: flex; align-items: center; gap: var(--sp-4); min-width: 0; }
+.avatar-wrap { position: relative; display: inline-grid; place-items: center; flex: none; width: 56px; height: 56px; }
+.avatar {
+  width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center; background: var(--accent-soft);
+  border: 1px solid var(--line); color: var(--accent); font: 600 var(--fs-lg) var(--font-display); user-select: none;
+}
+:root[data-theme="dark"] .avatar { color: var(--ink); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .avatar { color: var(--ink); } }
+.avatar-check {
+  position: absolute; inset: 0; margin: auto; width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--accent); color: var(--accent-ink); opacity: 0; transform: scale(.6);
+  transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-emph);
+}
+.panel.is-success .avatar-check { opacity: 1; transform: none; }
+.ico { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.meta { min-width: 0; flex: 1; }
+.name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subtitle { margin-top: var(--sp-1); font-size: var(--fs-sm); color: var(--muted); min-height: 18px; }
+.swap { display: grid; }
+.swap > * { grid-area: 1 / 1; min-width: 0; }
+.swap > .is-hidden { opacity: 0; transform: translateY(-4px); pointer-events: none; visibility: hidden;
+  transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out), visibility 0s linear var(--dur-1); }
+.swap > .is-shown { opacity: 1; transform: none; visibility: visible;
+  transition: opacity var(--dur-2) var(--ease-out) var(--dur-1), transform var(--dur-2) var(--ease-out) var(--dur-1), visibility 0s; }
+.form { display: flex; flex-direction: column; gap: var(--sp-2); }
+.pin-label { font-size: var(--fs-xs); font-weight: 500; color: var(--muted); }
+.pin {
+  height: 40px; display: flex; align-items: center; justify-content: center; gap: 0.5em;
+  font: var(--fs-lg) var(--font-mono); letter-spacing: .1em; background: var(--field); border: 1px solid var(--accent);
+  border-radius: var(--r-ctl); color: var(--ink); transition: border-color var(--dur-1) var(--ease-out), opacity var(--dur-1) var(--ease-out);
+}
+.pin .slot { width: 10px; text-align: center; color: var(--faint); }
+.pin .slot.on { color: var(--ink); }
+.pin.is-disabled { opacity: .6; border-color: var(--line); }
+.pin.is-error { border-color: var(--danger); }
+.pin.shake { animation: shake var(--dur-2) var(--ease-emph); }
+@keyframes shake { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }
+.feedback { min-height: 18px; font-size: var(--fs-xs); color: var(--muted); }
+.feedback.is-error { color: var(--danger); }
+.feedback.is-busy { color: var(--ink); }
+.feedback.is-success { color: var(--good); }
+.actions { display: flex; flex-direction: column; gap: var(--sp-2); }
+.actions .btn { width: 100%; min-height: 32px; }
+.actions .btn.is-press { transform: scale(.97); }
+
+/* Step list (A and B) */
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.step { display: flex; align-items: center; gap: var(--sp-3); font-size: var(--fs-xs); line-height: 1.35; color: var(--faint); min-width: 0; }
+.steps.is-stagger .step { animation: rise var(--dur-2) var(--ease-emph) both; }
+.steps.is-stagger .step:nth-child(2) { animation-delay: 60ms; }
+.steps.is-stagger .step:nth-child(3) { animation-delay: 120ms; }
+.steps.is-stagger .step:nth-child(4) { animation-delay: 180ms; }
+.step[data-status="running"] { color: var(--ink); }
+.step[data-status="done"] { color: var(--muted); }
+.step[data-status="failed"] { color: var(--warn); }
+.mark { position: relative; width: 14px; height: 14px; flex: none; display: grid; place-items: center; }
+.mark > * { grid-area: 1 / 1; }
+.mark .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--line); transition: opacity var(--dur-1) var(--ease-out); }
+.step[data-status="running"] .dot { background: var(--accent); animation: pulse var(--dur-pulse) var(--ease-out) infinite; }
+:root[data-theme="dark"] .step[data-status="running"] .dot { background: var(--violet-400); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .step[data-status="running"] .dot { background: var(--violet-400); } }
+@keyframes pulse { 0%, 100% { transform: scale(.9); opacity: .55; } 50% { transform: scale(1.15); opacity: 1; } }
+.mark .ok, .mark .bad { opacity: 0; transform: scale(.6); transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-emph); }
+.mark .ok { color: var(--good); }
+.mark .bad { color: var(--warn); }
+.mark .ico { width: 14px; height: 14px; }
+.step[data-status="done"] .ok, .step[data-status="failed"] .bad { opacity: 1; transform: none; }
+.step[data-status="done"] .dot, .step[data-status="failed"] .dot { opacity: 0; }
+.step .lbl { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.step .det { margin-inline-start: auto; font-family: var(--font-mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 52%; text-align: end; }
+.step[data-status="running"] .det { color: var(--ink); }
+.step[data-status="failed"] .det { color: var(--warn); }
+.step.is-slow .det { color: var(--warn); }
+.status { font: var(--fs-xs)/1.45 var(--font-mono); color: var(--ink); min-height: 18px; text-align: center; }
+.stream-in { animation: stream var(--dur-2) var(--ease-out) both; }
+@keyframes stream { from { opacity: 0; filter: blur(2px); } to { opacity: 1; filter: none; } }
+:root[data-motion="reduce"] .stream-in { animation: none; }
+@media (prefers-reduced-motion: reduce) { .stream-in { animation: none; } }
+
+/* A: dither disc progress */
+.prog-a { display: flex; flex-direction: column; align-items: center; gap: var(--sp-4); }
+.prog-a canvas { display: block; }
+.prog-a .steps { width: 100%; padding-top: var(--sp-4); border-top: 1px solid var(--line); }
+.disc-out { position: absolute; z-index: 3; pointer-events: none; }
+
+/* B: dot grid wake */
+.wake { position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity var(--dur-3) var(--ease-out);
+  background-image: radial-gradient(var(--violet-500) 1.1px, transparent 1.4px); background-size: 16px 16px; background-position: 0 0;
+  -webkit-mask-image: radial-gradient(circle at var(--ox, 50%) var(--oy, 40%), #000 0, rgba(0,0,0,.55) 120px, transparent 320px);
+  mask-image: radial-gradient(circle at var(--ox, 50%) var(--oy, 40%), #000 0, rgba(0,0,0,.55) 120px, transparent 320px); }
+.ripple { position: absolute; width: 80px; height: 80px; margin: -40px 0 0 -40px; border-radius: 50%; pointer-events: none;
+  border: 2px dotted var(--violet-500); opacity: 0; transform: scale(.3);
+  animation: ripple var(--dur-pulse) var(--ease-out) forwards; }
+.ripple.is-final { animation-duration: var(--dur-3); animation-timing-function: var(--ease-emph); border-width: 3px; }
+@keyframes ripple { 0% { opacity: .7; transform: scale(.7); } 100% { opacity: 0; transform: scale(var(--rs, 4)); } }
+.b-tail .steps { padding-top: var(--sp-2); }
+
+/* C: quiet ring */
+[data-demo="c"] .avatar-wrap { margin: 6px; }
+.ring { position: absolute; inset: -6px; width: 68px; height: 68px; opacity: 0; transform: scale(.92);
+  transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out); }
+.ring.is-on { opacity: 1; transform: none; }
+[dir="rtl"] .ring svg { transform: scaleX(-1); }
+.ring svg { width: 68px; height: 68px; display: block; overflow: visible; }
+.ring path { fill: none; stroke-width: 3; stroke-linecap: round; }
+.ring .track { stroke: var(--line); }
+.ring .fill { stroke: var(--accent); opacity: 0; transition: opacity var(--dur-2) var(--ease-out); }
+:root[data-theme="dark"] .ring .fill { stroke: var(--violet-400); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .ring .fill { stroke: var(--violet-400); } }
+.ring .warnarc { stroke: var(--warn); opacity: 0; transition: opacity var(--dur-2) var(--ease-out); }
+.ring .seg[data-status="running"] .fill { animation: segpulse var(--dur-pulse) var(--ease-out) infinite; }
+.ring .seg[data-status="done"] .fill { opacity: 1; }
+.ring .seg[data-status="failed"] .warnarc { opacity: 1; }
+@keyframes segpulse { 0%, 100% { opacity: .2; } 50% { opacity: .7; } }
+.count { font-family: var(--font-mono); color: var(--faint); margin-inline-start: var(--sp-2); }
+
+/* Touch ID / Windows Hello system sheet (mock) */
+.os-sheet { position: absolute; z-index: 4; inset-inline: 0; margin: 0 auto; top: 50%; width: min(280px, calc(100% - 40px));
+  transform: translateY(-50%); background: var(--solid); border: 1px solid var(--line); border-radius: var(--r-outer);
+  box-shadow: var(--shadow-pop), 0 30px 60px -20px var(--glass-shadow); padding: var(--sp-7); display: flex; flex-direction: column;
+  align-items: center; gap: var(--sp-3); text-align: center; opacity: 0; visibility: hidden;
+  transition: opacity var(--dur-2) var(--ease-out), visibility 0s linear var(--dur-2); }
+.os-sheet.is-on { opacity: 1; visibility: visible; transition: opacity var(--dur-2) var(--ease-out), visibility 0s; }
+.os-sheet .fp { width: 44px; height: 44px; border-radius: 50%; border: 2px solid var(--danger); display: grid; place-items: center; color: var(--danger); }
+.os-sheet small { color: var(--faint); font-size: var(--fs-micro); font-family: var(--font-mono); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+
+@media (max-width: 600px) {
+  .shell-rail { display: none; }
+  .shell-cards { grid-template-columns: 1fr; }
+  .shell-card:nth-child(n+3) { display: none; }
+  .stage { height: 560px; }
+  .lock-card { padding: var(--sp-6); }
+}
+</style>
+</head>
+<body>
+<main class="page">
+
+<header class="hero">
+  <span class="kicker">Satz v0.7.11 design proposal, design system v2</span>
+  <h1>Unlock animation with streamed real steps</h1>
+  <p class="muted">Owner report: unlocking lost the logo animation and the streamed unlock steps that 0.7.7 and earlier showed. This page explains what changed, then offers three directions built on the v2 tokens and the 0.7.10 unlock panel. Every demo is driven by the real event order of an unlock, replayed from a script; nothing here fakes progress with a timer that is not tied to a real step.</p>
+  <div class="toolbar" role="group" aria-label="Page settings">
+    <div class="seg" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="auto" aria-pressed="true">Auto</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="seg" role="group" aria-label="Text direction">
+      <button type="button" data-dir-set="ltr" aria-pressed="true">LTR</button>
+      <button type="button" data-dir-set="rtl" aria-pressed="false">RTL</button>
+    </div>
+    <div class="seg" role="group" aria-label="Motion">
+      <button type="button" data-motion-set="full" aria-pressed="true">Motion</button>
+      <button type="button" data-motion-set="reduce" aria-pressed="false">Reduced motion</button>
+    </div>
+  </div>
+</header>
+
+<section class="section" id="findings">
+  <header>
+    <span class="kicker">1. Research</span>
+    <h2>What was there, and why it disappeared</h2>
+  </header>
+  <div class="grid2">
+    <div class="card">
+      <h3>0.7.7 and earlier: the post-unlock glass overlay</h3>
+      <ul class="plain">
+        <li>After the PIN was accepted, <code>renderPostUnlockGlassOverlay()</code> (<code>v0.7.7:src/start.ts</code> line 1035) put a blurred backdrop (blur 22 px, saturate 1.35) over the app with a 368 px panel: the animated logo, the profile name in the display face, one mono status line and a five row step list.</li>
+        <li>Logo: <code>startDitherLoaderAnimation()</code> (<code>v0.7.7:src/design-system/brand.ts</code> line 148), a 76 px canvas of the ordered dither disc with the S. The ramp angle rotated at 1.45 rad/s and a radial ripple (phase 2.4/s) pulsed the dot sizes. Reduced motion drew one still frame.</li>
+        <li>Rows, in order: <b>Vault &amp; Brain</b>, <b>Mail</b>, <b>News</b>, <b>Drives</b>, <b>For you</b>. Each had a detail on the right (for example "verifying PIN...", "indexing 12/40", "ready"). The running row's dot pulsed (<code>satz-step-pulse</code>, <code>--dur-pulse</code>), done showed a check in <code>--good</code>, an error showed a <code>--warn</code> dot.</li>
+        <li>The status line showed the headline of the highest priority running row: mail, then news, drives, vault and Brain, digest (<code>UNLOCK_HEADLINE_PRIORITY</code>, <code>v0.7.7:src/main.ts</code> line 779).</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Since 0.7.8: the lock screen skips it</h3>
+      <ul class="plain">
+        <li>0.7.8 (<code>9efa9a2</code>) made the v0.39 lock screen the surface for every unlock, startup included. In <code>performProfileUnlockOrCreate</code> the overlay setup now sits behind <code>if (!lockedScreenActive)</code> (<code>src/main.ts</code> about line 1562), and the overlay renderer returns early when <code>isAppLocked()</code> (<code>src/start.ts</code> about line 1793).</li>
+        <li>The sidecar still streams every step and <code>applySidecarUnlockStreamEvent</code> still runs, but <code>updateUnlockStep</code> returns at once because <code>postUnlockLoading</code> is false. The events are dropped.</li>
+        <li>So the lock panel shows a spinner and "Unlocking..." for the whole of <code>syncAfterProfileAuthChange(true)</code>, then the 0.7.10 success transition (check <code>--dur-1</code>, fade and scale <code>--dur-2</code>, about 460 ms).</li>
+        <li>The overlay code is still in the tree and still shows for the Home card and inline gates (no lock screen), so two unlock paths look different again.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>What an unlock really waits on (current code)</h3>
+    <p class="muted">Two phases. The server phase is the streamed <code>POST /profile/unlock</code> (<code>stream: true</code>, SSE, <code>sidecar/satz_models.py</code> about line 15514); its wall time is recorded as <code>unlock_to_ready_ms</code> (v0.39 target under 2,000 ms warm, measured about 600 ms in the 0.7.10 probe). The client phase is <code>syncAfterProfileAuthChange(true)</code> in <code>src/main.ts</code> (about line 2559), five tasks in parallel.</p>
+    <div class="tablewrap">
+      <table class="stack">
+        <thead><tr><th>Phase</th><th>Event or task</th><th>Real work</th><th>Old row</th><th>Gates the hand-off today</th></tr></thead>
+        <tbody>
+          <tr><td data-h="Phase">Server</td><td data-h="Event"><code>vault running</code> (<code>verifying_pin</code>, <code>checking_keychain</code>, <code>decrypting_bundle</code>, <code>merging_profile</code>, <code>creating_vault</code>) then <code>vault done</code></td><td data-h="Real work">PIN or keychain check, vault decrypt (<code>satz_passwords.py</code> <code>_emit_progress</code>)</td><td data-h="Old row">Vault &amp; Brain</td><td data-h="Gates">Yes</td></tr>
+          <tr><td data-h="Phase">Server</td><td data-h="Event"><code>store running opening_store</code> then <code>store done</code></td><td data-h="Real work">Profile knowledge store attach (<code>satz_models.py</code> line 1388)</td><td data-h="Old row">Vault &amp; Brain</td><td data-h="Gates">Yes</td></tr>
+          <tr><td data-h="Phase">Server</td><td data-h="Event"><code>mail running opening_mail_db</code>, <code>repairing_calendar</code></td><td data-h="Real work">Mail DB rebind, one-off calendar repair (<code>satz_mail.py</code>)</td><td data-h="Old row">Mail</td><td data-h="Gates">Yes (inside the request)</td></tr>
+          <tr><td data-h="Phase">Server</td><td data-h="Event"><code>drives running opening_drives_db</code></td><td data-h="Real work">Drives DB rebind (<code>satz_drives.py</code>)</td><td data-h="Old row">Drives</td><td data-h="Gates">Yes (inside the request)</td></tr>
+          <tr><td data-h="Phase">Client</td><td data-h="Event"><code>brainCoreTask</code></td><td data-h="Real work">knowledge, model config, health, translation config, lists, routing policy, providers</td><td data-h="Old row">Vault &amp; Brain</td><td data-h="Gates">Yes</td></tr>
+          <tr><td data-h="Phase">Client</td><td data-h="Event"><code>digestTask</code></td><td data-h="Real work"><code>refreshDigest</code> (For you)</td><td data-h="Old row">For you</td><td data-h="Gates">Yes, although nothing on screen needs it first</td></tr>
+          <tr><td data-h="Phase">Client</td><td data-h="Event"><code>mailTask</code> plus a 550 ms poll of mail status</td><td data-h="Real work"><code>refreshMailState</code>, indexing <code>done/total</code></td><td data-h="Old row">Mail</td><td data-h="Gates">Up to 4.5 s (<code>Promise.race</code> cap)</td></tr>
+          <tr><td data-h="Phase">Client</td><td data-h="Event"><code>newsTask</code></td><td data-h="Real work"><code>refreshNewsState</code> (network)</td><td data-h="Old row">News</td><td data-h="Gates">Up to 4.5 s</td></tr>
+          <tr><td data-h="Phase">Client</td><td data-h="Event"><code>drivesTask</code></td><td data-h="Real work"><code>refreshDrivesState</code></td><td data-h="Old row">Drives</td><td data-h="Gates">Up to 4.5 s</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="model">
+  <header>
+    <span class="kicker">2. Shared model for all three directions</span>
+    <h2>Four visible steps, two of them required</h2>
+    <p class="muted">The rows the user sees are grouped from the real events above. Required rows gate the hand-off. Optional rows get a short grace window and then keep going in the background, so unlock never waits on a slow network.</p>
+  </header>
+  <div class="tablewrap">
+    <table class="stack">
+      <thead><tr><th>Row (copy)</th><th>Kind</th><th>Running from</th><th>Done when</th><th>Slow (no event for 1.5 s)</th><th>Failed</th></tr></thead>
+      <tbody>
+        <tr><td data-h="Row">Unlocking vault</td><td data-h="Kind"><span class="pill">Required</span></td><td data-h="Running from">PIN submit or Touch ID accept; <code>vault running</code></td><td data-h="Done when"><code>vault done</code></td><td data-h="Slow">Detail "Still working", nothing else</td><td data-h="Failed">Wrong PIN: back to the field, one shake, error text. Lockout: countdown (unchanged)</td></tr>
+        <tr><td data-h="Row">Loading your notes and Brain</td><td data-h="Kind"><span class="pill">Required</span></td><td data-h="Running from"><code>store running</code></td><td data-h="Done when"><code>store done</code> and <code>brainCoreTask</code> resolved</td><td data-h="Slow">Detail "Still working"</td><td data-h="Failed">Stay on the panel, row shows failed, feedback offers Try again. No shake (not the user's fault). Vault stays unlocked</td></tr>
+        <tr><td data-h="Row">Opening your mail</td><td data-h="Kind"><span class="pill pill--opt">Optional</span></td><td data-h="Running from"><code>mail running</code> (server) then <code>mailTask</code></td><td data-h="Done when"><code>mailTask</code> resolved</td><td data-h="Slow">Detail shows real indexing count, "continues after unlock"</td><td data-h="Failed">Warn mark, "Will retry". Never blocks</td></tr>
+        <tr><td data-h="Row">Catching up news</td><td data-h="Kind"><span class="pill pill--opt">Optional</span></td><td data-h="Running from"><code>newsTask</code> start</td><td data-h="Done when"><code>newsTask</code> resolved</td><td data-h="Slow">"Continues after unlock"</td><td data-h="Failed">Warn mark, "Offline, will retry". Never blocks</td></tr>
+        <tr><td data-h="Row">Checking drives, Building For you</td><td data-h="Kind"><span class="pill pill--opt">Optional, hidden</span></td><td data-h="Running from"><code>drivesTask</code>, <code>digestTask</code></td><td data-h="Done when">task resolved</td><td data-h="Slow">Not shown on the panel; only a chip after hand-off if still running</td><td data-h="Failed">Silent (existing error surfaces)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h3>Hand-off rule (one pure function, testable in <code>scripts/unlock_panel_check.mjs</code>)</h3>
+    <ol class="plain">
+      <li>Hand off when every required row is done <b>and</b> either every optional row has settled (done or failed) or <code>UNLOCK_OPTIONAL_GRACE_MS</code> (proposed 1,200 ms) has passed since the last required row finished.</li>
+      <li>On a warm machine all four rows usually settle inside the grace window, so the user sees the full list tick through. On a slow network the app opens anyway and a small chip in the shell keeps streaming the remaining rows, then fades when done.</li>
+      <li>This replaces the 4.5 s <code>Promise.race</code> cap on the lock path and takes <code>digestTask</code> off the critical path. Progress shown on screen is the share of settled rows (weights 0.3, 0.3, 0.2, 0.2), never a timer.</li>
+      <li>Locking again during the grace window or the background tail aborts the tail, as v0.39 already requires.</li>
+    </ol>
+  </div>
+</section>
+
+<!-- ======================= Direction A ======================= -->
+<section class="section" id="dir-a">
+  <header>
+    <span class="kicker">3. Direction A</span>
+    <h2>Dither disc: the logo fills as real steps finish</h2>
+    <p class="muted">Brings the 0.7.7 logo animation back inside the unlock panel. The PIN form cross-fades into the ordered dither disc with the S, one status line and the step list. Dots light up in Bayer order, centre first, by the share of settled rows; while a row runs the old ripple keeps the disc alive. On success the disc dissolves, outer rings first, into the shell's dot grid.</p>
+  </header>
+  <div class="dir">
+    <div class="demo" data-demo="a"></div>
+    <div class="notes">
+      <section><h3>Reduced motion</h3><p>No cross-fade movement, no ripple, no dissolve: the disc redraws once per real event at its new fill, rows switch state instantly, the status line still streams every step. Success shows the check and the app in the same frame.</p></section>
+      <section><h3>Accessibility</h3><p>One <code>aria-live="polite"</code> region per panel announces status changes only ("Vault unlocked", "Mail continues in the background", "Unlocked"), never counts. The disc canvas is <code>aria-hidden</code>. On submit focus moves to the panel (<code>tabindex="-1"</code>, <code>aria-busy="true"</code>) so it never drops to the body when the field disables; a wrong PIN returns focus to the field. No flashing: the fastest change is a 180 ms fade, error colour stays on the field border and text.</p></section>
+      <section><h3>Performance</h3><p>Canvas only for the disc (361 dots, 76 px at DPR 2), one <code>requestAnimationFrame</code> loop while a row runs or the fill is easing, stopped at hand-off and when the document is hidden. Everything else is opacity and transform. No backdrop blur on the lock screen.</p></section>
+      <section><h3>Maps onto <code>unlock_panel.ts</code></h3><p>New optional <code>progress: { style: "disc", steps }</code> on <code>UnlockPanelModel</code>; new <code>syncUnlockProgress(prefix, steps)</code> that patches rows, status and the disc target without a re-render (keeps focus, no re-enter); <code>playUnlockSuccess(prefix, leaveEl, { pending })</code> gains the dissolve. In <code>brand.ts</code>: <code>startDitherProgress(cv, opts)</code> returning <code>{ setFill, dissolve, stop }</code>, reusing <code>drawDisc</code>.</p></section>
+      <section><h3>Estimate</h3><p>Shared plumbing 1.5 days (see section 6) plus 1.5 days for A: canvas fill and dissolve, the swap, i18n, probe checks for both themes, RTL and reduced motion.</p></section>
+    </div>
+  </div>
+  <div class="tablewrap">
+    <table class="stack">
+      <thead><tr><th>Element</th><th>Property</th><th>Duration</th><th>Easing</th><th>Delay</th></tr></thead>
+      <tbody>
+        <tr><td data-h="Element">Panel, first paint</td><td data-h="Property">opacity, translateY 4 px and scale .98 to none</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">0</td></tr>
+        <tr><td data-h="Element">PIN form, on submit</td><td data-h="Property">opacity to 0, translateY to -4 px</td><td data-h="Duration"><code>--dur-1</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">0</td></tr>
+        <tr><td data-h="Element">Disc, status and list</td><td data-h="Property">opacity, translateY -4 px to 0</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay"><code>--dur-1</code></td></tr>
+        <tr><td data-h="Element">Step rows</td><td data-h="Property">opacity, translateY 6 px</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay">60 ms stagger, 4 rows max</td></tr>
+        <tr><td data-h="Element">Running row dot</td><td data-h="Property">opacity .55 to 1, scale .9 to 1.15, loop</td><td data-h="Duration"><code>--dur-pulse</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">the one infinite motion</td></tr>
+        <tr><td data-h="Element">Done or failed mark</td><td data-h="Property">opacity, scale .6 to none</td><td data-h="Duration"><code>--dur-1</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay">on the real event</td></tr>
+        <tr><td data-h="Element">Disc fill (canvas)</td><td data-h="Property">lit threshold eases to the settled share</td><td data-h="Duration"><code>--dur-3</code> time constant</td><td data-h="Easing">exponential, reads as <code>--ease-out</code></td><td data-h="Delay">on each settled row</td></tr>
+        <tr><td data-h="Element">Disc ripple (canvas)</td><td data-h="Property">dot radius and ramp phase</td><td data-h="Duration"><code>--dur-pulse</code> period</td><td data-h="Easing">linear</td><td data-h="Delay">only while a row runs</td></tr>
+        <tr><td data-h="Element">Status line</td><td data-h="Property">text swap, opacity, blur 2 px to 0</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">0</td></tr>
+        <tr><td data-h="Element">Avatar check</td><td data-h="Property">opacity, scale .6 to none</td><td data-h="Duration"><code>--dur-1</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay">when the hand-off rule fires</td></tr>
+        <tr><td data-h="Element">Disc dissolve (canvas)</td><td data-h="Property">per-dot alpha and radius, outer rings first</td><td data-h="Duration"><code>--dur-3</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay"><code>--dur-1</code></td></tr>
+        <tr><td data-h="Element">Lock layer and card</td><td data-h="Property">opacity to 0, card scale .98</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay"><code>--dur-1</code> plus <code>--dur-2</code></td></tr>
+        <tr><td data-h="Element">Shell cards</td><td data-h="Property">opacity, translateY 6 px</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay">60 ms stagger</td></tr>
+        <tr><td data-h="Element">Wrong PIN</td><td data-h="Property">field translateX 6 px shake; disc fades back to unlit</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay">once per attempt</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ======================= Direction B ======================= -->
+<section class="section" id="dir-b">
+  <header>
+    <span class="kicker">4. Direction B</span>
+    <h2>Dot grid wake: the background answers each step</h2>
+    <p class="muted">The lock screen gets the shell's dot grid. The PIN field stays; the buttons cross-fade into a compact checklist under it. Every settled row sends one dotted ripple out from the avatar, and a violet dot layer around the avatar brightens with the settled share. On success a last ripple sweeps the stage and the card fades onto the same grid, so the app appears without a seam.</p>
+  </header>
+  <div class="dir">
+    <div class="demo" data-demo="b"></div>
+    <div class="notes">
+      <section><h3>Reduced motion</h3><p>No ripples. The violet dot layer switches straight to its new opacity per event, the checklist and its statuses still stream, and the hand-off is a cut.</p></section>
+      <section><h3>Accessibility</h3><p>Same live region and focus rules as A. Ripples and the wake layer are decorative and <code>aria-hidden</code>. Ripples are low contrast and at most one per settled row (four), never a strobe.</p></section>
+      <section><h3>Performance</h3><p>Ripples are fixed-size dotted rings scaled with <code>transform</code> and faded with <code>opacity</code>; the wake layer is a static masked grid whose opacity changes. No canvas. Risk: a full-window masked layer plus scaling rings costs more on WebView2 than A or C; needs a check on low-end Windows hardware.</p></section>
+      <section><h3>Maps onto <code>unlock_panel.ts</code></h3><p><code>progress: { style: "wake", steps }</code>; <code>syncUnlockProgress</code> plus a ripple hook on each row that settles; the lock screen host (<code>lock_screen.ts</code>) owns the wake layer and needs the avatar centre (recomputed on resize and direction change).</p></section>
+      <section><h3>Estimate</h3><p>Shared plumbing 1.5 days plus 1.5 days for B, plus a WebView2 performance pass.</p></section>
+    </div>
+  </div>
+  <div class="tablewrap">
+    <table class="stack">
+      <thead><tr><th>Element</th><th>Property</th><th>Duration</th><th>Easing</th><th>Delay</th></tr></thead>
+      <tbody>
+        <tr><td data-h="Element">Panel, first paint</td><td data-h="Property">opacity, translateY 4 px and scale .98</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">0</td></tr>
+        <tr><td data-h="Element">Buttons to checklist</td><td data-h="Property">opacity, translateY 4 px (stacked in one grid cell)</td><td data-h="Duration"><code>--dur-1</code> out, <code>--dur-2</code> in</td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay"><code>--dur-1</code></td></tr>
+        <tr><td data-h="Element">Checklist rows</td><td data-h="Property">opacity, translateY 6 px</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay">60 ms stagger</td></tr>
+        <tr><td data-h="Element">Ripple per settled row</td><td data-h="Property">transform scale .7 to cover, opacity .7 to 0</td><td data-h="Duration"><code>--dur-pulse</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">on the real event</td></tr>
+        <tr><td data-h="Element">Wake dot layer</td><td data-h="Property">opacity 0 to settled share</td><td data-h="Duration"><code>--dur-3</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">0</td></tr>
+        <tr><td data-h="Element">Final sweep</td><td data-h="Property">transform scale to stage diagonal, opacity</td><td data-h="Duration"><code>--dur-3</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay"><code>--dur-1</code> after the check</td></tr>
+        <tr><td data-h="Element">Lock layer</td><td data-h="Property">opacity to 0, card scale .98</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay"><code>--dur-1</code></td></tr>
+        <tr><td data-h="Element">Wrong PIN</td><td data-h="Property">field shake; wake layer back to 0</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay">once per attempt</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ======================= Direction C ======================= -->
+<section class="section" id="dir-c">
+  <header>
+    <span class="kicker">5. Direction C</span>
+    <h2>Quiet progress: a ring and one line</h2>
+    <p class="muted">For people who want a calm unlock. The panel layout does not change at all: a four segment ring appears around the avatar, one segment per row, and the line under the name streams the current step with a small count. A failed optional row turns its segment amber; nothing else moves.</p>
+  </header>
+  <div class="dir">
+    <div class="demo" data-demo="c"></div>
+    <div class="notes">
+      <section><h3>Reduced motion</h3><p>Ring segments switch instantly, the running segment does not pulse, the status line swaps without blur. Same information, zero movement.</p></section>
+      <section><h3>Accessibility</h3><p>The subtitle line is already <code>aria-live="polite"</code> in <code>unlock_panel.ts</code>; it carries the streamed status. The ring is <code>aria-hidden</code> and the count ("2 of 4 ready") is in the text, so nothing depends on colour. The ring mirrors in RTL.</p></section>
+      <section><h3>Performance</h3><p>Eight static SVG arcs whose opacity changes. Cheapest of the three, works in every inline gate as well.</p></section>
+      <section><h3>Maps onto <code>unlock_panel.ts</code></h3><p><code>progress: { style: "quiet", steps }</code>; <code>syncUnlockProgress</code> sets <code>data-status</code> on four ring segments and swaps the subtitle text. The ring lives inside <code>.unlock-avatar</code>, so <code>profile_avatar.ts</code> (photo or initial) is untouched.</p></section>
+      <section><h3>Estimate</h3><p>Shared plumbing 1.5 days plus 0.5 day for C.</p></section>
+    </div>
+  </div>
+  <div class="tablewrap">
+    <table class="stack">
+      <thead><tr><th>Element</th><th>Property</th><th>Duration</th><th>Easing</th><th>Delay</th></tr></thead>
+      <tbody>
+        <tr><td data-h="Element">Ring, on submit</td><td data-h="Property">opacity, scale .92 to none</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">0</td></tr>
+        <tr><td data-h="Element">Running segment</td><td data-h="Property">opacity .2 to .7 loop</td><td data-h="Duration"><code>--dur-pulse</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">the one infinite motion</td></tr>
+        <tr><td data-h="Element">Done segment</td><td data-h="Property">opacity to 1</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">on the real event</td></tr>
+        <tr><td data-h="Element">Failed optional segment</td><td data-h="Property">amber arc opacity to 1</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">on the real event</td></tr>
+        <tr><td data-h="Element">Status line</td><td data-h="Property">text swap, opacity, blur 2 px to 0</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-out</code></td><td data-h="Delay">0</td></tr>
+        <tr><td data-h="Element">Avatar check, panel leave</td><td data-h="Property">as 0.7.10: check, then opacity and scale .98</td><td data-h="Duration"><code>--dur-1</code> then <code>--dur-2</code></td><td data-h="Easing"><code>--ease-emph</code>, <code>--ease-out</code></td><td data-h="Delay">when the hand-off rule fires</td></tr>
+        <tr><td data-h="Element">Wrong PIN</td><td data-h="Property">field shake, ring fades out</td><td data-h="Duration"><code>--dur-2</code></td><td data-h="Easing"><code>--ease-emph</code></td><td data-h="Delay">once per attempt</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="section" id="api">
+  <header>
+    <span class="kicker">6. Shared plumbing</span>
+    <h2>What changes in code, whichever direction wins</h2>
+  </header>
+  <div class="grid2">
+    <div class="card">
+      <h3>Client</h3>
+      <ul class="plain">
+        <li>Drop the <code>!lockedScreenActive</code> gate so <code>updateUnlockStep</code> feeds the lock panel too; it returns early on <code>!profileUnlocking &amp;&amp; !postUnlockLoading</code> instead.</li>
+        <li><code>UnlockProgressStep</code> gains <code>required: boolean</code> and <code>slow?: boolean</code>; row ids become <code>vault</code>, <code>brain</code>, <code>mail</code>, <code>news</code> (plus hidden <code>drives</code>, <code>digest</code>).</li>
+        <li><code>unlock_panel.ts</code>: <code>progress</code> on the model, <code>syncUnlockProgress(prefix, steps)</code>, pure <code>unlockHandoffDue(steps, requiredDoneAtMs, nowMs)</code>, constants <code>UNLOCK_OPTIONAL_GRACE_MS</code> and <code>UNLOCK_STEP_SLOW_MS</code>, and <code>playUnlockSuccess(prefix, leaveEl, { pending })</code>.</li>
+        <li>Lock path: await the required rows plus the grace window, then <code>playLockScreenUnlockSuccess</code> and <code>exitLockedState</code>; the optional tasks keep running and report into one shell chip.</li>
+        <li>The Home card and inline gates use the same panel progress, which retires <code>renderPostUnlockGlassOverlay</code> and its blur.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Sidecar and telemetry</h3>
+      <ul class="plain">
+        <li>No sidecar change is required: the SSE events already cover vault, store, mail and drives.</li>
+        <li>Optional: a <code>notes</code> event if the notes rebind should be visible under "Loading your notes and Brain"; today it has no event of its own.</li>
+        <li>Client telemetry next to the server <code>unlock_to_ready_ms</code>: <code>unlock_handoff_ms</code> (submit to app visible) and <code>unlock_optional_pending</code> (count of rows still running at hand-off). Counts and times only, no names.</li>
+        <li>Checks: extend <code>scripts/unlock_panel_check.mjs</code> with the hand-off rule and <code>design_probe.mjs --check-lock-screen</code> with a streamed-steps frame in light, dark, RTL and reduced motion.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="tablewrap">
+    <table class="stack">
+      <thead><tr><th>Direction</th><th>Brand presence</th><th>Calm</th><th>Shows each step</th><th>Cost and risk</th><th>Estimate</th></tr></thead>
+      <tbody>
+        <tr><td data-h="Direction">A. Dither disc</td><td data-h="Brand">High, the logo is back</td><td data-h="Calm">Medium</td><td data-h="Steps">Yes, full list</td><td data-h="Cost">Low; canvas already exists in <code>brand.ts</code></td><td data-h="Estimate">1.5 + 1.5 days</td></tr>
+        <tr><td data-h="Direction">B. Dot grid wake</td><td data-h="Brand">Medium</td><td data-h="Calm">Low</td><td data-h="Steps">Yes, compact list</td><td data-h="Cost">Medium; full-window layer on WebView2</td><td data-h="Estimate">1.5 + 1.5 days</td></tr>
+        <tr><td data-h="Direction">C. Quiet progress</td><td data-h="Brand">Low</td><td data-h="Calm">High</td><td data-h="Steps">One line at a time</td><td data-h="Cost">Lowest</td><td data-h="Estimate">1.5 + 0.5 days</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="section" id="recommendation">
+  <header>
+    <span class="kicker">7. Recommendation</span>
+    <h2>A on the lock screen, C for inline prompts</h2>
+  </header>
+  <div class="card rec">
+    <p><b>Ship A for the screen variant</b> (lock screen, every lock reason, startup). It answers the report directly: the logo animation and the streamed steps come back, now inside the 0.7.10 panel instead of a second overlay, and the disc only fills when real work finishes. <b>Use C for the inline variant</b> (Home card, first-run modal, Mail, News, Drive and Notes gates), where a 76 px disc and a list do not fit. Both read the same step stream and the same hand-off rule, so the whole job is about 3.5 days (plumbing 1.5, A 1.5, C 0.5). Keep B's best idea, the seamless landing on the dot grid, as A's dissolve; park the full background wake.</p>
+  </div>
+</section>
+
+<section class="section" id="questions">
+  <header>
+    <span class="kicker">8. Open questions for the owner</span>
+    <h2>Decisions needed before building</h2>
+  </header>
+  <ol class="plain">
+    <li>Grace window for optional rows after the vault and Brain are ready: 0 ms (fastest), 1,200 ms (proposed, most warm unlocks show the full list), or the old 4.5 s cap?</li>
+    <li>On a very fast warm unlock (about 600 ms) the list can flick through quickly. Show the list only when the unlock takes longer than <code>--dur-3</code>, or always show it so it feels the same every time?</li>
+    <li>Disc with the S (brand, as in 0.7.7) or disc behind the profile photo or initial?</li>
+    <li>May the For you digest leave the critical path? Today the overlay and the lock path wait for it.</li>
+    <li>Where should rows that are still running after hand-off live: a chip in the shell (shown here), the status bar, or the notifications popover?</li>
+    <li>Should a calm unlock (C everywhere) be a user setting, or follow reduced motion only?</li>
+    <li>Should Drives get a visible row when a drive is connected, or stay in the background tail?</li>
+  </ol>
+</section>
+
+<footer class="faint" style="font-size: var(--fs-xs)">
+  Sources: <code>v0.7.7:src/start.ts</code>, <code>v0.7.7:src/main.ts</code>, <code>v0.7.7:src/design-system/brand.ts</code>, <code>v0.7.7:src/design-system/components.css</code>, <code>src/unlock_panel.ts</code>, <code>src/lock_screen.ts</code>, <code>src/main.ts</code>, <code>sidecar/satz_models.py</code>, <code>dev/versions/NOTES_v0.7.10_lock.md</code>, <code>dev/plans/v0.31-design-system-v2/v2.md</code>. Summary: <code>dev/docs/PROPOSAL_unlock_animation_v0.7.11.md</code>.
+</footer>
+</main>
+
+<script>
+(() => {
+  "use strict";
+  const root = document.documentElement;
+
+  // ---------- Page settings ----------
+  const pressGroup = (attr, val) => {
+    document.querySelectorAll(`[${attr}]`).forEach((b) => b.setAttribute("aria-pressed", String(b.getAttribute(attr) === val)));
+  };
+  document.querySelectorAll("[data-theme-set]").forEach((b) => b.addEventListener("click", () => {
+    const v = b.getAttribute("data-theme-set");
+    if (v === "auto") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", v);
+    pressGroup("data-theme-set", v);
+    demos.forEach((d) => d.themeChanged());
+  }));
+  document.querySelectorAll("[data-dir-set]").forEach((b) => b.addEventListener("click", () => {
+    const v = b.getAttribute("data-dir-set");
+    root.setAttribute("dir", v);
+    pressGroup("data-dir-set", v);
+    demos.forEach((d) => d.replay());
+  }));
+  document.querySelectorAll("[data-motion-set]").forEach((b) => b.addEventListener("click", () => {
+    const v = b.getAttribute("data-motion-set");
+    if (v === "reduce") root.setAttribute("data-motion", "reduce"); else root.removeAttribute("data-motion");
+    pressGroup("data-motion-set", v);
+    demos.forEach((d) => d.replay());
+  }));
+  const mqReduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const mqDark = window.matchMedia("(prefers-color-scheme: dark)");
+  const reduced = () => mqReduce.matches || root.getAttribute("data-motion") === "reduce";
+  const isDark = () => root.getAttribute("data-theme") === "dark" || (root.getAttribute("data-theme") !== "light" && mqDark.matches);
+  mqDark.addEventListener?.("change", () => demos.forEach((d) => d.themeChanged()));
+
+  // ---------- Brand disc (port of src/design-system/brand.ts drawDisc) ----------
+  const DITHER = ["#3f2775", "#5b3f99", "#8466c2", "#ad95de", "#cdbdec", "#ddd6e8", "#e7e5eb"];
+  const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  function prep(cv, w, h) {
+    const k = Math.max(2, window.devicePixelRatio || 1);
+    cv.width = Math.ceil(w * k); cv.height = Math.ceil(h * k);
+    cv.style.width = w + "px"; cv.style.height = h + "px";
+    const g = cv.getContext("2d");
+    g.setTransform(k, 0, 0, k, 0, 0);
+    g.clearRect(0, 0, w, h);
+    return g;
+  }
+  /** o.fill: 0..1 share of lit dots (centre first, Bayer order); o.wave: ripple phase; o.dissolve: 0..1. */
+  function drawDisc(g, cx, cy, r, step, o) {
+    const n = Math.ceil((2 * r) / step);
+    const x0 = cx - r, y0 = cy - r;
+    const ang = Math.PI * 0.25 + (o.spin || 0);
+    const ux = Math.cos(ang), uy = Math.sin(ang);
+    const wave = o.wave || 0;
+    const fill = o.fill === undefined ? 1 : o.fill;
+    const dis = o.dissolve || 0;
+    for (let gy = 0; gy < n; gy++) {
+      for (let gx = 0; gx < n; gx++) {
+        const x = x0 + (gx + 0.5) * step, y = y0 + (gy + 0.5) * step;
+        const d = Math.hypot(x - cx, y - cy) / r;
+        if (d > 0.98) continue;
+        const bay = (BAYER4[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16;
+        const score = 0.62 * d + 0.36 * bay;
+        const lit = fill >= 0.999 || score < fill;
+        let alpha = 1 - clamp01((dis * 1.6 - (1 - score)) / 0.6);
+        if (alpha <= 0) continue;
+        let rad;
+        if (lit) {
+          const proj = ((x - cx) * ux + (y - cy) * uy) / (2 * r) + 0.5;
+          const ripple = wave ? 0.14 * Math.sin(d * 6.5 - wave * 2.0) : 0;
+          const t = clamp01((proj + ripple) * 1.3 - 0.28);
+          const v = t * (DITHER.length - 1);
+          const i = Math.floor(v);
+          const pulse = wave ? 0.88 + 0.22 * (0.5 + 0.5 * Math.sin(wave * 1.6 - d * 5.0)) : 1;
+          rad = step * 0.42 * pulse;
+          if (d > 0.9) rad *= 1 - (d - 0.9) * 5;
+          g.fillStyle = DITHER[Math.min(DITHER.length - 1, v - i > bay ? i + 1 : i)];
+        } else {
+          rad = step * 0.2;
+          g.fillStyle = o.unlit;
+        }
+        rad *= 1 - dis * 0.5;
+        g.globalAlpha = alpha;
+        g.beginPath();
+        g.arc(x, y, Math.max(0.35, rad), 0, Math.PI * 2);
+        g.fill();
+      }
+    }
+    g.globalAlpha = 1;
+  }
+  function drawS(g, c, r, alpha) {
+    if (alpha <= 0) return;
+    const ink = getComputedStyle(root).getPropertyValue("--disc-ink").trim() || "#1f1b22";
+    g.save();
+    g.globalAlpha = alpha;
+    g.font = `700 ${r * 1.38}px Georgia, serif`;
+    g.textAlign = "center"; g.textBaseline = "alphabetic"; g.lineJoin = "round";
+    const s = g.measureText("S");
+    const yb = c + (s.actualBoundingBoxAscent - s.actualBoundingBoxDescent) / 2;
+    if (!isDark()) {
+      g.globalCompositeOperation = "destination-out";
+      g.lineWidth = Math.max(1.8, r * 0.14);
+      g.strokeText("S", c, yb);
+      g.globalCompositeOperation = "source-over";
+    }
+    g.fillStyle = ink;
+    g.fillText("S", c, yb);
+    g.restore();
+  }
+  function drawMiniMark(cv) {
+    const px = 20, g = prep(cv, px, px);
+    drawDisc(g, px / 2, px / 2, px * 0.47, Math.max(1.3, (px * 0.94) / 11), { unlit: "transparent" });
+  }
+
+  // ---------- Steps and scenarios ----------
+  const STEPS = [
+    { id: "vault", label: "Unlocking vault", required: true, w: 0.3, ok: "Vault unlocked", fail: "Vault could not open" },
+    { id: "brain", label: "Loading your notes and Brain", required: true, w: 0.3, ok: "Notes and Brain ready", fail: "Brain could not open" },
+    { id: "mail", label: "Opening your mail", required: false, w: 0.2, ok: "Mail ready", fail: "Mail could not update", bg: "Mail continues in the background" },
+    { id: "news", label: "Catching up news", required: false, w: 0.2, ok: "News ready", fail: "News could not update", bg: "News continues in the background" },
+  ];
+  const GRACE_MS = 1200;
+  const SLOW_MS = 1500;
+  const typing = (t0) => [1, 2, 3, 4, 5, 6].map((n, i) => [t0 + i * 110, "digit", n]);
+  const shift = (evs, dt) => evs.map((e) => [e[0] + dt, ...e.slice(1)]);
+  const afterAccept = (t) => shift([
+    [0, "step", "vault", "done", "ready"],
+    [0, "step", "brain", "running", "Opening Brain store"],
+    [250, "step", "brain", "running", "Loading notes and models"],
+    [250, "step", "mail", "running", "Opening mailbox"],
+    [300, "step", "news", "running", "Loading stories"],
+  ], t);
+  const SCEN = {
+    pin: {
+      label: "PIN, all fine",
+      ev: [[0, "enter"], ...typing(700), [1350, "submit"],
+        [1350, "step", "vault", "running", "Checking your PIN"],
+        [1700, "step", "vault", "running", "Decrypting vault"],
+        ...afterAccept(1950),
+        [2550, "step", "brain", "done", "ready"],
+        [2700, "step", "mail", "done", "ready"],
+        [2900, "step", "news", "done", "ready"]],
+    },
+    slow: {
+      label: "Slow mail, news fails",
+      ev: [[0, "enter"], ...typing(700), [1350, "submit"],
+        [1350, "step", "vault", "running", "Checking your PIN"],
+        [1700, "step", "vault", "running", "Decrypting vault"],
+        ...afterAccept(1950),
+        [2550, "step", "brain", "done", "ready"],
+        [2700, "step", "mail", "running", "Indexing 6 of 40"],
+        [2850, "step", "news", "failed", "Offline, will retry"],
+        [3150, "step", "mail", "running", "Indexing 14 of 40"],
+        [3600, "step", "mail", "running", "Indexing 21 of 40"],
+        [4100, "step", "mail", "running", "Indexing 29 of 40"],
+        [4700, "step", "mail", "running", "Indexing 37 of 40"],
+        [5200, "step", "mail", "done", "ready"]],
+    },
+    bio: {
+      label: "Touch ID",
+      ev: [[0, "enter"], [800, "bioPress"],
+        [800, "step", "vault", "running", "Waiting for Touch ID"],
+        [900, "sheet", true], [2300, "sheet", false],
+        [2300, "step", "vault", "running", "Decrypting vault"],
+        ...afterAccept(2550),
+        [3150, "step", "brain", "done", "ready"],
+        [3300, "step", "mail", "done", "ready"],
+        [3450, "step", "news", "done", "ready"]],
+    },
+    wrong: {
+      label: "Wrong PIN",
+      ev: [[0, "enter"], ...typing(700), [1350, "submit"],
+        [1350, "step", "vault", "running", "Checking your PIN"],
+        [1750, "reject", "Wrong PIN. 4 attempts left."],
+        ...typing(2900), [3550, "submit"],
+        [3550, "step", "vault", "running", "Checking your PIN"],
+        [3900, "step", "vault", "running", "Decrypting vault"],
+        ...afterAccept(4150),
+        [4750, "step", "brain", "done", "ready"],
+        [4900, "step", "mail", "done", "ready"],
+        [5050, "step", "news", "done", "ready"]],
+    },
+  };
+
+  const ICON_CHECK = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>';
+  const ICON_WARN = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v6"/><path d="M12 17h.01"/><circle cx="12" cy="12" r="9"/></svg>';
+  const ICON_FP = '<svg class="ico" viewBox="0 0 24 24" style="width:24px;height:24px" aria-hidden="true"><path d="M8 11a4 4 0 0 1 8 0v2a9 9 0 0 1-1.5 5"/><path d="M12 11v3a7 7 0 0 1-2 5"/><path d="M5 9a7.5 7.5 0 0 1 14 0"/><path d="M5 13v-1"/><path d="M19 12v1a12 12 0 0 1-1 5"/></svg>';
+  const stepsListHtml = () => STEPS.map((s) => `
+    <li class="step" data-step="${s.id}" data-status="pending">
+      <span class="mark" aria-hidden="true"><span class="dot"></span><span class="ok">${ICON_CHECK}</span><span class="bad">${ICON_WARN}</span></span>
+      <span class="lbl">${s.label}</span><span class="det"></span>
+    </li>`).join("");
+  function arcPath(cx, cy, r, a0, a1) {
+    const p = (a) => [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+    const [x0, y0] = p(a0), [x1, y1] = p(a1);
+    return `M${x0.toFixed(2)} ${y0.toFixed(2)} A${r} ${r} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+  }
+  const ringHtml = () => {
+    const gap = 0.22, seg = (Math.PI * 2) / STEPS.length;
+    return `<span class="ring" aria-hidden="true"><svg viewBox="0 0 68 68">${STEPS.map((s, i) => {
+      const a0 = -Math.PI / 2 + i * seg + gap / 2, a1 = a0 + seg - gap;
+      const d = arcPath(34, 34, 32, a0, a1);
+      return `<g class="seg" data-step="${s.id}" data-status="pending"><path class="track" d="${d}"/><path class="fill" d="${d}"/><path class="warnarc" d="${d}"/></g>`;
+    }).join("")}</svg></span>`;
+  };
+
+  function buildStage(kind) {
+    const titles = { a: "Direction A demo", b: "Direction B demo", c: "Direction C demo" };
+    const form = (withSteps) => `
+      <div class="form">
+        <span class="pin-label">6-digit PIN</span>
+        <div class="pin" data-pin role="img" aria-label="PIN field">${"<span class=\"slot\">•</span>".repeat(6)}</div>
+        <div class="feedback" data-feedback></div>
+        ${withSteps
+          ? `<div class="swap b-tail"><div class="actions is-shown" data-actions></div><div class="is-hidden" data-progress><ul class="steps">${stepsListHtml()}</ul></div></div>`
+          : `<div class="actions" data-actions></div>`}
+      </div>`;
+    const body = kind === "a"
+      ? `<div class="swap"><div class="is-shown" data-formwrap>${form(false)}</div>
+           <div class="prog-a is-hidden" data-progress><canvas data-disc aria-hidden="true"></canvas><div class="status" data-status-line></div><ul class="steps">${stepsListHtml()}</ul></div></div>`
+      : kind === "b" ? form(true) : form(false);
+    return `
+      <div class="demo-controls">
+        <button class="btn btn--primary" type="button" data-replay>Replay</button>
+        <div class="seg" role="group" aria-label="Speed">
+          <button type="button" data-speed="1" aria-pressed="true">1x</button>
+          <button type="button" data-speed="4" aria-pressed="false">0.25x</button>
+        </div>
+        <div class="seg" role="group" aria-label="Scenario">
+          ${Object.entries(SCEN).map(([k, s], i) => `<button type="button" data-scen="${k}" aria-pressed="${i === 0}">${s.label}</button>`).join("")}
+        </div>
+        <span class="demo-clock" data-clock aria-hidden="true"></span>
+      </div>
+      <div class="stage" role="region" aria-label="${titles[kind]}">
+        <div class="shell dotgrid" aria-hidden="true">
+          <div class="shell-rail"><b>Satz</b><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="shell-main">
+            <div class="shell-bar"></div>
+            <div class="shell-greet">Good morning, Alex</div>
+            <div class="shell-cards">
+              <div class="shell-card"><b>Mail</b><i></i><i></i></div>
+              <div class="shell-card"><b>News</b><i></i><i></i></div>
+              <div class="shell-card"><b>Notes</b><i></i><i></i></div>
+              <div class="shell-card"><b>For you</b><i></i><i></i></div>
+            </div>
+          </div>
+          <div class="chips" data-chips></div>
+        </div>
+        <div class="lock ${kind === "b" ? "dotgrid" : ""}" data-lock>
+          ${kind === "b" ? '<div class="wake" data-wake aria-hidden="true"></div><div data-ripples aria-hidden="true"></div>' : ""}
+          <section class="lock-card" data-card>
+            <div class="lock-brand"><span class="wordmark"><canvas data-mini aria-hidden="true"></canvas>Satz</span><span class="lock-time">09:41</span></div>
+            <div class="panel" data-panel tabindex="-1" aria-busy="false">
+              <div class="head">
+                <span class="avatar-wrap" data-avatar>${kind === "c" ? ringHtml() : ""}<span class="avatar">A</span><span class="avatar-check" aria-hidden="true">${ICON_CHECK}</span></span>
+                <div class="meta"><div class="name">Alex</div><div class="subtitle" data-subtitle aria-live="polite"></div></div>
+              </div>
+              ${body}
+            </div>
+          </section>
+          <div class="os-sheet" data-sheet aria-hidden="true">
+            <small>System prompt (mock)</small>
+            <span class="fp">${ICON_FP}</span>
+            <b>Touch ID</b>
+            <span class="muted" style="font-size:var(--fs-xs)">Satz wants to unlock the profile "Alex".</span>
+            <span class="faint" style="font-size:var(--fs-xs)">Cancel returns to the PIN field, no shake.</span>
+          </div>
+        </div>
+        <div class="sr-only" aria-live="polite" data-announce></div>
+      </div>`;
+  }
+
+  // ---------- Demo engine ----------
+  class Demo {
+    constructor(host) {
+      this.host = host;
+      this.kind = host.getAttribute("data-demo");
+      this.speed = 1;
+      this.scen = "pin";
+      host.innerHTML = buildStage(this.kind);
+      const q = (s) => host.querySelector(s);
+      this.el = {
+        stage: q(".stage"), lock: q("[data-lock]"), card: q("[data-card]"), panel: q("[data-panel]"), pin: q("[data-pin]"),
+        feedback: q("[data-feedback]"), actions: q("[data-actions]"), progress: q("[data-progress]"), formwrap: q("[data-formwrap]"),
+        subtitle: q("[data-subtitle]"), status: q("[data-status-line]"), disc: q("[data-disc]"), mini: q("[data-mini]"),
+        chips: q("[data-chips]"), announce: q("[data-announce]"), sheet: q("[data-sheet]"), wake: q("[data-wake]"),
+        ripples: q("[data-ripples]"), avatar: q("[data-avatar]"), clock: q("[data-clock]"), list: q(".steps"),
+      };
+      q("[data-replay]").addEventListener("click", () => this.replay());
+      host.querySelectorAll("[data-speed]").forEach((b) => b.addEventListener("click", () => {
+        this.speed = Number(b.getAttribute("data-speed"));
+        host.querySelectorAll("[data-speed]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+        this.replay();
+      }));
+      host.querySelectorAll("[data-scen]").forEach((b) => b.addEventListener("click", () => {
+        this.scen = b.getAttribute("data-scen");
+        host.querySelectorAll("[data-scen]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+        this.replay();
+      }));
+      this.timers = [];
+      this.raf = 0;
+      this.drawMini();
+      this.reset();
+    }
+    themeChanged() { this.drawMini(); this.drawDiscFrame(performance.now()); }
+    drawMini() { if (this.el.mini) drawMiniMark(this.el.mini); }
+    applyDurations() {
+      const k = reduced() ? 0 : this.speed;
+      const s = this.el.stage.style;
+      s.setProperty("--dur-1", 180 * k + "ms"); s.setProperty("--dur-2", 280 * k + "ms");
+      s.setProperty("--dur-3", 420 * k + "ms"); s.setProperty("--dur-pulse", 1400 * k + "ms");
+      this.host.querySelector(".demo-controls").style.setProperty("--dur-2", reduced() ? "0ms" : "280ms");
+    }
+    ms(name) { return reduced() ? 0 : { 1: 180, 2: 280, 3: 420, p: 1400 }[name] * this.speed; }
+    after(ms, fn) { const id = window.setTimeout(fn, ms); this.timers.push(id); return id; }
+    clearAll() { this.timers.forEach((t) => window.clearTimeout(t)); this.timers = []; if (this.raf) cancelAnimationFrame(this.raf); this.raf = 0; }
+
+    reset() {
+      this.clearAll();
+      this.applyDurations();
+      const e = this.el;
+      e.stage.classList.add("is-resetting");
+      this.st = Object.fromEntries(STEPS.map((s) => [s.id, { status: "pending", detail: "", startedAt: 0, slow: false }]));
+      this.typed = 0; this.busy = false; this.reqDoneAt = null; this.finishing = false; this.handedOff = false;
+      this.fillTarget = 0; this.fillShown = 0; this.dissolve = 0; this.dissolving = false; this.discVisible = false;
+      e.stage.classList.remove("is-app");
+      e.lock.className = "lock" + (this.kind === "b" ? " dotgrid" : "");
+      e.lock.style.removeProperty("--leave-delay");
+      e.panel.className = "panel";
+      e.panel.setAttribute("aria-busy", "false");
+      e.chips.innerHTML = "";
+      e.announce.textContent = "";
+      e.sheet.classList.remove("is-on");
+      this.renderPin(); this.setFeedback("hint");
+      e.subtitle.textContent = "Welcome back";
+      e.actions.innerHTML = this.scen === "bio"
+        ? `<button class="btn btn--primary" type="button" tabindex="-1" data-bio>Unlock with Touch ID</button><button class="btn" type="button" tabindex="-1" data-unlock>Unlock</button>`
+        : `<button class="btn btn--primary" type="button" tabindex="-1" data-unlock>Unlock</button>`;
+      if (this.kind === "a") { this.swap(false); if (e.status) e.status.textContent = ""; this.drawDiscFrame(performance.now()); }
+      if (this.kind === "b") { this.swap(false); e.wake.style.opacity = "0"; e.ripples.innerHTML = ""; }
+      if (this.kind === "c") { e.avatar.querySelector(".ring").classList.remove("is-on"); }
+      this.renderSteps();
+      if (e.clock) e.clock.textContent = "";
+      void e.stage.offsetWidth;
+      e.stage.classList.remove("is-resetting");
+    }
+    replay() {
+      this.reset();
+      const evs = SCEN[this.scen].ev;
+      const t0 = performance.now();
+      const k = this.speed;
+      this.t0 = t0;
+      evs.forEach((ev) => this.after(ev[0] * k, () => this.handle(ev)));
+      const tick = () => {
+        if (!this.el.clock) return;
+        const t = (performance.now() - t0) / k;
+        if (!this.handedOff || t < 9000) this.el.clock.textContent = `t = ${(t / 1000).toFixed(2)} s, ${k === 1 ? "1x" : "0.25x"}`;
+        if (t < 9000) this.after(100, tick);
+      };
+      tick();
+    }
+    now() { return (performance.now() - this.t0) / this.speed; }
+
+    // ----- handlers -----
+    handle(ev) {
+      const [, type, a, b, c] = ev;
+      if (type === "enter") {
+        this.el.panel.classList.remove("is-enter"); void this.el.panel.offsetWidth; this.el.panel.classList.add("is-enter");
+      } else if (type === "digit") {
+        if (a === 1) { this.el.pin.classList.remove("is-error", "shake"); this.setFeedback("hint"); }
+        this.typed = a; this.renderPin();
+      } else if (type === "submit" || type === "bioPress") {
+        if (type === "bioPress") {
+          const bt = this.el.actions.querySelector("[data-bio]");
+          if (bt) { bt.classList.add("is-press"); this.after(this.ms(1), () => bt.classList.remove("is-press")); }
+        }
+        this.startBusy(type === "bioPress");
+      } else if (type === "sheet") {
+        this.el.sheet.classList.toggle("is-on", Boolean(a));
+      } else if (type === "step") {
+        this.onStep(a, b, c);
+      } else if (type === "reject") {
+        this.onReject(a);
+      }
+    }
+    startBusy(bio) {
+      const e = this.el;
+      this.busy = true;
+      e.panel.setAttribute("aria-busy", "true");
+      e.pin.classList.add("is-disabled");
+      e.actions.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+      const u = e.actions.querySelector("[data-unlock]");
+      if (u) u.textContent = "Unlocking";
+      this.setFeedback("busy", bio ? "Confirm with Touch ID" : "Checking your PIN");
+      if (this.kind === "a" || this.kind === "b") this.swap(true);
+      if (this.kind === "a") this.startDisc();
+      if (this.kind === "c") e.avatar.querySelector(".ring").classList.add("is-on");
+      if (this.kind === "b") this.placeWake();
+    }
+    swap(on) {
+      const a = this.kind === "a" ? this.el.formwrap : this.el.actions;
+      const p = this.el.progress;
+      a.classList.toggle("is-shown", !on); a.classList.toggle("is-hidden", on);
+      p.classList.toggle("is-shown", on); p.classList.toggle("is-hidden", !on);
+      const list = p.querySelector(".steps");
+      if (on) { list.classList.remove("is-stagger"); void list.offsetWidth; list.classList.add("is-stagger"); }
+    }
+    onStep(id, status, detail) {
+      const s = this.st[id];
+      const prev = s.status;
+      s.status = status;
+      s.detail = status === "done" ? "ready" : (detail || "");
+      if (status === "running" && prev !== "running") {
+        s.startedAt = this.now(); s.slow = false;
+        const started = s.startedAt;
+        if (!/^Waiting/.test(s.detail)) this.after(SLOW_MS * this.speed, () => {
+          if (s.status === "running" && s.startedAt === started) { s.slow = true; this.renderSteps(); }
+        });
+      }
+      if (status !== "running") s.slow = false;
+      if (prev !== status) this.announceStep(id, status);
+      this.renderSteps();
+      if (this.handedOff) { this.renderChips(); return; }
+      if (this.finishing) return;
+      this.updateProgress(id, status, prev);
+      this.checkHandoff();
+    }
+    onReject(msg) {
+      const e = this.el;
+      this.busy = false;
+      this.st.vault.status = "pending"; this.st.vault.detail = "";
+      e.panel.setAttribute("aria-busy", "false");
+      this.typed = 0; this.renderPin();
+      e.pin.classList.remove("is-disabled");
+      e.pin.classList.add("is-error");
+      e.pin.classList.remove("shake"); void e.pin.offsetWidth; e.pin.classList.add("shake");
+      e.actions.querySelectorAll("button").forEach((x) => { x.disabled = false; });
+      const u = e.actions.querySelector("[data-unlock]"); if (u) u.textContent = "Unlock";
+      this.setFeedback("error", msg);
+      this.say(msg);
+      if (this.kind === "a") { this.swap(false); this.fillTarget = 0; this.kickDisc(); }
+      if (this.kind === "b") { this.swap(false); e.wake.style.opacity = "0"; }
+      if (this.kind === "c") e.avatar.querySelector(".ring").classList.remove("is-on");
+      e.subtitle.textContent = "Welcome back";
+      this.renderSteps();
+    }
+    settledShare() {
+      return STEPS.reduce((acc, s) => acc + (["done", "failed"].includes(this.st[s.id].status) ? s.w : 0), 0);
+    }
+    headline() {
+      for (const id of ["vault", "brain", "mail", "news"]) {
+        const s = this.st[id];
+        if (s.status === "running") return { id, text: s.detail || STEPS.find((x) => x.id === id).label };
+      }
+      return null;
+    }
+    updateProgress(id, status, prev) {
+      const share = this.settledShare();
+      const settledNow = ["done", "failed"].includes(status) && !["done", "failed"].includes(prev);
+      const h = this.headline();
+      const nReady = STEPS.filter((s) => this.st[s.id].status === "done").length;
+      if (this.kind === "a") {
+        this.fillTarget = share; this.kickDisc();
+        if (h) this.setStatus(this.el.status, h.text);
+        this.setFeedback("busy", "");
+      }
+      if (this.kind === "b") {
+        this.el.wake.style.opacity = String(Math.min(0.9, share));
+        if (settledNow && status === "done") this.ripple(false);
+        this.setFeedback("busy", h ? h.text : "");
+      }
+      if (this.kind === "c") {
+        const line = h ? h.text : "Almost there";
+        this.setStatus(this.el.subtitle, line, `${nReady} of ${STEPS.length} ready`);
+        this.setFeedback("busy", "");
+      }
+    }
+    checkHandoff() {
+      if (this.finishing) return;
+      const reqDone = STEPS.filter((s) => s.required).every((s) => this.st[s.id].status === "done");
+      if (!reqDone) return;
+      const allSettled = STEPS.every((s) => ["done", "failed"].includes(this.st[s.id].status));
+      if (this.reqDoneAt === null) {
+        this.reqDoneAt = this.now();
+        this.graceTimer = this.after(GRACE_MS * this.speed, () => this.finish());
+      }
+      if (allSettled) this.finish();
+    }
+    finish() {
+      if (this.finishing) return;
+      this.finishing = true;
+      window.clearTimeout(this.graceTimer);
+      const e = this.el;
+      e.panel.classList.add("is-success");
+      e.panel.setAttribute("aria-busy", "false");
+      this.setFeedback("success", "Unlocked");
+      this.say("Unlocked");
+      if (this.kind === "c") this.setStatus(e.subtitle, "Unlocked");
+      if (this.kind === "a") { this.fillTarget = 1; this.kickDisc(); this.setStatus(e.status, "Unlocked"); }
+      if (this.kind === "b") e.wake.style.opacity = "1";
+      const d1 = this.ms(1), d2 = this.ms(2), d3 = this.ms(3);
+      let leaveDelay = 0;
+      if (this.kind === "a") {
+        leaveDelay = d2; // dissolve runs over --dur-3 starting at --dur-1; the layer fades from --dur-1 + --dur-2
+        this.after(d1, () => this.startDissolve());
+      }
+      if (this.kind === "b") this.after(d1, () => this.ripple(true));
+      this.after(d1, () => {
+        e.lock.style.setProperty("--leave-delay", leaveDelay + "ms");
+        e.lock.classList.add("is-leaving");
+        e.stage.classList.add("is-app");
+      });
+      const total = d1 + leaveDelay + Math.max(d2, this.kind === "a" ? d3 : 0) + 20;
+      this.after(total, () => {
+        this.handedOff = true;
+        e.lock.classList.add("is-gone");
+        this.stopDisc();
+        this.renderChips();
+      });
+    }
+
+    // ----- rendering bits -----
+    renderPin() {
+      this.el.pin.querySelectorAll(".slot").forEach((s, i) => s.classList.toggle("on", i < this.typed));
+      this.el.pin.setAttribute("aria-label", `PIN field, ${this.typed} of 6 digits`);
+    }
+    setFeedback(tone, text) {
+      const f = this.el.feedback;
+      f.className = "feedback" + (tone === "hint" ? "" : " is-" + tone);
+      if (tone === "hint") f.textContent = this.scen === "bio" ? "Enter your PIN or use Touch ID to return where you left off." : "Enter your PIN to unlock Satz.";
+      else if (text !== undefined) f.textContent = text;
+    }
+    setStatus(el, text, count) {
+      if (!el) return;
+      const key = text + "|" + (count || "");
+      if (el.dataset.key === key) return;
+      el.dataset.key = key;
+      el.innerHTML = "";
+      const sp = document.createElement("span");
+      sp.className = "stream-in";
+      sp.textContent = text;
+      el.appendChild(sp);
+      if (count) { const c = document.createElement("span"); c.className = "count"; c.textContent = count; el.appendChild(c); }
+    }
+    renderSteps() {
+      const rows = this.host.querySelectorAll(".step");
+      rows.forEach((li) => {
+        const s = this.st[li.dataset.step];
+        li.dataset.status = s.status;
+        li.classList.toggle("is-slow", s.slow);
+        const det = li.querySelector(".det");
+        let text = s.detail;
+        if (s.slow && s.status === "running") {
+          const req = STEPS.find((x) => x.id === li.dataset.step).required;
+          text = req ? "Still working" : (s.detail.startsWith("Indexing") ? s.detail + ", continues after unlock" : "Continues after unlock");
+        }
+        if (det.textContent !== text) det.textContent = text;
+      });
+      this.host.querySelectorAll(".ring .seg").forEach((g) => { g.dataset.status = this.st[g.dataset.step].status; });
+    }
+    announceStep(id, status) {
+      const s = STEPS.find((x) => x.id === id);
+      if (status === "done") this.say(s.ok);
+      else if (status === "failed") this.say(`${s.fail}. It will retry in the background.`);
+    }
+    say(text) { const a = this.el.announce; a.textContent = ""; this.after(30, () => { a.textContent = text; }); }
+    renderChips() {
+      const box = this.el.chips;
+      STEPS.filter((s) => !s.required).forEach((s) => {
+        const st = this.st[s.id];
+        let chip = box.querySelector(`[data-chip="${s.id}"]`);
+        const pendingAtHandoff = chip || st.status === "running" || st.status === "failed";
+        if (!pendingAtHandoff) return;
+        if (!chip) {
+          chip = document.createElement("div");
+          chip.className = "chip"; chip.dataset.chip = s.id;
+          chip.innerHTML = `<span class="mark step" data-status="running" aria-hidden="true"><span class="dot"></span><span class="ok">${ICON_CHECK}</span><span class="bad">${ICON_WARN}</span></span><span class="lbl"></span><span class="det"></span>`;
+          box.appendChild(chip);
+          if (st.status === "running") this.say(s.bg);
+        }
+        chip.querySelector(".mark").dataset.status = st.status;
+        chip.querySelector(".lbl").textContent = st.status === "done" ? s.ok : st.status === "failed" ? s.fail : s.label;
+        chip.querySelector(".det").textContent = st.status === "done" ? "" : st.detail;
+        if (st.status === "done" && !chip.dataset.leaving) {
+          chip.dataset.leaving = "1";
+          this.after(1200 * this.speed, () => { chip.classList.add("is-out"); this.after(this.ms(1) + 30, () => chip.remove()); });
+        }
+      });
+    }
+    placeWake() {
+      const e = this.el;
+      const sr = e.stage.getBoundingClientRect(), ar = e.avatar.getBoundingClientRect();
+      const x = ar.left + ar.width / 2 - sr.left, y = ar.top + ar.height / 2 - sr.top;
+      e.wake.style.setProperty("--ox", x + "px"); e.wake.style.setProperty("--oy", y + "px");
+      return { x, y, sr };
+    }
+    ripple(final) {
+      const e = this.el;
+      const { x, y, sr } = this.placeWake();
+      if (reduced()) return;
+      const r = document.createElement("span");
+      r.className = "ripple" + (final ? " is-final" : "");
+      r.style.left = x + "px"; r.style.top = y + "px";
+      const diag = Math.hypot(Math.max(x, sr.width - x), Math.max(y, sr.height - y));
+      r.style.setProperty("--rs", String(final ? (diag * 2.1) / 80 : 3.2 + Math.random() * 0.6));
+      e.ripples.appendChild(r);
+      r.addEventListener("animationend", () => r.remove());
+    }
+
+    // ----- A: disc -----
+    startDisc() { this.discVisible = true; this.kickDisc(); }
+    kickDisc() {
+      if (this.kind !== "a") return;
+      if (reduced()) { this.fillShown = this.fillTarget; this.drawDiscFrame(performance.now()); return; }
+      if (!this.raf) { this.lastFrame = performance.now(); this.raf = requestAnimationFrame((t) => this.loop(t)); }
+    }
+    loop(t) {
+      this.raf = 0;
+      const dt = Math.max(0, t - this.lastFrame); this.lastFrame = t;
+      const tau = Math.max(1, (420 * this.speed) / 3);
+      this.fillShown += (this.fillTarget - this.fillShown) * (1 - Math.exp(-dt / tau));
+      if (Math.abs(this.fillTarget - this.fillShown) < 0.002) this.fillShown = this.fillTarget;
+      if (this.dissolving) this.dissolve = clamp01((t - this.dissolveAt) / Math.max(1, 420 * this.speed));
+      this.drawDiscFrame(t);
+      const running = STEPS.some((s) => this.st[s.id].status === "running") && !this.finishing;
+      const easing = this.fillShown !== this.fillTarget;
+      const dissolvingOn = this.dissolving && this.dissolve < 1;
+      if ((running || easing || dissolvingOn) && !document.hidden) this.raf = requestAnimationFrame((n) => this.loop(n));
+    }
+    drawDiscFrame(t) {
+      if (this.kind !== "a" || !this.el.disc) return;
+      const px = 76, g = prep(this.el.disc, px, px), c = px / 2, r = px * 0.47;
+      const running = STEPS.some((s) => this.st && this.st[s.id].status === "running") && !this.finishing;
+      const secs = (t - (this.t0 || 0)) / 1000 / this.speed;
+      const anim = !reduced() && running;
+      const unlit = getComputedStyle(root).getPropertyValue("--dot").trim() || "rgba(40,40,52,.16)";
+      drawDisc(g, c, c, r, Math.max(1.5, (2 * r) / 19), {
+        fill: this.fillShown, wave: anim ? secs * 2.4 : 0, spin: anim ? secs * 0.6 : 0, dissolve: this.dissolve, unlit,
+      });
+      drawS(g, c, r, 1 - this.dissolve);
+    }
+    startDissolve() {
+      if (reduced()) { this.dissolve = 1; this.drawDiscFrame(performance.now()); return; }
+      this.dissolving = true; this.dissolveAt = performance.now(); this.fillShown = this.fillTarget = 1;
+      this.kickDisc();
+    }
+    stopDisc() { if (this.raf) cancelAnimationFrame(this.raf); this.raf = 0; this.dissolving = false; }
+  }
+
+  const demos = Array.from(document.querySelectorAll("[data-demo]")).map((h) => new Demo(h));
+  const io = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
+    entries.forEach((en) => {
+      if (en.isIntersecting) {
+        const d = demos.find((x) => x.host === en.target);
+        if (d && !d.played) { d.played = true; d.replay(); }
+      }
+    });
+  }, { threshold: 0.35 }) : null;
+  demos.forEach((d) => { if (io) io.observe(d.host); else d.replay(); });
+})();
+</script>
+</body>
+</html>

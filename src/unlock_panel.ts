@@ -5,16 +5,31 @@
 //   success  check pop (--dur-1) then fade + scale out (--dur-2); callers await `playUnlockSuccess`
 // Reduced motion: the duration tokens are 0ms (tokens.css), so every step is instant and no keyframes run.
 //
+// v0.45 (Direction A, "dither disc"): after submit the PIN form cross-fades into the progress block: the brand disc
+// with the S (`brand.ts startDitherProgress`), one streamed status line and the step list (screen variant), or a
+// small disc beside the status line (inline variant). Dots light up by the settled share of real rows, the ripple
+// runs only while a row runs, the hand-off rule (`unlockHandoffDue`) decides when the app opens, and rows still
+// running after hand-off continue in one shell chip (`startUnlockTail`). Progress is never a timer.
+//
 // Used by the lock screen (`lock_screen.ts`, every lock reason incl. startup) and by every non-lock unlock prompt
 // (Home card and first-run modal in `start.ts`, inline Mail/News/Drive/Notes gates in `profile_prompt.ts`).
 // Element ids are `${prefix}-panel`, `${prefix}-avatar`, `${prefix}-title`, `${prefix}-reason`, `${prefix}-pin-form`,
 // `${prefix}-pin-input`, `${prefix}-feedback`, `${prefix}-bio-btn`, `${prefix}-unlock-btn` (prefix "lock" keeps
 // the v0.39 lock screen ids).
+import { startDitherProgress, type DitherProgressController } from "./design-system/brand";
 import { icon } from "./design-system/icons";
 import { deviceUnlockLabel, deviceUnlockReady } from "./device_unlock";
 import { t, tCount } from "./i18n";
+import type { UiKey } from "./i18n/catalog";
 import { renderProfileAvatar } from "./profile_avatar";
-import { escapeHtml, state } from "./state";
+import {
+  escapeHtml,
+  getResolvedTheme,
+  state,
+  type UnlockProgressStep,
+  type UnlockStepId,
+  type UnlockStepStatus,
+} from "./state";
 import type { LockReason } from "./types";
 
 export type UnlockPanelVariant = "screen" | "inline";
@@ -60,6 +75,11 @@ export interface UnlockPanelModel {
   enter: boolean;
   /** Render the switch list when there is more than one profile. */
   showSwitch: boolean;
+  /**
+   * v0.45: the unlock rows. When given, the panel renders the progress block (disc, status line, list on the
+   * screen variant); while `busy` the form cross-fades into it. Omitted: the 0.7.10 panel without progress.
+   */
+  progress?: UnlockProgressStep[];
 }
 
 export type UnlockFeedbackTone = "hint" | "busy" | "error" | "lockout";
@@ -103,6 +123,262 @@ export function unlockFeedback(m: Pick<UnlockPanelModel, "lockoutSecs" | "error"
 
 function feedbackClass(tone: UnlockFeedbackTone): string {
   return tone === "hint" ? "unlock-feedback" : `unlock-feedback is-${tone}`;
+}
+
+// ---------- v0.45 unlock progress model (pure, covered by scripts/unlock_panel_check.mjs) ----------
+
+/** Optional rows get this long after the last required row finished, then the app opens anyway. */
+export const UNLOCK_OPTIONAL_GRACE_MS = 1200;
+/** A running row with no event for this long is "slow". */
+export const UNLOCK_STEP_SLOW_MS = 1500;
+/** A finished tail chip stays this long before it fades. */
+export const UNLOCK_TAIL_LINGER_MS = 1200;
+/** On-screen progress: the share of settled visible rows. Hidden rows weigh nothing. */
+export const UNLOCK_STEP_WEIGHTS: Record<UnlockStepId, number> = {
+  vault: 0.3,
+  brain: 0.3,
+  mail: 0.2,
+  news: 0.2,
+  drives: 0,
+  digest: 0,
+};
+/** Status line and chip order: the first running row in this order speaks. */
+export const UNLOCK_STEP_ORDER: UnlockStepId[] = ["vault", "brain", "mail", "news", "drives", "digest"];
+
+const STEP_LABEL_KEYS: Record<UnlockStepId, UiKey> = {
+  vault: "unlock.step_vault",
+  brain: "unlock.step_brain",
+  mail: "unlock.step_mail",
+  news: "unlock.step_news",
+  drives: "unlock.step_drives",
+  digest: "unlock.step_digest",
+};
+const STEP_DONE_KEYS: Record<UnlockStepId, UiKey> = {
+  vault: "unlock.done_vault",
+  brain: "unlock.done_brain",
+  mail: "unlock.done_mail",
+  news: "unlock.done_news",
+  drives: "unlock.done_drives",
+  digest: "unlock.done_digest",
+};
+const STEP_FAIL_KEYS: Record<UnlockStepId, UiKey> = {
+  vault: "unlock.fail_vault",
+  brain: "unlock.fail_brain",
+  mail: "unlock.fail_mail",
+  news: "unlock.fail_news",
+  drives: "unlock.fail_drives",
+  digest: "unlock.fail_digest",
+};
+const STEP_BACKGROUND_KEYS: Record<UnlockStepId, UiKey> = {
+  vault: "unlock.bg_mail",
+  brain: "unlock.bg_mail",
+  mail: "unlock.bg_mail",
+  news: "unlock.bg_news",
+  drives: "unlock.bg_drives",
+  digest: "unlock.bg_digest",
+};
+
+export function isUnlockStepSettled(s: Pick<UnlockProgressStep, "status">): boolean {
+  return s.status === "done" || s.status === "error";
+}
+
+/** The six rows of one unlock run: vault and brain required, mail and news optional, drives and digest hidden. */
+export function createUnlockProgressSteps(opts: { vaultDone?: boolean; nowMs?: number } = {}): UnlockProgressStep[] {
+  const now = opts.nowMs ?? Date.now();
+  const row = (id: UnlockStepId, required: boolean, hidden = false): UnlockProgressStep => ({
+    id,
+    label: t(STEP_LABEL_KEYS[id]),
+    status: "pending",
+    detail: "",
+    required,
+    hidden,
+    updatedAt: now,
+  });
+  const steps = [
+    row("vault", true),
+    row("brain", true),
+    row("mail", false),
+    row("news", false),
+    row("drives", false, true),
+    row("digest", false, true),
+  ];
+  if (opts.vaultDone) {
+    steps[0] = { ...steps[0], status: "done", detail: t("profile.detail_ready") };
+    steps[1] = { ...steps[1], status: "running", detail: t("profile.detail_hydrating_brain") };
+  }
+  return steps;
+}
+
+/** Settled share of the visible rows, weights 0.3/0.3/0.2/0.2. */
+export function unlockSettledShare(steps: UnlockProgressStep[]): number {
+  let total = 0;
+  let settled = 0;
+  for (const s of steps) {
+    if (s.hidden) continue;
+    const w = UNLOCK_STEP_WEIGHTS[s.id] ?? 0;
+    total += w;
+    if (isUnlockStepSettled(s)) settled += w;
+  }
+  if (total <= 0) return 0;
+  return Math.min(1, settled / total);
+}
+
+/**
+ * The hand-off rule: every required row is done, and either every optional row has settled or
+ * `UNLOCK_OPTIONAL_GRACE_MS` passed since the last required row finished (`requiredDoneAtMs`).
+ */
+export function unlockHandoffDue(steps: UnlockProgressStep[], requiredDoneAtMs: number | null, nowMs: number): boolean {
+  const required = steps.filter((s) => s.required);
+  if (required.length === 0 || !required.every((s) => s.status === "done")) return false;
+  const optional = steps.filter((s) => !s.required);
+  if (optional.every(isUnlockStepSettled)) return true;
+  return requiredDoneAtMs !== null && nowMs - requiredDoneAtMs >= UNLOCK_OPTIONAL_GRACE_MS;
+}
+
+/** Optional rows (hidden ones included) still pending or running: they continue in the shell chip. */
+export function unlockPendingCount(steps: UnlockProgressStep[]): number {
+  return steps.filter((s) => !s.required && !isUnlockStepSettled(s)).length;
+}
+
+export function unlockStepIsSlow(s: UnlockProgressStep, nowMs: number): boolean {
+  return s.status === "running" && typeof s.updatedAt === "number" && nowMs - s.updatedAt >= UNLOCK_STEP_SLOW_MS;
+}
+
+/** Right-hand detail of a row: the streamed detail, "Still working" / "continues after unlock" when slow. */
+export function unlockStepDetailText(s: UnlockProgressStep, nowMs: number): string {
+  if (s.status === "error") return s.required ? t("unlock.step_failed") : t("unlock.step_will_retry");
+  if (s.status === "done") return t("profile.detail_ready");
+  if (s.status === "pending") return "";
+  if (unlockStepIsSlow(s, nowMs)) {
+    if (s.required) return t("unlock.step_still_working");
+    return s.countDetail && s.detail ? t("unlock.step_continues_detail", { detail: s.detail }) : t("unlock.step_continues");
+  }
+  return s.detail ?? "";
+}
+
+/** Status line: the headline of the first running row (vault, brain, mail, news, then the hidden ones). */
+export function unlockProgressHeadline(
+  steps: UnlockProgressStep[],
+  headlines: Partial<Record<UnlockStepId, string>> = {}
+): string {
+  for (const id of UNLOCK_STEP_ORDER) {
+    const s = steps.find((x) => x.id === id && x.status === "running");
+    if (s) return headlines[id] || s.detail || s.label;
+  }
+  return "";
+}
+
+/** What the live region says when a row settles ("Vault unlocked", "Mail could not update. ..."). */
+export function unlockStepOutcomeText(s: Pick<UnlockProgressStep, "id" | "status">): string {
+  if (s.status === "done") return t(STEP_DONE_KEYS[s.id]);
+  if (s.status === "error") {
+    return s.id === "vault" || s.id === "brain"
+      ? t(STEP_FAIL_KEYS[s.id])
+      : t("unlock.fail_retry_announce", { text: t(STEP_FAIL_KEYS[s.id]) });
+  }
+  return "";
+}
+
+/** What the live region says when an optional row moves to the shell chip. */
+export function unlockStepBackgroundText(s: Pick<UnlockProgressStep, "id">): string {
+  return t(STEP_BACKGROUND_KEYS[s.id]);
+}
+
+/** Short failure label (chip). */
+export function unlockStepFailLabel(s: Pick<UnlockProgressStep, "id">): string {
+  return t(STEP_FAIL_KEYS[s.id]);
+}
+
+/** Short done label (chip). */
+export function unlockStepDoneLabel(s: Pick<UnlockProgressStep, "id">): string {
+  return t(STEP_DONE_KEYS[s.id]);
+}
+
+export interface UnlockStepUpdate {
+  id: UnlockStepId;
+  status: UnlockStepStatus;
+  detail?: string;
+  headline?: string;
+  /** `store done` arrived: the Brain row may finish once the client brain task resolves. */
+  storeDone?: boolean;
+}
+
+const VAULT_DETAILS: Record<string, [UiKey, UiKey]> = {
+  checking_keychain: ["profile.detail_checking_keychain", "profile.status_checking_keychain"],
+  decrypting_bundle: ["profile.detail_decrypting_bundle", "profile.status_decrypting_bundle"],
+  merging_profile: ["profile.detail_merging_profile", "profile.status_merging_profile"],
+  creating_vault: ["profile.detail_creating_vault", "profile.status_creating_vault"],
+  verifying_pin: ["profile.detail_verifying_pin", "profile.status_verifying_pin"],
+};
+
+/** Maps one sidecar SSE event from `POST /profile/unlock` (and create/import) onto row updates. */
+export function unlockStreamEventUpdates(ev: { step?: unknown; status?: unknown; detail?: unknown }): UnlockStepUpdate[] {
+  const step = String(ev.step || "").toLowerCase();
+  const status = String(ev.status || "running").toLowerCase();
+  const detail = String(ev.detail || "").toLowerCase();
+  const openingStore: UnlockStepUpdate = {
+    id: "brain",
+    status: "running",
+    detail: t("profile.detail_opening_store"),
+    headline: t("profile.status_opening_store"),
+  };
+  if (step === "vault") {
+    if (status === "done") return [{ id: "vault", status: "done", detail: t("profile.detail_ready") }, openingStore];
+    if (status === "running") {
+      const [d, h] = VAULT_DETAILS[detail] ?? VAULT_DETAILS.verifying_pin;
+      return [{ id: "vault", status: "running", detail: t(d), headline: t(h) }];
+    }
+    return [];
+  }
+  if (step === "store") {
+    if (status === "running") return [openingStore];
+    if (status === "done") {
+      return [
+        {
+          id: "brain",
+          status: "running",
+          detail: t("profile.detail_hydrating_brain"),
+          headline: t("profile.status_hydrating_brain"),
+          storeDone: true,
+        },
+      ];
+    }
+    return [];
+  }
+  if (step === "mail") {
+    return detail === "repairing_calendar"
+      ? [{ id: "mail", status: "running", detail: t("profile.detail_repairing_calendar"), headline: t("profile.status_repairing_calendar") }]
+      : [{ id: "mail", status: "running", detail: t("profile.detail_opening_mail_db"), headline: t("profile.status_opening_mail") }];
+  }
+  if (step === "drives") {
+    return [{ id: "drives", status: "running", detail: t("profile.detail_drives_sync"), headline: t("profile.status_loading_drives") }];
+  }
+  return [];
+}
+
+/**
+ * Applies one update to the rows (pure). A settled row never goes back to running (late poll replies), and
+ * `updatedAt` moves on every real event so the slow rule restarts.
+ */
+export function applyUnlockStepUpdate(
+  steps: UnlockProgressStep[],
+  u: Pick<UnlockStepUpdate, "id" | "status" | "detail"> & { countDetail?: boolean; reopen?: boolean },
+  nowMs: number
+): { steps: UnlockProgressStep[]; prevStatus: UnlockStepStatus | null } {
+  const idx = steps.findIndex((s) => s.id === u.id);
+  if (idx < 0) return { steps, prevStatus: null };
+  const prev = steps[idx];
+  // Only an explicit retry (Try again on a failed Brain row) reopens a settled row.
+  if (isUnlockStepSettled(prev) && u.status === "running" && !u.reopen) return { steps, prevStatus: prev.status };
+  const next = steps.slice();
+  next[idx] = {
+    ...prev,
+    status: u.status,
+    detail: u.detail !== undefined ? u.detail : prev.detail ?? "",
+    countDetail: u.status === "running" ? Boolean(u.countDetail) : false,
+    updatedAt: nowMs,
+  };
+  return { steps: next, prevStatus: prev.status };
 }
 
 // ---------- Biometric auto-prompt policy (lock screen) ----------
@@ -187,14 +463,25 @@ function parseCssDurationMs(raw: string): number {
 }
 
 /** Reads a duration token (`--dur-1`, `--dur-2`); 0 under reduced motion because tokens.css zeroes them. */
-export function motionTokenMs(token: "--dur-1" | "--dur-2" | "--dur-3"): number {
+export function motionTokenMs(token: "--dur-1" | "--dur-2" | "--dur-3" | "--dur-pulse"): number {
   if (typeof document === "undefined" || typeof getComputedStyle !== "function") return 0;
   return parseCssDurationMs(getComputedStyle(document.documentElement).getPropertyValue(token));
 }
 
-/** Total success transition: check pop (--dur-1) then fade/scale out (--dur-2). */
-export function unlockSuccessMs(): number {
-  return motionTokenMs("--dur-1") + motionTokenMs("--dur-2");
+/** Reduced motion (system setting or `data-motion="reduce"`): tokens.css zeroes the pulse token. */
+export function unlockReducedMotion(): boolean {
+  return motionTokenMs("--dur-pulse") <= 0;
+}
+
+/**
+ * Total success transition. Without a disc: check pop (--dur-1) then fade/scale out (--dur-2). With the v0.45 disc:
+ * check (--dur-1), dissolve (--dur-3) from --dur-1, and the layer fades over --dur-2 from --dur-1 + --dur-2.
+ */
+export function unlockSuccessMs(withDisc = false): number {
+  const d1 = motionTokenMs("--dur-1");
+  const d2 = motionTokenMs("--dur-2");
+  const d3 = motionTokenMs("--dur-3");
+  return withDisc ? d1 + d2 + Math.max(d2, d3) : d1 + d2;
 }
 
 const sleepMs = (ms: number) =>
@@ -204,13 +491,22 @@ const sleepMs = (ms: number) =>
   });
 
 /**
- * Success transition, the same everywhere: the avatar turns into a check, the feedback says "Unlocked", then
- * `leaveEl` (the lock screen host, or the panel itself) fades and scales out. Resolves when it is done.
+ * Success transition, the same everywhere: the avatar turns into a check and the panel says "Unlocked"; with the
+ * v0.45 disc the disc fills, then dissolves outer rings first while `leaveEl` (the lock screen host, or the panel
+ * itself) fades and scales out. `pending` is the count of optional rows that continue in the shell chip.
  */
-export async function playUnlockSuccess(prefix: string, leaveEl?: HTMLElement | null): Promise<void> {
+export async function playUnlockSuccess(
+  prefix: string,
+  leaveEl?: HTMLElement | null,
+  opts: { pending?: number } = {}
+): Promise<void> {
   if (typeof document === "undefined") return;
   const panel = document.getElementById(`${prefix}-panel`);
   if (!panel) return;
+  const surface = surfaces.get(prefix);
+  const withDisc = Boolean(surface?.disc && panel.classList.contains("is-progress"));
+  const pending = Math.max(0, opts.pending ?? 0);
+  const text = pending > 0 ? tCount("unlock.success_pending", pending) : t("unlock.success");
   panel.classList.remove("unlock-panel--enter", "is-busy");
   panel.classList.add("is-success");
   panel.setAttribute("aria-busy", "false");
@@ -219,9 +515,358 @@ export async function playUnlockSuccess(prefix: string, leaveEl?: HTMLElement | 
     fb.className = "unlock-feedback is-success";
     fb.textContent = t("unlock.success");
   }
-  await sleepMs(motionTokenMs("--dur-1"));
-  (leaveEl ?? panel).classList.add("is-leaving");
-  await sleepMs(motionTokenMs("--dur-2"));
+  if (surface) {
+    surface.success = true;
+    if (surface.slowTimer) window.clearTimeout(surface.slowTimer);
+    surface.slowTimer = 0;
+    setStatusLine(surface, text);
+    surface.disc?.setActive(false);
+    surface.disc?.setFill(1);
+  }
+  announceUnlock(text);
+  const d1 = motionTokenMs("--dur-1");
+  const d2 = motionTokenMs("--dur-2");
+  const d3 = motionTokenMs("--dur-3");
+  await sleepMs(d1);
+  const leave = leaveEl ?? panel;
+  if (withDisc) {
+    surface?.disc?.dissolve();
+    leave.style.setProperty("--unlock-leave-delay", `${d2}ms`);
+  }
+  leave.classList.add("is-leaving");
+  await sleepMs(withDisc ? d2 + Math.max(d2, d3) : d2);
+  if (surface) releaseSurface(prefix);
+}
+
+/**
+ * The app lands after hand-off: the shell cards rise with a 60 ms stagger (`.unlock-landing`, --dur-2,
+ * --ease-emph). No movement under reduced motion (the keyframes are off and the tokens are 0).
+ */
+export function playUnlockLanding(): void {
+  if (typeof document === "undefined") return;
+  const vp = document.getElementById("region-viewport");
+  if (!vp || unlockReducedMotion()) return;
+  vp.classList.remove("unlock-landing");
+  void vp.offsetWidth;
+  vp.classList.add("unlock-landing");
+  window.setTimeout(() => vp.classList.remove("unlock-landing"), motionTokenMs("--dur-2") + 300);
+}
+
+// ---------- One live region for unlock outcomes ----------
+
+/** Polite announcements of step outcomes ("Vault unlocked", "Unlocked"), never counts. One region per document. */
+export function announceUnlock(text: string): void {
+  if (typeof document === "undefined" || !text) return;
+  let el = document.getElementById("unlock-announce");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "unlock-announce";
+    el.className = "unlock-announce";
+    el.setAttribute("aria-live", "polite");
+    el.setAttribute("role", "status");
+    document.body.appendChild(el);
+  }
+  const region = el;
+  region.textContent = "";
+  window.setTimeout(() => {
+    region.textContent = text;
+  }, 30);
+}
+
+// ---------- Progress surfaces (disc, status line, rows) ----------
+
+interface ProgressSurface {
+  prefix: string;
+  canvas: HTMLCanvasElement | null;
+  disc: DitherProgressController | null;
+  steps: UnlockProgressStep[];
+  status: string;
+  statusKey: string;
+  slowTimer: number;
+  success: boolean;
+}
+
+const surfaces = new Map<string, ProgressSurface>();
+/** Prefixes whose panel showed progress; the next idle render plays the return (wrong PIN: disc back to unlit). */
+const progressShown = new Set<string>();
+
+function discOptions(size: number) {
+  return {
+    size,
+    theme: getResolvedTheme(),
+    reduced: unlockReducedMotion,
+    tauMs: () => motionTokenMs("--dur-3") / 3,
+    pulseMs: () => motionTokenMs("--dur-pulse"),
+    dissolveMs: () => motionTokenMs("--dur-3"),
+    unlit: () =>
+      (typeof getComputedStyle === "function"
+        ? getComputedStyle(document.documentElement).getPropertyValue("--dot").trim()
+        : "") || "transparent",
+  };
+}
+
+function discSizeFor(panel: HTMLElement): number {
+  return panel.classList.contains("unlock-panel--inline") ? 30 : 76;
+}
+
+function releaseSurface(prefix: string): void {
+  const s = surfaces.get(prefix);
+  if (!s) return;
+  if (s.slowTimer) window.clearTimeout(s.slowTimer);
+  s.disc?.stop();
+  surfaces.delete(prefix);
+}
+
+function setStatusLine(surface: ProgressSurface, text: string): void {
+  const el = document.getElementById(`${surface.prefix}-status`);
+  if (!el) return;
+  const key = text;
+  if (surface.statusKey === key && el.childElementCount > 0) return;
+  surface.statusKey = key;
+  el.textContent = "";
+  const span = document.createElement("span");
+  span.className = "unlock-status-text";
+  span.textContent = text;
+  el.appendChild(span);
+}
+
+function patchRows(panel: HTMLElement, steps: UnlockProgressStep[], nowMs: number): void {
+  panel.querySelectorAll<HTMLElement>(".unlock-step[data-step]").forEach((li) => {
+    const st = steps.find((x) => x.id === li.dataset.step);
+    if (!st) return;
+    if (li.dataset.status !== st.status) li.dataset.status = st.status;
+    li.classList.toggle("is-slow", unlockStepIsSlow(st, nowMs));
+    const det = li.querySelector(".unlock-step-detail");
+    const text = unlockStepDetailText(st, nowMs);
+    if (det && det.textContent !== text) det.textContent = text;
+  });
+}
+
+/**
+ * Patches the progress block of `${prefix}-panel` in place (rows, status line, disc target) without a re-render, so
+ * focus stays and the enter animation never replays. Starts the disc on a new canvas, schedules the slow check.
+ */
+export function syncUnlockProgress(prefix: string, steps: UnlockProgressStep[], status = ""): void {
+  if (typeof document === "undefined") return;
+  const panel = document.getElementById(`${prefix}-panel`);
+  const canvas = document.getElementById(`${prefix}-disc`) as HTMLCanvasElement | null;
+  if (!panel || !canvas) {
+    releaseSurface(prefix);
+    return;
+  }
+  const inProgress = panel.classList.contains("is-progress");
+  let surface = surfaces.get(prefix);
+  if (!inProgress) {
+    if (surface) releaseSurface(prefix);
+    // The return after a wrong PIN: one still, unlit frame while the block fades out.
+    if (panel.classList.contains("unlock-panel--return")) {
+      startDitherProgress(canvas, discOptions(discSizeFor(panel))).stop();
+    }
+    return;
+  }
+  if (!surface || surface.canvas !== canvas || !canvas.isConnected) {
+    if (surface) releaseSurface(prefix);
+    surface = {
+      prefix,
+      canvas,
+      disc: startDitherProgress(canvas, discOptions(discSizeFor(panel))),
+      steps,
+      status: "",
+      statusKey: "",
+      slowTimer: 0,
+      success: false,
+    };
+    surfaces.set(prefix, surface);
+    progressShown.add(prefix);
+    // Focus moves to the panel so it never drops to the body while the field is disabled.
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || active === document.body || panel.contains(active)) panel.focus({ preventScroll: true });
+  }
+  if (surface.success) return;
+  surface.steps = steps;
+  surface.status = status;
+  const now = Date.now();
+  patchRows(panel, steps, now);
+  const retryBox = document.getElementById(`${prefix}-retry`);
+  const retryOpen = Boolean(retryBox && !retryBox.hidden);
+  setStatusLine(surface, retryOpen ? t("unlock.brain_failed") : status || unlockProgressHeadline(steps) || t("lock.unlocking"));
+  const progress = document.getElementById(`${prefix}-progress`);
+  const share = unlockSettledShare(steps);
+  if (progress) progress.dataset.share = share.toFixed(2);
+  surface.disc?.setFill(share);
+  surface.disc?.setActive(steps.some((x) => x.status === "running"));
+  // Slow rule: re-sync when the next running row passes UNLOCK_STEP_SLOW_MS without an event.
+  if (surface.slowTimer) window.clearTimeout(surface.slowTimer);
+  surface.slowTimer = 0;
+  let nextMs = Infinity;
+  for (const st of steps) {
+    if (st.status !== "running" || typeof st.updatedAt !== "number") continue;
+    const due = st.updatedAt + UNLOCK_STEP_SLOW_MS - now;
+    if (due > 0) nextMs = Math.min(nextMs, due);
+  }
+  if (Number.isFinite(nextMs)) {
+    const sf = surface;
+    sf.slowTimer = window.setTimeout(() => {
+      sf.slowTimer = 0;
+      if (surfaces.get(prefix) === sf) syncUnlockProgress(prefix, sf.steps, sf.status);
+    }, nextMs + 20);
+  }
+}
+
+/** Every panel currently showing progress (lock screen, Home card, modal, inline gates). */
+export function syncAllUnlockProgress(steps: UnlockProgressStep[], status = ""): void {
+  if (typeof document === "undefined") return;
+  document.querySelectorAll<HTMLElement>("[data-unlock-panel].is-progress").forEach((panel) => {
+    const prefix = panel.dataset.unlockPanel || "";
+    if (prefix) syncUnlockProgress(prefix, steps, status);
+  });
+}
+
+/** Prefixes of the panels that show progress right now. */
+export function unlockProgressPrefixes(): string[] {
+  if (typeof document === "undefined") return [];
+  return Array.from(document.querySelectorAll<HTMLElement>("[data-unlock-panel].is-progress"))
+    .map((el) => el.dataset.unlockPanel || "")
+    .filter(Boolean);
+}
+
+/** Probe / test hook: the disc state of a panel. */
+export function unlockDiscState(prefix: string): { fill: number; target: number; looping: boolean } | null {
+  const s = surfaces.get(prefix);
+  return s?.disc ? { fill: s.disc.fill, target: s.disc.target, looping: s.disc.looping } : null;
+}
+
+/**
+ * Required Brain row failed: the panel stays (vault unlocked), shows the failure and Try again. No shake.
+ * Resolves true when the user asks to retry, false when the run is aborted (lock).
+ */
+export function showUnlockRetry(): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v: boolean) => {
+      if (settled) return;
+      settled = true;
+      abortListeners.delete(onAbort);
+      for (const p of unlockProgressPrefixes()) {
+        const box = document.getElementById(`${p}-retry`);
+        if (box) box.hidden = true;
+      }
+      resolve(v);
+    };
+    const onAbort = () => done(false);
+    abortListeners.add(onAbort);
+    const prefixes = unlockProgressPrefixes();
+    if (prefixes.length === 0) {
+      // No panel (background hydration): nothing can offer Try again; the caller gives up.
+      done(false);
+      return;
+    }
+    announceUnlock(t("unlock.brain_failed"));
+    for (const p of prefixes) {
+      const s = surfaces.get(p);
+      if (s) setStatusLine(s, t("unlock.brain_failed"));
+      s?.disc?.setActive(false);
+      const box = document.getElementById(`${p}-retry`);
+      const btn = document.getElementById(`${p}-retry-btn`) as HTMLButtonElement | null;
+      if (box) box.hidden = false;
+      if (btn) {
+        btn.onclick = () => done(true);
+        btn.focus({ preventScroll: true });
+      }
+    }
+  });
+}
+
+// ---------- Tail chip: rows still running after hand-off ----------
+
+let tailIds: UnlockStepId[] = [];
+let tailFadeTimer = 0;
+const abortListeners = new Set<() => void>();
+
+/** Called when a lock starts: the unlock run and its tail are dead (v0.39 rule). */
+export function onUnlockAbort(cb: () => void): () => void {
+  abortListeners.add(cb);
+  return () => abortListeners.delete(cb);
+}
+
+function tailChipEl(): HTMLElement | null {
+  return typeof document === "undefined" ? null : document.getElementById("unlock-tail-chip");
+}
+
+/** Removes the chip at once and tells the unlock run to stop (locking again aborts the tail). */
+export function abortUnlockTail(): void {
+  tailIds = [];
+  if (tailFadeTimer) window.clearTimeout(tailFadeTimer);
+  tailFadeTimer = 0;
+  tailChipEl()?.remove();
+  for (const prefix of Array.from(surfaces.keys())) releaseSurface(prefix);
+  progressShown.clear();
+  for (const cb of Array.from(abortListeners)) cb();
+}
+
+/**
+ * Hand-off happened with optional rows still running: one small chip in the shell streams them and fades when they
+ * settle. Returns false when nothing is pending (no chip).
+ */
+export function startUnlockTail(steps: UnlockProgressStep[]): boolean {
+  if (typeof document === "undefined") return false;
+  tailIds = steps.filter((s) => !s.required && !isUnlockStepSettled(s)).map((s) => s.id);
+  tailChipEl()?.remove();
+  if (tailFadeTimer) window.clearTimeout(tailFadeTimer);
+  tailFadeTimer = 0;
+  if (tailIds.length === 0) return false;
+  const chip = document.createElement("div");
+  chip.id = "unlock-tail-chip";
+  chip.className = "unlock-tail-chip";
+  chip.setAttribute("aria-hidden", "true");
+  chip.innerHTML = `<span class="unlock-step-mark" aria-hidden="true"><span class="unlock-step-dot"></span><span class="unlock-step-ok">${icon("check", "ico-sm")}</span></span><span class="unlock-tail-label"></span><span class="unlock-tail-detail"></span>`;
+  document.body.appendChild(chip);
+  const firstVisible = steps.find((s) => tailIds.includes(s.id) && !s.hidden) ?? steps.find((s) => tailIds.includes(s.id));
+  if (firstVisible) announceUnlock(unlockStepBackgroundText(firstVisible));
+  syncUnlockTailChip(steps);
+  return true;
+}
+
+/** Streams the tail rows into the chip. Returns true once every tail row has settled (the chip then fades). */
+export function syncUnlockTailChip(steps: UnlockProgressStep[]): boolean {
+  const chip = tailChipEl();
+  if (!chip || tailIds.length === 0) return true;
+  const rows = UNLOCK_STEP_ORDER.map((id) => steps.find((s) => s.id === id && tailIds.includes(id))).filter(
+    (s): s is UnlockProgressStep => Boolean(s)
+  );
+  const running = rows.find((s) => !isUnlockStepSettled(s));
+  const mark = chip.querySelector<HTMLElement>(".unlock-step-mark");
+  const label = chip.querySelector(".unlock-tail-label");
+  const detail = chip.querySelector(".unlock-tail-detail");
+  const now = Date.now();
+  if (running) {
+    if (mark) mark.dataset.status = "running";
+    const more = rows.filter((s) => !isUnlockStepSettled(s)).length - 1;
+    if (label) label.textContent = running.label;
+    if (detail) {
+      const d = running.detail || "";
+      detail.textContent = more > 0 ? tCount("unlock.tail_more", more, { detail: d }) : d;
+    }
+    chip.dataset.status = "running";
+    return false;
+  }
+  const failed = rows.find((s) => s.status === "error");
+  const last = failed ?? rows[rows.length - 1];
+  if (mark) mark.dataset.status = failed ? "error" : "done";
+  chip.dataset.status = failed ? "error" : "done";
+  if (label && last) label.textContent = failed ? unlockStepFailLabel(failed) : unlockStepDoneLabel(last);
+  if (detail) detail.textContent = failed ? unlockStepDetailText(failed, now) : "";
+  if (!tailFadeTimer) {
+    tailFadeTimer = window.setTimeout(() => {
+      chip.classList.add("is-out");
+      tailFadeTimer = window.setTimeout(() => {
+        tailFadeTimer = 0;
+        chip.remove();
+        tailIds = [];
+      }, motionTokenMs("--dur-1") + 30);
+    }, UNLOCK_TAIL_LINGER_MS);
+  }
+  return true;
 }
 
 // ---------- Shake bookkeeping ----------
@@ -298,6 +943,32 @@ export function syncUnlockLockoutTicker(prefix: string, untilMs: number | null, 
 
 // ---------- Render + bind ----------
 
+function renderUnlockStepRowHtml(st: UnlockProgressStep, nowMs: number): string {
+  return `<li class="unlock-step${unlockStepIsSlow(st, nowMs) ? " is-slow" : ""}" data-step="${escapeHtml(st.id)}" data-status="${escapeHtml(st.status)}">
+      <span class="unlock-step-mark" aria-hidden="true"><span class="unlock-step-dot"></span><span class="unlock-step-ok">${icon("check", "ico-sm")}</span></span>
+      <span class="unlock-step-label">${escapeHtml(st.label)}</span>
+      <span class="unlock-step-detail">${escapeHtml(unlockStepDetailText(st, nowMs))}</span>
+    </li>`;
+}
+
+/** v0.45 progress block: disc with the S, one status line, the visible rows (screen variant), Try again. */
+function renderUnlockProgressHtml(p: string, isScreen: boolean, steps: UnlockProgressStep[]): string {
+  const now = Date.now();
+  const rows = steps.filter((st) => !st.hidden);
+  return `<div class="unlock-progress" id="${p}-progress" data-share="${unlockSettledShare(steps).toFixed(2)}">
+      <canvas class="unlock-disc" id="${p}-disc" aria-hidden="true"></canvas>
+      <div class="unlock-status" id="${p}-status"></div>
+      ${
+        isScreen && rows.length > 0
+          ? `<ul class="unlock-steps" id="${p}-steps">${rows.map((st) => renderUnlockStepRowHtml(st, now)).join("")}</ul>`
+          : ""
+      }
+      <div class="unlock-retry" id="${p}-retry" hidden>
+        <button id="${p}-retry-btn" class="btn btn--primary unlock-retry-btn" type="button">${escapeHtml(t("unlock.try_again"))}</button>
+      </div>
+    </div>`;
+}
+
 export function renderUnlockPanelHtml(m: UnlockPanelModel): string {
   const p = escapeHtml(m.prefix);
   const selected = m.profiles.find((x) => x.id === m.selectedId) ?? m.profiles[0] ?? null;
@@ -306,11 +977,19 @@ export function renderUnlockPanelHtml(m: UnlockPanelModel): string {
   const fb = unlockFeedback(m);
   const dis = m.busy || lockedOut ? "disabled" : "";
   const isScreen = m.variant === "screen";
+  const steps = m.progress;
+  const hasProgress = Array.isArray(steps);
+  const inProgress = hasProgress && m.busy;
+  // Wrong PIN after a progress run: the form fades back in and the disc fades out unlit (once).
+  const returning = hasProgress && !m.busy && progressShown.has(m.prefix);
+  if (returning) progressShown.delete(m.prefix);
   const panelCls = [
     "unlock-panel",
     `unlock-panel--${m.variant}`,
-    m.enter ? "unlock-panel--enter" : "",
+    m.enter && !inProgress ? "unlock-panel--enter" : "",
     m.busy ? "is-busy" : "",
+    inProgress ? "is-progress" : "",
+    returning ? "unlock-panel--return" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -347,7 +1026,7 @@ export function renderUnlockPanelHtml(m: UnlockPanelModel): string {
       : "";
 
   return `
-    <div class="${panelCls}" id="${p}-panel" data-unlock-panel="${p}" aria-busy="${m.busy ? "true" : "false"}">
+    <div class="${panelCls}" id="${p}-panel" data-unlock-panel="${p}" tabindex="-1" aria-busy="${m.busy ? "true" : "false"}">
       <div class="unlock-head">
         <span class="unlock-avatar" id="${p}-avatar">
           ${renderProfileAvatar(selected, isScreen ? "l" : "m", { fallbackName: name })}
@@ -358,6 +1037,7 @@ export function renderUnlockPanelHtml(m: UnlockPanelModel): string {
           <div class="unlock-subtitle" id="${p}-reason" aria-live="polite">${escapeHtml(m.subtitle)}</div>
         </div>
       </div>
+      ${hasProgress ? `<div class="unlock-swap">` : ""}
       <form id="${p}-pin-form" class="unlock-form" novalidate>
         <label class="unlock-pin-label" for="${p}-pin-input">${escapeHtml(t("lock.pin_label"))}</label>
         <input
@@ -378,6 +1058,7 @@ export function renderUnlockPanelHtml(m: UnlockPanelModel): string {
           ${unlockBtn}
         </div>
       </form>
+      ${hasProgress ? `${renderUnlockProgressHtml(p, isScreen, steps ?? [])}</div>` : ""}
       ${switchHtml}
     </div>
   `;
@@ -492,7 +1173,8 @@ export function promptErrorText(): string {
 export function buildPromptUnlockModel(prefix: string, variant: UnlockPanelVariant, opts: PromptUnlockOptions): UnlockPanelModel {
   const profiles = promptProfiles();
   const selectedId = promptSelectedProfileId(prefix, opts.defaultProfileId);
-  const busy = Boolean(state.profileUnlocking);
+  // v0.45: the prompt stays busy (streaming the unlock rows) until the hand-off rule fires.
+  const busy = Boolean(state.profileUnlocking || state.postUnlockLoading);
   const error = busy ? "" : promptErrorText();
   const existing = typeof document !== "undefined" ? document.getElementById(`${prefix}-pin-input`) as HTMLInputElement | null : null;
   const keepPin = Boolean(existing && document.activeElement === existing && !error && !busy);
@@ -514,6 +1196,7 @@ export function buildPromptUnlockModel(prefix: string, variant: UnlockPanelVaria
     pinValue: keepPin ? cleanPinInput(existing?.value ?? "") : "",
     enter: typeof document !== "undefined" && !document.getElementById(`${prefix}-panel`),
     showSwitch: true,
+    progress: state.unlockSteps,
   };
 }
 
@@ -537,6 +1220,20 @@ export function bindPromptUnlockPanel(
     bindPromptUnlockPanel(container, prefix, variant, opts, actions, { autoFocus: focusPin });
   };
   const selectedId = () => promptSelectedProfileId(prefix, opts.defaultProfileId);
+  // v0.45: the host view re-renders while the unlock streams; keep the live progress panel (canvas, focus, row
+  // state) instead of the fresh copy, so the cross-fade never replays.
+  const fresh = container.querySelector(`#${prefix}-panel`) as HTMLElement | null;
+  const live = livePromptPanels.get(prefix);
+  if (fresh?.classList.contains("is-progress")) {
+    if (live && live !== fresh && live.classList.contains("is-progress") && !live.classList.contains("is-leaving")) {
+      fresh.replaceWith(live);
+      syncUnlockProgress(prefix, state.unlockSteps, state.postUnlockLabel);
+      return;
+    }
+    livePromptPanels.set(prefix, fresh);
+  } else {
+    livePromptPanels.delete(prefix);
+  }
   bindUnlockPanel(container, prefix, {
     isBlocked: () => Boolean(state.profileUnlocking) || promptLockoutSecs(selectedId()) > 0,
     onSubmitPin: (pin) => {
@@ -560,11 +1257,25 @@ export function bindPromptUnlockPanel(
   const until = promptLockoutUntil.get(selectedId()) ?? null;
   syncUnlockLockoutTicker(prefix, until, () => remount(false));
   const pinInput = container.querySelector(`#${prefix}-pin-input`) as HTMLInputElement | null;
-  if (focus.autoFocus && pinInput && !pinInput.disabled) pinInput.focus();
+  syncUnlockProgress(prefix, state.unlockSteps, state.postUnlockLabel);
+  // Wrong PIN after a progress run: focus returns to the field.
+  const returning = Boolean(fresh?.classList.contains("unlock-panel--return"));
+  if ((focus.autoFocus || returning) && pinInput && !pinInput.disabled) pinInput.focus();
+}
+
+const livePromptPanels = new Map<string, HTMLElement>();
+
+/** Success on every prompt panel that shows progress (Home card, modal, inline gates); resolves when done. */
+export async function playPromptUnlockSuccess(pending = 0): Promise<void> {
+  const prefixes = unlockProgressPrefixes();
+  await Promise.all(prefixes.map((p) => playUnlockSuccess(p, null, { pending })));
+  for (const p of prefixes) livePromptPanels.delete(p);
 }
 
 /** Test hook: forget per-prompt selection and lockout memory. */
 export function resetPromptUnlockStateForTest(): void {
+  livePromptPanels.clear();
+  progressShown.clear();
   promptSelection.clear();
   promptLockoutUntil.clear();
   shakeRequests.clear();

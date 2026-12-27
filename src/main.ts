@@ -373,7 +373,6 @@ import { findConversationForBookmarkUrl, renderRail } from "./rail";
 import { renderSourcesPanel } from "./sources";
 import {
   renderCommandBarOverlay,
-  renderPostUnlockGlassOverlay,
   renderProfileUnlockOverlay,
   renderStartScreen,
   updateOverlayDigestInPlace,
@@ -503,8 +502,29 @@ import {
   type ProfileAuthResult,
   type UnlockStreamEvent,
 } from "./api";
+import {
+  abortUnlockTail,
+  announceUnlock,
+  applyUnlockStepUpdate,
+  createUnlockProgressSteps,
+  isUnlockStepSettled,
+  onUnlockAbort,
+  playPromptUnlockSuccess,
+  playUnlockLanding,
+  showUnlockRetry,
+  startUnlockTail,
+  syncAllUnlockProgress,
+  syncUnlockTailChip,
+  unlockHandoffDue,
+  unlockProgressPrefixes,
+  unlockPendingCount,
+  unlockProgressHeadline,
+  unlockStepOutcomeText,
+  unlockStreamEventUpdates,
+  UNLOCK_OPTIONAL_GRACE_MS,
+  UNLOCK_STEP_ORDER,
+} from "./unlock_panel";
 import type {
-  UnlockProgressStep,
   UnlockStepId,
   UnlockStepStatus,
   UiLayoutPref,
@@ -616,6 +636,9 @@ async function refreshCompletedConversation(
           }
           if (state.messageSearchRewrites[savedMsgId]) {
             msgObj.search_rewrites = state.messageSearchRewrites[savedMsgId];
+          }
+          if (state.messageSearchBackends[savedMsgId]) {
+            msgObj.search_backends = state.messageSearchBackends[savedMsgId];
           }
           if (state.messageRoutingSuggestions[savedMsgId]) {
             msgObj.routing_suggestions = state.messageRoutingSuggestions[savedMsgId];
@@ -956,180 +979,191 @@ async function refreshContentTranslationConfig(unlocked: boolean): Promise<void>
   }
 }
 
-const UNLOCK_HEADLINE_PRIORITY: UnlockStepId[] = [
-  "mail",
-  "news",
-  "drives",
-  "vault_brain",
-  "digest",
-];
+// v0.45 (Direction A): one unlock run per submit. Rows are fed only by real events: the sidecar SSE stream
+// (`vault`, `store`, `mail`, `drives`) and the client task resolutions in `syncAfterProfileAuthChange(true)`. The
+// hand-off rule (`unlockHandoffDue`, unlock_panel.ts) replaces the old 4.5 s cap; rows still running after hand-off
+// stream into one shell chip; locking again (`abortUnlockTail` from lock.ts) kills the run and its tail.
+const UNLOCK_HEADLINE_PRIORITY: UnlockStepId[] = UNLOCK_STEP_ORDER;
 let unlockHeadlineByStep: Partial<Record<UnlockStepId, string>> = {};
 
-function createUnlockSteps(preDoneVault = false): UnlockProgressStep[] {
-  return [
-    {
-      id: "vault_brain",
-      label: t("profile.step_vault_brain"),
-      status: preDoneVault ? "running" : "pending",
-      detail: preDoneVault ? t("profile.detail_hydrating_brain") : "",
-    },
-    { id: "mail", label: t("profile.step_mail"), status: "pending", detail: "" },
-    { id: "news", label: t("profile.step_news"), status: "pending", detail: "" },
-    { id: "drives", label: t("profile.step_drives"), status: "pending", detail: "" },
-    { id: "digest", label: t("profile.step_digest"), status: "pending", detail: "" },
-  ];
+interface UnlockRun {
+  gen: number;
+  startedAt: number;
+  requiredDoneAt: number | null;
+  storeDone: boolean;
+  brainCoreDone: boolean;
+  handedOff: boolean;
+  handoffAt: number | null;
+  waiters: Array<() => void>;
+  graceTimer: number | null;
+}
+let unlockRun: UnlockRun | null = null;
+
+function liveUnlockRun(): UnlockRun | null {
+  return unlockRun && unlockRun.gen === state.unlockRunGen ? unlockRun : null;
 }
 
-function initPostUnlockHydrationSteps(profileTitle = ""): void {
+function beginUnlockRun(opts: { vaultDone?: boolean } = {}): UnlockRun {
+  if (unlockRun?.graceTimer) window.clearTimeout(unlockRun.graceTimer);
+  unlockRun?.waiters.splice(0).forEach((w) => w());
   unlockHeadlineByStep = {};
+  state.unlockRunGen += 1;
+  state.unlockSteps = createUnlockProgressSteps({ vaultDone: opts.vaultDone });
+  unlockRun = {
+    gen: state.unlockRunGen,
+    startedAt: performance.now(),
+    requiredDoneAt: null,
+    storeDone: Boolean(opts.vaultDone),
+    brainCoreDone: false,
+    handedOff: false,
+    handoffAt: null,
+    waiters: [],
+    graceTimer: null,
+  };
+  if (opts.vaultDone) unlockHeadlineByStep.brain = t("profile.status_hydrating_brain");
+  return unlockRun;
+}
+
+function endUnlockRun(): void {
+  if (unlockRun?.graceTimer) window.clearTimeout(unlockRun.graceTimer);
+  unlockRun?.waiters.splice(0).forEach((w) => w());
+  unlockRun = null;
+  unlockHeadlineByStep = {};
+  state.unlockSteps = [];
+}
+
+// Lock entry (lock.ts) aborts the run and its tail; release anyone waiting on the hand-off.
+onUnlockAbort(() => {
+  endUnlockRun();
+});
+
+function initPostUnlockHydrationSteps(profileTitle = ""): void {
   state.postUnlockTitle = profileTitle;
-  state.unlockSteps = createUnlockSteps(true);
-  unlockHeadlineByStep.vault_brain = t("profile.status_hydrating_brain");
+  beginUnlockRun({ vaultDone: true });
   state.postUnlockLabel = t("profile.status_hydrating_brain");
 }
 
+/** Leaves the panel phase. A run that handed off keeps its rows for the shell chip; any other run ends. */
 function clearUnlockOverlayState(): void {
-  unlockHeadlineByStep = {};
   state.postUnlockLoading = false;
   state.postUnlockLabel = "";
   state.postUnlockTitle = "";
-  state.unlockSteps = [];
+  if (!liveUnlockRun()?.handedOff) endUnlockRun();
+}
+
+function checkUnlockHandoff(): void {
+  const run = liveUnlockRun();
+  if (!run || run.handedOff) return;
+  if (!unlockHandoffDue(state.unlockSteps, run.requiredDoneAt, Date.now())) return;
+  run.handedOff = true;
+  run.handoffAt = performance.now();
+  if (run.graceTimer) window.clearTimeout(run.graceTimer);
+  run.graceTimer = null;
+  run.waiters.splice(0).forEach((w) => w());
+}
+
+/** Resolves when the hand-off rule fires (or the run is gone). */
+function waitForUnlockHandoff(): Promise<void> {
+  const run = liveUnlockRun();
+  if (!run || run.handedOff) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    run.waiters.push(resolve);
+    checkUnlockHandoff();
+  });
 }
 
 function updateUnlockStep(
   id: UnlockStepId,
   status: UnlockStepStatus,
   detail?: string,
-  headline?: string
+  headline?: string,
+  opts: { countDetail?: boolean; reopen?: boolean } = {}
 ): void {
-  if (!state.postUnlockLoading) return;
-  if (state.unlockSteps.length === 0) {
-    state.unlockSteps = createUnlockSteps(false);
+  const run = liveUnlockRun();
+  if (!run) return;
+  if (state.unlockSteps.length === 0) state.unlockSteps = createUnlockProgressSteps();
+  const { steps, prevStatus } = applyUnlockStepUpdate(
+    state.unlockSteps,
+    { id, status, detail, countDetail: opts.countDetail, reopen: opts.reopen },
+    Date.now()
+  );
+  state.unlockSteps = steps;
+  const row = steps.find((s) => s.id === id);
+  if (row && row.status === status) {
+    if (status === "running" && headline) unlockHeadlineByStep[id] = headline;
+    else if (status !== "running") delete unlockHeadlineByStep[id];
   }
-  const idx = state.unlockSteps.findIndex((s) => s.id === id);
-  if (idx >= 0) {
-    const nextDetail = detail !== undefined ? detail : (state.unlockSteps[idx].detail ?? "");
-    state.unlockSteps[idx] = {
-      ...state.unlockSteps[idx],
-      status,
-      detail: nextDetail,
-    };
+  // Outcomes, never counts: visible rows on the panel, every tail row after hand-off.
+  if (row && prevStatus !== row.status && isUnlockStepSettled(row) && (!row.hidden || run.handedOff)) {
+    announceUnlock(unlockStepOutcomeText(row));
   }
-  if (status === "running" && headline) {
-    unlockHeadlineByStep[id] = headline;
-  } else if (status !== "running") {
-    delete unlockHeadlineByStep[id];
+  if (
+    run.requiredDoneAt === null &&
+    steps.filter((s) => s.required).every((s) => s.status === "done")
+  ) {
+    run.requiredDoneAt = Date.now();
+    run.graceTimer = window.setTimeout(checkUnlockHandoff, UNLOCK_OPTIONAL_GRACE_MS + 10);
   }
 
-  let nextLabel = "";
-  for (const candId of UNLOCK_HEADLINE_PRIORITY) {
-    const cand = state.unlockSteps.find((s) => s.id === candId && s.status === "running");
-    if (cand) {
-      nextLabel =
-        unlockHeadlineByStep[candId] ||
-        (cand.detail ? `${cand.label}: ${cand.detail}` : t("profile.syncing_vault"));
-      break;
-    }
-  }
+  const nextLabel = unlockProgressHeadline(steps, unlockHeadlineByStep);
   if (nextLabel) {
     state.postUnlockLabel = nextLabel;
-    state.profileUnlockLabel = nextLabel;
-  } else if (!state.postUnlockLabel) {
-    state.postUnlockLabel = t("profile.syncing_vault");
+    if (!run.handedOff) state.profileUnlockLabel = nextLabel;
   }
-  renderPostUnlockGlassOverlay();
+  if (run.handedOff) {
+    if (syncUnlockTailChip(steps) && steps.every((s) => s.required || isUnlockStepSettled(s))) endUnlockRun();
+    return;
+  }
+  syncAllUnlockProgress(steps, state.postUnlockLabel);
+  checkUnlockHandoff();
+}
+
+/** The Brain row is done when the server's `store done` arrived and the client brain task resolved. */
+function maybeFinishBrainRow(): void {
+  const run = liveUnlockRun();
+  if (!run || !run.storeDone || !run.brainCoreDone) return;
+  updateUnlockStep("brain", "done", t("profile.detail_ready"));
 }
 
 function applySidecarUnlockStreamEvent(ev: UnlockStreamEvent): void {
-  const step = String(ev.step || "").toLowerCase();
-  const status = String(ev.status || "running").toLowerCase();
-  const detail = String(ev.detail || "").toLowerCase();
-  if (step === "vault") {
-    if (status === "running") {
-      if (detail === "checking_keychain") {
-        updateUnlockStep(
-          "vault_brain",
-          "running",
-          t("profile.detail_checking_keychain"),
-          t("profile.status_checking_keychain")
-        );
-      } else if (detail === "decrypting_bundle") {
-        updateUnlockStep(
-          "vault_brain",
-          "running",
-          t("profile.detail_decrypting_bundle"),
-          t("profile.status_decrypting_bundle")
-        );
-      } else if (detail === "merging_profile") {
-        updateUnlockStep(
-          "vault_brain",
-          "running",
-          t("profile.detail_merging_profile"),
-          t("profile.status_merging_profile")
-        );
-      } else if (detail === "creating_vault") {
-        updateUnlockStep(
-          "vault_brain",
-          "running",
-          t("profile.detail_creating_vault"),
-          t("profile.status_creating_vault")
-        );
-      } else {
-        updateUnlockStep(
-          "vault_brain",
-          "running",
-          t("profile.detail_verifying_pin"),
-          t("profile.status_verifying_pin")
-        );
-      }
-    } else if (status === "done") {
-      updateUnlockStep(
-        "vault_brain",
-        "running",
-        t("profile.detail_opening_store"),
-        t("profile.status_opening_store")
-      );
+  for (const u of unlockStreamEventUpdates(ev)) {
+    updateUnlockStep(u.id, u.status, u.detail, u.headline);
+    if (u.storeDone && liveUnlockRun()) {
+      liveUnlockRun()!.storeDone = true;
+      maybeFinishBrainRow();
     }
-  } else if (step === "store") {
-    if (status === "running") {
-      updateUnlockStep(
-        "vault_brain",
-        "running",
-        t("profile.detail_opening_store"),
-        t("profile.status_opening_store")
-      );
-    } else if (status === "done") {
-      updateUnlockStep(
-        "vault_brain",
-        "running",
-        t("profile.detail_hydrating_brain"),
-        t("profile.status_hydrating_brain")
-      );
-    }
-  } else if (step === "mail") {
-    if (detail === "repairing_calendar") {
-      updateUnlockStep(
-        "mail",
-        "running",
-        t("profile.detail_repairing_calendar"),
-        t("profile.status_repairing_calendar")
-      );
-    } else {
-      updateUnlockStep(
-        "mail",
-        "running",
-        t("profile.detail_opening_mail_db"),
-        t("profile.status_opening_mail")
-      );
-    }
-  } else if (step === "drives") {
-    updateUnlockStep(
-      "drives",
-      "running",
-      t("profile.detail_drives_sync"),
-      t("profile.status_loading_drives")
-    );
   }
+}
+
+/** The server accepted the PIN: the vault and the store are open even if the stream skipped those events. */
+function markUnlockServerPhaseDone(): void {
+  const run = liveUnlockRun();
+  if (!run) return;
+  const vault = state.unlockSteps.find((s) => s.id === "vault");
+  if (vault && vault.status !== "done") updateUnlockStep("vault", "done", t("profile.detail_ready"));
+  run.storeDone = true;
+  maybeFinishBrainRow();
+}
+
+/** Client telemetry, counts and times only: submit to hand-off, and optional rows still running at hand-off. */
+function recordUnlockHandoffTelemetry(): number {
+  const run = liveUnlockRun();
+  const pending = unlockPendingCount(state.unlockSteps);
+  if (!run) return pending;
+  const ms = Math.round((run.handoffAt ?? performance.now()) - run.startedAt);
+  recordClientTelemetry("profile", "unlock_handoff", {
+    ok: true,
+    durationMs: ms,
+    metrics: { unlock_handoff_ms: ms, unlock_optional_pending: pending },
+  });
+  return pending;
+}
+
+/** After the success transition: rows still running continue in the shell chip, or the run ends. */
+function continueUnlockTail(): void {
+  const run = liveUnlockRun();
+  if (!run) return;
+  if (!run.handedOff || !startUnlockTail(state.unlockSteps)) endUnlockRun();
 }
 
 function renderProfilePromptOrOnboarding(): void {
@@ -1558,27 +1592,26 @@ async function performProfileUnlockOrCreate(opts: {
           ? t("profile.status_checking_keychain")
           : t("profile.status_verifying_pin");
   state.profileStatusMessage = "";
-  state.profilePromptOpen = false;
-  if (!lockedScreenActive) {
-    state.postUnlockLoading = true;
-    state.postUnlockTitle = matchedProfName;
-    unlockHeadlineByStep = {};
-    state.unlockSteps = createUnlockSteps(false);
-    updateUnlockStep(
-      "vault_brain",
-      "running",
-      opts.mode === "create"
-        ? t("profile.detail_creating_vault")
-        : opts.mode === "import"
-          ? t("profile.detail_decrypting_bundle")
-          : opts.mode === "keychain"
-            ? t("profile.detail_checking_keychain")
-            : t("profile.detail_verifying_pin"),
-      state.profileUnlockLabel
-    );
-  }
+  // v0.45: an unlock from the first-run modal keeps the modal (its panel streams the rows) until hand-off.
+  const holdPromptModal = (opts.mode === "unlock" || opts.mode === "keychain") && prevPromptOpen && !lockedScreenActive;
+  if (!holdPromptModal) state.profilePromptOpen = false;
+  // v0.45: every unlock path, the lock screen included, streams its rows into the shared panel.
+  state.postUnlockLoading = true;
+  state.postUnlockTitle = matchedProfName;
+  beginUnlockRun();
+  updateUnlockStep(
+    "vault",
+    "running",
+    opts.mode === "create"
+      ? t("profile.detail_creating_vault")
+      : opts.mode === "import"
+        ? t("profile.detail_decrypting_bundle")
+        : opts.mode === "keychain"
+          ? t("profile.detail_checking_keychain")
+          : t("profile.detail_verifying_pin"),
+    state.profileUnlockLabel
+  );
   renderProfilePromptOrOnboarding();
-  renderPostUnlockGlassOverlay();
   renderAllRegions();
   scheduleWebviewLayoutSync();
   let ok = false;
@@ -1643,7 +1676,7 @@ async function performProfileUnlockOrCreate(opts: {
         // v0.42 A11: creating a profile no longer resets the tour flag for every profile on this install.
       } else {
         state.onboardingStep = null;
-        state.profilePromptOpen = false;
+        if (!holdPromptModal) state.profilePromptOpen = false;
         if (opts.mode === "import") {
           setOnboardingTourDonePref(true);
           state.onboardingTourStep = null;
@@ -1666,6 +1699,7 @@ async function performProfileUnlockOrCreate(opts: {
               : t("main.profile_unlocked", { id: opts.profileId ?? "" });
       state.profileUnlocking = false;
       state.profileUnlockLabel = "";
+      markUnlockServerPhaseDone();
       await apiDeleteEphemeralConversations();
       if (state.lock.guestSession) {
         state.lock.guestSession = false;
@@ -1675,9 +1709,25 @@ async function performProfileUnlockOrCreate(opts: {
       if (lockedScreenActive) {
         await replayPendingSavesOnUnlock(unlockedPid);
       }
+      let handedOff = false;
+      let runAborted = false;
       try {
-        await syncAfterProfileAuthChange(true);
+        // A required Brain failure waits inside the brain task (panel with Try again, no shake); it only throws
+        // when the run was aborted (lock) or no panel can offer Try again.
+        try {
+          await syncAfterProfileAuthChange(true);
+        } catch (err) {
+          if (liveUnlockRun()) throw err;
+        }
+        handedOff = Boolean(liveUnlockRun()?.handedOff);
+        runAborted = !liveUnlockRun();
+        if (handedOff) {
+          const pending = recordUnlockHandoffTelemetry();
+          if (isLockScreenEnabled() && state.lock.locked) await playLockScreenUnlockSuccess(pending);
+          else await playPromptUnlockSuccess(pending);
+        }
       } finally {
+        if (holdPromptModal) state.profilePromptOpen = false;
         clearUnlockOverlayState();
       }
       if (isOnboardingV2Enabled() && (opts.mode === "create" || opts.mode === "import")) {
@@ -1688,12 +1738,16 @@ async function performProfileUnlockOrCreate(opts: {
         onboardingV2CreateInFlight = false;
         runDeferredStartupNewsSync();
       }
-      if (isLockScreenEnabled() && state.lock.locked) {
-        // Same success transition as every unlock surface (check, then fade/scale out); instant with reduced motion.
-        await playLockScreenUnlockSuccess();
+      // A run aborted by a new lock (sleep, Cmd+Option+L) never exits the lock it was aborted by.
+      if (isLockScreenEnabled() && state.lock.locked && !runAborted) {
+        // The success transition (check, disc dissolve, layer fade) already played at hand-off.
         await exitLockedState(unlockedPid);
+        continueUnlockTail();
+        playUnlockLanding();
         return { ok, error: errMsg, cancelled, retryAfterSeconds, lockoutUntil };
       }
+      continueUnlockTail();
+      if (handedOff) window.setTimeout(playUnlockLanding, 0);
     } else {
       if (opts.mode === "create") disarmCreatePhoto();
       if (opts.mode === "create" && isOnboardingV2Enabled() && !isOnboardingV2FlowOpen()) {
@@ -1701,7 +1755,6 @@ async function performProfileUnlockOrCreate(opts: {
         deferredStartupNewsSync = false;
       }
       clearUnlockOverlayState();
-      renderPostUnlockGlassOverlay();
       if (!lockedScreenActive && (prevPromptOpen || opts.closeModalOnSuccess)) {
         state.profilePromptOpen = prevPromptOpen;
       }
@@ -2556,7 +2609,7 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
     return;
   }
 
-  if (state.postUnlockLoading && state.unlockSteps.length === 0) {
+  if (state.postUnlockLoading && !liveUnlockRun()) {
     initPostUnlockHydrationSteps(
       state.knowledge.profile?.active_profile?.name ??
         state.knowledge.profile?.active_profile_id ??
@@ -2564,21 +2617,38 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
     );
   }
 
+  // v0.45: the mail indexing poll feeds the Mail row (real `done/total` counts) until that row settles, also in the
+  // shell chip after hand-off.
+  const pollRun = liveUnlockRun();
+  // v0.45: these tasks feed only the run that started them. After a re-lock (run aborted) a late reply from an old
+  // task must never write into the next unlock's rows (stale "Indexing" details).
+  const step: typeof updateUnlockStep = (...args) => {
+    if (liveUnlockRun() === pollRun) updateUnlockStep(...args);
+  };
   let liveMailPollId: number | null = null;
-  if (state.postUnlockLoading) {
+  const stopMailPoll = () => {
+    if (liveMailPollId !== null) window.clearInterval(liveMailPollId);
+    liveMailPollId = null;
+  };
+  if (pollRun) {
     liveMailPollId = window.setInterval(async () => {
-      if (!state.postUnlockLoading) return;
+      const mailRow = state.unlockSteps.find((x) => x.id === "mail");
+      if (liveUnlockRun() !== pollRun || !mailRow || isUnlockStepSettled(mailRow)) {
+        stopMailPoll();
+        return;
+      }
       try {
         const st = await sidecarGetMailStatus();
-        if (!state.postUnlockLoading || !st.unlocked) return;
+        if (liveUnlockRun() !== pollRun || !st.unlocked) return;
         if ((st.processing_total ?? 0) > (st.processing_done ?? 0)) {
           const done = String(st.processing_done ?? 0);
           const total = String(st.processing_total ?? 0);
-          updateUnlockStep(
+          step(
             "mail",
             "running",
             t("profile.detail_mail_indexing", { done, total }),
-            t("profile.status_indexing_mail", { done, total })
+            t("profile.status_indexing_mail", { done, total }),
+            { countDetail: true }
           );
         }
       } catch {
@@ -2589,7 +2659,7 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
 
   try {
     const mailTask = (async () => {
-      updateUnlockStep(
+      step(
         "mail",
         "running",
         t("profile.detail_mail_accounts"),
@@ -2597,17 +2667,19 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
       );
       try {
         await refreshMailState((detail, headline) =>
-          updateUnlockStep("mail", "running", detail, headline)
+          step("mail", "running", detail, headline)
         );
-        updateUnlockStep("mail", "done", t("profile.detail_ready"));
+        step("mail", "done", t("profile.detail_ready"));
       } catch (err) {
-        updateUnlockStep("mail", "error");
+        step("mail", "error");
         throw err;
+      } finally {
+        stopMailPoll();
       }
     })();
 
     const newsTask = (async () => {
-      updateUnlockStep(
+      step(
         "news",
         "running",
         t("profile.detail_news_fetch"),
@@ -2615,17 +2687,17 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
       );
       try {
         await refreshNewsState(state.newsActiveLane || "stories", (detail, headline) =>
-          updateUnlockStep("news", "running", detail, headline)
+          step("news", "running", detail, headline)
         );
-        updateUnlockStep("news", "done", t("profile.detail_ready"));
+        step("news", "done", t("profile.detail_ready"));
       } catch (err) {
-        updateUnlockStep("news", "error");
+        step("news", "error");
         throw err;
       }
     })();
 
     const drivesTask = (async () => {
-      updateUnlockStep(
+      step(
         "drives",
         "running",
         t("profile.detail_drives_sync"),
@@ -2633,40 +2705,60 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
       );
       try {
         await refreshDrivesState(false);
-        updateUnlockStep("drives", "done", t("profile.detail_ready"));
+        step("drives", "done", t("profile.detail_ready"));
       } catch (err) {
-        updateUnlockStep("drives", "error");
+        step("drives", "error");
         throw err;
       }
     })();
 
-    const brainCoreTask = (async () => {
-      updateUnlockStep(
-        "vault_brain",
+    // Required Brain row. A failure (the knowledge store did not answer) keeps the panel with Try again, no shake;
+    // Try again re-runs only this task, then the hand-off rule continues as usual.
+    const runBrainCore = async () => {
+      step(
+        "brain",
         "running",
         t("profile.detail_hydrating_brain"),
         t("profile.status_hydrating_brain")
       );
-      try {
-        const res = await Promise.all([
-          sidecarFetchKnowledge(),
-          sidecarGetModelConfig(),
-          sidecarFetchHealth(),
-          refreshContentTranslationConfig(true),
-          refreshLists(),
-          sidecarFetchRoutingPolicy().catch(() => null),
-          sidecarGetProviders().catch(() => null),
-        ]);
-        updateUnlockStep("vault_brain", "done", t("profile.detail_ready"));
-        return res;
-      } catch (err) {
-        updateUnlockStep("vault_brain", "error");
-        throw err;
+      const res = await Promise.all([
+        sidecarFetchKnowledge(),
+        sidecarGetModelConfig(),
+        sidecarFetchHealth(),
+        refreshContentTranslationConfig(true),
+        refreshLists(),
+        sidecarFetchRoutingPolicy().catch(() => null),
+        sidecarGetProviders().catch(() => null),
+      ]);
+      // No panel to offer Try again (background hydration): keep the pre-v0.45 tolerance of a missing reply.
+      if (!res[0] && unlockProgressPrefixes().length > 0) throw new Error("brain_unavailable");
+      return res;
+    };
+    const brainCoreTask = (async () => {
+      for (;;) {
+        try {
+          const res = await runBrainCore();
+          // Done once `store done` also arrived (the caller marks the server phase done on an accepted PIN).
+          if (pollRun && liveUnlockRun() === pollRun) {
+            pollRun.brainCoreDone = true;
+            maybeFinishBrainRow();
+          }
+          return res;
+        } catch (err) {
+          if (!pollRun || liveUnlockRun() !== pollRun) throw err;
+          step("brain", "error");
+          const retry = await showUnlockRetry();
+          if (!retry || liveUnlockRun() !== pollRun) throw err;
+          step("brain", "running", t("profile.detail_hydrating_brain"), t("profile.status_hydrating_brain"), {
+            reopen: true,
+          });
+        }
       }
     })();
 
+    // v0.45: For you leaves the critical path; it is a hidden optional row (chip after hand-off).
     const digestTask = (async () => {
-      updateUnlockStep(
+      step(
         "digest",
         "running",
         t("profile.detail_digest_build"),
@@ -2674,24 +2766,21 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
       );
       try {
         await refreshDigest(null);
-        updateUnlockStep("digest", "done", t("profile.detail_ready"));
-      } catch (err) {
-        updateUnlockStep("digest", "error");
-        throw err;
+        step("digest", "done", t("profile.detail_ready"));
+      } catch {
+        step("digest", "error");
       }
     })();
+    void digestTask;
 
     const heavyHydratePromise = Promise.allSettled([mailTask, newsTask, drivesTask]);
     const [coreRes, acctsRes, gStatus] = await Promise.all([
       brainCoreTask,
       sidecarGetMailAccounts(),
       sidecarFetchGoogleOAuthStatus().catch(() => null),
-      digestTask,
-      Promise.race([
-        heavyHydratePromise,
-        new Promise<void>((resolve) => window.setTimeout(resolve, 4500)),
-      ]),
     ]);
+    // Hand-off rule replaces the 4.5 s cap: required rows done, then optional rows settled or the grace window.
+    if (liveUnlockRun()) await waitForUnlockHandoff();
 
     const [kb, mCfg, healthRes, , , pol, provReg] = coreRes;
     if (kb) state.knowledge = kb;
@@ -2743,10 +2832,9 @@ async function syncAfterProfileAuthChange(unlocked: boolean): Promise<void> {
         renderViewportRegion();
       }
     });
-  } finally {
-    if (liveMailPollId !== null) {
-      window.clearInterval(liveMailPollId);
-    }
+  } catch (err) {
+    stopMailPoll();
+    throw err;
   }
 }
 
@@ -3537,6 +3625,16 @@ function applySettingsCardSideEffects(cards: import("./types").SettingsUiCard[])
         const fbSubj = String(d.feedback_subject || "").trim() || undefined;
         openFeedbackDialog({ kind: fbKind, subject: fbSubj, includeTelemetry: fbKind === "bug" });
       }
+    } else if (c.kind === "device_unlock_card") {
+      // Refresh live Touch ID / Windows Hello status so the card shows the real state (on, off or unavailable).
+      const duPid = String(d.profile_id ?? "").trim();
+      void refreshDeviceAuth(duPid ? [duPid] : [], { prune: false })
+        .then((changed) => {
+          if (changed) renderAllRegions();
+        })
+        .catch(() => {
+          /* best-effort: the card falls back to the cached status */
+        });
     } else if (c.kind === "settings_status_card" && Boolean(d.apply_models)) {
       state.userOverrodeModelInSession = false;
       void loadSettingsPanelData(true).then(() => {
@@ -4134,6 +4232,9 @@ async function initApp(): Promise<void> {
       if (isLockScreenEnabled() && !isAppLocked()) {
         void lockProfileFromUserAction();
       }
+    },
+    onNewNote: () => {
+      void createNewNoteFromShortcut();
     },
     onEscape: () => {
       if (cancelProfilePhotoCropDialog()) {
@@ -4980,7 +5081,20 @@ function handleMenuShortcut(cmd: string): void {
       void apiFocusWebview(null);
       void lockProfileFromUserAction();
     }
+  } else if (cmd === "new_note") {
+    void apiFocusWebview(null);
+    void createNewNoteFromShortcut();
   }
+}
+
+/** 0.7.11 hotkey (Cmd+Option+N / Ctrl+Alt+N): open Notes and start a new manual note, from anywhere. */
+async function createNewNoteFromShortcut(): Promise<void> {
+  if (isAppLocked()) return;
+  await openNotesWorkspace();
+  // Without an unlocked profile Notes shows its unlock gate; do not try to save a note behind it.
+  if (!state.knowledge.profile?.unlocked) return;
+  state.notesPhonePane = "editor";
+  await getNotesViewActions().onCreateManualNote();
 }
 
 function getRailSignature(): string {
@@ -5080,7 +5194,8 @@ async function pollSidecarState(): Promise<void> {
       if (state.sidecar.drives && !state.drivesStatus) {
         state.drivesStatus = state.sidecar.drives;
       }
-      if (!state.profileUnlocking) {
+      // v0.45: never start a second hydration while an unlock run streams (it would replace the live run).
+      if (!state.profileUnlocking && !state.postUnlockLoading) {
         if (!kb.profile) {
           const [freshKb, mCfg] = await Promise.all([
             sidecarFetchKnowledge(),
@@ -5100,12 +5215,12 @@ async function pollSidecarState(): Promise<void> {
                 freshKb.profile?.active_profile?.name ?? freshKb.profile?.active_profile_id ?? ""
               );
               renderProfilePromptOrOnboarding();
-              renderPostUnlockGlassOverlay();
               scheduleWebviewLayoutSync();
               try {
                 await syncAfterProfileAuthChange(true);
               } finally {
                 clearUnlockOverlayState();
+                continueUnlockTail();
               }
               renderAllRegions();
               scheduleWebviewLayoutSync();
@@ -5127,12 +5242,12 @@ async function pollSidecarState(): Promise<void> {
               earlyKb.profile?.active_profile?.name ?? earlyKb.profile?.active_profile_id ?? ""
             );
             renderProfilePromptOrOnboarding();
-            renderPostUnlockGlassOverlay();
             scheduleWebviewLayoutSync();
             try {
               await syncAfterProfileAuthChange(true);
             } finally {
               clearUnlockOverlayState();
+              continueUnlockTail();
             }
             renderAllRegions();
             scheduleWebviewLayoutSync();
@@ -5158,7 +5273,6 @@ async function pollSidecarState(): Promise<void> {
                 ""
             );
             renderProfilePromptOrOnboarding();
-            renderPostUnlockGlassOverlay();
             scheduleWebviewLayoutSync();
           }
           if (
@@ -5186,6 +5300,7 @@ async function pollSidecarState(): Promise<void> {
               await syncAfterProfileAuthChange(backendUnlocked);
             } finally {
               clearUnlockOverlayState();
+              continueUnlockTail();
             }
             if (backendUnlocked && isLockScreenEnabled() && state.lock.locked) {
               await exitLockedState(polledPid);
@@ -6083,7 +6198,6 @@ function renderAllRegions(): void {
   renderHistoryView();
   renderComposeModalRegion();
   renderFeedbackModalRegion();
-  renderPostUnlockGlassOverlay();
   renderOnboardingTour();
 }
 
@@ -10740,6 +10854,19 @@ function getChatActions() {
       state.settingsScrollTarget = "kb-lock-section";
       void openSettingsConversation("settings-manual");
     },
+    onSettingsCardOpenDeviceUnlock: (_profileId: string) => {
+      // v0.7.11: deep link to the active profile's Touch ID / Windows Hello control (PIN + OS prompt happen there).
+      state.settingsAccordionOpen.profiles = true;
+      state.settingsScrollTarget = "kb-device-unlock";
+      void openSettingsConversation("settings-manual");
+    },
+    onSettingsCardOpenSettingsSection: (section: string, target: string) => {
+      // v0.7.11: generic chat card deep link (profile photo, history, search engine, notifications, indexing, ...).
+      if (section) state.settingsAccordionOpen[section] = true;
+      if (target === "kb-profile-photo") requestProfilePhotoFocus();
+      else if (target) state.settingsScrollTarget = target;
+      void openSettingsConversation("settings-manual");
+    },
     onSettingsCardTelemetrySync: async (_msgId: string, _cardId: string, action: "refresh" | "sync" | "disable") => {
       if (state.telemetryBusy) return;
       state.telemetryBusy = true;
@@ -11338,6 +11465,9 @@ async function hydrateConversationPreviews(
     if (m.search_rewrites && m.search_rewrites.length > 0 && !state.messageSearchRewrites[m.id]) {
       state.messageSearchRewrites[m.id] = m.search_rewrites;
     }
+    if (m.search_backends && m.search_backends.length > 0 && !state.messageSearchBackends[m.id]) {
+      state.messageSearchBackends[m.id] = m.search_backends;
+    }
     if (m.routing_suggestions && m.routing_suggestions.length > 0 && !state.messageRoutingSuggestions[m.id]) {
       state.messageRoutingSuggestions[m.id] = m.routing_suggestions;
     }
@@ -11514,6 +11644,9 @@ async function selectConversation(
       }
       if (m.search_rewrites && m.search_rewrites.length > 0 && !state.messageSearchRewrites[m.id]) {
         state.messageSearchRewrites[m.id] = m.search_rewrites;
+      }
+      if (m.search_backends && m.search_backends.length > 0 && !state.messageSearchBackends[m.id]) {
+        state.messageSearchBackends[m.id] = m.search_backends;
       }
       if (m.ui_cards && !state.messageUiCards[m.id]) {
         state.messageUiCards[m.id] = m.ui_cards;
@@ -13687,11 +13820,18 @@ async function handleSendChatMessage(
     }
 
     const streamedSoFar = stopStreamingProgress(convId);
+    // v0.46 E2: an empty answer or a sidecar-detected stall shows a localized error with Retry.
+    const turnErrText =
+      streamRes.error_code === "empty_answer"
+        ? t("err.empty_answer")
+        : streamRes.error_code === "stalled"
+          ? t("err.model_stalled")
+          : streamRes.error;
     const finalContent = streamRes.stalled
       ? "gemma stopped responding after 30 s."
       : streamRes.annotated_text ||
         streamedSoFar ||
-        (streamRes.error ? `[err] ${streamRes.error}` : "(no response)");
+        (turnErrText ? `[err] ${turnErrText}` : "(no response)");
 
     const extrasPayload: Record<string, unknown> = {};
     if (streamRes.cited_sources && streamRes.cited_sources.length > 0) {
@@ -13726,6 +13866,9 @@ async function handleSendChatMessage(
     }
     if (streamRes.search_rewrites && streamRes.search_rewrites.length > 0) {
       extrasPayload.search_rewrites = streamRes.search_rewrites;
+    }
+    if (streamRes.search_backends && streamRes.search_backends.length > 0) {
+      extrasPayload.search_backends = streamRes.search_backends;
     }
     const routingSugs = streamRes.routing_info?.suggestions;
     if (routingSugs && routingSugs.length > 0) {
@@ -13779,6 +13922,9 @@ async function handleSendChatMessage(
     }
     if (streamRes.search_rewrites && streamRes.search_rewrites.length > 0) {
       state.messageSearchRewrites[savedMsg.id] = streamRes.search_rewrites;
+    }
+    if (streamRes.search_backends && streamRes.search_backends.length > 0) {
+      state.messageSearchBackends[savedMsg.id] = streamRes.search_backends;
     }
     if (routingSugs && routingSugs.length > 0) {
       state.messageRoutingSuggestions[savedMsg.id] = routingSugs;
@@ -13849,7 +13995,7 @@ async function handleSendChatMessage(
     await refreshCompletedConversation(convId, savedMsg.id);
     recordClientTelemetry("chat", "turn_done", {
       ok: !streamRes.stalled && !streamRes.error,
-      errorCode: streamRes.stalled ? "stalled" : streamRes.error || "",
+      errorCode: streamRes.stalled ? "stalled" : streamRes.error_code || streamRes.error || "",
       metrics: {
         model: streamRes.effective_model || chosenModel,
         origin: convOrigin,
@@ -13961,6 +14107,9 @@ async function openEmailMessageTab(
     }
     if (m.search_rewrites && m.search_rewrites.length > 0 && !state.messageSearchRewrites[m.id]) {
       state.messageSearchRewrites[m.id] = m.search_rewrites;
+    }
+    if (m.search_backends && m.search_backends.length > 0 && !state.messageSearchBackends[m.id]) {
+      state.messageSearchBackends[m.id] = m.search_backends;
     }
     if (m.routing_suggestions && m.routing_suggestions.length > 0 && !state.messageRoutingSuggestions[m.id]) {
       state.messageRoutingSuggestions[m.id] = m.routing_suggestions;

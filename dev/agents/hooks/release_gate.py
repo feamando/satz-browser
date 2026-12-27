@@ -95,6 +95,7 @@ def main() -> int:
     _run([sys.executable, "scripts/validate_components_registry.py"], "Component registry validation")
     _run([sys.executable, "dev/agents/hooks/plan_onboarding_check.py", "--all"], "Plan onboarding-impact gate")
     _run([sys.executable, "scripts/onboarding_surface_check.py"], "Onboarding registry, surface map and tour anchor parity")
+    _run([sys.executable, "scripts/settings_chat_coverage_check.py"], "Settings chat coverage map (surfaces, tools, cards, intents, evals)")
     _run(["node", "scripts/shop_capture_check.mjs"], "Shop capture JS fixture check")
     _run(["node", "scripts/chat_artifacts_check.mjs"], "Chat artifacts JS fixture check")
     _run(["node", "scripts/chat_results_check.mjs"], "Chat results JS fixture check")
@@ -114,6 +115,9 @@ def main() -> int:
                 "sidecar.test_m18",
                 "sidecar.test_satz_models",
                 "sidecar.test_settings_tools",
+                "sidecar.test_settings_chat_evals",
+                "sidecar.test_device_unlock_card",
+                "sidecar.test_history",
                 "sidecar.test_web_harness",
                 "sidecar.test_satz_news",
                 "sidecar.test_telemetry",

@@ -22,6 +22,8 @@ export interface ShortcutHandlers {
   onFindStep?: (direction: "next" | "prev") => void;
   onToggleVoicePrompt?: () => void;
   onLockApp?: () => void;
+  /** 0.7.11: Cmd+Option+N (macOS) / Ctrl+Alt+N (Windows) creates a new manual note. */
+  onNewNote?: () => void;
   onEscape: () => void;
 }
 
@@ -61,6 +63,14 @@ export function bindKeyboardShortcuts(handlers: ShortcutHandlers): void {
       e.preventDefault();
       e.stopPropagation();
       handlers.onLockApp?.();
+      return;
+    }
+
+    // Option+N is a dead key on macOS (e.key is "Dead"), so match the physical key.
+    if (mod && e.altKey && !e.shiftKey && e.code === "KeyN") {
+      e.preventDefault();
+      e.stopPropagation();
+      handlers.onNewNote?.();
       return;
     }
 

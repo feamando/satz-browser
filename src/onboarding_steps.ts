@@ -304,6 +304,7 @@ export const DEFAULT_ON_DATA_SETTINGS: DefaultOnDataSetting[] = [
   { key: "history.enabled", cloudOnly: false, kind: "control", settingsLabelKey: "history.onboard_privacy_row" },
   { key: "history.retention_days", cloudOnly: false, kind: "control", settingsLabelKey: "settings.history.retention" },
   { key: "search.remote_suggest", cloudOnly: false, kind: "stated", settingsLabelKey: "history.onboard_privacy_remote_off" },
+  { key: "search.agent_browser_capture", cloudOnly: false, kind: "stated", settingsLabelKey: "settings.history.agent_search_label" },
   { key: "notifications.enabled", cloudOnly: false, kind: "control", settingsLabelKey: "notif.settings_master" },
   { key: "updates.auto_check", cloudOnly: false, kind: "control", settingsLabelKey: "settings.app_auto_check_label" },
   { key: "updates.auto_download", cloudOnly: false, kind: "control", settingsLabelKey: "settings.app_auto_download_label" },

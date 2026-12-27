@@ -1,6 +1,8 @@
 import { applyUiLocalePreferences, formatLocaleRelativeTime, normalizeLangTag, t } from "./i18n";
 
-export type UnlockStepId = "vault_brain" | "mail" | "news" | "drives" | "digest";
+// v0.45: the unlock rows. `vault` and `brain` are required (they gate the hand-off), `mail` and `news` are optional
+// and visible, `drives` and `digest` are optional and hidden (they only show in the shell chip after hand-off).
+export type UnlockStepId = "vault" | "brain" | "mail" | "news" | "drives" | "digest";
 export type UnlockStepStatus = "pending" | "running" | "done" | "error";
 
 export interface UnlockProgressStep {
@@ -8,6 +10,14 @@ export interface UnlockProgressStep {
   label: string;
   status: UnlockStepStatus;
   detail?: string;
+  /** Required rows gate the hand-off; optional rows get the grace window and then continue in the shell chip. */
+  required: boolean;
+  /** Hidden rows never render on the panel (drives, digest). */
+  hidden?: boolean;
+  /** Time (ms) of the last real event for this row; a running row with no event for 1.5 s is "slow". */
+  updatedAt?: number;
+  /** The detail is a real count (mail indexing), so a slow row keeps it and adds "continues after unlock". */
+  countDetail?: boolean;
 }
 
 import type {
@@ -475,6 +485,14 @@ export function setLockScreenEnabled(enabled: boolean): void {
 
 export function isAppLocked(): boolean {
   return isLockScreenEnabled() && Boolean(state.lock.locked);
+}
+
+/**
+ * v0.45: a non-lock unlock prompt (Home card, first-run modal, Mail/News/Drive/Notes gates) keeps showing its
+ * panel, now streaming the unlock steps, until the hand-off rule fires. Replaces the retired glass overlay.
+ */
+export function unlockProgressHoldsPrompt(): boolean {
+  return Boolean(state.postUnlockLoading) && !isAppLocked();
 }
 
 export function isGuestSession(): boolean {
@@ -1258,6 +1276,8 @@ export interface AppState {
   postUnlockLabel: string;
   postUnlockTitle: string;
   unlockSteps: UnlockProgressStep[];
+  /** v0.45: bumped when a lock starts; a running unlock run (or its shell chip tail) with an older value is dead. */
+  unlockRunGen: number;
   newsActiveLane: NewsLane;
   newsStories: NewsStoryCluster[];
   newsFollowedStories: NewsFollowedStory[];
@@ -1294,6 +1314,7 @@ export interface AppState {
   messageAnswerMeta: Record<string, AnswerMeta>;
   messageCloudDisclosures: Record<string, import("./types").CloudPrivateDisclosure>;
   messageSearchRewrites: Record<string, import("./types").SearchRewriteEntry[]>;
+  messageSearchBackends: Record<string, string[]>;
   messageRoutingSuggestions: Record<string, RoutingSuggestionItem[]>;
   expandedExplainMessages: Record<string, boolean>;
   expandedInDepthMessages: Record<string, boolean>;
@@ -1562,6 +1583,7 @@ export const state: AppState = {
   postUnlockLabel: "",
   postUnlockTitle: "",
   unlockSteps: [],
+  unlockRunGen: 0,
   tabHasPasswordField: {},
   tabCanFillLogin: {},
   tabLoginMatches: {},
@@ -1748,6 +1770,7 @@ export const state: AppState = {
   messageAnswerMeta: {},
   messageCloudDisclosures: {},
   messageSearchRewrites: {},
+  messageSearchBackends: {},
   messageRoutingSuggestions: {},
   expandedExplainMessages: {},
   expandedInDepthMessages: {},

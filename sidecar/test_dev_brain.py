@@ -899,6 +899,72 @@ class TestDevPipelineAndBrain(unittest.TestCase):
             self.assertIn("unfinished dirty plan checklist", str(ctx.exception))
 
 
+class TestStopGateInProgressGrace(unittest.TestCase):
+    """Failures on files another agent is still writing are reported as in progress, not blocking (0.7.11)."""
+
+    def _run(self, recent: bool) -> str | None:
+        fake_mon = {
+            "stale_count": 0,
+            "broken_edge_count": 1,
+            "broken_links": [{"source": "dev/plans/v0.99-x/tasks.md", "target": "v1.md"}],
+        }
+        with tempfile.TemporaryDirectory() as tmpd:
+            env_patch = {
+                "SATZ_BEHAVIOR_DB_PATH": str(Path(tmpd) / "raw.sqlite"),
+                "SATZ_ERROR_LOG_PATH": str(Path(tmpd) / "err.jsonl"),
+                "SATZ_DISABLE_BG_WORKER": "1",
+            }
+            with mock.patch.dict(os.environ, env_patch), \
+                 mock.patch("dev_brain.DevBrain.monitor", return_value=fake_mon), \
+                 mock.patch.object(stop_gate_check, "_git_dirty_paths", return_value=[]), \
+                 mock.patch.object(stop_gate_check, "_recently_modified", return_value=recent), \
+                 mock.patch.object(stop_gate_check, "append_behavior_log") as log_mock:
+                reason = stop_gate_check.evaluate_stop({"continuationActive": False, "terminationReason": "NO_TOOL_CALL"})
+                self.logged = [c.args[0].get("event") for c in log_mock.call_args_list if c.args]
+        return reason
+
+    def test_recent_edit_does_not_block_but_is_logged(self) -> None:
+        self.assertIsNone(self._run(recent=True))
+        self.assertIn("stop_gate_in_progress", self.logged)
+
+    def test_settled_breakage_still_blocks(self) -> None:
+        reason = self._run(recent=False)
+        self.assertIsNotNone(reason)
+        self.assertIn("broken graph link", reason)
+
+    def test_turn_edits_and_attribution(self) -> None:
+        root = str(stop_gate_check.REPO_ROOT.resolve())
+        lines = [
+            {"type": "user", "message": {"content": "earlier prompt"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": root + "/src/old_turn.ts"}}]}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": "latest prompt"}]}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Write", "input": {"file_path": root + "/src/mine.ts"}},
+                {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+        ]
+        with tempfile.TemporaryDirectory() as tmpd:
+            tp = Path(tmpd) / "t.jsonl"
+            tp.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+            edits = stop_gate_check._session_turn_edits({"transcript_path": str(tp)})
+        self.assertEqual(edits, {"src/mine.ts"})  # earlier turn and tool results do not count
+        self.assertIsNone(stop_gate_check._session_turn_edits({}))
+        with mock.patch.object(stop_gate_check, "_recently_modified", return_value=True):
+            # Our own file fails: always block, even while others are active.
+            self.assertEqual(stop_gate_check._classify_failure(["src/mine.ts"], ["src/x.ts"], edits), "block")
+            # Someone else's file fails while that area is active: in progress.
+            self.assertEqual(stop_gate_check._classify_failure(["src/main.ts"], ["src/state.ts"], edits), "in_progress")
+        with mock.patch.object(stop_gate_check, "_recently_modified", return_value=False):
+            # Settled breakage blocks.
+            self.assertEqual(stop_gate_check._classify_failure(["src/main.ts"], ["src/state.ts"], edits), "block")
+
+    def test_recently_modified_reads_real_mtimes(self) -> None:
+        self.assertTrue(stop_gate_check._recently_modified(["dev/agents/hooks/stop_gate_check.py"], window_s=10**9))
+        self.assertFalse(stop_gate_check._recently_modified(["dev/agents/hooks/stop_gate_check.py"], window_s=0))
+        self.assertFalse(stop_gate_check._recently_modified(["does/not/exist.md"]))
+
+
 class TestPlanOnboardingGate(unittest.TestCase):
     """Every plan from v0.41 on declares its onboarding impact (dev/agents/hooks/plan_onboarding_check.py)."""
 

@@ -756,16 +756,6 @@ components:
   - .profile-modal
   - .satz-spinner
   - .unlock-loading-row
-  - .glass-load-backdrop
-  - .glass-load-panel
-  - .glass-load-title
-  - .glass-load-status
-  - .glass-load-steps
-  - .glass-load-step
-  - .glass-step-mark
-  - .glass-step-dot
-  - .glass-step-label
-  - .glass-step-detail
   prototype: docs/design/v2/organisms-v1.html#stage-h
   owner: start
   status: v2-done
@@ -1924,10 +1914,37 @@ components:
   - .is-error
   - .is-lockout
   - .shake
+  - .unlock-swap
+  - .unlock-progress
+  - .unlock-disc
+  - .unlock-status
+  - .unlock-status-text
+  - .unlock-steps
+  - .unlock-step
+  - .unlock-step-mark
+  - .unlock-step-dot
+  - .unlock-step-ok
+  - .unlock-step-label
+  - .unlock-step-detail
+  - .unlock-retry
+  - .unlock-retry-btn
+  - .unlock-panel--return
+  - .is-progress
+  - .is-slow
+  - .unlock-announce
+  - .unlock-landing
   prototype: docs/design/v2/unlock-panel-v1.html#proto-unlock-panel
   owner: security
   status: v2-done
   states:
+  - name: progress
+    label: "v0.45 Direction A (docs/design/v2/unlock-animation-proposal.html#dir-a): after submit the form cross-fades into the dither disc with the S, one streamed status line and the four rows (screen) or a 30 px disc beside the status line (inline). Dots light up by the settled share of real rows; ripple only while a row runs"
+  - name: slow
+    label: A running row with no event for 1.5 s says Still working (required) or continues after unlock (optional)
+  - name: brain-failed
+    label: Required Brain row failed, the panel stays with Try again, no shake
+  - name: return
+    label: Wrong PIN after a progress run, the field fades back with one shake and the disc fades out unlit
   - name: idle
     label: Avatar, name, subtitle, 6-digit PIN, hint and Unlock button (biometric button first when the profile is enrolled)
   - name: busy
@@ -1937,11 +1954,47 @@ components:
   - name: lockout
     label: Countdown in the feedback line, inputs disabled until it expires
   - name: success
-    label: Avatar turns into a check, Unlocked in the feedback line, then fade and scale out
+    label: Avatar turns into a check and the panel says Unlocked; with the disc it dissolves outer rings first while the layer fades onto the app's dot grid
   - name: switch
     label: Profile switch list below the form when more than one profile exists
   - name: inline
     label: Compact variant for Home, the first-run modal and the Mail/News/Drive/Notes gates
+- id: molecule.unlock_tail_chip
+  layer: molecule
+  classes:
+  - .unlock-tail-chip
+  - .unlock-tail-label
+  - .unlock-tail-detail
+  - .is-out
+  prototype: docs/design/v2/unlock-animation-proposal.html#model
+  owner: security
+  status: v2-done
+  states:
+  - name: running
+    label: Optional rows still running after the unlock hand-off stream into one chip at the inline end of the shell
+  - name: done
+    label: Check mark and the outcome, then the chip fades after 1.2 s
+  - name: failed
+    label: Warn mark and Will retry, never blocks
+- id: deprecated.post_unlock_glass_overlay
+  layer: organism
+  classes:
+  - .glass-load-backdrop
+  - .glass-load-panel
+  - .glass-load-title
+  - .glass-load-status
+  - .glass-load-steps
+  - .glass-load-step
+  - .glass-step-mark
+  - .glass-step-dot
+  - .glass-step-label
+  - .glass-step-detail
+  prototype: docs/design/v2/unlock-animation-proposal.html#findings
+  owner: start
+  status: deprecated
+  states:
+  - name: replaced
+    label: Retired in v0.45 (renderPostUnlockGlassOverlay and its backdrop blur); every unlock path streams its steps inside molecule.unlock_panel
 - id: deprecated.lock_panel_v039
   layer: molecule
   classes:

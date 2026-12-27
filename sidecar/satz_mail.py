@@ -638,6 +638,83 @@ def is_auth_error(err: Exception | str) -> bool:
     return any(m in msg for m in auth_markers)
 
 
+_MAIL_TRANSPORT_ERROR_MARKERS = (
+    "timed out",
+    "timeout",
+    "socket error",
+    "eof",
+    "cannot read from timed out object",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "server disconnected",
+)
+
+
+def is_mail_transport_error(err: BaseException) -> bool:
+    """
+    v0.46 E9: socket timeouts, EOFs and dropped connections. After one of these the
+    IMAP/POP3 object is unusable (a timed-out SocketIO refuses further reads), so it
+    must be closed and a fresh connection opened on the next attempt.
+    """
+    if isinstance(err, imaplib.IMAP4.abort):
+        return True
+    if isinstance(err, (TimeoutError, ConnectionError, EOFError)):
+        return True
+    if isinstance(err, OSError) and not isinstance(err, (FileNotFoundError, PermissionError)):
+        return True
+    low = str(err).lower()
+    return any(m in low for m in _MAIL_TRANSPORT_ERROR_MARKERS)
+
+
+def is_smtp_transport_error(err: BaseException) -> bool:
+    """
+    v0.46 E14: SMTP timeouts and dropped connections. `smtplib.SMTPException` derives from
+    OSError, so server replies (auth rejected, recipients refused, data rejected) are excluded
+    explicitly; only `SMTPServerDisconnected` and raw socket errors count as transport errors.
+    """
+    if isinstance(err, smtplib.SMTPServerDisconnected):
+        return True
+    if isinstance(err, smtplib.SMTPException):
+        return False
+    if isinstance(err, (TimeoutError, ConnectionError, EOFError, ssl.SSLError)):
+        return True
+    if isinstance(err, OSError) and not isinstance(err, (FileNotFoundError, PermissionError)):
+        return True
+    low = str(err).lower()
+    return any(m in low for m in _MAIL_TRANSPORT_ERROR_MARKERS)
+
+
+class SmtpMaybeSentError(RuntimeError):
+    """v0.46 E14: the connection broke after the message body was handed to the server."""
+
+
+SMTP_MAYBE_SENT_ERROR = (
+    "The mail server stopped responding after the message was handed over, so it may have been sent. "
+    "Check your Sent folder before sending it again."
+)
+
+
+class MailAccountGoneError(RuntimeError):
+    """v0.46 E9: the account row vanished mid-sync (removed, or profile switched); stop writing."""
+
+
+def close_imap_quietly(imap: Any, *, broken: bool = False) -> None:
+    """LOGOUT a healthy IMAP connection; just drop the socket of a timed-out/EOF one (never reuse it)."""
+    if imap is None:
+        return
+    if not broken:
+        try:
+            imap.logout()
+            return
+        except Exception:
+            pass
+    try:
+        imap.shutdown()
+    except Exception:
+        pass
+
+
 _UNSUB_STRONG_RE = re.compile(
     r"\b(?:unsubscribe|abmelden|newsletter\s+abmelden|newsletter\s+abbestellen|abbestellen|"
     r"e-?mails?\s+abbestellen|austragen|opt[\s-]?out|remove\s+me|stop\s+receiving|"
@@ -1752,8 +1829,10 @@ class SatzMailManager:
         user = auth_info["username"]
         try:
             imap.authenticate("XOAUTH2", lambda _challenge: self._xoauth2_bytes(user, tok))
-        except Exception:
-            if vault_prefix:
+        except Exception as exc:
+            # v0.46 E9: a timeout/EOF leaves this connection unusable; retrying AUTHENTICATE on it
+            # raised "cannot read from timed out object". Only a server-side rejection is retried here.
+            if vault_prefix and not is_mail_transport_error(exc):
                 refreshed = self._resolve_auth_for_prefix(
                     vault_prefix, acct_email=acct_email, force_oauth_mode=True, force_refresh=True
                 )
@@ -1780,8 +1859,9 @@ class SatzMailManager:
                 "XOAUTH2",
                 lambda challenge=None: "" if challenge is not None else f"user={user}\x01auth=Bearer {tok}\x01\x01",
             )
-        except Exception:
-            if vault_prefix:
+        except Exception as exc:
+            # v0.46 E14: never retry AUTH on a connection that timed out or dropped; the caller reconnects.
+            if vault_prefix and not is_smtp_transport_error(exc):
                 refreshed = self._resolve_auth_for_prefix(
                     vault_prefix, acct_email=acct_email, force_oauth_mode=True, force_refresh=True
                 )
@@ -1950,6 +2030,50 @@ class SatzMailManager:
         smtp.starttls(context=ctx)
         smtp.ehlo()
         return smtp
+
+    @staticmethod
+    def _smtp_deliver(
+        smtp: Any,
+        from_addr: str,
+        rcpts: list[str],
+        msg: EmailMessage,
+        raw_bytes: bytes,
+        phase: dict[str, bool],
+    ) -> None:
+        """
+        v0.46 E14: sends MAIL FROM / RCPT TO / DATA step by step so the caller knows whether the
+        body reached the server (`phase["data_started"]`) when the connection breaks.
+        Clients without the step API (or non-ASCII addresses that need SMTPUTF8) use
+        `send_message`, where any break counts as "may have been sent".
+        """
+        step_api = all(hasattr(smtp, a) for a in ("ehlo_or_helo_if_needed", "mail", "rcpt", "data"))
+        ascii_only = all(str(a).isascii() for a in [from_addr, *rcpts])
+        if step_api and ascii_only:
+            smtp.ehlo_or_helo_if_needed()
+            code, resp = smtp.mail(from_addr)
+            if code != 250:
+                raise smtplib.SMTPSenderRefused(code, resp, from_addr)
+            refused: dict[str, tuple[int, bytes]] = {}
+            for rcpt in rcpts:
+                r_code, r_resp = smtp.rcpt(rcpt)
+                if r_code not in (250, 251):
+                    refused[rcpt] = (r_code, r_resp)
+            if refused and len(refused) == len(rcpts):
+                try:
+                    smtp.rset()
+                except Exception:
+                    pass
+                raise smtplib.SMTPRecipientsRefused(refused)
+            phase["data_started"] = True
+            d_code, d_resp = smtp.data(raw_bytes)
+            if d_code != 250:
+                raise smtplib.SMTPDataError(d_code, d_resp)
+            return
+        phase["data_started"] = True
+        if hasattr(smtp, "send_message"):
+            smtp.send_message(msg, from_addr=from_addr, to_addrs=rcpts)
+        elif hasattr(smtp, "sendmail"):
+            smtp.sendmail(from_addr, rcpts, raw_bytes)
 
     def test_account(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
@@ -2176,11 +2300,27 @@ class SatzMailManager:
             conn = self._ensure_connection()
             conn.execute(
                 """
-                INSERT OR REPLACE INTO accounts (
+                -- v0.46 E15: upsert; `INSERT OR REPLACE` re-linking an existing account id
+                -- cascade-deleted all of its folders and messages (and their labels/extracts).
+                INSERT INTO accounts (
                     id, label, email, protocol, in_host, in_port, in_security,
                     smtp_host, smtp_port, smtp_security, vault_prefix, sync_days,
                     last_sync_at, last_error
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, '')
+                ON CONFLICT(id) DO UPDATE SET
+                    label = excluded.label,
+                    email = excluded.email,
+                    protocol = excluded.protocol,
+                    in_host = excluded.in_host,
+                    in_port = excluded.in_port,
+                    in_security = excluded.in_security,
+                    smtp_host = excluded.smtp_host,
+                    smtp_port = excluded.smtp_port,
+                    smtp_security = excluded.smtp_security,
+                    vault_prefix = excluded.vault_prefix,
+                    sync_days = excluded.sync_days,
+                    last_sync_at = excluded.last_sync_at,
+                    last_error = excluded.last_error
                 """,
                 (
                     account_id,
@@ -2590,6 +2730,10 @@ class SatzMailManager:
 
             return {"ok": True, "synced_count": len(synced_ids), "message_ids": synced_ids}
 
+        except MailAccountGoneError as gone:
+            # Removed (or profile switched) mid-sync: nothing to back off or report on that row.
+            print(f"[satz-sidecar] [mail_sync] stopped: {gone}", flush=True)
+            return {"ok": False, "error": str(gone), "account_gone": True}
         except Exception as exc:
             now = time.time()
             if is_auth_error(exc):
@@ -2612,6 +2756,20 @@ class SatzMailManager:
                 conn.execute("UPDATE accounts SET last_error = ? WHERE id = ?", (err_msg, account_id))
                 conn.commit()
             return {"ok": False, "error": err_msg}
+
+    @staticmethod
+    def _require_account_row_locked(conn: sqlite3.Connection, account_id: str) -> None:
+        """
+        v0.46 E9: the one `FOREIGN KEY constraint failed` in `mail_sync` came from a sync that kept
+        writing `folders`/`messages` rows after `remove_account` deleted the parent account (it only
+        signals the sync thread, it does not wait), or after a profile switch rebound `mail.sqlite`
+        to another profile. Check the parent row under `db_lock` before child writes and stop the
+        sync cleanly instead.
+        """
+        if conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone() is None:
+            raise MailAccountGoneError(
+                f"account {account_id} no longer exists in the active mail database (removed or profile switched during sync)"
+            )
 
     def _discover_imap_folders(self, imap: Any) -> list[tuple[str, str]]:
         """
@@ -2666,6 +2824,7 @@ class SatzMailManager:
         eff_auth = auth_info or {"mode": "password", "username": username, "password": password, "access_token": ""}
         new_msg_ids: list[str] = []
         imap = self._open_imap_client(in_host, in_port, in_security)
+        transport_broken = False
         try:
             self._imap_authenticate(
                 imap,
@@ -2726,6 +2885,7 @@ class SatzMailManager:
                 if st_s != "OK" or not s_data or not s_data[0]:
                     with self.db_lock:
                         conn = self._ensure_connection()
+                        self._require_account_row_locked(conn, account_id)
                         conn.execute(
                             """
                             INSERT INTO folders (account_id, name, role, uidvalidity, last_uid)
@@ -2777,6 +2937,7 @@ class SatzMailManager:
 
                 with self.db_lock:
                     conn = self._ensure_connection()
+                    self._require_account_row_locked(conn, account_id)
                     conn.execute(
                         """
                         INSERT INTO folders (account_id, name, role, uidvalidity, last_uid)
@@ -2789,11 +2950,12 @@ class SatzMailManager:
                         (account_id, folder_name, role, uidvalidity, max_seen_uid),
                     )
                     conn.commit()
+        except BaseException as exc:
+            transport_broken = is_mail_transport_error(exc)
+            raise
         finally:
-            try:
-                imap.logout()
-            except Exception:
-                pass
+            # Never reuse (or LOGOUT over) a timed-out / EOF connection; the next attempt reconnects.
+            close_imap_quietly(imap, broken=transport_broken)
 
         return new_msg_ids
 
@@ -2909,7 +3071,11 @@ class SatzMailManager:
             try:
                 pop.quit()
             except Exception:
-                pass
+                # v0.46 E9: QUIT over a timed-out socket fails before close(); drop the socket.
+                try:
+                    pop.close()
+                except Exception:
+                    pass
 
         return new_msg_ids
 
@@ -3074,85 +3240,55 @@ class SatzMailManager:
 
         with self.db_lock:
             conn = self._ensure_connection()
+            # v0.46 E9: parent row first; a vanished account stops the sync instead of an FK failure.
+            self._require_account_row_locked(conn, account_id)
             existing = conn.execute("SELECT id, seen FROM messages WHERE id = ?", (local_id,)).fetchone()
             effective_seen = max(seen, int(existing["seen"])) if existing else seen
 
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO messages (
-                    id, account_id, folder, uid, pop_uidl, message_id, thread_id,
-                    in_reply_to, "references", from_addr, from_name, sender_header, to_json, cc_json,
-                    subject, date, snippet, body_text, has_html, has_attachments, is_calendar,
-                    list_unsubscribe, list_unsubscribe_post, auto_submitted, seen, answered, flagged, hidden, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hidden FROM messages WHERE id = ?), 0), ?)
-                """,
-                (
-                    local_id,
-                    account_id,
-                    folder_name,
-                    uid,
-                    pop_uidl,
-                    raw_msg_id,
-                    thread_id,
-                    in_reply_to,
-                    references,
-                    from_addr,
-                    from_name,
-                    sender_header,
-                    json.dumps(to_list, ensure_ascii=False),
-                    json.dumps(cc_list, ensure_ascii=False),
-                    subject,
-                    msg_ts,
-                    snippet,
-                    body_text,
-                    has_html,
-                    has_attachments,
-                    is_calendar_mime,
-                    list_unsub,
-                    list_unsub_post,
-                    auto_submitted,
-                    effective_seen,
-                    answered,
-                    flagged,
-                    local_id,
-                    now_ts,
-                ),
-            )
-
-            # Seed initial `new` part and FTS row before M12 pipeline refines it
-            has_part = conn.execute(
-                "SELECT 1 FROM parts WHERE message_id = ? AND kind = 'new'",
-                (local_id,),
-            ).fetchone()
-            if not has_part:
-                conn.execute(
-                    "INSERT OR REPLACE INTO parts (message_id, kind, text) VALUES (?, 'new', ?)",
-                    (local_id, body_text),
+            try:
+                self._write_parsed_message_rows_locked(
+                    conn,
+                    local_id=local_id,
+                    message_row=(
+                        local_id,
+                        account_id,
+                        folder_name,
+                        uid,
+                        pop_uidl,
+                        raw_msg_id,
+                        thread_id,
+                        in_reply_to,
+                        references,
+                        from_addr,
+                        from_name,
+                        sender_header,
+                        json.dumps(to_list, ensure_ascii=False),
+                        json.dumps(cc_list, ensure_ascii=False),
+                        subject,
+                        msg_ts,
+                        snippet,
+                        body_text,
+                        has_html,
+                        has_attachments,
+                        is_calendar_mime,
+                        list_unsub,
+                        list_unsub_post,
+                        auto_submitted,
+                        effective_seen,
+                        answered,
+                        flagged,
+                        local_id,
+                        now_ts,
+                    ),
+                    body_text=body_text,
+                    subject=subject,
+                    from_name=from_name,
+                    from_addr=from_addr,
+                    attachment_rows=attachment_rows,
                 )
-                conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (local_id,))
-                conn.execute(
-                    "INSERT INTO messages_fts (message_id, subject, from_name, from_addr, new_text) VALUES (?, ?, ?, ?, ?)",
-                    (local_id, subject, from_name, from_addr, body_text),
-                )
-
-            for att in attachment_rows:
-                att_dir = self._current_mail_db_path().parent / "mail_attachments" / local_id
-                att_dir.mkdir(parents=True, exist_ok=True)
-                safe_fname = re.sub(r"[^A-Za-z0-9._-]+", "_", att["filename"]) or f"part-{att['part_id']}"
-                saved_p = att_dir / safe_fname
-                try:
-                    if att.get("bytes"):
-                        saved_p.write_bytes(att["bytes"])
-                except Exception:
-                    pass
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO attachments (message_id, filename, mime, size, part_id, saved_path)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (local_id, att["filename"], att["mime"], att["size"], att["part_id"], str(saved_p)),
-                )
-
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                raise
             conn.commit()
 
         if _record_contacts and self.passwords.unlocked and getattr(self, "contacts", None) is not None:
@@ -3180,6 +3316,109 @@ class SatzMailManager:
                 self.runtime.record_error("mail_contacts_sync", ct_exc)
 
         return local_id
+
+    def _write_parsed_message_rows_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        local_id: str,
+        message_row: tuple[Any, ...],
+        body_text: str,
+        subject: str,
+        from_name: str,
+        from_addr: str,
+        attachment_rows: list[dict[str, Any]],
+    ) -> None:
+        """Writes the message row, its seed `new` part + FTS row and attachments (parent before children).
+
+        An FK failure is re-raised with the table that failed, so the next occurrence names its cause.
+        """
+        stage = "messages"
+        try:
+            conn.execute(
+                """
+                -- v0.46 E15: real upsert. `INSERT OR REPLACE` deleted the old row first, and the
+                -- ON DELETE CASCADE children (labels incl. user corrections, extracts, actions,
+                -- parts, attachments, translations, embeddings) went with it.
+                INSERT INTO messages (
+                    id, account_id, folder, uid, pop_uidl, message_id, thread_id,
+                    in_reply_to, "references", from_addr, from_name, sender_header, to_json, cc_json,
+                    subject, date, snippet, body_text, has_html, has_attachments, is_calendar,
+                    list_unsubscribe, list_unsubscribe_post, auto_submitted, seen, answered, flagged, hidden, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hidden FROM messages WHERE id = ?), 0), ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    folder = excluded.folder,
+                    uid = excluded.uid,
+                    pop_uidl = excluded.pop_uidl,
+                    message_id = excluded.message_id,
+                    thread_id = excluded.thread_id,
+                    in_reply_to = excluded.in_reply_to,
+                    "references" = excluded."references",
+                    from_addr = excluded.from_addr,
+                    from_name = excluded.from_name,
+                    sender_header = excluded.sender_header,
+                    to_json = excluded.to_json,
+                    cc_json = excluded.cc_json,
+                    subject = excluded.subject,
+                    date = excluded.date,
+                    snippet = excluded.snippet,
+                    body_text = excluded.body_text,
+                    has_html = excluded.has_html,
+                    has_attachments = excluded.has_attachments,
+                    is_calendar = excluded.is_calendar,
+                    list_unsubscribe = excluded.list_unsubscribe,
+                    list_unsubscribe_post = excluded.list_unsubscribe_post,
+                    auto_submitted = excluded.auto_submitted,
+                    seen = excluded.seen,
+                    answered = excluded.answered,
+                    flagged = excluded.flagged,
+                    hidden = excluded.hidden,
+                    fetched_at = excluded.fetched_at
+                """,
+                message_row,
+            )
+
+            # Seed initial `new` part and FTS row before M12 pipeline refines it
+            has_part = conn.execute(
+                "SELECT 1 FROM parts WHERE message_id = ? AND kind = 'new'",
+                (local_id,),
+            ).fetchone()
+            if not has_part:
+                stage = "parts"
+                conn.execute(
+                    "INSERT OR REPLACE INTO parts (message_id, kind, text) VALUES (?, 'new', ?)",
+                    (local_id, body_text),
+                )
+                stage = "messages_fts"
+                conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (local_id,))
+                conn.execute(
+                    "INSERT INTO messages_fts (message_id, subject, from_name, from_addr, new_text) VALUES (?, ?, ?, ?, ?)",
+                    (local_id, subject, from_name, from_addr, body_text),
+                )
+
+            stage = "attachments"
+            for att in attachment_rows:
+                att_dir = self._current_mail_db_path().parent / "mail_attachments" / local_id
+                att_dir.mkdir(parents=True, exist_ok=True)
+                safe_fname = re.sub(r"[^A-Za-z0-9._-]+", "_", att["filename"]) or f"part-{att['part_id']}"
+                saved_p = att_dir / safe_fname
+                try:
+                    if att.get("bytes"):
+                        saved_p.write_bytes(att["bytes"])
+                except Exception:
+                    pass
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO attachments (message_id, filename, mime, size, part_id, saved_path)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (local_id, att["filename"], att["mime"], att["size"], att["part_id"], str(saved_p)),
+                )
+        except sqlite3.IntegrityError as ie:
+            if "foreign key" in str(ie).lower():
+                raise sqlite3.IntegrityError(f"{ie} (mail_store table={stage})") from ie
+            raise
 
     # ── Lane Queries & Status (M11-M14) ──────────────────────────────────
     def get_inbox_unread_count(self) -> int:
@@ -6138,24 +6377,45 @@ class SatzMailManager:
                     )
             raw_bytes = msg.as_bytes()
 
-            smtp = self._open_smtp_client(
-                acct_dict["smtp_host"],
-                int(acct_dict["smtp_port"]),
-                acct_dict["smtp_security"],
-            )
-            try:
-                self._smtp_authenticate(
-                    smtp, auth_info, vault_prefix=acct_dict["vault_prefix"], acct_email=acct_dict["email"]
-                )
-                if hasattr(smtp, "send_message"):
-                    smtp.send_message(msg, from_addr=acct_dict["email"], to_addrs=all_rcpts)
-                elif hasattr(smtp, "sendmail"):
-                    smtp.sendmail(acct_dict["email"], all_rcpts, raw_bytes)
-            finally:
+            # v0.46 E14: a timeout/disconnect before DATA reconnects once on a fresh connection;
+            # one after the body was handed over is never resent automatically (maybe sent).
+            for send_attempt in range(2):
+                smtp = None
+                phase = {"data_started": False}
+                transport_broken = False
                 try:
-                    smtp.quit()
-                except Exception:
-                    pass
+                    smtp = self._open_smtp_client(
+                        acct_dict["smtp_host"],
+                        int(acct_dict["smtp_port"]),
+                        acct_dict["smtp_security"],
+                    )
+                    self._smtp_authenticate(
+                        smtp, auth_info, vault_prefix=acct_dict["vault_prefix"], acct_email=acct_dict["email"]
+                    )
+                    self._smtp_deliver(smtp, acct_dict["email"], all_rcpts, msg, raw_bytes, phase)
+                    break
+                except Exception as send_exc:
+                    transport_broken = is_smtp_transport_error(send_exc)
+                    if transport_broken and phase["data_started"]:
+                        raise SmtpMaybeSentError(f"{SMTP_MAYBE_SENT_ERROR} ({send_exc})") from send_exc
+                    if transport_broken and send_attempt == 0:
+                        print(
+                            f"[satz-sidecar] [mail_send] {outbox_id}: reconnecting after {type(send_exc).__name__} before DATA",
+                            flush=True,
+                        )
+                        continue
+                    raise
+                finally:
+                    if smtp is not None:
+                        try:
+                            if transport_broken:
+                                raise RuntimeError("drop broken connection")
+                            smtp.quit()
+                        except Exception:
+                            try:
+                                smtp.close()
+                            except Exception:
+                                pass
 
             now_ts = time.time()
             # Store sent message in local thread (`messages` table under folder='Sent')
@@ -6268,6 +6528,25 @@ class SatzMailManager:
                     pass
 
             return {"ok": True, "outbox_id": outbox_id, "status": "sent", "sent_message_id": sent_local_id}
+
+        except SmtpMaybeSentError as maybe_exc:
+            # Surfaced through the existing outbox status poll ('failed' + error -> onFailed);
+            # 'failed' is never picked up by the send timer, so nothing resends it automatically.
+            self.runtime.record_error("mail_send", f"{outbox_id}: maybe sent after transport error: {maybe_exc.__cause__}")
+            with self.db_lock:
+                conn = self._ensure_connection()
+                conn.execute(
+                    "UPDATE outbox SET status = 'failed', error = ? WHERE id = ?",
+                    (SMTP_MAYBE_SENT_ERROR, outbox_id),
+                )
+                conn.commit()
+            return {
+                "ok": False,
+                "error": SMTP_MAYBE_SENT_ERROR,
+                "outbox_id": outbox_id,
+                "status": "failed",
+                "maybe_sent": True,
+            }
 
         except Exception as exc:
             err_str = str(exc)

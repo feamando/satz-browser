@@ -162,6 +162,7 @@ def settings_get_notification_settings(
         "subtitle": sub,
         "data": {
             "section": "notifications",
+            "scroll_target": "kb-notif-master",
             "settings": s,
             "site_permissions": perms,
         },

@@ -1,4 +1,3 @@
-import { startDitherLoaderAnimation } from "./design-system/brand";
 import { icon, type IconName } from "./design-system/icons";
 import { formatLocaleDateLine, t, tCount } from "./i18n";
 import { bindOnboardingHomeCards, renderOnboardingHomeCardsHtml } from "./onboarding_v2";
@@ -17,8 +16,8 @@ import {
   formatRelativeTime,
   getAvailableModelsForPicker,
   getModelPrivacySummary,
-  getResolvedTheme,
   isAppLocked,
+  unlockProgressHoldsPrompt,
   isFeedV2Enabled,
   isGuestSession,
   isNoProfileUnlockedShell,
@@ -1165,11 +1164,12 @@ export function renderStartScreen(
   const profileInfo = state.knowledge.profile;
   const profilesList = profileInfo?.profiles ?? [];
   const startUnlockDefaultPid = preferredUnlockProfileId(profilesList);
+  // v0.45: the unlock card stays (streaming the unlock rows) until the hand-off rule fires.
   const isUnlocked = Boolean(
     profileInfo?.unlocked && profileInfo?.active_profile
-  );
+  ) && !unlockProgressHoldsPrompt();
 
-  const unlockBusy = Boolean(state.profileUnlocking);
+  const unlockBusy = Boolean(state.profileUnlocking || state.postUnlockLoading);
   const unlockDisabledAttr = unlockBusy ? "disabled" : "";
   const unlockPromptHtml = !isUnlocked
     ? profilesList.length === 0
@@ -1734,125 +1734,8 @@ function bindBigBarEvents(
   });
 }
 
-let stopPostUnlockDither: (() => void) | null = null;
-
-function syncGlassLoadStepList(listEl: HTMLElement): void {
-  const steps = state.unlockSteps ?? [];
-  const existingRows = Array.from(listEl.children) as HTMLElement[];
-  const needsRebuild =
-    existingRows.length !== steps.length ||
-    steps.some((st, idx) => existingRows[idx]?.getAttribute("data-step-id") !== st.id);
-
-  if (needsRebuild) {
-    listEl.innerHTML = steps
-      .map((st) => {
-        const markHtml =
-          st.status === "done"
-            ? icon("check", "ico-sm")
-            : `<span class="glass-step-dot" aria-hidden="true"></span>`;
-        return `
-          <li class="glass-load-step" data-step-id="${escapeHtml(st.id)}" data-status="${escapeHtml(st.status)}">
-            <span class="glass-step-mark" aria-hidden="true">${markHtml}</span>
-            <span class="glass-step-label">${escapeHtml(st.label)}</span>
-            <span class="glass-step-detail">${escapeHtml(st.detail ?? "")}</span>
-          </li>
-        `;
-      })
-      .join("");
-    return;
-  }
-
-  for (let i = 0; i < steps.length; i++) {
-    const st = steps[i];
-    const li = existingRows[i];
-    const prevStatus = li.getAttribute("data-status");
-    if (prevStatus !== st.status) {
-      li.setAttribute("data-status", st.status);
-      const markEl = li.querySelector(".glass-step-mark");
-      if (markEl && (prevStatus === "done" || st.status === "done")) {
-        markEl.innerHTML =
-          st.status === "done"
-            ? icon("check", "ico-sm")
-            : `<span class="glass-step-dot" aria-hidden="true"></span>`;
-      }
-    }
-    const lblEl = li.querySelector(".glass-step-label");
-    if (lblEl && lblEl.textContent !== st.label) {
-      lblEl.textContent = st.label;
-    }
-    const detEl = li.querySelector(".glass-step-detail");
-    const nextDetail = st.detail ?? "";
-    if (detEl && detEl.textContent !== nextDetail) {
-      detEl.textContent = nextDetail;
-    }
-  }
-}
-
-export function renderPostUnlockGlassOverlay(): void {
-  const existing = document.getElementById("post-unlock-glass-overlay");
-  if (!state.postUnlockLoading || isAppLocked()) {
-    if (stopPostUnlockDither) {
-      stopPostUnlockDither();
-      stopPostUnlockDither = null;
-    }
-    existing?.remove();
-    return;
-  }
-
-  const labelText = state.postUnlockLabel || t("profile.syncing_vault");
-  const activeName =
-    state.knowledge.profile?.active_profile?.name ||
-    state.postUnlockTitle ||
-    state.knowledge.profile?.active_profile_id ||
-    t("profile.unlocking_short");
-
-  if (existing) {
-    const statusEl = document.getElementById("post-unlock-status-text");
-    if (statusEl && statusEl.textContent !== labelText) {
-      statusEl.textContent = labelText;
-    }
-    const titleEl = document.getElementById("post-unlock-profile-title");
-    if (titleEl && titleEl.textContent !== activeName) {
-      titleEl.textContent = activeName;
-    }
-    const listEl = document.getElementById("post-unlock-step-list");
-    if (listEl) {
-      syncGlassLoadStepList(listEl);
-    }
-    return;
-  }
-
-  if (stopPostUnlockDither) {
-    stopPostUnlockDither();
-    stopPostUnlockDither = null;
-  }
-
-  const overlay = document.createElement("div");
-  overlay.id = "post-unlock-glass-overlay";
-  overlay.className = "glass-load-backdrop";
-  overlay.innerHTML = `
-    <div class="glass-load-panel" role="status" aria-live="polite">
-      <canvas id="post-unlock-dither-canvas" aria-hidden="true"></canvas>
-      <div id="post-unlock-profile-title" class="glass-load-title">${escapeHtml(activeName)}</div>
-      <div id="post-unlock-status-text" class="glass-load-status">${escapeHtml(labelText)}</div>
-      <ul id="post-unlock-step-list" class="glass-load-steps"></ul>
-    </div>
-  `;
-  document.body.appendChild(overlay);
-
-  const listEl = document.getElementById("post-unlock-step-list");
-  if (listEl) {
-    syncGlassLoadStepList(listEl);
-  }
-
-  const cv = document.getElementById("post-unlock-dither-canvas") as HTMLCanvasElement | null;
-  if (cv) {
-    stopPostUnlockDither = startDitherLoaderAnimation(cv, {
-      size: 76,
-      theme: getResolvedTheme(),
-    });
-  }
-}
+// v0.45: the post-unlock glass overlay (`renderPostUnlockGlassOverlay`, `.glass-load-*`) is retired. Every unlock
+// path streams its steps inside the shared unlock panel (`unlock_panel.ts`, Direction A).
 
 export function renderProfileUnlockOverlay(actions: {
   onUnlockProfile?: (profileId: string, pin: string) => void;
@@ -1865,7 +1748,7 @@ export function renderProfileUnlockOverlay(actions: {
   const profileInfo = state.knowledge.profile;
   const isUnlocked = Boolean(
     profileInfo?.unlocked && profileInfo?.active_profile
-  );
+  ) && !unlockProgressHoldsPrompt();
 
   const profilesList = profileInfo?.profiles ?? [];
   const suppressedExistingProfileModal =
@@ -1893,7 +1776,7 @@ export function renderProfileUnlockOverlay(actions: {
   }
 
   const modalUnlockDefaultPid = preferredUnlockProfileId(profilesList);
-  const unlockBusy = Boolean(state.profileUnlocking);
+  const unlockBusy = Boolean(state.profileUnlocking || state.postUnlockLoading);
   const disabledAttr = unlockBusy ? "disabled" : "";
 
   overlay.innerHTML = `

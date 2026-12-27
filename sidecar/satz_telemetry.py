@@ -27,6 +27,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from satz_version import resolve_app_version
+except ImportError:  # imported as ``sidecar.satz_telemetry``
+    from sidecar.satz_version import resolve_app_version  # type: ignore[no-redef]
+
 DEFAULT_FEEDBACK_EMAIL = "ngorshkov@proton.me"
 
 
@@ -135,9 +140,9 @@ def _scrub_value(key: str, value: Any) -> Any:
 class SatzTelemetryManager:
     """Local-first per-instance browser telemetry stored under `<app_data_dir>/dev/`."""
 
-    def __init__(self, app_data_dir: Path | str, *, app_version: str = "0.5.0") -> None:
+    def __init__(self, app_data_dir: Path | str, *, app_version: str = "") -> None:
         self.app_data_dir = Path(app_data_dir)
-        self.app_version = str(app_version or "0.5.0")
+        self.app_version = str(app_version or "").strip() or resolve_app_version()
         self.dev_root = self.app_data_dir / "dev"
         self.analytics_dir = self.dev_root / "analytics"
         self.evals_dir = self.dev_root / "evals"
@@ -470,7 +475,7 @@ class SatzTelemetryManager:
                 "auto_download_updates": bool(raw.get("auto_download_updates", True)),
                 "ui_theme": theme,
                 "ui_layout": layout,
-                "app_version": str(meta.get("app_version") or self.app_version),
+                "app_version": str(self.app_version or meta.get("app_version") or ""),
             }
 
     def update_app_preferences(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -509,7 +514,7 @@ class SatzTelemetryManager:
             self.instance_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             return {
                 **next_prefs,
-                "app_version": str(meta.get("app_version") or self.app_version),
+                "app_version": str(self.app_version or meta.get("app_version") or ""),
             }
 
     def set_hosted_sync(self, *, enabled: bool, endpoint: str = "") -> dict[str, Any]:

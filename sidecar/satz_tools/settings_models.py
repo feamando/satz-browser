@@ -162,6 +162,18 @@ def resolve_model_role_alias(
     return None, f"Could not find configured model matching '{cand}'. Check Settings -> Models for available local/cloud models."
 
 
+# v0.7.11 (E5): the seven configurable roles a bulk "all roles" update sets (Mail classifier, Brain encoder and Whisper
+# stay separate), and the user phrasings that ask for it.
+BULK_ROLE_KEYS: tuple[str, ...] = (
+    "chat", "web_answer", "reader", "news_planner", "news_capture", "news_reader", "news_analyzer",
+)
+ALL_ROLES_ASK_RE = re.compile(
+    r"\b(?:everywhere|every\s+(?:model\s+)?role|all\s+(?:of\s+)?(?:my\s+|the\s+)?(?:model\s+)?(?:roles|models|settings)|"
+    r"for\s+everything|across\s+(?:the\s+)?board|all\s+(?:the\s+)?slots)\b",
+    re.IGNORECASE,
+)
+
+
 @satz_tool(
     name="settings_get_model_roles",
     domain="settings",
@@ -301,6 +313,17 @@ def settings_set_model_roles(
                 return canon
         resolve_errors.append(err or f"Unrecognized model '{raw_v}' for {role_h}.")
         return ""
+
+    # v0.7.11 (E5): "use X everywhere" / "set all roles to X" must update every configurable role even when the model
+    # only passed one role argument. One distinct target plus an all-roles ask in the user's message promotes to bulk.
+    if not (all_roles_model or "").strip() and not apply_to_all and session is not None:
+        ask = str(getattr(session, "user_msg", "") or "")
+        given = {v.strip() for v in (chat_model, reader_model, planner_model, web_model, news_capture_model,
+                                     news_reader_model, news_analyzer_model) if (v or "").strip()}
+        if len(given) == 1 and ALL_ROLES_ASK_RE.search(ask):
+            all_roles_model = next(iter(given))
+            chat_model = reader_model = planner_model = web_model = ""
+            news_capture_model = news_reader_model = news_analyzer_model = ""
 
     raw_bulk = (all_roles_model or "").strip() or (chat_model.strip() if apply_to_all else "")
     bulk_target = _resolve_for(raw_bulk, "chat") if raw_bulk else ""
@@ -444,6 +467,16 @@ def settings_set_model_roles(
         "ui_card_emitted": "settings_status_card",
         "message": f"Updated model role routing ({', '.join(summary_parts)})." if summary_parts else "Updated model role routing.",
     }
+    if bulk_target:
+        # Verify against the saved state: never let the reply claim a role that did not take the new model.
+        not_matching = {r: str(roles_now.get(r) or "") for r in BULK_ROLE_KEYS if str(roles_now.get(r) or "") != bulk_target}
+        out_payload["all_roles_target"] = bulk_target
+        out_payload["roles_not_matching"] = not_matching
+        if not_matching:
+            out_payload["instruction"] = (
+                "Not every role took the new model. Tell the user exactly which roles still use another model "
+                "(roles_not_matching); do not say all roles were changed."
+            )
     if warnings:
         out_payload["warnings"] = warnings
     return {

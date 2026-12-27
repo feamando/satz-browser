@@ -374,6 +374,9 @@ function normalizeConversationDetail(
       search_rewrites: Array.isArray(parsedExtras?.search_rewrites)
         ? (parsedExtras.search_rewrites as ChatMessage["search_rewrites"])
         : undefined,
+      search_backends: Array.isArray(parsedExtras?.search_backends)
+        ? (parsedExtras.search_backends as unknown[]).map((x) => String(x)).slice(0, 4)
+        : undefined,
       routing_suggestions: Array.isArray(parsedExtras?.routing_suggestions)
         ? (parsedExtras.routing_suggestions as ChatMessage["routing_suggestions"])
         : undefined,
@@ -2714,10 +2717,12 @@ export async function sidecarStreamChat(
   routing_info?: RoutingDecisionInfo;
   cloud_private_disclosure?: import("./types").CloudPrivateDisclosure;
   search_rewrites?: import("./types").SearchRewriteEntry[];
+  search_backends?: string[];
   tools_used?: string[];
   tab_list_updated?: boolean;
   client_tab_commands?: ClientTabCommand[];
   error?: string;
+  error_code?: string;
   stalled?: boolean;
   aborted?: boolean;
 }> {
@@ -2781,16 +2786,19 @@ export async function sidecarStreamChat(
   let routingInfo: RoutingDecisionInfo | undefined;
   let cloudPrivateDisclosure: import("./types").CloudPrivateDisclosure | undefined;
   let searchRewrites: import("./types").SearchRewriteEntry[] | undefined;
+  let searchBackends: string[] | undefined;
   let toolsUsed: string[] | undefined;
   let tabListUpdated = false;
   let clientTabCommands: ClientTabCommand[] | undefined;
   let streamError: string | undefined;
+  let streamErrorCode: string | undefined;
 
   type ChatSseEvent = {
     delta?: string;
     status?: string;
     phase?: string;
     error?: string;
+    error_code?: string;
     done?: boolean;
     source_ids?: string[];
     cited_sources?: CitedSourcePreview[];
@@ -2813,6 +2821,7 @@ export async function sidecarStreamChat(
     routing_info?: RoutingDecisionInfo;
     cloud_private_disclosure?: import("./types").CloudPrivateDisclosure;
     search_rewrites?: import("./types").SearchRewriteEntry[];
+    search_backends?: string[];
     tools_used?: string[];
     tab_list_updated?: boolean;
     client_tab_commands?: ClientTabCommand[];
@@ -2850,6 +2859,9 @@ export async function sidecarStreamChat(
       if (payload.error) {
         streamError = payload.error;
         if (onError) onError(payload.error);
+      }
+      if (payload.error_code) {
+        streamErrorCode = payload.error_code;
       }
       if (payload.delta) {
         onDelta(payload.delta);
@@ -2904,6 +2916,9 @@ export async function sidecarStreamChat(
         if (Array.isArray(payload.search_rewrites)) {
           searchRewrites = payload.search_rewrites;
         }
+        if (Array.isArray(payload.search_backends)) {
+          searchBackends = payload.search_backends.map((x) => String(x)).slice(0, 4);
+        }
         if (Array.isArray(payload.tools_used)) {
           toolsUsed = payload.tools_used.map((x) => String(x));
         }
@@ -2940,10 +2955,12 @@ export async function sidecarStreamChat(
     routing_info: routingInfo,
     cloud_private_disclosure: cloudPrivateDisclosure,
     search_rewrites: searchRewrites,
+    search_backends: searchBackends,
     tools_used: toolsUsed,
     tab_list_updated: tabListUpdated,
     client_tab_commands: clientTabCommands,
     error: streamError,
+    error_code: streamErrorCode,
     stalled,
     aborted,
   };

@@ -23,6 +23,7 @@ from satz_tools import (  # noqa: F401
     settings_profiles,
     settings_providers,
     settings_status,
+    settings_surface_tools,
     shop_locate_tools,
 )
 

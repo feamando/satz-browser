@@ -529,8 +529,40 @@ def _repair_markers_if_needed(src: str, tr: str) -> str:
     return _RE_MARKER.sub("", tr)
 
 
+_TRANSIENT_TRANSLATION_ERROR_MARKERS = (
+    "timed out",
+    "timeout",
+    "server disconnected",
+    "remote end closed",
+    "remotedisconnected",
+    "remoteprotocolerror",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "broken pipe",
+    "incomplete read",
+    "incompleteread",
+    "unexpected eof",
+    "eof occurred",
+)
+
+
+def is_transient_translation_error(exc: BaseException) -> bool:
+    """v0.46 E8: timeouts and dropped connections are retried; 429/cooldown and the rest are not."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    low = f"{type(exc).__name__} {exc}".lower()
+    if "429" in low or "too many requests" in low or "cooldown" in low:
+        return False
+    return any(m in low for m in _TRANSIENT_TRANSLATION_ERROR_MARKERS)
+
+
 class SatzContentTranslator:
     """Profile-scoped content language policy, cheapest model resolver, and batch translator."""
+
+    # v0.46 E8: attempts per batch on transient errors, and the backoff between them.
+    batch_attempts = 2
+    retry_backoff_secs = 0.8
 
     def __init__(self, runtime: Any) -> None:
         self.runtime = runtime
@@ -948,6 +980,84 @@ class SatzContentTranslator:
             out[k] = val
         return out
 
+    def _translate_batch_resilient(
+        self,
+        batch_items: dict[str, str],
+        *,
+        outcomes: dict[str, int],
+        failed_keys: set[str],
+        allow_split: bool = True,
+        **kw: Any,
+    ) -> dict[str, str]:
+        """
+        v0.46 E8: `_translate_single_batch` with retry on timeouts/disconnects.
+
+        - Up to `batch_attempts` attempts with a short backoff on a transient error.
+        - Still failing: split the batch in half once and translate each half (one attempt each),
+          keeping whatever half succeeds (partial result); keys of a failed half go to `failed_keys`.
+        - Non-transient errors (429/cooldown, bad request) raise at once, as before.
+        - `outcomes` counts ok / retried_ok / split_ok / partial / failed for one telemetry event.
+        """
+        attempts = max(1, int(getattr(self, "batch_attempts", 2)))
+        backoff = max(0.0, float(getattr(self, "retry_backoff_secs", 0.8)))
+        last_exc: BaseException | None = None
+        for attempt in range(attempts):
+            try:
+                out = self._translate_single_batch(batch_items, **kw)
+                key = "ok" if attempt == 0 else "retried_ok"
+                outcomes[key] = outcomes.get(key, 0) + 1
+                return out
+            except Exception as exc:
+                if not is_transient_translation_error(exc):
+                    raise
+                last_exc = exc
+                outcomes["transient_errors"] = outcomes.get("transient_errors", 0) + 1
+                if attempt + 1 < attempts and backoff > 0:
+                    time.sleep(backoff * (attempt + 1))
+
+        if allow_split and len(batch_items) > 1:
+            keys = list(batch_items.keys())
+            mid = len(keys) // 2
+            halves = [{k: batch_items[k] for k in keys[:mid]}, {k: batch_items[k] for k in keys[mid:]}]
+            merged: dict[str, str] = {}
+            ok_halves = 0
+            for half in halves:
+                try:
+                    merged.update(self._translate_single_batch(half, **kw))
+                    ok_halves += 1
+                except Exception as exc:
+                    last_exc = exc
+                    failed_keys.update(half.keys())
+            if ok_halves == len(halves):
+                outcomes["split_ok"] = outcomes.get("split_ok", 0) + 1
+                return merged
+            if ok_halves > 0:
+                outcomes["partial"] = outcomes.get("partial", 0) + 1
+                return merged
+
+        failed_keys.update(batch_items.keys())
+        outcomes["failed"] = outcomes.get("failed", 0) + 1
+        assert last_exc is not None
+        raise last_exc
+
+    def _record_batch_outcomes(self, outcomes: dict[str, int], *, model_id: str, total_batches: int) -> None:
+        if not outcomes:
+            return
+        tel = getattr(self.runtime, "telemetry", None)
+        if tel is None:
+            return
+        failed = int(outcomes.get("failed", 0)) + int(outcomes.get("partial", 0))
+        try:
+            tel.record(
+                "translation",
+                "batch_outcomes",
+                ok=failed == 0,
+                error_code="" if failed == 0 else "batch_failed",
+                metrics={"model": str(model_id)[:64], "batches": int(total_batches), **{k: int(v) for k, v in outcomes.items()}},
+            )
+        except Exception:
+            pass
+
     def translate_segments(
         self,
         segments: dict[str, str],
@@ -1036,6 +1146,20 @@ class SatzContentTranslator:
 
         total_batches = len(batches)
         newly_translated_texts: dict[str, str] = {}
+        batch_outcomes: dict[str, int] = {}
+        hard_failed_uids: set[str] = set()
+        batch_kw = {
+            "target_lang": tgt,
+            "source_lang": source_lang,
+            "model_id": model_id,
+            "context_hint": context_hint,
+            "preserve_markers": preserve_markers,
+        }
+
+        def _resilient(b_dict: dict[str, str]) -> dict[str, str]:
+            return self._translate_batch_resilient(
+                b_dict, outcomes=batch_outcomes, failed_keys=hard_failed_uids, **batch_kw
+            )
 
         def _process_batch_outcome(b_idx: int, batch_dict: dict[str, str], tr_map: dict[str, str]) -> None:
             delta_out: dict[str, str] = {}
@@ -1049,7 +1173,8 @@ class SatzContentTranslator:
                     for orig_key in text_to_keys[orig_txt]:
                         results[orig_key] = tr_val
                         delta_out[orig_key] = tr_val
-                else:
+                elif uid not in hard_failed_uids:
+                    # Keys of a half that already failed on transport are not re-sent in this pass.
                     missing_sub[uid] = orig_txt
 
             # Retry once on any dropped keys in a tiny focused batch
@@ -1084,14 +1209,7 @@ class SatzContentTranslator:
         rate_limit_hit = False
         if on_batch_done and batches:
             try:
-                first_res = self._translate_single_batch(
-                    batches[0],
-                    target_lang=tgt,
-                    source_lang=source_lang,
-                    model_id=model_id,
-                    context_hint=context_hint,
-                    preserve_markers=preserve_markers,
-                )
+                first_res = _resilient(batches[0])
                 _process_batch_outcome(0, batches[0], first_res)
                 start_idx = 1
             except Exception as exc:
@@ -1112,18 +1230,7 @@ class SatzContentTranslator:
         if rem_batches and not rate_limit_hit:
             if is_cloud and provider_name != "gemini" and len(rem_batches) > 1:
                 with ThreadPoolExecutor(max_workers=min(2, len(rem_batches))) as pool:
-                    fut_map = {
-                        pool.submit(
-                            self._translate_single_batch,
-                            b_dict,
-                            target_lang=tgt,
-                            source_lang=source_lang,
-                            model_id=model_id,
-                            context_hint=context_hint,
-                            preserve_markers=preserve_markers,
-                        ): (b_idx, b_dict)
-                        for b_idx, b_dict in rem_batches
-                    }
+                    fut_map = {pool.submit(_resilient, b_dict): (b_idx, b_dict) for b_idx, b_dict in rem_batches}
                     for fut in as_completed(fut_map):
                         b_idx, b_dict = fut_map[fut]
                         try:
@@ -1135,14 +1242,7 @@ class SatzContentTranslator:
                     if is_cloud and not patched_net and step_i > 0:
                         time.sleep(0.25)
                     try:
-                        b_res = self._translate_single_batch(
-                            b_dict,
-                            target_lang=tgt,
-                            source_lang=source_lang,
-                            model_id=model_id,
-                            context_hint=context_hint,
-                            preserve_markers=preserve_markers,
-                        )
+                        b_res = _resilient(b_dict)
                         _process_batch_outcome(b_idx, b_dict, b_res)
                     except Exception as exc:
                         self.runtime.record_error(f"translation_batch_{b_idx}", exc)
@@ -1151,6 +1251,7 @@ class SatzContentTranslator:
                             rate_limit_hit = True
                             break
 
+        self._record_batch_outcomes(batch_outcomes, model_id=model_id, total_batches=total_batches)
         return {
             "ok": True,
             "target_lang": tgt,

@@ -1,27 +1,27 @@
 ---
 name: auto-progress-check-on-v0-41
 description: >-
-  Workflow skill synthesized from 9 structured developer session(s) covering topic 'auto-progress-check-on-v0-41'.
+  Workflow skill synthesized from 18 structured developer session(s) covering topic 'auto-progress-check-on-v0-41'.
 ---
 
 # Synthesized Workflow: `auto-progress-check-on-v0-41`
 
-- **Captured:** 2026-12-26T14:09:15Z
-- **Evidence Count:** 9 prompt(s) across 1 session(s)
+- **Captured:** 2026-12-27T03:34:41Z
+- **Evidence Count:** 18 prompt(s) across 1 session(s)
 - **Status:** Proposal (Pending Review)
 
 ## Topic Keywords
-- Keywords: `20-minute, agent, all, api, are, area, avatars, backend, background, biometrics`
+- Keywords: `11_settings_card, 11_settings_coverage, 20-minute, 44_browser_search_capture, agent, agents, all, animation, api, are`
 
 ## Frequently Touched Files / Scopes
+- `README.md`
 - `dev/agents/INSTRUCTIONS.md`
 - `dev/agents/core_dev_flows.md`
 - `dev/agents/hooks/README.md`
+- `dev/agents/hooks/pre_commit_dev_sync.py`
 - `dev/agents/hooks/pre_invocation_context.py`
 - `dev/agents/hooks/release_gate.py`
 - `dev/agents/hooks/session_start_context.py`
-- `dev/agents/hooks/stop_gate_check.py`
-- `dev/agents/skills/satz-feature-planner/SKILL.md`
 
 ## Typical Tool Chain
 - Tools observed: `Bash, Edit, Write`

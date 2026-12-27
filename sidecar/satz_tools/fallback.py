@@ -6,6 +6,8 @@ import secrets
 from typing import Any
 
 from satz_tools.registry import REGISTRY
+from satz_tools.settings_models import ALL_ROLES_ASK_RE
+from satz_tools.settings_surface import DEVICE_UNLOCK_PATTERNS, EARLY_ROUTE_ORDER, SURFACES_BY_ID, surface_matches
 
 
 def _fb_dispatch(
@@ -23,19 +25,255 @@ def _fb_dispatch(
     return res
 
 
+# Device unlock (Touch ID / Windows Hello / biometrics) intent phrases, kept as data in the Settings surface map.
+DEVICE_UNLOCK_INTENT_PATTERNS: tuple[str, ...] = DEVICE_UNLOCK_PATTERNS
+_DEVICE_UNLOCK_INTENT_RES = tuple(re.compile(p, re.IGNORECASE) for p in DEVICE_UNLOCK_INTENT_PATTERNS)
+_DEVICE_UNLOCK_PROFILE_STOPWORDS = {"with", "using", "via", "for", "and", "unlock", "please", "now", "is", "to"}
+
+
+_QUESTION_RE = re.compile(r"^\s*(?:is|are|was|were|does|did|what|which|how|why|where|when)\b", re.IGNORECASE)
+_POLITE_REQUEST_RE = re.compile(r"^\s*(?:please\s+)?(?:can|could|would|will)\s+(?:you|u)\b|^\s*please\b", re.IGNORECASE)
+
+
+def is_settings_question(text: str) -> bool:
+    """True for status questions ("is auto translate on?", "are updates automatic?"): they read, never write.
+    Polite requests ("can you turn off auto updates?") are not questions."""
+    q = (text or "").strip()
+    if not q or _POLITE_REQUEST_RE.match(q):
+        return False
+    return q.endswith("?") or bool(_QUESTION_RE.match(q))
+
+
+def is_device_unlock_intent(text: str) -> bool:
+    """True when the user asks about Touch ID / Windows Hello / fingerprint style quick unlock."""
+    q = (text or "").strip()
+    if not q:
+        return False
+    if any(rx.search(q) for rx in _DEVICE_UNLOCK_INTENT_RES):
+        return True
+    # v0.7.11 (E4): typo-tolerant keywords ("foingerprint", "tuch id", "windows helo") from the surface map.
+    surf = SURFACES_BY_ID.get("device_unlock")
+    return bool(surf is not None and surface_matches(surf, q))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# v0.7.11 surface router: `route="early"` rows of `satz_tools.settings_surface.SURFACES` (patterns are data there) run
+# after device unlock and BEFORE the create / unlock / generic profile branches, so "can I add a profile picture?",
+# "lock after 5 minutes" or "turn off learning" never fall into the bare "Existing profiles" list.
+# Each route returns the turn's cards, or None to decline (the next route / branch then runs).
+# ---------------------------------------------------------------------------------------------------------------------
+def _cards(session: Any) -> list[dict[str, Any]]:
+    return list(getattr(session, "ui_cards", []) or [])
+
+
+def _set_text(session: Any, text: str) -> None:
+    if session is not None and text:
+        session.fallback_reply_text = text
+
+
+def _route_summary_tool(tool: str, args: dict[str, Any] | None = None, *, fail_text: str = "") -> Any:
+    def _route(runtime: Any, session: Any, q: str, low: str) -> list[dict[str, Any]] | None:
+        res = _fb_dispatch(tool, dict(args or {}), runtime=runtime, session=session)
+        if isinstance(res, dict):
+            _set_text(session, str(res.get("summary_text") or (res.get("error") if not res.get("ok", True) else "") or fail_text))
+        return _cards(session)
+
+    return _route
+
+
+def _route_shortcuts(runtime: Any, session: Any, q: str, low: str) -> list[dict[str, Any]] | None:
+    res = _fb_dispatch("settings_list_shortcuts", {"query": q}, runtime=runtime, session=session)
+    _set_text(session, str(res.get("summary_text") or ""))
+    return _cards(session)
+
+
+def _route_lock(runtime: Any, session: Any, q: str, low: str) -> list[dict[str, Any]] | None:
+    lk_res = _fb_dispatch("settings_get_lock_settings", {}, runtime=runtime, session=session)
+    cfg = lk_res.get("lock_settings") if isinstance(lk_res, dict) else {}
+    if session is not None and isinstance(cfg, dict):
+        mins = int(cfg.get("autolock_minutes", 30))
+        timeout_label = "Never" if mins <= 0 else f"{mins} minutes"
+        sleep_label = "on" if cfg.get("lock_on_sleep", True) else "off"
+        media_label = "on" if cfg.get("keep_unlocked_media", True) else "off"
+        session.fallback_reply_text = (
+            f"Lock settings: auto-lock after **{timeout_label}**, lock on sleep/screen lock is **{sleep_label}**, "
+            f"and keep unlocked for visible media is **{media_label}**.\n\n"
+            "For security, lock settings are changed only by you in **Settings > Profiles & Security -> Lock**."
+        )
+    return _cards(session)
+
+
+def _route_personalization(runtime: Any, session: Any, q: str, low: str) -> list[dict[str, Any]] | None:
+    p_res = _fb_dispatch("settings_get_personalization", {}, runtime=runtime, session=session)
+    pers = p_res.get("personalization") if isinstance(p_res, dict) else {}
+    if session is not None and isinstance(pers, dict):
+        l_lbl = "on" if pers.get("learn_from_activity", True) else "paused"
+        c_lbl = "on" if pers.get("share_interest_summary_cloud", True) else "off"
+        s_lbl = "on" if pers.get("search_personalization", True) else "off"
+        m_lbl = "local only" if pers.get("mail_notes_summary_mode") == "local_only" else "selected model"
+        session.fallback_reply_text = (
+            f"Profile & personalization: learn from activity is **{l_lbl}**, cloud interest summary is **{c_lbl}**, "
+            f"search personalization is **{s_lbl}**, and feed mail/notes summaries use **{m_lbl}**.\n\n"
+            "Personalization controls and interest reset are changed only by you in **Settings > Profiles & Security -> Profile & personalization**."
+        )
+    return _cards(session)
+
+
+def _route_passwords(runtime: Any, session: Any, q: str, low: str) -> list[dict[str, Any]] | None:
+    mode = "import" if re.search(r"\bimport\b", low) else "view"
+    _fb_dispatch("settings_open_passwords_lane", {"mode": mode}, runtime=runtime, session=session)
+    _set_text(
+        session,
+        "Your saved logins are in the **Passwords** tab (Settings > Vault). The card below opens it; passwords themselves "
+        "never go through chat.",
+    )
+    return _cards(session)
+
+
+_HISTORY_CLEAR_RE = re.compile(r"\b(?:clear|delete|erase|wipe|remove|purge|forget)\b", re.IGNORECASE)
+_HISTORY_RANGES: tuple[tuple[str, str], ...] = (
+    (r"\b(?:all\s+time|everything|entire|whole|all\s+(?:of\s+)?(?:my\s+)?(?:browsing\s+)?history)\b", "all"),
+    (r"\b(?:last|past)\s+(?:4\s+weeks|month|30\s+days)\b|\bthis\s+month\b", "month"),
+    (r"\b(?:last|past)\s+(?:7\s+days|week)\b|\bthis\s+week\b", "week"),
+    (r"\btoday\b|\b(?:last|past)\s+(?:24\s+hours|day)\b|\bfrom\s+today\b", "day"),
+    (r"\b(?:last|past)\s+hour\b|\bhour\b", "hour"),
+)
+
+
+def _history_blocked_text(runtime: Any, session: Any, res: dict[str, Any]) -> None:
+    why = str(res.get("blocked") or "")
+    if why in ("locked", "no_profile"):
+        from satz_tools.settings_surface_tools import _offer_profile_cards
+
+        _t, cards, _n = _offer_profile_cards(runtime, session)
+        if session is not None:
+            session.ui_cards.extend(cards)
+    _set_text(session, str(res.get("error") or "Browsing history is unavailable."))
+
+
+def _route_history(runtime: Any, session: Any, q: str, low: str) -> list[dict[str, Any]] | None:
+    if _HISTORY_CLEAR_RE.search(low):
+        rng = next((r for pat, r in _HISTORY_RANGES if re.search(pat, low)), "hour")
+        res = _fb_dispatch("settings_prepare_clear_history", {"range": rng}, runtime=runtime, session=session)
+        if not res.get("ok"):
+            _history_blocked_text(runtime, session, res)
+            return _cards(session)
+        c = res.get("counts") or {}
+        _set_text(
+            session,
+            f"Review the card below to clear browsing data from **{rng if rng != 'day' else 'the last 24 hours'}** "
+            f"({int(c.get('visits', 0))} visits, {int(c.get('queries', 0))} searches, {int(c.get('closed', 0))} closed tabs). "
+            "Nothing is removed until you confirm. Other ranges: last hour, 7 days, 4 weeks or all time.",
+        )
+        return _cards(session)
+    res = _fb_dispatch("settings_get_history_settings", {}, runtime=runtime, session=session)
+    if not res.get("ok"):
+        _history_blocked_text(runtime, session, res)
+        return _cards(session)
+    s = res.get("history_settings") or {}
+    days = int(s.get("retention_days", 90) or 0)
+    _set_text(
+        session,
+        f"Browsing history is **{'on' if s.get('enabled', True) else 'off'}** and kept for **{'ever' if days == 0 else f'{days} days'}**. "
+        f"Suggestions from pages are **{'on' if s.get('suggest_pages', True) else 'off'}**, from searches "
+        f"**{'on' if s.get('suggest_queries', True) else 'off'}**, and sensitive sites are "
+        f"**{'hidden' if s.get('hide_sensitive', True) else 'shown'}**.\n\n"
+        "These are changed in **Settings > History**. Say **clear my history from today** to get a confirm card.",
+    )
+    return _cards(session)
+
+
+def _route_notifications(runtime: Any, session: Any, q: str, low: str) -> list[dict[str, Any]] | None:
+    res = _fb_dispatch("settings_get_notification_settings", {}, runtime=runtime, session=session)
+    if not res.get("ok"):
+        _set_text(session, str(res.get("error") or "Notification settings are unavailable right now."))
+        return _cards(session)
+    s = res.get("settings") or {}
+    perms = res.get("site_permissions") or []
+    allowed = sum(1 for p in perms if p.get("state") == "allow")
+    blocked = sum(1 for p in perms if p.get("state") == "block")
+    _set_text(
+        session,
+        f"Notifications are **{'on' if s.get('master_enabled', True) else 'off'}** and Do Not Disturb is "
+        f"**{'on' if s.get('dnd_enabled') else 'off'}**. Sites: {allowed} allowed, {blocked} blocked.\n\n"
+        "Banners, Do Not Disturb and per-site permissions are changed in **Settings > Notifications**; ask to allow or "
+        "block a site and I will prepare a confirm card.",
+    )
+    return _cards(session)
+
+
+_LANG_SWITCH_RE = re.compile(
+    r"\b(?:translate|switch|set|change)\b.{0,40}\b(?:language\s+)?(?:to|into)\s+[A-Za-z]", re.IGNORECASE
+)
+
+
+def _route_language(runtime: Any, session: Any, q: str, low: str) -> list[dict[str, Any]] | None:
+    if _LANG_SWITCH_RE.search(q):
+        return None  # the switch / translate branch below handles it
+    res = _fb_dispatch("settings_get_language_status", {}, runtime=runtime, session=session)
+    if isinstance(res, dict) and res.get("ok"):
+        _set_text(
+            session,
+            f"The interface language is **{res.get('active_label') or res.get('active_locale') or 'English'}** (app-wide, "
+            "shared by all profiles). Say **translate interface to German** (or another language) to switch.",
+        )
+    return _cards(session)
+
+
+SURFACE_ROUTES: dict[str, Any] = {
+    "profile_photo": _route_summary_tool("settings_get_profile_photo"),
+    "shortcuts": _route_shortcuts,
+    "lock": _route_lock,
+    "personalization": _route_personalization,
+    "passwords": _route_passwords,
+    "search_engine": _route_summary_tool("settings_get_search_settings"),
+    "history": _route_history,
+    "notifications": _route_notifications,
+    "language": _route_language,
+    "indexing": _route_summary_tool("settings_open_section", {"surface": "indexing"}),
+}
+
+
+def match_early_surface(text: str) -> str:
+    """First `route="early"` surface id (in `EARLY_ROUTE_ORDER`) whose intents match `text`, else ""."""
+    for sid in EARLY_ROUTE_ORDER:
+        surf = SURFACES_BY_ID.get(sid)
+        if surf is not None and surface_matches(surf, text):
+            return sid
+    return ""
+
+
+def route_surface_intent(runtime: Any, session: Any, q: str) -> list[dict[str, Any]] | None:
+    """Runs the first matching early surface route; None when no route matched or every match declined."""
+    low = (q or "").lower()
+    for sid in EARLY_ROUTE_ORDER:
+        surf = SURFACES_BY_ID.get(sid)
+        route = SURFACE_ROUTES.get(sid)
+        if surf is None or route is None or not surface_matches(surf, q):
+            continue
+        out = route(runtime, session, q, low)
+        if out is not None:
+            return out
+    return None
+
+
 def maybe_fallback_settings_cards(
     runtime: Any,
     session: Any,
     *,
     user_msg: str,
     staged_files: list[dict[str, Any]] | None = None,
+    ignore_prior_tools: bool = False,
 ) -> list[dict[str, Any]]:
     """
     If a Settings turn produced zero tool calls and zero ui_cards, inspect explicit
     staged_files or clear onboarding phrasing and invoke the matching declarative tool.
     Returns list of newly emitted ui_cards (empty if none matched).
+    `ignore_prior_tools` lets the claimed-card guard rerun routing when the model called tools but emitted no card.
     """
-    if getattr(session, "tool_trace", None) or getattr(session, "ui_cards", None):
+    if getattr(session, "ui_cards", None):
+        return []
+    if getattr(session, "tool_trace", None) and not ignore_prior_tools:
         return []
 
     staged = list(staged_files or [])
@@ -63,6 +301,38 @@ def maybe_fallback_settings_cards(
     q = (user_msg or "").strip()
     if not q:
         return []
+
+    # v0.7.11: device unlock (Touch ID / Windows Hello) intents go to the device unlock card BEFORE any generic
+    # profile branch ("set up fingerprint unlock for my profile" used to answer with a bare profile list).
+    if is_device_unlock_intent(q):
+        m_prof = re.search(r"\bprofile\s+['\"]?([A-Za-z0-9_.\-]{2,40})['\"]?", q, re.IGNORECASE)
+        wanted = m_prof.group(1) if m_prof and m_prof.group(1).lower() not in _DEVICE_UNLOCK_PROFILE_STOPWORDS else ""
+        du_res = _fb_dispatch(
+            "settings_get_device_unlock",
+            {"profile_id": wanted} if wanted else {},
+            runtime=runtime,
+            session=session,
+        )
+        if session is not None and isinstance(du_res, dict) and du_res.get("ok"):
+            pname = str(du_res.get("profile_name") or du_res.get("profile_id") or "")
+            if du_res.get("needs_unlock"):
+                session.fallback_reply_text = (
+                    f"Touch ID and Windows Hello are turned on per profile. Unlock **{pname}** with its PIN in the card "
+                    "below first, then use the device unlock card to open **Settings > Profiles** and confirm with your device."
+                )
+            else:
+                session.fallback_reply_text = (
+                    f"Touch ID and Windows Hello are turned on per profile in **Settings > Profiles**. Use the card below "
+                    f"to open the device unlock control for **{pname}**, enter your PIN there, and confirm with your device. "
+                    "Your PIN never goes through chat."
+                )
+        return list(getattr(session, "ui_cards", []) or [])
+
+    # v0.7.11: mapped Settings surfaces (profile photo, shortcuts, lock, personalization, passwords, search engine,
+    # history, notifications, language, indexing) beat the create / unlock / generic profile branches.
+    routed = route_surface_intent(runtime, session, q)
+    if routed is not None:
+        return routed
 
     m_create_prof = re.search(
         r"\b(?:create|new|make|set\s*up)\s+(?:a\s+)?(?:[a-z]+\s+){0,2}profile(?:\s+(?:called|named))?\s+['\"]?([A-Za-z0-9_.\-]{2,40})['\"]?",
@@ -121,6 +391,10 @@ def maybe_fallback_settings_cards(
         r"\b(add|set|configure|update|save|enter)\b",
         q,
         re.IGNORECASE,
+    ) and not (
+        # v0.7.11 (E5): "set all model roles to mistral medium" is a role change, not an API key request.
+        re.search(r"\b(?:models?|roles?|everywhere|chat|reader|planner|analyzer)\b", q, re.IGNORECASE)
+        and not re.search(r"\b(?:api\s*key|key|token)\b", q, re.IGNORECASE)
     ):
         prov = "gemini"
         low = q.lower()
@@ -205,50 +479,16 @@ def maybe_fallback_settings_cards(
             )
         return list(getattr(session, "ui_cards", []) or [])
 
-    if re.search(r"\b(lock\s+settings?|auto[\s_-]*lock|inactivity\s+timeout|lock\s+on\s+sleep|screen\s+lock)\b", low):
-        lk_res = _fb_dispatch("settings_get_lock_settings", {}, runtime=runtime, session=session)
-        cfg = lk_res.get("lock_settings") if isinstance(lk_res, dict) else {}
-        if session is not None and isinstance(cfg, dict):
-            mins = int(cfg.get("autolock_minutes", 30))
-            timeout_label = "Never" if mins <= 0 else f"{mins} minutes"
-            sleep_label = "on" if cfg.get("lock_on_sleep", True) else "off"
-            media_label = "on" if cfg.get("keep_unlocked_media", True) else "off"
-            session.fallback_reply_text = (
-                f"Lock settings: auto-lock after **{timeout_label}**, lock on sleep/screen lock is **{sleep_label}**, "
-                f"and keep unlocked for visible media is **{media_label}**.\n\n"
-                "For security, lock settings are changed only by you in **Settings > Profiles & Security -> Lock**."
-            )
-        return list(getattr(session, "ui_cards", []) or [])
-
-    if re.search(
-        r"\b(personalization|interest\s+summary|learned\s+interests|reset\s+(?:learned\s+)?interests|"
-        r"search\s+personalization|learn\s+from\s+(?:my\s+)?activity|mail\s+and\s+notes\s+summar)\b",
-        low,
-    ):
-        p_res = _fb_dispatch("settings_get_personalization", {}, runtime=runtime, session=session)
-        pers = p_res.get("personalization") if isinstance(p_res, dict) else {}
-        if session is not None and isinstance(pers, dict):
-            l_lbl = "on" if pers.get("learn_from_activity", True) else "paused"
-            c_lbl = "on" if pers.get("share_interest_summary_cloud", True) else "off"
-            s_lbl = "on" if pers.get("search_personalization", True) else "off"
-            m_lbl = "local only" if pers.get("mail_notes_summary_mode") == "local_only" else "selected model"
-            session.fallback_reply_text = (
-                f"Profile & personalization: learn from activity is **{l_lbl}**, cloud interest summary is **{c_lbl}**, "
-                f"search personalization is **{s_lbl}**, and feed mail/notes summaries use **{m_lbl}**.\n\n"
-                "Personalization controls and interest reset are changed only by you in **Settings > Profiles & Security -> Profile & personalization**."
-            )
-        return list(getattr(session, "ui_cards", []) or [])
-
     if re.search(
         r"\b(auto[\s_-]*updates?|auto[\s_-]*check|background\s+(?:update|download)|app\s+updates?|check\s+for\s+updates?|install\s+update|update\s+(?:satz|browser|app))\b",
         low,
     ):
         disabling = bool(
             re.search(r"\b(off|disable|turn\s+off|stop|pause|don'?t|no\s+auto)\b", low)
-        )
+        ) and not is_settings_question(q)
         enabling = bool(
             re.search(r"\b(on|enable|turn\s+on|start|resume|activate|yes)\b", low)
-        ) and not disabling
+        ) and not disabling and not is_settings_question(q)
         wants_bg_only = bool(re.search(r"\bbackground\b", low)) and not bool(
             re.search(r"\b(check|checking)\b", low)
         )
@@ -346,8 +586,9 @@ def maybe_fallback_settings_cards(
 
     if re.search(r"\b(auto[\s_-]*translate|known\s+languages?|content\s+translation)\b", low):
         ct_kwargs: dict[str, Any] = {}
-        disabling = bool(re.search(r"\b(off|disable|turn\s+off|stop)\b", low))
-        enabling = bool(re.search(r"\b(on|enable|turn\s+on)\b", low)) and not disabling
+        # v0.7.11: a question ("is auto translate on for mail?") reads the state; it never flips it.
+        disabling = bool(re.search(r"\b(off|disable|turn\s+off|stop)\b", low)) and not is_settings_question(q)
+        enabling = bool(re.search(r"\b(on|enable|turn\s+on)\b", low)) and not disabling and not is_settings_question(q)
         if disabling or enabling:
             val = not disabling
             if "mail" in low:
@@ -388,7 +629,7 @@ def maybe_fallback_settings_cards(
             r"\b(?:model|models|chat|reading|reader|planner|web\s+answer|news\s+reader|news\s+analyzer|news\s+planner|analyzer)\b",
             low,
         )
-        if m_role_verb and m_role_noun and not re.search(r"\b(?:api\s*key|key|download|install|remove|clear|delete)\b", low):
+        if m_role_verb and (m_role_noun or ALL_ROLES_ASK_RE.search(q)) and not re.search(r"\b(?:api\s*key|key|download|install|remove|clear|delete)\b", low):
             target_spec = ""
             m_to = re.search(
                 r"\b(?:to|into)\s+([A-Za-z0-9_.:/()+\s-]{2,80}?)(?:\s*(?:please|now|[.!]|$|\band\s+use\b))",
@@ -405,10 +646,18 @@ def maybe_fallback_settings_cards(
                 )
                 if m_use_for:
                     target_spec = m_use_for.group(1).strip()
+                else:
+                    m_every = re.search(
+                        r"\b(?:use|switch\s+to)\s+([A-Za-z0-9_.:/()+\s-]{2,60}?)\s+(?:everywhere|for\s+everything|across|in\s+all|on\s+all)\b",
+                        q,
+                        re.IGNORECASE,
+                    )
+                    if m_every:
+                        target_spec = m_every.group(1).strip()
 
             if target_spec:
                 role_kwargs: dict[str, str] = {}
-                wants_all = bool(re.search(r"\ball\s+(?:my\s+)?models?\b|\bevery\s+role\b", low))
+                wants_all = bool(re.search(r"\ball\s+(?:my\s+)?models?\b|\bevery\s+role\b", low)) or bool(ALL_ROLES_ASK_RE.search(q))
                 if wants_all or re.search(r"\b(?:chat|primary|conversation)\b", low):
                     role_kwargs["chat_model"] = target_spec
                 if wants_all or re.search(r"\b(?:reading|reader)\b", low) and not re.search(r"\bonly\s+news\s+reader\b", low):
@@ -428,11 +677,21 @@ def maybe_fallback_settings_cards(
                     else:
                         role_kwargs["chat_model"] = target_spec
 
+                if wants_all:
+                    # v0.7.11 (E5): "all roles" means all seven configurable roles, not four.
+                    role_kwargs = {"all_roles_model": target_spec}
                 upd_res = _fb_dispatch("settings_set_model_roles", role_kwargs, runtime=runtime, session=session)
                 if session is not None:
                     if upd_res.get("ok"):
                         roles_saved = upd_res.get("roles") or {}
                         lines_ok = ["Updated model routing (saved to Satz settings):"]
+                        if "all_roles_model" in role_kwargs:
+                            role_kwargs.update({k: target_spec for k in ("chat_model", "reader_model", "news_reader_model",
+                                                                         "planner_model", "web_model", "news_analyzer_model")})
+                            lines_ok.append(f"- News capture: `{roles_saved.get('news_capture', '')}`")
+                            missed = upd_res.get("roles_not_matching") or {}
+                            if missed:
+                                lines_ok.append("- Not changed: " + ", ".join(f"{k} (`{v}`)" for k, v in missed.items()))
                         if "chat_model" in role_kwargs:
                             lines_ok.append(f"- Chat / News analyzer: `{roles_saved.get('chat', '')}`")
                         if "reader_model" in role_kwargs:
@@ -549,8 +808,16 @@ def maybe_fallback_settings_cards(
     news_info = sum_res.get("news") or {}
     if session is not None:
         stories_n = int(news_info.get("followed_stories_count") or 0)
+        # v0.7.11 (E4): the header names the real chat model (a cloud turn used to say "Planck local mode").
+        chat_model = str(getattr(session, "active_model_id", "") or models_info.get("effective_chat") or models_info.get("chat") or "planck3 (web)")
+        if chat_model.lower().startswith("planck"):
+            mode_label = "Planck local mode"
+        elif "(cloud)" in chat_model.lower() or getattr(session, "is_cloud_session", False):
+            mode_label = f"cloud model {chat_model}"
+        else:
+            mode_label = f"local model {chat_model}"
         session.fallback_reply_text = (
-            "Satz Settings (Planck local mode):\n"
+            f"Satz Settings ({mode_label}):\n"
             f"- Profile unlocked: {'yes' if prof_info.get('unlocked') else 'no'}"
             + (f" (`{prof_info.get('active_profile_id')}`)" if prof_info.get('active_profile_id') else "")
             + "\n"
@@ -564,7 +831,8 @@ def maybe_fallback_settings_cards(
             "Try commands like:\n"
             "- **turn off auto updates**, **disable background update downloads**, or **check for updates**\n"
             "- **switch to dark mode**, **open bug report**, or **telemetry status**\n"
-            "- **create profile <name>**, **add gemini api key**, or **add mail account**\n"
+            "- **create profile <name>**, **add a profile photo**, **add gemini api key**, or **add mail account**\n"
+            "- **keyboard shortcuts**, **clear my history from today**, or **which search engine does the agent use?**\n"
             "- **check models**, **check drives**, or **translate interface to German**\n"
             "- **add climate policy topic**, **suggest news sources**, **trust bbc.com 8**, or **sync news feeds**"
         )
@@ -960,13 +1228,16 @@ def maybe_fallback_news_settings_cards(
     session: Any,
     *,
     user_msg: str,
+    ignore_prior_tools: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Deterministic safety fallback for News Settings turns if a local/small model emits zero tool calls.
     Handles status/list requests, ambiguous source/topic suggestion requests, trust adjustment,
     and explicit feed or topic additions.
     """
-    if getattr(session, "tool_trace", None) or getattr(session, "ui_cards", None):
+    if getattr(session, "ui_cards", None):
+        return []
+    if getattr(session, "tool_trace", None) and not ignore_prior_tools:
         return []
 
     q = (user_msg or "").strip()

@@ -512,7 +512,12 @@ class EvalExchangeStore:
 
         ex_id = f"ex-{uuid.uuid4().hex[:16]}"
         now_ts = float(ts_utc if ts_utc is not None else time.time())
-        norm_status = "error" if str(status or "").strip().lower() == "error" or clean_err else "ok"
+        # v0.46 E2: `empty` (no final answer) is its own status and never collapses to `ok`.
+        raw_status = str(status or "").strip().lower()
+        if raw_status == "empty":
+            norm_status = "empty"
+        else:
+            norm_status = "error" if raw_status == "error" or clean_err else "ok"
         lat_val = round(float(latency_ms), 2) if latency_ms is not None else None
 
         with self._lock:
@@ -655,7 +660,7 @@ class EvalExchangeStore:
             models[mid] = models.get(mid, 0) + 1
             orig = str(r.get("origin") or "chat")
             origins[orig] = origins.get(orig, 0) + 1
-            if str(r.get("status") or "") == "error":
+            if str(r.get("status") or "") in ("error", "empty"):
                 err_ct += 1
 
         return {

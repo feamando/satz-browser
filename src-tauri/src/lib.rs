@@ -23,6 +23,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 static SIDE_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// App bundle version (`app.package_info().version`), set once in `setup` and piped to the
+/// sidecar as `SATZ_APP_VERSION` so telemetry, Settings chat and `/health` report it (v0.46 E1).
+static SIDECAR_APP_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Version the sidecar should report: the package info version when known, else the crate version.
+fn sidecar_app_version_from(package_version: Option<&str>) -> String {
+    match package_version.map(str::trim) {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
 #[cfg(target_os = "macos")]
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -3019,7 +3030,11 @@ fn spawn_sidecar(
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-        .env("TQDM_DISABLE", "1");
+        .env("TQDM_DISABLE", "1")
+        .env(
+            "SATZ_APP_VERSION",
+            sidecar_app_version_from(SIDECAR_APP_VERSION.get().map(String::as_str)),
+        );
     if is_bundled_py {
         cmd.env("PYTHONNOUSERSITE", "1").env("PYTHONUTF8", "1");
     }
@@ -3174,6 +3189,8 @@ fn setup_app_menu_accelerators(app: &tauri::App) -> tauri::Result<()> {
         ("find_next", "Find Next", "CmdOrCtrl+G"),
         ("find_previous", "Find Previous", "CmdOrCtrl+Shift+G"),
         ("lock_satz", "Lock Satz", "CmdOrCtrl+Alt+L"),
+        // 0.7.11: new note from anywhere, including while focus is inside a site tab.
+        ("new_note", "New Note", "CmdOrCtrl+Alt+N"),
     ];
 
     let mut app_submenu_builder = SubmenuBuilder::new(app, "satz");
@@ -3760,6 +3777,7 @@ pub fn run() {
                 .unwrap()
         })
         .setup(|app| {
+            let _ = SIDECAR_APP_VERSION.set(app.package_info().version.to_string());
             let app_data_dir = app
                 .path()
                 .app_data_dir()
@@ -3964,6 +3982,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sidecar_app_version_prefers_package_info_then_crate_version() {
+        assert_eq!(sidecar_app_version_from(Some("0.7.11")), "0.7.11");
+        assert_eq!(sidecar_app_version_from(Some("  ")), env!("CARGO_PKG_VERSION"));
+        assert_eq!(sidecar_app_version_from(None), env!("CARGO_PKG_VERSION"));
+        assert_ne!(env!("CARGO_PKG_VERSION"), "0.5.0");
+    }
 
     #[test]
     fn test_settings_default_and_cross_platform_path_normalization() {
@@ -4537,7 +4563,7 @@ mod tests {
         let mac = hmac_sha256_hex(test_hmac.as_bytes(), msg.as_bytes());
         let good = serde_json::json!({
             "ok": true,
-            "version": "0.5.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "nonce": nonce,
             "port": 51234,
             "hmac_proof": mac,

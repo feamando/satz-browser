@@ -9,9 +9,50 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn as rawSpawn } from "node:child_process";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
+
+// Every headless Chrome this probe starts is tracked, so it is killed even when the probe itself is killed
+// (`timeout`, Ctrl+C, CI cancel). Before 0.7.11 only each mode's own `finally` killed Chrome, and a killed probe
+// left orphaned `--headless=new` processes running for days (error_log: err-probe-orphan-chrome).
+const PROBE_CHILDREN = new Set();
+function spawn(...args) {
+  const child = rawSpawn(...args);
+  PROBE_CHILDREN.add(child);
+  child.once("exit", () => PROBE_CHILDREN.delete(child));
+  return child;
+}
+function killProbeChildren() {
+  for (const child of PROBE_CHILDREN) {
+    try { child.kill("SIGKILL"); } catch { /* already gone */ }
+  }
+  PROBE_CHILDREN.clear();
+}
+process.once("exit", killProbeChildren);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.once(sig, () => {
+    killProbeChildren();
+    process.exit(sig === "SIGINT" ? 130 : 143);
+  });
+}
+// Watchdog: a probe mode that hangs (a CDP call that never answers) fails loudly instead of waiting for an
+// outer `timeout` to kill it. Override with SATZ_PROBE_WATCHDOG_MS (0 disables).
+const PROBE_WATCHDOG_MS = Number(process.env.SATZ_PROBE_WATCHDOG_MS ?? 420000);
+// Per DevTools call limit (SATZ_PROBE_CDP_TIMEOUT_MS); the last call is recorded so a hang names its step.
+const CDP_CALL_TIMEOUT_MS = Number(process.env.SATZ_PROBE_CDP_TIMEOUT_MS ?? 30000);
+const PROBE_LAST_CDP = { method: "", detail: "", at: 0 };
+if (PROBE_WATCHDOG_MS > 0) {
+  const wd = setTimeout(() => {
+    const last = PROBE_LAST_CDP.method
+      ? ` Last DevTools call: ${PROBE_LAST_CDP.method}${PROBE_LAST_CDP.detail ? ` (${PROBE_LAST_CDP.detail})` : ""}, ${Math.round((Date.now() - PROBE_LAST_CDP.at) / 1000)} s ago.`
+      : " No DevTools call was made.";
+    console.error(`[design_probe] watchdog: no completion after ${PROBE_WATCHDOG_MS} ms (${process.argv.slice(2).join(" ")}); killing Chrome and failing.${last}`);
+    killProbeChildren();
+    process.exit(124);
+  }, PROBE_WATCHDOG_MS);
+  wd.unref();
+}
 const DIST_DIR = path.join(ROOT, "dist");
 
 const CHROME_CANDIDATES = [
@@ -1265,10 +1306,22 @@ class CdpClient {
       this.ws.addEventListener("open", resolve, { once: true });
       this.ws.addEventListener("error", reject, { once: true });
     });
+    // A dropped DevTools socket (Chrome crashed or was killed) must fail every pending call; before 0.7.11 they
+    // waited forever and the whole probe hung until an outer timeout (error_log: err-probe-cdp-unbounded-wait).
+    const failAll = (why) => {
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.reject(new Error(`CDP ${p.method} aborted: ${why}`));
+      }
+      this.pending.clear();
+    };
+    this.ws.addEventListener("close", () => failAll("DevTools socket closed"));
+    this.ws.addEventListener("error", () => failAll("DevTools socket error"));
     this.ws.addEventListener("message", (evt) => {
       const msg = JSON.parse(String(evt.data));
       if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
+        const { resolve, reject, timer } = this.pending.get(msg.id);
+        clearTimeout(timer);
         this.pending.delete(msg.id);
         if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
         else resolve(msg.result);
@@ -1320,9 +1373,25 @@ class CdpClient {
   async send(method, params = {}) {
     await this.ready;
     const id = this.nextId++;
+    PROBE_LAST_CDP.method = method;
+    PROBE_LAST_CDP.detail = method === "Runtime.evaluate" ? String(params.expression || "").slice(0, 160) : "";
+    PROBE_LAST_CDP.at = Date.now();
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      // Every DevTools call is bounded. Runtime.evaluate with awaitPromise can wait on page work, so it gets more time.
+      const limitMs = params && params.awaitPromise ? CDP_CALL_TIMEOUT_MS * 2 : CDP_CALL_TIMEOUT_MS;
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} timed out after ${limitMs} ms${PROBE_LAST_CDP.detail ? `: ${PROBE_LAST_CDP.detail}` : ""}`));
+      }, limitMs);
+      this.pending.set(id, { resolve, reject, timer, method });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -2862,7 +2931,8 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   await pressEscape();
   await evalJs(`document.getElementById("feedback-modal-overlay")?.remove()`);
 
-  // 12 Profile unlock & create modals + 18 Post-unlock overlay
+  // 12 Profile unlock & create modals + 18 Unlock progress (v0.45; was the post-unlock overlay)
+  let unlockProgressShown = false;
   await clickSel("#rail-profile-btn");
   await waitForSel('[data-prof-action="toggle-lock"]');
   await clickSel('[data-prof-action="toggle-lock"]');
@@ -2874,7 +2944,12 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
       const pin = document.getElementById("lock-pin-input");
       if (pin) { pin.value = "123456"; pin.dispatchEvent(new Event("input", { bubbles: true })); }
     })()`);
-    await waitForSel("#region-lock.hidden", 1500);
+    // v0.45: the post-unlock glass overlay is retired; screen 18 is the streamed unlock progress on the lock panel.
+    unlockProgressShown = await waitForSel("#region-lock #lock-panel.is-progress", 1500);
+    if (unlockProgressShown) {
+      screens.push(await auditScreen("18_post_unlock_overlay", "Unlock progress (dither disc, streamed steps)", "#region-lock #lock-progress", { settleMs: 40 }));
+    }
+    await waitForSel("#region-lock.hidden", 4000);
     if (!(await waitForSel('[data-tab-id="settings-manual"]', 200))) {
       await clickSel("#rail-open-knowledge-btn");
       await waitForSel('[data-tab-id="settings-manual"]');
@@ -2902,12 +2977,9 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
       document.getElementById("profile-modal-unlock-btn")?.click();
     })()`);
   }
-  const unlockShown = await waitForSel("#post-unlock-glass-overlay .glass-load-panel", 1500);
-  screens.push(
-    unlockShown
-      ? await auditScreen("18_post_unlock_overlay", "Post-unlock overlay and device unlock", "#post-unlock-glass-overlay .glass-load-panel", { settleMs: 120 })
-      : { id: "18_post_unlock_overlay", label: "Post-unlock overlay and device unlock", present: false, ok: false }
-  );
+  if (!unlockProgressShown) {
+    screens.push({ id: "18_post_unlock_overlay", label: "Unlock progress (dither disc, streamed steps)", present: false, ok: false });
+  }
   await sleep(750);
 
   const preReloadErrors = await evalJs(`window.__probeErrors || []`);
@@ -3921,6 +3993,14 @@ async function runLockScreenProbe({ chromeBin, opts }) {
     lockoutUntil: 0,
     autolock: { autolock_minutes: 30, backstop_minutes: 35, lock_on_sleep: true, keep_unlocked_media: true },
     streamAborted: false,
+    // v0.45 streamed unlock: slow mail lane (ms), hold the unlock reply after `store done`, captured telemetry.
+    slowMailMs: 0,
+    holdUnlock: false,
+    heldUnlock: null,
+    mailIndexDone: 0,
+    telemetry: [],
+    failKnowledge: false,
+    reqCounts: {},
   };
   const profilesBase = [
     { id: "prof-1", name: "Alex Mercer", created_at: nowIso, last_active_at: nowIso, credential_services_count: 2 },
@@ -3943,6 +4023,14 @@ async function runLockScreenProbe({ chromeBin, opts }) {
         if (typeof p.unlocked === "boolean") mockState.unlocked = p.unlocked;
         if ("lockReason" in p) mockState.lockReason = p.lockReason;
         if (typeof p.failNoteSave === "boolean") mockState.failNoteSave = p.failNoteSave;
+        if (typeof p.slowMailMs === "number") mockState.slowMailMs = p.slowMailMs;
+        if (typeof p.holdUnlock === "boolean") mockState.holdUnlock = p.holdUnlock;
+        if (typeof p.failKnowledge === "boolean") mockState.failKnowledge = p.failKnowledge;
+        if (p.releaseUnlock && mockState.heldUnlock) {
+          const fin = mockState.heldUnlock;
+          mockState.heldUnlock = null;
+          fin();
+        }
         jsonRes(res, { ok: true });
       });
       return;
@@ -3957,6 +4045,44 @@ async function runLockScreenProbe({ chromeBin, opts }) {
         retry_after_seconds: p.id === "prof-1" ? rem : 0,
       }));
     };
+    mockState.reqCounts[reqUrl] = (mockState.reqCounts[reqUrl] || 0) + 1;
+    if (reqUrl === "/__lock_probe/counts") {
+      jsonRes(res, { ok: true, counts: mockState.reqCounts });
+      return;
+    }
+    if (reqUrl === "/knowledge" && mockState.failKnowledge && mockState.unlocked) {
+      // v0.45 Brain failure: the knowledge store does not answer after an accepted PIN.
+      jsonRes(res, { ok: false, error: "store unavailable" }, 500);
+      return;
+    }
+    if (reqUrl === "/__lock_probe/telemetry") {
+      jsonRes(res, { ok: true, events: mockState.telemetry });
+      return;
+    }
+    if (reqUrl === "/telemetry/event" && req.method === "POST") {
+      let b = "";
+      req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        try { mockState.telemetry.push(JSON.parse(b || "{}")); } catch {}
+        jsonRes(res, { ok: true });
+      });
+      return;
+    }
+    if (reqUrl === "/mail/status") {
+      // v0.45: real indexing counts while the slow mail mode runs (the Mail row and the chip show them).
+      const total = mockState.slowMailMs > 0 ? 40 : 0;
+      if (total) mockState.mailIndexDone = Math.min(39, mockState.mailIndexDone + 6);
+      jsonRes(res, { ok: true, unlocked: mockState.unlocked, processing_total: total, processing_done: total ? mockState.mailIndexDone : 0 });
+      return;
+    }
+    if (reqUrl === "/mail/lane" && mockState.slowMailMs > 0 && mockState.unlocked) {
+      const delay = mockState.slowMailMs;
+      setTimeout(() => {
+        mockState.mailIndexDone = 0;
+        jsonRes(res, { ok: true, unlocked: true, messages: [{ id: "mail-1", subject: "Payroll Wire Transfer", from_addr: "payroll@corp.example", snippet: "Confidential salary", received_at: nowSec }], total: 1 });
+      }, delay);
+      return;
+    }
     if (reqUrl === "/health") {
       const pList = buildProfiles();
       jsonRes(res, {
@@ -4048,18 +4174,40 @@ async function runLockScreenProbe({ chromeBin, opts }) {
         const pid = parsed.profile_id || "prof-1";
         res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
         const okPin = (pid === "prof-1" && parsed.pin === "123456") || (pid === "prof-2" && parsed.pin === "654321");
+        const w = (o) => { try { res.write(`data: ${JSON.stringify(o)}\n\n`); } catch {} };
+        w({ step: "vault", status: "running", detail: "verifying_pin" });
         if (okPin) {
-          mockState.unlocked = true;
-          mockState.activeProfileId = pid;
-          mockState.lockReason = null;
-          mockState.lockedAt = null;
-          mockState.wrongAttempts = 0;
-          mockState.lockoutUntil = 0;
-          mockState.failNoteSave = false;
-          const pList = buildProfiles();
-          const unlockMs = Number((performance.now() - t0 + 3.2).toFixed(2));
-          res.write(`data: ${JSON.stringify({ done: true, ok: true, unlock_to_ready_ms: unlockMs, profiles: pList, active_profile_id: pid, unlocked: true, active_profile: pList.find((x) => x.id === pid) })}\n\n`);
-        } else {
+          // v0.45: the real step stream (vault, store, mail), then the reply (optionally held by the probe).
+          const finish = () => {
+            if (res.writableEnded) return;
+            mockState.unlocked = true;
+            mockState.activeProfileId = pid;
+            mockState.lockReason = null;
+            mockState.lockedAt = null;
+            mockState.wrongAttempts = 0;
+            mockState.lockoutUntil = 0;
+            mockState.failNoteSave = false;
+            const pList = buildProfiles();
+            w({ step: "mail", status: "running", detail: "opening_mail_db" });
+            const unlockMs = Number((performance.now() - t0 + 3.2).toFixed(2));
+            w({ done: true, ok: true, unlock_to_ready_ms: unlockMs, profiles: pList, active_profile_id: pid, unlocked: true, active_profile: pList.find((x) => x.id === pid) });
+            res.end();
+          };
+          setTimeout(() => {
+            w({ step: "vault", status: "running", detail: "decrypting_bundle" });
+            setTimeout(() => {
+              w({ step: "vault", status: "done" });
+              w({ step: "store", status: "running", detail: "opening_store" });
+              setTimeout(() => {
+                w({ step: "store", status: "done" });
+                if (mockState.holdUnlock) mockState.heldUnlock = finish;
+                else finish();
+              }, 60);
+            }, 60);
+          }, 60);
+          return;
+        }
+        {
           mockState.wrongAttempts += 1;
           if (mockState.wrongAttempts >= 2) {
             mockState.lockoutUntil = Date.now() + 1800;
@@ -4294,7 +4442,12 @@ async function runLockScreenProbe({ chromeBin, opts }) {
             return { available: true, enrolled: p === "prof-1", kind: "touch_id", reason: "" };
           }
           // The real host rejects on cancel; it never resolves with a PIN-less object.
-          if (cmd === "device_unlock") { window.__lp.bioCalls += 1; throw "device_auth_cancelled"; }
+          if (cmd === "device_unlock") {
+            window.__lp.bioCalls += 1;
+            // v0.45: the probe can accept the OS prompt (Touch ID path) after a short wait.
+            if (window.__lp.bioAccept) { await new Promise((r) => setTimeout(r, 250)); return "123456"; }
+            throw "device_auth_cancelled";
+          }
           if (cmd === "lock_monitor_config_set" || cmd === "lock_monitor_config_get") return args?.config ?? {};
           if (cmd === "lock_app") {
             const reason = args?.reason || "manual";
@@ -4610,9 +4763,297 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       return { lockedA, bioAbsentForProf2, bioAfterSwitch, autoPromptOnMove, oncePerLock, pinFocusedAfterCancel, unlockedA, lockedB, bioOnAutolock, digitDoesNotPrompt, autoPromptOnAutolockMove, unlockedB };
     })()`);
 
+    // 3d. v0.45 Direction A: streamed steps on the lock screen. Wrong PIN returns to the field (disc unlit), then a
+    // PIN unlock with a slow mail lane: frames of the progress block (rows, status line, disc fill), the hand-off
+    // before mail finishes, the shell chip streaming mail and fading, and the client telemetry (counts and times).
+    const lockStreamFn = `async (reason, token) => {
+      const waitFor = async (fn, ms = 2400) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await new Promise((r) => setTimeout(r, 20)); } return Boolean(fn()); };
+      window.__lp.emitTauri("lock-imminent", { reason, token, budget_ms: 800 });
+      await waitFor(() => !document.getElementById("region-lock")?.classList.contains("hidden"));
+      await waitFor(() => { const x = document.getElementById("lock-pin-input"); return Boolean(x && !x.disabled); });
+      await new Promise((r) => setTimeout(r, 120));
+    }`;
+    const sampleUnlockFn = `async (start) => {
+      const frames = [];
+      const t0 = performance.now();
+      start();
+      let successAt = null, hiddenAt = null, chipAt = null, chipText = "", chipCount = false;
+      for (let i = 0; i < 500; i++) {
+        const panel = document.getElementById("lock-panel");
+        const prog = document.getElementById("lock-progress");
+        const disc = document.getElementById("lock-disc");
+        const t = Number((performance.now() - t0).toFixed(1));
+        if (panel?.classList.contains("is-progress")) {
+          frames.push({
+            t,
+            share: Number(prog?.dataset.share || 0),
+            fill: Number(disc?.dataset.fill || 0),
+            rows: Array.from(document.querySelectorAll("#lock-steps .unlock-step")).map((li) => li.dataset.step + ":" + li.dataset.status),
+            dets: Array.from(document.querySelectorAll("#lock-steps .unlock-step-detail")).map((el) => el.textContent || ""),
+            status: document.getElementById("lock-status")?.textContent?.trim() || "",
+            focusPanel: document.activeElement === panel,
+            busy: panel.getAttribute("aria-busy"),
+            formHidden: getComputedStyle(document.getElementById("lock-pin-form")).visibility === "hidden",
+          });
+        }
+        if (successAt === null && panel?.classList.contains("is-success")) successAt = t;
+        if (hiddenAt === null && document.getElementById("region-lock")?.classList.contains("hidden")) hiddenAt = t;
+        const chip = document.getElementById("unlock-tail-chip");
+        if (chip && chipAt === null) { chipAt = t; }
+        if (chip) { chipText = chip.textContent.replace(/\\s+/g, " ").trim(); if (/\\d+\\/40/.test(chipText)) chipCount = true; }
+        if (hiddenAt !== null && (chipAt === null ? t - hiddenAt > 300 : !chip)) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return { frames, successAt, hiddenAt, chipAt, chipText, chipCount, chipGone: !document.getElementById("unlock-tail-chip") };
+    }`;
+    await fetch(`${baseUrl}/__lock_probe/mode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slowMailMs: 2600 }) });
+    const streamRes = await evalJs(`(async () => {
+      const lockStream = ${lockStreamFn};
+      const sample = ${sampleUnlockFn};
+      await lockStream("inactivity", "stream-1");
+      // Wrong PIN: field back, one shake, disc fades to unlit, focus on the field.
+      const pinW = document.getElementById("lock-pin-input");
+      pinW.value = "000000";
+      pinW.dispatchEvent(new Event("input", { bubbles: true }));
+      let sawProgressOnWrong = false;
+      for (let i = 0; i < 100; i++) {
+        if (document.querySelector("#lock-panel.is-progress")) sawProgressOnWrong = true;
+        if (document.querySelector("#lock-panel.unlock-panel--return")) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const wrongPanel = document.getElementById("lock-panel");
+      const wrong = {
+        sawProgressOnWrong,
+        returned: Boolean(wrongPanel?.classList.contains("unlock-panel--return")) && !wrongPanel?.classList.contains("is-progress"),
+        shake: Boolean(document.getElementById("lock-pin-input")?.classList.contains("shake")),
+        discUnlit: Number(document.getElementById("lock-disc")?.dataset.fill ?? "0") === 0,
+        fieldFocused: document.activeElement?.id === "lock-pin-input",
+        feedbackErr: (document.getElementById("lock-feedback")?.className || "").includes("is-error"),
+      };
+      await new Promise((r) => setTimeout(r, 200));
+      const run = await sample(() => {
+        const el = document.getElementById("lock-pin-input");
+        el.value = "123456";
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return { wrong, run, announce: document.getElementById("unlock-announce")?.getAttribute("aria-live") || "" };
+    })()`);
+    await fetch(`${baseUrl}/__lock_probe/mode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slowMailMs: 0 }) });
+    const telemetryRes = await (await fetch(`${baseUrl}/__lock_probe/telemetry`)).json();
+    const handoffEvents = (telemetryRes.events || []).filter((e) => e.event_name === "unlock_handoff");
+    // Touch ID / Windows Hello accept: the same progress block streams (vault row waits for the OS prompt).
+    const bioStreamRes = await evalJs(`(async () => {
+      const lockStream = ${lockStreamFn};
+      const sample = ${sampleUnlockFn};
+      await lockStream("inactivity", "stream-bio");
+      for (let i = 0; i < 60 && !document.getElementById("lock-bio-btn"); i++) await new Promise((r) => setTimeout(r, 25));
+      window.__lp.bioAccept = true;
+      const run = await sample(() => document.getElementById("lock-bio-btn")?.click());
+      window.__lp.bioAccept = false;
+      return run;
+    })()`);
+    // Reduced motion: no movement, the disc redraws once per real event (drawn fill equals the settled share), the
+    // status still streams, success and the app in the same frame.
+    await client.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    const reducedStreamRes = await evalJs(`(async () => {
+      const lockStream = ${lockStreamFn};
+      const sample = ${sampleUnlockFn};
+      await lockStream("inactivity", "stream-rm");
+      const run = await sample(() => {
+        const el = document.getElementById("lock-pin-input");
+        el.value = "123456";
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return run;
+    })()`);
+    await client.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+    const mode = (body) => fetch(`${baseUrl}/__lock_probe/mode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const counts = async () => (await (await fetch(`${baseUrl}/__lock_probe/counts`)).json()).counts;
+    const sumPrefix = (c, pre) => Object.entries(c).filter(([k]) => k.startsWith(pre)).reduce((a, [, v]) => a + v, 0);
+
+    // 3e. Required Brain row fails (the knowledge store does not answer after an accepted PIN): the panel stays,
+    // the row shows failed, Try again is offered, no shake, the vault stays unlocked. Try again re-runs only the
+    // Brain task and hands off once it succeeds.
+    await evalJs(`(${lockStreamFn})("inactivity", "brain-fail")`);
+    await mode({ failKnowledge: true });
+    const brainFail1 = await evalJs(`(async () => {
+      const waitFor = async (fn, ms = 4000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await new Promise((r) => setTimeout(r, 20)); } return Boolean(fn()); };
+      const el = document.getElementById("lock-pin-input");
+      el.value = "123456";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      const retryShown = await waitFor(() => { const b = document.getElementById("lock-retry"); return Boolean(b && !b.hidden); });
+      await new Promise((r) => setTimeout(r, 300));
+      const row = (id) => document.querySelector('#lock-steps .unlock-step[data-step="' + id + '"]')?.dataset.status || "";
+      return {
+        retryShown,
+        panelStays: Boolean(document.querySelector("#lock-panel.is-progress")) && !document.getElementById("region-lock")?.classList.contains("hidden"),
+        brainFailed: row("brain") === "error",
+        vaultDone: row("vault") === "done",
+        noShake: !document.querySelector("#lock-panel .shake") && !document.querySelector("#lock-panel .unlock-feedback.is-error"),
+        statusSaysBrain: /Brain did not load/.test(document.getElementById("lock-status")?.textContent || ""),
+        retryFocused: document.activeElement?.id === "lock-retry-btn",
+      };
+    })()`);
+    const brainVaultUnlocked = (await (await fetch(`${baseUrl}/health`)).json()).profile?.unlocked === true;
+    await mode({ failKnowledge: false });
+    const c0 = await counts();
+    const brainFail2 = await evalJs(`(async () => {
+      const waitFor = async (fn, ms = 4000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await new Promise((r) => setTimeout(r, 20)); } return Boolean(fn()); };
+      document.getElementById("lock-retry-btn")?.click();
+      const brainDone = await waitFor(() => document.querySelector('#lock-steps .unlock-step[data-step="brain"]')?.dataset.status === "done", 3000);
+      return { brainDone };
+    })()`);
+    // Requests made by Try again up to the Brain row finishing (before the app lands and reloads its views).
+    const c1 = await counts();
+    const brainFail3 = await evalJs(`(async () => {
+      const waitFor = async (fn, ms = 4000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await new Promise((r) => setTimeout(r, 20)); } return Boolean(fn()); };
+      return { handedOff: await waitFor(() => document.getElementById("region-lock")?.classList.contains("hidden"), 4000) };
+    })()`);
+    const brainRetryRes = {
+      ...brainFail1,
+      vaultUnlockedOnServer: brainVaultUnlocked,
+      ...brainFail2,
+      ...brainFail3,
+      // Try again re-runs the Brain task only: the knowledge store is asked again, while the vault (no new
+      // /profile/unlock) and the mail, drives and digest tasks are not restarted. (News requests in the window come from
+      // the post-hand-off startup sync, not from the news row.)
+      retryOnlyBrain:
+        (c1["/knowledge"] || 0) > (c0["/knowledge"] || 0) &&
+        ["/profile/unlock", "/mail/lane", "/mail/accounts", "/digest"].every((k) => (c1[k] || 0) === (c0[k] || 0)) &&
+        sumPrefix(c1, "/drives") === sumPrefix(c0, "/drives"),
+    };
+
+    // 3f. Lock again while the shell chip still streams mail: the tail aborts, the chip disappears, the lock screen is
+    // clean, and the next unlock starts fresh rows (no stale "Indexing" detail from the old run).
+    await mode({ slowMailMs: 2600 });
+    const relockRes = await evalJs(`(async () => {
+      const waitFor = async (fn, ms = 4000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await new Promise((r) => setTimeout(r, 20)); } return Boolean(fn()); };
+      await (${lockStreamFn})("inactivity", "relock-a");
+      const el = document.getElementById("lock-pin-input");
+      el.value = "123456";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      const chipUp = await waitFor(() => Boolean(document.getElementById("unlock-tail-chip")), 4000);
+      await waitFor(() => /\\d+\\/40/.test(document.getElementById("unlock-tail-chip")?.textContent || ""), 1500);
+      const chipStreaming = /\\d+\\/40/.test(document.getElementById("unlock-tail-chip")?.textContent || "");
+      window.__lp.emitTauri("lock-imminent", { reason: "manual", token: "relock-b", budget_ms: 800 });
+      const relocked = await waitFor(() => !document.getElementById("region-lock")?.classList.contains("hidden"));
+      await new Promise((r) => setTimeout(r, 80));
+      const chipGoneAtLock = !document.getElementById("unlock-tail-chip");
+      const panel = document.getElementById("lock-panel");
+      const cleanLock = Boolean(panel) && !panel.classList.contains("is-progress") && !panel.classList.contains("is-success") && !document.getElementById("region-lock")?.classList.contains("is-leaving");
+      const noStaleDetail = !/indexing|\\d+\\/40/i.test(document.getElementById("lock-steps")?.textContent || "");
+      // Let the old mail lane reply land while locked: it must not revive the chip.
+      await new Promise((r) => setTimeout(r, 2800));
+      const chipStillGone = !document.getElementById("unlock-tail-chip");
+      return { chipUp, chipStreaming, relocked, chipGoneAtLock, cleanLock, noStaleDetail, chipStillGone };
+    })()`);
+    await mode({ slowMailMs: 0 });
+    const relockNext = await evalJs(`(async () => {
+      const sample = ${sampleUnlockFn};
+      return await sample(() => {
+        const el = document.getElementById("lock-pin-input");
+        el.value = "123456";
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    })()`);
+    const relockFirst = relockNext.frames?.[0];
+    const relockChecks = {
+      ...relockRes,
+      nextFreshRows: Boolean(relockFirst) && relockFirst.rows.join(",") === "vault:running,brain:pending,mail:pending,news:pending",
+      nextNoStaleIndexing: (relockNext.frames || []).every((f) => !f.dets.some((d) => /\d+\/40/.test(d))),
+      nextUnlocked: typeof relockNext.hiddenAt === "number",
+      // A chip may appear if mail is still busy, but only with this run's rows (no count from the aborted run).
+      nextChipFresh: !/\d+\/40/.test(relockNext.chipText || ""),
+    };
+
+    // 3g. Touch ID cancelled, then the PIN on the same lock: no shake on cancel, the field is back, the PIN works.
+    const bioCancelRes = await evalJs(`(async () => {
+      const waitFor = async (fn, ms = 3000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await new Promise((r) => setTimeout(r, 20)); } return Boolean(fn()); };
+      await (${lockStreamFn})("inactivity", "bio-cancel");
+      await waitFor(() => Boolean(document.getElementById("lock-bio-btn")));
+      window.__lp.bioAccept = false;
+      const calls0 = window.__lp.bioCalls;
+      document.getElementById("lock-bio-btn")?.click();
+      await waitFor(() => window.__lp.bioCalls > calls0);
+      const backToField = await waitFor(() => { const x = document.getElementById("lock-pin-input"); return Boolean(x && !x.disabled) && !document.querySelector("#lock-panel.is-progress"); });
+      await new Promise((r) => setTimeout(r, 60));
+      const noShakeOnCancel = !document.querySelector("#lock-pin-input.shake") && !document.querySelector("#lock-feedback.is-error");
+      const fieldFocused = document.activeElement?.id === "lock-pin-input";
+      const el = document.getElementById("lock-pin-input");
+      el.value = "123456";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      const pinUnlocked = await waitFor(() => document.getElementById("region-lock")?.classList.contains("hidden"), 4000);
+      return { backToField, noShakeOnCancel, fieldFocused, pinUnlocked };
+    })()`);
+
+    const summarize = (r) => {
+      const fr = r.frames || [];
+      const fills = fr.map((f) => f.fill);
+      let monotonic = true;
+      for (let i = 1; i < fills.length; i++) if (fills[i] + 0.002 < fills[i - 1]) monotonic = false;
+      const shares = [...new Set(fr.map((f) => f.share))];
+      return {
+        frames: fr.length,
+        streamedFrame: fr.some((f) => f.rows.length === 4 && f.rows.some((x) => x.endsWith(":running")) && f.status.length > 0),
+        rowsOrder: fr[0]?.rows.map((x) => x.split(":")[0]).join(",") || "",
+        statusLines: [...new Set(fr.map((f) => f.status))].slice(0, 8),
+        shares,
+        fillMax: fills.length ? Math.max(...fills) : 0,
+        fillMonotonic: monotonic,
+        focusPanel: fr.some((f) => f.focusPanel && f.busy === "true"),
+        formHidden: fr.some((f) => f.formHidden),
+        handoffMs: r.successAt,
+        appVisibleMs: r.hiddenAt,
+        chipAt: r.chipAt,
+        chipText: r.chipText,
+        chipCount: r.chipCount,
+        chipGone: r.chipGone,
+        fillEqualsShare: fr.length > 0 && fr.every((f) => Math.abs(f.fill - f.share) < 0.011 || f.fill === 1),
+        lastProgressFrameMs: fr.length ? fr[fr.length - 1].t : null,
+      };
+    };
+    const streamSummary = summarize(streamRes.run);
+    const bioSummary = summarize(bioStreamRes);
+    const reducedSummary = summarize(reducedStreamRes);
+    const streamChecks = {
+      wrongShowedProgress: streamRes.wrong.sawProgressOnWrong,
+      wrongReturned: streamRes.wrong.returned,
+      wrongShake: streamRes.wrong.shake,
+      wrongDiscUnlit: streamRes.wrong.discUnlit,
+      wrongFieldFocused: streamRes.wrong.fieldFocused,
+      streamedFrame: streamSummary.streamedFrame,
+      rowsOrder: streamSummary.rowsOrder === "vault,brain,mail,news",
+      formCrossFaded: streamSummary.formHidden,
+      focusPanelBusy: streamSummary.focusPanel,
+      fillProgression: streamSummary.fillMonotonic && streamSummary.shares.some((x) => x >= 0.6) && streamSummary.shares.length >= 2,
+      handoffBeforeMail: typeof streamSummary.handoffMs === "number" && streamSummary.handoffMs < 2600,
+      chipAfterHandoff: typeof streamSummary.chipAt === "number" && /mail/i.test(streamSummary.chipText),
+      chipStreamsCount: streamSummary.chipCount,
+      chipFades: streamSummary.chipGone,
+      oneLiveRegion: streamRes.announce === "polite",
+      telemetryHandoff: handoffEvents.some((e) => typeof e.metrics?.unlock_handoff_ms === "number" && Number(e.metrics?.unlock_optional_pending) >= 1),
+      bioStreamed: bioSummary.streamedFrame && typeof bioSummary.appVisibleMs === "number",
+      reducedStreamed: reducedSummary.streamedFrame,
+      reducedNoEasing: reducedSummary.fillEqualsShare,
+      // Success and the app in the same frame: no success transition between the last progress frame and the app.
+      reducedSameFrame: typeof reducedSummary.appVisibleMs === "number" && typeof reducedSummary.lastProgressFrameMs === "number" && reducedSummary.appVisibleMs - reducedSummary.lastProgressFrameMs < 120,
+      ...Object.fromEntries(Object.entries(brainRetryRes).map(([k, v]) => ["brain_" + k, Boolean(v)])),
+      ...Object.fromEntries(Object.entries(relockChecks).map(([k, v]) => ["relock_" + k, Boolean(v)])),
+      ...Object.fromEntries(Object.entries(bioCancelRes).map(([k, v]) => ["bioCancel_" + k, Boolean(v)])),
+    };
+
     // 4. Layout matrix (desktop-1200 / mobile-390 x light / dark x ltr / rtl + reduced-motion) while locked
     await evalJs(`(() => { window.__lp.emitTauri("lock-imminent", { reason: "screen_lock", token: "sl-1", budget_ms: 800 }); })()`);
     await sleep(60);
+    // v0.45: hold the unlock reply after `store done`, so the matrix also captures a streamed-steps frame.
+    await fetch(`${baseUrl}/__lock_probe/mode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ holdUnlock: true }) });
+    await evalJs(`(async () => {
+      for (let i = 0; i < 60; i++) { const x = document.getElementById("lock-pin-input"); if (x && !x.disabled) break; await new Promise((r) => setTimeout(r, 25)); }
+      const el = document.getElementById("lock-pin-input");
+      el.value = "123456";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      for (let i = 0; i < 80 && !document.querySelector("#lock-panel.is-progress"); i++) await new Promise((r) => setTimeout(r, 20));
+    })()`);
     const matrixResults = [];
     for (const vp of [{ name: "desktop-1200", w: 1200, h: 800 }, { name: "mobile-390", w: 390, h: 844 }]) {
       await client.send("Emulation.setDeviceMetricsOverride", { width: vp.w, height: vp.h, deviceScaleFactor: 1, mobile: vp.w < 600 });
@@ -4632,16 +5073,30 @@ async function runLockScreenProbe({ chromeBin, opts }) {
             const card = document.getElementById("lock-card");
             const r = card?.getBoundingClientRect();
             const pin = document.getElementById("lock-pin-input");
+            const prog = document.getElementById("lock-progress");
+            const disc = document.getElementById("lock-disc")?.getBoundingClientRect();
+            const row = document.querySelector('#lock-steps .unlock-step[data-step="vault"]');
+            const lbl = row?.querySelector(".unlock-step-label")?.getBoundingClientRect();
+            const det = row?.querySelector(".unlock-step-detail")?.getBoundingClientRect();
+            const pr = prog?.getBoundingClientRect();
             return {
               overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
               cardFits: Boolean(r && r.left >= 0 && r.right <= ${vp.w} + 1),
               reducedDurZero: getComputedStyle(host).getPropertyValue("--dur-2").trim() === "0ms" || getComputedStyle(pin).animationName === "none",
+              streamFrame: Boolean(document.querySelector("#lock-panel.is-progress")) && document.querySelectorAll("#lock-steps .unlock-step").length === 4 && (document.getElementById("lock-status")?.textContent?.trim().length ?? 0) > 0,
+              discShown: Boolean(disc && disc.width >= 70 && disc.width <= 80),
+              progressFits: Boolean(pr && r && pr.left >= r.left - 1 && pr.right <= r.right + 1),
+              rtlMirrored: ${JSON.stringify(dir)} === "rtl" ? Boolean(lbl && det && det.left < lbl.left) : Boolean(lbl && det && det.left > lbl.left),
             };
           })()`);
-          matrixResults.push({ vp: vp.name, theme, dir, ok: m.overflowX <= 0 && m.cardFits && m.reducedDurZero, ...m });
+          matrixResults.push({ vp: vp.name, theme, dir, ok: m.overflowX <= 0 && m.cardFits && m.reducedDurZero && m.streamFrame && m.discShown && m.progressFits && m.rtlMirrored, ...m });
         }
       }
     }
+
+    // Release the held unlock (the app opens) before the cold start.
+    await fetch(`${baseUrl}/__lock_probe/mode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ holdUnlock: false, releaseUnlock: true }) });
+    await evalJs(`(async () => { for (let i = 0; i < 150 && !document.getElementById("region-lock")?.classList.contains("hidden"); i++) await new Promise((r) => setTimeout(r, 20)); document.documentElement.setAttribute("dir", "ltr"); })()`);
 
     // 5. Cold start with profiles -> startup lock -> guest session (no saved convs, ephemeral cleanup) + zero-profile unchanged
     await fetch(`${baseUrl}/__lock_probe/mode`, {
@@ -4699,6 +5154,43 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       await new Promise((r) => setTimeout(r, 60));
       const deletedAfterReturn = window.__lp.invokes.some((x) => x.cmd === "delete_ephemeral_conversations");
       return { startupLocked, bioOnStartup, startupNoPromptOnFocus, startupPromptOnMove, guestSavedHidden, guestHomePanel, guestHomeBio, ephemCreated, deletedAfterReturn };
+    })()`);
+
+    // 5b. v0.45 inline variant: guest Home card unlock streams into the compact disc (no glass overlay), then the
+    // panel plays the success and the Home lands unlocked.
+    await client.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+    await fetch(`${baseUrl}/__lock_probe/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hasProfiles: true, unlocked: false, lockReason: "startup" }),
+    });
+    await client.navigateAndWait(`${baseUrl}/`);
+    const inlineRes = await evalJs(`(async () => {
+      const waitFor = async (fn, ms = 3000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await new Promise((r) => setTimeout(r, 20)); } return Boolean(fn()); };
+      await waitFor(() => document.getElementById("lock-guest-btn") && !document.getElementById("lock-guest-btn").disabled);
+      document.getElementById("lock-guest-btn")?.click();
+      await waitFor(() => Boolean(document.getElementById("start-unlock-pin-input")));
+      document.querySelector('#start-unlock-panel [data-unlock-select-profile="prof-1"]')?.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const el = document.getElementById("start-unlock-pin-input");
+      if (!el) return { started: false };
+      el.value = "123456";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      let progress = false, smallDisc = false, statusText = "", sawSuccess = false, noOverlay = true;
+      for (let i = 0; i < 200; i++) {
+        const panel = document.getElementById("start-unlock-panel");
+        if (document.getElementById("post-unlock-glass-overlay") || document.querySelector(".glass-load-backdrop")) noOverlay = false;
+        if (panel?.classList.contains("is-progress")) {
+          progress = true;
+          const r = document.getElementById("start-unlock-disc")?.getBoundingClientRect();
+          if (r && r.width >= 28 && r.width <= 32) smallDisc = true;
+          statusText = document.getElementById("start-unlock-status")?.textContent?.trim() || statusText;
+        }
+        if (panel?.classList.contains("is-success")) sawSuccess = true;
+        if (!panel && progress) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return { started: true, progress, smallDisc, statusStreamed: statusText.length > 0, sawSuccess, noOverlay, homeUnlocked: !document.getElementById("start-unlock-panel") };
     })()`);
 
     await fetch(`${baseUrl}/__lock_probe/mode`, {
@@ -4763,6 +5255,8 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       coldGuestRes.deletedAfterReturn &&
       zeroProfRes.lockHidden &&
       zeroProfRes.onboardingVisible &&
+      Object.values(streamChecks).every(Boolean) &&
+      Object.values(inlineRes).every(Boolean) &&
       cspViolations.length === 0;
 
     return {
@@ -4770,7 +5264,17 @@ async function runLockScreenProbe({ chromeBin, opts }) {
       performance: {
         lockPaintMs: manualRes.paintMs,
         unlockToReadyClientMs: pinLockoutRestoreRes.unlockToReadyClientMs,
+        // v0.45: submit to hand-off (check shown) and to app visible, slow-mail run; telemetry `unlock_handoff_ms`.
+        unlockHandoffMs: streamSummary.handoffMs,
+        unlockAppVisibleMs: streamSummary.appVisibleMs,
+        telemetryUnlockHandoffMs: handoffEvents.map((e) => e.metrics?.unlock_handoff_ms),
+        telemetryOptionalPending: handoffEvents.map((e) => e.metrics?.unlock_optional_pending),
       },
+      streamChecks,
+      inlineRes,
+      streamSummary,
+      bioSummary,
+      reducedSummary,
       manualRes,
       pinLockoutRestoreRes,
       warningNoteSwitchRes,
@@ -5333,7 +5837,7 @@ async function runHistorySuggestProbe({ chromeBin }) {
     ];
     const tabsByConv = { "conv-1": [{ id: "tab-1", conversation_id: "conv-1", position: 0, url: "https://github.com/satz/issues", title: "Satz issues", is_open: true, created_at: ${JSON.stringify(nowIso)}, kind: "site" }] };
     window.__hp = { invokes: [], errors: [], cspViolations: [] };
-    window.addEventListener("error", (e) => window.__hp.errors.push(String(e.message || "error")));
+    window.addEventListener("error", (e) => window.__hp.errors.push(String(e.message || "error") + (e.error && e.error.stack ? " @ " + String(e.error.stack).split(String.fromCharCode(10)).slice(1, 4).join(" | ") : "")));
     window.addEventListener("securitypolicyviolation", (e) => window.__hp.cspViolations.push(e.violatedDirective));
     window.__hp.emitTauri = (ev, pl) => { for (const h of listeners.get(ev) || []) { const en = cbs.get(h); if (en && typeof en.fn === "function") en.fn({ event: ev, payload: pl }); } };
     window.__TAURI_INTERNALS__ = {
@@ -5712,6 +6216,32 @@ async function runHistorySuggestProbe({ chromeBin }) {
       return { inGuest, guestEmpty, historyRows };
     })()`);
     const callsGuest = await getCalls();
+
+    // ---- 7. Settings > History right after unlock (0.7.11, err-history-settings-false-locked) ----
+    // On a fresh unlocked page the history settings are not loaded yet; the section must load them itself
+    // and must never show the "Unlock a profile" text while the profile is unlocked.
+    await setMock({ unlocked: true, lockedPhase: false });
+    await client.navigateAndWait(`${baseUrl}/`);
+    const settingsHistRes = await evalJs(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const until = async (fn, ms = 4000) => { const t0 = performance.now(); while (performance.now() - t0 < ms) { try { if (fn()) return true; } catch {} await sleep(20); } return false; };
+      await until(() => document.getElementById("rail-open-knowledge-btn"));
+      document.getElementById("rail-open-knowledge-btn")?.click();
+      await until(() => document.querySelector('[data-tab-id="settings-manual"]'));
+      document.querySelector('[data-tab-id="settings-manual"]')?.click();
+      await until(() => document.querySelector('[data-settings-accordion="history"]'));
+      const acc = document.getElementById("settings-history-acc");
+      if (!acc || !acc.offsetParent) document.querySelector('[data-settings-accordion="history"]')?.click();
+      const states = new Set();
+      const loaded = await until(() => {
+        const box = document.getElementById("settings-history-acc");
+        if (!box) return false;
+        const st = box.querySelector("[data-history-state]")?.getAttribute("data-history-state") || "";
+        if (st) states.add(st);
+        return !st && box.querySelector("input, select");
+      }, 5000);
+      return { loaded, sawLocked: states.has("locked"), states: [...states] };
+    })()`);
     const pageErrors = await evalJs(`([...(window.__hp?.errors || []), ...(window.__hp?.cspViolations || [])])`);
 
     const p95 = (arr) => { const v = arr.filter((x) => typeof x === "number").sort((a, b) => a - b); if (!v.length) return null; return Number(v[Math.min(v.length - 1, Math.ceil(v.length * 0.95) - 1)].toFixed(2)); };
@@ -5764,6 +6294,7 @@ async function runHistorySuggestProbe({ chromeBin }) {
       guestEmptyState: guestRes.inGuest && guestRes.guestEmpty,
       guestNoHistoryRows: guestRes.historyRows === 0,
       guestNoRequests: callsGuest.afterLock === 0,
+      settingsHistoryLoadsWhenUnlocked: settingsHistRes.loaded && !settingsHistRes.sawLocked,
       perfTarget: perfSummary.keystroke_to_render_p95_ms !== null && perfSummary.keystroke_to_render_p95_ms < 60 && perfSummary.missing_live === 0,
       noPageErrors: pageErrors.length === 0,
     };
@@ -5775,7 +6306,7 @@ async function runHistorySuggestProbe({ chromeBin }) {
       perf: perfSummary,
       matrixCount: matrix.length,
       failedMatrix: matrix.filter((x) => !x.ok),
-      details: { cmd: { ...cmdRes, perf: undefined }, view: viewRes, off: offRes, reducedMotion, addr: { ...addrRes, perf: undefined }, lock: lockRes, guest: guestRes, lockedCalls: callsLocked.afterLock, guestCalls: callsGuest.afterLock },
+      details: { cmd: { ...cmdRes, perf: undefined }, view: viewRes, off: offRes, reducedMotion, addr: { ...addrRes, perf: undefined }, lock: lockRes, guest: guestRes, settingsHistory: settingsHistRes, lockedCalls: callsLocked.afterLock, guestCalls: callsGuest.afterLock },
       pageErrors,
     };
   } finally {

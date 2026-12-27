@@ -3973,6 +3973,9 @@ pub fn webview2_shortcut_for(key: u32, ctrl: bool, shift: bool, alt: bool) -> Op
         if ctrl && !shift && key == 0x4C {
             return Some("lock_satz"); // Ctrl+Alt+L
         }
+        if ctrl && !shift && key == 0x4E {
+            return Some("new_note"); // Ctrl+Alt+N
+        }
         return None;
     }
     if !ctrl {
@@ -4022,6 +4025,7 @@ pub fn should_focus_main_for_shortcut(action: &str) -> bool {
             | "toggle_brain"
             | "tab_chat"
             | "lock_satz"
+            | "new_note"
     )
 }
 
@@ -8386,6 +8390,46 @@ fn handle_bridge_connection(app: AppHandle, mut stream: TcpStream, port: u16, ex
         return;
     }
 
+    if method == "POST" && route_path == "/search/capture" {
+        // v0.44 Browser Search Capture: one hidden, private (cookie-free by default) results-page render.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(body_slice) else {
+            write_bridge_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": "invalid json"}));
+            return;
+        };
+        let raw_url = req_json.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let use_user_session = req_json
+            .get("use_user_session")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let timeout_ms = clamp_search_capture_timeout(req_json.get("timeout_ms").and_then(|v| v.as_u64()));
+        let rules = req_json.get("rules").cloned().unwrap_or_else(|| serde_json::json!({}));
+        let target = match search_capture_target_check(&raw_url, use_user_session) {
+            Ok(u) => u,
+            Err(err) => {
+                write_bridge_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"ok": false, "blocked": true, "status": "blocked", "error": err}),
+                );
+                return;
+            }
+        };
+        if let Err(err) = validate_bridge_public_http_url(target.as_str()) {
+            write_bridge_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &serde_json::json!({"ok": false, "blocked": true, "status": "blocked", "error": err}),
+            );
+            return;
+        }
+        let res = run_search_capture_impl(&app, target, &rules, use_user_session, timeout_ms);
+        write_bridge_json_response(&mut stream, 200, "OK", &res);
+        return;
+    }
+
     if method == "GET" && route_path == "/notifications/settings" {
         let db = app.state::<DbState>();
         let hub = app.state::<NotificationHub>();
@@ -8730,6 +8774,233 @@ pub fn navigate_and_run_shop_capture_impl(
     }
 
     Ok(cap)
+}
+
+// ---------------------------------------------------------------------------
+// v0.44 Browser Search Capture (dev/docs/DECISION_v0.44_browser_search_capture.md)
+// ---------------------------------------------------------------------------
+
+const SEARCH_CAPTURE_JS: &str = include_str!("search_capture.js");
+
+/// Engine results hosts the sidecar may render. Defense in depth: the sidecar builds the URL from its own rule data.
+pub const SEARCH_CAPTURE_HOSTS: &[&str] = &[
+    "html.duckduckgo.com",
+    "duckduckgo.com",
+    "www.google.com",
+    "www.bing.com",
+    "search.brave.com",
+    "www.startpage.com",
+    "www.ecosia.org",
+    "kagi.com",
+];
+/// D3: only Kagi may opt in to the user's real webview session.
+pub const SEARCH_CAPTURE_USER_SESSION_HOSTS: &[&str] = &["kagi.com"];
+pub const SEARCH_CAPTURE_DEFAULT_TIMEOUT_MS: u64 = 8_000;
+pub const SEARCH_CAPTURE_MIN_TIMEOUT_MS: u64 = 2_000;
+/// After `document.readyState == complete` with no results and no wall, wait this long before reporting `empty`.
+pub const SEARCH_CAPTURE_SETTLE_MS: u64 = 1_500;
+const SEARCH_CAPTURE_MAX_CONCURRENT: usize = 2;
+static SEARCH_CAPTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SEARCH_CAPTURE_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Hard timeout for one capture: default 8 s, never longer, never shorter than 2 s.
+pub fn clamp_search_capture_timeout(ms: Option<u64>) -> u64 {
+    ms.unwrap_or(SEARCH_CAPTURE_DEFAULT_TIMEOUT_MS)
+        .clamp(SEARCH_CAPTURE_MIN_TIMEOUT_MS, SEARCH_CAPTURE_DEFAULT_TIMEOUT_MS)
+}
+
+/// Accepts only `https://<allowlisted engine host>/...` without credentials or custom ports; the user session is
+/// only allowed for the Kagi host.
+pub fn search_capture_target_check(raw_url: &str, use_user_session: bool) -> Result<Url, String> {
+    let parsed = Url::parse(raw_url.trim()).map_err(|_| "invalid search capture url".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("search capture requires https".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return Err("search capture url must not carry credentials or a port".to_string());
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !SEARCH_CAPTURE_HOSTS.contains(&host.as_str()) {
+        return Err(format!("search capture host not allowed: {}", host));
+    }
+    if use_user_session && !SEARCH_CAPTURE_USER_SESSION_HOSTS.contains(&host.as_str()) {
+        return Err("the user session is only allowed for Kagi".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Decides when polling stops. `status` comes from the injected script: `ok`, `challenge`, `consent`, `login` or
+/// `pending`. Walls and results stop at once (wait-for-results instead of a fixed sleep).
+pub fn classify_search_capture_poll(
+    status: &str,
+    ready_complete: bool,
+    settled_ms: u64,
+    elapsed_ms: u64,
+    deadline_ms: u64,
+) -> Option<&'static str> {
+    match status {
+        "challenge" => return Some("challenge"),
+        "consent" => return Some("consent"),
+        "login" => return Some("login"),
+        "ok" => return Some("ok"),
+        _ => {}
+    }
+    if ready_complete && settled_ms >= SEARCH_CAPTURE_SETTLE_MS {
+        return Some("empty");
+    }
+    if elapsed_ms >= deadline_ms {
+        return Some("timeout");
+    }
+    None
+}
+
+/// The fixed read-only capture script with the selector data substituted as a re-serialized JSON literal. Rules
+/// that are not a JSON object become `{}`; nothing from the request is ever spliced in as code.
+pub fn build_search_capture_js(rules: &serde_json::Value, include_html: bool) -> String {
+    let clean = if rules.is_object() { rules.clone() } else { serde_json::json!({}) };
+    let rules_json = serde_json::to_string(&clean)
+        .unwrap_or_else(|_| "{}".to_string())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    SEARCH_CAPTURE_JS
+        .replace("__SATZ_SEARCH_INCLUDE_HTML__", if include_html { "true" } else { "false" })
+        .replace("__SATZ_SEARCH_RULES__", &rules_json)
+}
+
+struct SearchCaptureGuard {
+    webview: Option<tauri::Webview>,
+}
+
+impl Drop for SearchCaptureGuard {
+    fn drop(&mut self) {
+        if let Some(wv) = self.webview.take() {
+            let _ = wv.hide();
+            let _ = wv.close();
+        }
+        SEARCH_CAPTURE_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// G8: renders one engine results page in a separate child webview that is not a Satz tab (no DB row, never in
+/// the tab strip, never recorded in history), hidden and offscreen, never focused, closed on every exit path.
+/// D3: `incognito(true)` (macOS non-persistent `WKWebsiteDataStore`, Windows InPrivate WebView2) unless the sidecar
+/// asked for the Kagi user session.
+pub fn run_search_capture_impl(
+    app: &AppHandle,
+    target: Url,
+    rules: &serde_json::Value,
+    use_user_session: bool,
+    timeout_ms: u64,
+) -> serde_json::Value {
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    if SEARCH_CAPTURE_ACTIVE.fetch_add(1, Ordering::SeqCst) >= SEARCH_CAPTURE_MAX_CONCURRENT {
+        SEARCH_CAPTURE_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        return serde_json::json!({"ok": false, "status": "busy", "error": "search capture busy"});
+    }
+    let mut guard = SearchCaptureGuard { webview: None };
+    let Some(window) = app.get_window("main") else {
+        return serde_json::json!({"ok": false, "unavailable": true, "status": "unavailable"});
+    };
+    let seq = SEARCH_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let label = format!("search-capture-{}", seq);
+    let builder = WebviewBuilder::new(&label, WebviewUrl::External(target.clone()))
+        .incognito(!use_user_session)
+        .focused(false)
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
+    #[cfg(not(windows))]
+    let builder = builder.user_agent(default_browser_user_agent());
+    let builder = builder
+        .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+        .on_navigation(|u| u.scheme() == "https" || u.scheme() == "http");
+    match window.add_child(builder, LogicalPosition::new(-16000.0, -16000.0), LogicalSize::new(1280.0, 900.0)) {
+        Ok(wv) => {
+            let _ = wv.hide();
+            guard.webview = Some(wv);
+        }
+        Err(e) => {
+            return serde_json::json!({"ok": false, "status": "error", "error": e.to_string()});
+        }
+    }
+
+    let poll_js = build_search_capture_js(rules, false);
+    let mut final_status: &'static str = "timeout";
+    let mut last: serde_json::Value = serde_json::json!({});
+    let mut complete_since: Option<Instant> = None;
+    std::thread::sleep(Duration::from_millis(300));
+    loop {
+        let elapsed = started.elapsed().as_millis() as u64;
+        let mut status = String::from("pending");
+        let mut ready_complete = false;
+        if let Some(wv) = guard.webview.as_ref() {
+            if let Some(raw) = eval_webview_script_string(wv, &poll_js, Duration::from_millis(1500)) {
+                if let Some(val) = decode_webview_json_value(&raw) {
+                    status = val.get("status").and_then(|v| v.as_str()).unwrap_or("pending").to_string();
+                    ready_complete = val.get("ready_state").and_then(|v| v.as_str()) == Some("complete");
+                    last = val;
+                }
+            }
+        }
+        if ready_complete {
+            complete_since.get_or_insert_with(Instant::now);
+        } else {
+            complete_since = None;
+        }
+        let settled = complete_since.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+        let elapsed = elapsed.max(started.elapsed().as_millis() as u64);
+        if let Some(done) = classify_search_capture_poll(&status, ready_complete, settled, elapsed, timeout_ms) {
+            final_status = done;
+            break;
+        }
+        let rem = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        if rem == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300.min(rem)));
+    }
+
+    // One last read with the page HTML so the sidecar's own extractor (same selector data) can double-check walls.
+    let mut html = String::new();
+    if final_status != "timeout" || last.get("ready_state").is_some() {
+        if let Some(wv) = guard.webview.as_ref() {
+            let final_js = build_search_capture_js(rules, true);
+            if let Some(raw) = eval_webview_script_string(wv, &final_js, Duration::from_millis(2000)) {
+                if let Some(val) = decode_webview_json_value(&raw) {
+                    html = val.get("html").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let st = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(st, "challenge" | "consent" | "login") {
+                        final_status = match st {
+                            "challenge" => "challenge",
+                            "consent" => "consent",
+                            _ => "login",
+                        };
+                    }
+                    last = val;
+                }
+            }
+        }
+    }
+    drop(guard);
+
+    let final_url = last.get("href").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !final_url.is_empty() && validate_bridge_public_http_url(&final_url).is_err() {
+        return serde_json::json!({"ok": false, "blocked": true, "status": "blocked", "error": "capture left the public web"});
+    }
+    let items = if final_status == "ok" {
+        last.get("items").cloned().unwrap_or_else(|| serde_json::json!([]))
+    } else {
+        serde_json::json!([])
+    };
+    serde_json::json!({
+        "ok": matches!(final_status, "ok" | "empty"),
+        "status": final_status,
+        "final_url": final_url,
+        "title": last.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+        "items": items,
+        "html": html,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "private_session": !use_user_session,
+    })
 }
 
 pub fn start_webview_bridge(app: AppHandle, bridge_token: String) -> Option<String> {
@@ -10680,6 +10951,68 @@ mod tests {
     }
 
     #[test]
+    fn test_search_capture_target_check_allowlist_and_session_rule() {
+        assert!(search_capture_target_check("https://html.duckduckgo.com/html/?q=satz", false).is_ok());
+        assert!(search_capture_target_check("https://www.google.com/search?q=satz", false).is_ok());
+        assert!(search_capture_target_check("https://kagi.com/search?q=satz", true).is_ok());
+        // D3: the real session is Kagi only.
+        assert!(search_capture_target_check("https://www.google.com/search?q=satz", true).is_err());
+        assert!(search_capture_target_check("https://www.bing.com/search?q=satz", true).is_err());
+        // https only, allowlisted hosts only, no credentials or ports.
+        assert!(search_capture_target_check("http://www.bing.com/search?q=satz", false).is_err());
+        assert!(search_capture_target_check("https://example.org/search?q=satz", false).is_err());
+        assert!(search_capture_target_check("https://www.google.com.evil.test/search", false).is_err());
+        assert!(search_capture_target_check("https://user:pw@www.google.com/search", false).is_err());
+        assert!(search_capture_target_check("https://www.google.com:8443/search", false).is_err());
+        assert!(search_capture_target_check("file:///etc/passwd", false).is_err());
+    }
+
+    #[test]
+    fn test_search_capture_timeout_clamp_and_poll_classification() {
+        assert_eq!(clamp_search_capture_timeout(None), 8_000);
+        assert_eq!(clamp_search_capture_timeout(Some(60_000)), 8_000);
+        assert_eq!(clamp_search_capture_timeout(Some(10)), 2_000);
+        assert_eq!(clamp_search_capture_timeout(Some(5_000)), 5_000);
+        // Results or walls stop polling at once.
+        assert_eq!(classify_search_capture_poll("ok", false, 0, 300, 8_000), Some("ok"));
+        assert_eq!(classify_search_capture_poll("challenge", true, 0, 300, 8_000), Some("challenge"));
+        assert_eq!(classify_search_capture_poll("consent", false, 0, 300, 8_000), Some("consent"));
+        assert_eq!(classify_search_capture_poll("login", false, 0, 300, 8_000), Some("login"));
+        // Loaded with nothing to read: wait for the settle window, then report empty.
+        assert_eq!(classify_search_capture_poll("pending", true, 200, 900, 8_000), None);
+        assert_eq!(classify_search_capture_poll("pending", true, SEARCH_CAPTURE_SETTLE_MS, 2_400, 8_000), Some("empty"));
+        // Still loading at the hard deadline.
+        assert_eq!(classify_search_capture_poll("pending", false, 0, 7_999, 8_000), None);
+        assert_eq!(classify_search_capture_poll("pending", false, 0, 8_000, 8_000), Some("timeout"));
+        assert_eq!(classify_search_capture_poll("weird", false, 0, 9_000, 8_000), Some("timeout"));
+    }
+
+    #[test]
+    fn test_search_capture_script_is_read_only_and_rules_are_json_only() {
+        let rules = serde_json::json!({
+            "result": "div.result",
+            "title": "a.result__a\"); alert(1); //",
+            "walls": {"challenge": {"selectors": ["form#challenge-form"], "url": ["/sorry/"], "text": []}},
+        });
+        let js = build_search_capture_js(&rules, false);
+        assert!(!js.contains("__SATZ_SEARCH_RULES__"));
+        assert!(!js.contains("__SATZ_SEARCH_INCLUDE_HTML__"));
+        assert!(js.contains("})({\""), "rules must be substituted as a JSON object literal");
+        assert!(js.contains("\\\"); alert(1); //"), "quotes inside selector data stay escaped");
+        assert!(js.trim_end().ends_with(", false);"));
+        assert!(build_search_capture_js(&rules, true).trim_end().ends_with(", true);"));
+        // Non-object rules collapse to an empty object.
+        let js_bad = build_search_capture_js(&serde_json::json!("alert(1)"), false);
+        assert!(js_bad.contains("})({}, false);"));
+        // G3/G4: the capture engine never interacts with the page.
+        for forbidden in [".click(", ".submit(", "dispatchEvent", ".focus(", "location.assign", "location.href =", ".value =", "innerHTML =", "window.open", "fetch(", "XMLHttpRequest"] {
+            assert!(!js.contains(forbidden), "search capture script must not contain {}", forbidden);
+        }
+        let sep = build_search_capture_js(&serde_json::json!({"title": "a\u{2028}b"}), false);
+        assert!(!sep.contains('\u{2028}'));
+    }
+
+    #[test]
     fn test_shop_capture_script_is_read_only_and_escapes_origin() {
         let js = build_shop_capture_js("https://example.org\"); alert(1); //");
         assert!(!js.contains("__SATZ_SHOP_ORIGIN__"));
@@ -10914,6 +11247,10 @@ mod tests {
     #[test]
     fn test_ctrl_alt_l_accelerator_and_audible_fullscreen_visibility() {
         assert_eq!(webview2_shortcut_for(0x4C, true, false, true), Some("lock_satz"));
+        assert_eq!(webview2_shortcut_for(0x4E, true, false, true), Some("new_note"));
+        assert_eq!(webview2_shortcut_for(0x4E, false, false, true), None); // plain Alt+N stays with the page
+        assert_eq!(webview2_shortcut_for(0x4E, true, false, false), Some("new_conversation"));
+        assert!(should_focus_main_for_shortcut("new_note"));
         assert_eq!(webview2_shortcut_for(0x4C, true, true, true), None);
         assert_eq!(webview2_shortcut_for(0x4C, false, false, true), None);
         assert_eq!(webview2_shortcut_for(0x4D, true, false, true), None);

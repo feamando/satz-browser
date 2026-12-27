@@ -92,6 +92,24 @@ export function registerHistoryViewActions(actions: HistoryViewActions): void {
 // Settings data
 // ---------------------------------------------------------------------------
 
+/** Profile unlocked for history purposes. Some profile payloads carry only `active_profile_id`, not the object. */
+function isHistorySettingsProfileUnlocked(): boolean {
+  const prof = state.knowledge.profile;
+  const activeId = prof?.active_profile?.id ?? (prof as { active_profile_id?: string | null } | null | undefined)?.active_profile_id;
+  return Boolean(prof?.unlocked && activeId) && !isAppLocked();
+}
+
+let historySettingsLoadState: "idle" | "loading" | "failed" = "idle";
+
+/** Settings > History loads its own data (it is cleared on lock and profile switch) and re-renders once it lands. */
+async function ensureHistorySettingsLoaded(rerender: () => void): Promise<void> {
+  if (historySettingsLoadState === "loading" || state.historySettings) return;
+  historySettingsLoadState = "loading";
+  const s = await loadHistorySettings();
+  historySettingsLoadState = s ? "idle" : "failed";
+  rerender();
+}
+
 /** Load `GET /history/settings` into `state.historySettings` (null while locked, guest or flag off). */
 export async function loadHistorySettings(): Promise<HistorySettings | null> {
   if (isHistoryRequestBlocked()) {
@@ -761,11 +779,17 @@ export function renderHistorySettingsSectionHtml(
 ): string {
   if (!isHistoryV1Enabled()) return "";
   const s = state.historySettings;
-  const unlocked = Boolean(state.knowledge.profile?.unlocked && state.knowledge.profile?.active_profile) && !isAppLocked();
+  const unlocked = isHistorySettingsProfileUnlocked();
   const guest = isGuestSession();
   let body = "";
-  if (!unlocked || guest || !s) {
+  if (!unlocked || guest) {
     body = `<div id="settings-history-acc" class="section"><div class="muted" data-history-state="${guest ? "guest" : "locked"}">${escapeHtml(guest ? t("history.guest_empty") : t("settings.history.unlock_hint"))}</div></div>`;
+  } else if (!s) {
+    // Unlocked but not loaded yet (settings are dropped on every lock and profile switch): never claim "locked".
+    // bindHistorySettingsListeners starts the load and re-renders when it lands.
+    body = historySettingsLoadState === "failed"
+      ? `<div id="settings-history-acc" class="section"><div class="muted" data-history-state="load_failed">${escapeHtml(t("settings.history.load_failed"))}</div><button id="settings-history-retry" type="button" class="btn btn--s">${escapeHtml(t("common.retry"))}</button></div>`
+      : `<div id="settings-history-acc" class="section"><div class="muted" data-history-state="loading">${escapeHtml(t("common.loading"))}</div></div>`;
   } else {
     const engine = (SEARCH_ENGINE_IDS as readonly string[]).includes(s.search_engine) ? (s.search_engine as SearchEngineId) : "duckduckgo";
     const engineLabel = getSearchEngineLabel(engine);
@@ -792,6 +816,14 @@ export function renderHistorySettingsSectionHtml(
             ${SEARCH_ENGINE_IDS.map((id) => `<option value="${id}" ${engine === id ? "selected" : ""}>${escapeHtml(getSearchEngineLabel(id))}</option>`).join("")}
           </select>
         </div>
+        <div class="label">${escapeHtml(t("settings.history.agent_search_label"))}</div>
+        <div class="muted" data-agent-search-engine="${escapeHtml(engine)}">${escapeHtml(agentSearchLine(engine, Boolean(s.agent_kagi_session)))}</div>
+        ${
+          engine === "kagi"
+            ? `<label class="kb-tel-toggle"><input id="kb-history-agent-kagi" type="checkbox" ${s.agent_kagi_session ? "checked" : ""} /><span>${escapeHtml(t("settings.history.agent_kagi_toggle"))}</span></label>
+        <div class="muted">${escapeHtml(t("settings.history.agent_kagi_hint"))}</div>`
+            : ""
+        }
         <label class="kb-tel-toggle"><input id="kb-history-remote" type="checkbox" ${s.remote_suggest ? "checked" : ""} /><span>${escapeHtml(t("search.remote_toggle", { engine: engineLabel }))}</span></label>
         <div class="${s.remote_suggest ? "banner warn" : "muted"} history-remote-warning">${escapeHtml(t("search.remote_warning", { engine: engineLabel }))}</div>
         <div class="form-row">
@@ -813,6 +845,14 @@ export function renderHistorySettingsSectionHtml(
   });
 }
 
+/** v0.44: how agent web search uses the chosen engine (Settings > History; reused by onboarding `ob.privacy`). */
+export function agentSearchLine(engine: SearchEngineId, kagiSession: boolean): string {
+  if (engine === "kagi") {
+    return kagiSession ? t("settings.history.agent_search_line_kagi_login") : t("settings.history.agent_search_line_kagi_off");
+  }
+  return t("settings.history.agent_search_line", { engine: getSearchEngineLabel(engine) });
+}
+
 /** v0.42 `ob.import`: the Settings > History import of one detected source, reused by onboarding. */
 export async function importHistoryFromSource(sourceId: string): Promise<{ ok: boolean; message: string }> {
   const res = await sidecarHistoryImport({ source_id: sourceId });
@@ -829,6 +869,14 @@ function formatImportResult(res: { ok: boolean; imported?: { urls: number; visit
 /** Bind Settings > History controls; `rerender` repaints the Settings view. */
 export function bindHistorySettingsListeners(container: HTMLElement, rerender: () => void): void {
   if (!isHistoryV1Enabled()) return;
+  if (isHistorySettingsProfileUnlocked() && !isGuestSession() && !state.historySettings && historySettingsLoadState !== "loading") {
+    if (historySettingsLoadState !== "failed") void ensureHistorySettingsLoaded(rerender);
+    container.querySelector("#settings-history-retry")?.addEventListener("click", () => {
+      historySettingsLoadState = "idle";
+      void ensureHistorySettingsLoaded(rerender);
+      rerender();
+    });
+  }
   const save = async (patch: Partial<HistorySettings>) => {
     const next = await sidecarHistorySetSettings(patch);
     if (next) state.historySettings = next;
@@ -845,6 +893,7 @@ export function bindHistorySettingsListeners(container: HTMLElement, rerender: (
   bindToggle("#kb-history-suggest-queries", "suggest_queries");
   bindToggle("#kb-history-hide-sensitive", "hide_sensitive");
   bindToggle("#kb-history-remote", "remote_suggest");
+  bindToggle("#kb-history-agent-kagi", "agent_kagi_session");
   container.querySelector("#kb-history-retention")?.addEventListener("change", (e) => {
     void save({ retention_days: Number((e.target as HTMLSelectElement).value) });
   });
@@ -906,6 +955,7 @@ export function bindHistorySettingsListeners(container: HTMLElement, rerender: (
 export function resetHistoryViewForLock(): void {
   state.historyViewOpen = false;
   state.historySettings = null;
+  historySettingsLoadState = "idle";
   vm.items = [];
   vm.q = "";
   vm.host = "";

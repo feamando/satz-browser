@@ -18,6 +18,7 @@ import {
   biometricPromptDecision,
   bindUnlockPanel,
   consumeUnlockShake,
+  createUnlockProgressSteps,
   lockInteractionTrigger,
   parseLockoutSecondsFromError,
   playUnlockSuccess,
@@ -27,6 +28,7 @@ import {
   resetUnlockShake,
   stopUnlockLockoutTicker,
   syncUnlockLockoutTicker,
+  syncUnlockProgress,
   type BiometricTrigger,
 } from "./unlock_panel";
 
@@ -170,6 +172,7 @@ export function resetLockScreenRuntime(): void {
   lastBioStatusRefreshAt = 0;
   const host = typeof document !== "undefined" ? document.getElementById("region-lock") : null;
   host?.classList.remove("is-leaving", "lock-screen--enter");
+  host?.style.removeProperty("--unlock-leave-delay");
 }
 
 function applyUnlockFailure(res: {
@@ -218,13 +221,14 @@ async function runBiometricUnlock(profileId: string): Promise<void> {
  * Plays the shared unlock success transition on the lock screen (check, then the lock screen fades and scales
  * out). Called by the unlock flow right before `exitLockedState`; instant under reduced motion.
  */
-export async function playLockScreenUnlockSuccess(): Promise<void> {
+export async function playLockScreenUnlockSuccess(pending = 0): Promise<void> {
   if (typeof document === "undefined") return;
   const host = document.getElementById("region-lock");
   if (!host || host.classList.contains("hidden") || !document.getElementById(`${LOCK_PANEL_PREFIX}-panel`)) return;
   successPlaying = true;
   try {
-    await playUnlockSuccess(LOCK_PANEL_PREFIX, host);
+    // v0.45: check, disc dissolve (outer rings first), then the lock layer fades onto the app's dot grid.
+    await playUnlockSuccess(LOCK_PANEL_PREFIX, host, { pending });
   } finally {
     successPlaying = false;
   }
@@ -389,6 +393,12 @@ export function renderLockScreen(): void {
   }
   // The success transition owns the DOM until `exitLockedState` hides the host.
   if (successPlaying) return;
+  // v0.45: while the unlock streams, the progress block is patched in place (no re-render: focus, canvas and the
+  // cross-fade stay).
+  if (state.lock.unlocking && document.querySelector(`#${LOCK_PANEL_PREFIX}-panel.is-progress`)) {
+    syncUnlockProgress(LOCK_PANEL_PREFIX, state.unlockSteps, state.postUnlockLabel);
+    return;
+  }
 
   const firstPaint = host.classList.contains("hidden") || !document.getElementById(`${LOCK_PANEL_PREFIX}-panel`);
   if (firstPaint) {
@@ -446,6 +456,7 @@ export function renderLockScreen(): void {
     pinValue: prevPinVal,
     enter: firstPaint || panelEnterPending,
     showSwitch: true,
+    progress: state.unlockSteps.length > 0 ? state.unlockSteps : createUnlockProgressSteps(),
   });
 
   host.innerHTML = `
@@ -470,6 +481,8 @@ export function renderLockScreen(): void {
   `;
 
   paintLockScreenWordmark();
+  host.style.removeProperty("--unlock-leave-delay");
+  syncUnlockProgress(LOCK_PANEL_PREFIX, state.unlockSteps, state.postUnlockLabel);
   syncUnlockLockoutTicker(
     LOCK_PANEL_PREFIX,
     lockoutSecs > 0 ? state.lock.lockoutUntil : null,

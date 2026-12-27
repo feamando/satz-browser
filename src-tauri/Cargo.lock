@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "satz-browser"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "block2",
  "cpal",

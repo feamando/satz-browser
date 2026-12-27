@@ -343,6 +343,9 @@ export interface SettingsUiCard {
   kind:
     | "profile_create_card"
     | "profile_unlock_card"
+    | "device_unlock_card"
+    | "profile_photo_card"
+    | "shortcuts_card"
     | "google_oauth_connect_card"
     | "vault_secret_input_card"
     | "mail_account_card"
@@ -431,6 +434,8 @@ export interface ChatMessage {
   answer_meta?: AnswerMeta;
   cloud_private_disclosure?: CloudPrivateDisclosure;
   search_rewrites?: SearchRewriteEntry[];
+  /** v0.44: backends that served web_search this turn, e.g. "browser:duckduckgo", "brave", "ddgs". */
+  search_backends?: string[];
   routing_suggestions?: RoutingSuggestionItem[];
   tools_used?: string[];
   images?: ChatImageAttachment[];
@@ -1603,6 +1608,8 @@ export interface HistorySettings {
   hide_sensitive: boolean;
   search_engine: string;
   remote_suggest: boolean;
+  /** v0.44 D3: agent web search may use the user's Kagi login (default off). */
+  agent_kagi_session?: boolean;
   skipped?: string;
 }
 

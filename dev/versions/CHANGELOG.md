@@ -2,6 +2,68 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.11] - 2026-12-27
+### Added
+- **New note hotkey:** `Cmd+Option+N` (macOS) / `Ctrl+Alt+N` (Windows) opens Notes and starts a new note from anywhere, including while focus is inside a web page (native menu accelerator on macOS, WebView2 accelerator on Windows). It does nothing while locked and only opens the Notes unlock gate when no profile is unlocked.
+- **Browser search capture (`v0.44`, see [`NOTES_v0.44.md`](NOTES_v0.44.md) and [`DECISION_v0.44_browser_search_capture.md`](../docs/DECISION_v0.44_browser_search_capture.md)):** agent web search now renders your chosen search engine (Settings > History, DuckDuckGo by default) in a hidden, cookie-free tab and reads the results from the page, so no API key is needed.
+  - **Fallback order:** the Brave or Kagi API (when a key is set), then the basic `ddgs` fallback.
+  - **Kagi:** can use your logged-in session through a new opt-in toggle, off by default.
+  - **Guardrails:**
+    - stop at CAPTCHAs, consent and login walls, with a 10-minute backoff for that engine;
+    - runs only during an active request;
+    - one results page per query;
+    - never logs in, fills forms or accepts anything on your behalf;
+    - 30-minute cache;
+    - the same query scrubbing as API search;
+    - the capture tab is never shown and never takes focus.
+  - **In chat:** answers show "Searched with <engine> (private tab)".
+- **Touch ID / Windows Hello card in Settings chat:** asking to set up fingerprint or device unlock now shows a card. Depending on the profile state, it offers to unlock the profile first, explains that device unlock is unavailable, offers "Set up Touch ID / Windows Hello", or shows that it is on with a "Turn off" link. The card links to the device-unlock control in Settings > Profiles, and your PIN never passes through chat.
+
+- **Unlock animation (`v0.45`, see [`NOTES_v0.45.md`](NOTES_v0.45.md)):** after your PIN or Touch ID / Windows Hello, the Satz dither disc fills dot by dot as each real unlock step finishes, with a live list beneath it: Unlocking vault, Loading your notes and Brain, Opening your mail (with the indexing count), Catching up news. The disc then dissolves into the dotted canvas as the app appears.
+  - **Inline unlocks:** Home, first run, and the Mail, News, Drive and Notes gates show a compact disc with one status line; the old blurred overlay is gone.
+  - **Faster hand-off:** the app opens once the vault, notes and Brain are ready, plus up to 1.2 s for mail and news. Anything still loading continues in a small chip, and the For you feed no longer delays unlock.
+  - **Failures:**
+    - a failed notes or Brain step offers Try again for that step only;
+    - a wrong PIN shakes once;
+    - cancelling Touch ID returns to the PIN field.
+  - **Reduced motion:** shows the same steps without movement.
+- **Settings chat knows every setting:** profile photo, search engine and agent search, history, keyboard shortcuts, notifications and the rest, each with a card that opens the right place in Settings.
+  - **Gate:** a new release check (`scripts/settings_chat_coverage_check.py`) fails when a Settings section has no chat tool, card, keyword route or test prompt, so new settings cannot ship without it.
+  - **Model:** what the model is told it can do is generated from that map.
+  - **Typos:** requests like "add foingerprint to unlock" or "tuch id" still find the right card.
+  - **Model roles:** "use Mistral everywhere" now sets every model role.
+
+### Fixed
+- **Wrong app version:** Settings chat, telemetry and health checks reported `0.5.0` instead of the installed version. The shell now passes its real version to the sidecar, and the release gate fails if the two ever differ.
+- **Empty chat answers:** a stalled model reply was saved as a success with no text. Empty answers are retried once on the next effort tier, then shown as an error with Retry. A stalled stream ends cleanly after 25 to 90 s depending on effort.
+- **For you feed crash:** a SQLite error when the feed was built while other jobs used the store; it now reads under the store lock and falls back to the last good feed.
+- **Settings chat:**
+  - **Questions stopped changing settings:** for example, "is auto translate on for mail?" used to switch it on.
+  - **No more redundant unlock cards** for an already-unlocked profile.
+  - **The status summary names the real model:** it said "Planck local mode" with a cloud model selected.
+- **Settings > History:** said "Unlock a profile" while you were unlocked; it now loads its own settings after unlock and offers Retry if loading fails.
+- **Mail:**
+  - **Re-linking an account** no longer deletes its folders and messages.
+  - **Re-saving a message** no longer drops your labels, extracted details and actions.
+  - **A send that times out after the message was handed to the server** is never resent automatically; it says "may have been sent, check your Sent folder".
+  - **Sync reconnects after a timeout** instead of reusing a dead connection.
+  - **A removed account** no longer causes errors from a sync still running.
+- **Background jobs:**
+  - **Drive files** that return 401, 403, 404 or 410 back off (1 h, 6 h, 24 h, then weekly) instead of being retried every pass.
+  - **Bookmark indexing** backs off per site and skips sites that need a login.
+  - **Translation batches** retry and split on timeouts instead of failing whole.
+  - **Mail processing** caps heavy steps and records which step overran its time budget.
+- **Unlock edge cases:** Try again after a Brain failure retried every step, and a cancelled unlock could write into the next one; both fixed.
+- **Notes editor:** the active formatting chip in dark mode is readable.
+
+- **Settings chat promising a card that never appeared:** biometric requests no longer fall through to the generic profile list. A new guard checks Settings and News Settings replies that claim a card or button: it attaches the matching card, or removes the false claim (and any bare "Done.") and says honestly that no card was shown (`sidecar/satz_tools/claimed_card_guard.py`, `sidecar/satz_tools/fallback.py`).
+
+### Changed
+- **Developer pipeline:**
+  - **Stop hook:** it no longer blocks on errors in files another agent is still writing, but still blocks on breakage in files the session itself edited.
+  - **UI probes:** they bound every DevTools call, never leave headless Chrome running after being killed, and name the stuck step when they hang.
+  - **Postmortems:** every root cause from this release is recorded in `dev/agents/evals/error_log.jsonl`.
+
 ## [0.7.10] - 2026-12-26
 ### Added
 - **Profile pictures (`v0.43`, see [`NOTES_v0.43.md`](NOTES_v0.43.md)):** Each profile can have a photo, added in Settings > Profiles, from the rail profile menu, or optionally while creating a profile.

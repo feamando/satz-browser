@@ -54,6 +54,7 @@ import {
   isContentLanguageAllowed,
   MOD_LABEL,
   state,
+  unlockProgressHoldsPrompt,
 } from "./state";
 import type {
   BrowserTab,
@@ -2830,7 +2831,8 @@ export function renderMailLaneView(
   const lane = state.mailActiveLane;
   const rows = state.mailSearchRows ?? state.mailLaneRows;
   const groups = state.mailLaneGroups ?? [];
-  const unlocked = Boolean(state.knowledge.profile?.unlocked);
+  // v0.45: the gate keeps streaming the unlock rows until the hand-off rule fires.
+  const unlocked = Boolean(state.knowledge.profile?.unlocked) && !unlockProgressHoldsPrompt();
 
   const prof = state.knowledge.profile;
   const hasProfiles = (prof?.profiles.length ?? 0) > 0;

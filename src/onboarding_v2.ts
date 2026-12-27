@@ -36,7 +36,7 @@ import {
   refreshDeviceAuth,
   refreshPlatformDeviceAuth,
 } from "./device_unlock";
-import { importHistoryFromSource, loadHistorySettings } from "./history_view";
+import { agentSearchLine, importHistoryFromSource, loadHistorySettings } from "./history_view";
 import { t, tCount, tDynamic, type UiKey } from "./i18n";
 import {
   bindOnboardingLanguageSelect,
@@ -78,6 +78,9 @@ import {
   ONBOARDING_SCHEMA_VERSION,
   setAutoUpdateCheckPref,
   setAutoUpdateDownloadPref,
+  getSearchEngineLabel,
+  SEARCH_ENGINE_IDS,
+  type SearchEngineId,
   state,
 } from "./state";
 import type { ProfileOnboardingRecord, ProfilePersonalizationSettings } from "./types";
@@ -894,6 +897,8 @@ function renderPrivacyStep(): string {
   const h = state.historySettings;
   if (isHistoryV1Enabled() && h) {
     const engine = h.search_engine || "duckduckgo";
+    // v0.44: agent web search renders this engine in a private hidden tab (same line as Settings > History).
+    const agentEngine: SearchEngineId = (SEARCH_ENGINE_IDS as readonly string[]).includes(engine) ? (engine as SearchEngineId) : "duckduckgo";
     groups.push(`
       <div class="ob-group" role="group" aria-labelledby="ob-g-hist"><div class="label" id="ob-g-hist">${escapeHtml(t("onboard.v2.group_history"))}</div>
         ${prow("history.enabled", `<b id="ob-l-hist">${escapeHtml(t("history.onboard_privacy_row"))}</b>`, `<span>${escapeHtml(t("history.onboard_privacy_detail", { days: h.retention_days || 90 }))}</span>`, sw("ob-set-history", "ob-l-hist", h.enabled))}
@@ -906,6 +911,7 @@ function renderPrivacyStep(): string {
             .join("")}</select>`
         )}
         ${prow("search.remote_suggest", `<b>${escapeHtml(t("history.onboard_privacy_remote_off"))}</b>`, `<span>${escapeHtml(t("search.remote_warning", { engine }))}</span>`, `<span class="ob-stated">${escapeHtml(h.remote_suggest ? t("common.on") : t("common.off"))}</span>`)}
+        ${prow("search.agent_browser_capture", `<b>${escapeHtml(t("settings.history.agent_search_label"))}</b>`, `<span>${escapeHtml(agentSearchLine(agentEngine, Boolean(h.agent_kagi_session)))}</span>`, `<span class="ob-stated">${escapeHtml(getSearchEngineLabel(agentEngine))}</span>`)}
       </div>
     `);
   }
@@ -1256,7 +1262,8 @@ async function submitInterests(): Promise<void> {
 function primaryLabelFor(id: string): string {
   switch (id) {
     case "ob.profile.create":
-      return state.profileUnlocking ? t("profile.creating") : t("onboard.v2.create_btn");
+      // v0.45: stays "Creating..." through the post-create hydration (the glass overlay that covered it is retired).
+      return state.profileUnlocking || state.postUnlockLoading ? t("profile.creating") : t("onboard.v2.create_btn");
     case "ob.privacy":
       return t("onboard.v2.keep_these");
     case "ob.interests":
@@ -1357,7 +1364,7 @@ function renderFlowStep(stepId: string): string {
         .join("")}</ol>`
     : "";
   const isCreate = stepId === "ob.profile.create";
-  const busy = Boolean(state.profileUnlocking) || interestsUi.busy || unlockBusy;
+  const busy = Boolean(state.profileUnlocking || (isCreate && state.postUnlockLoading)) || interestsUi.busy || unlockBusy;
   const closeBtn = isCreate
     ? ""
     : `<button type="button" class="ibtn ibtn--s ob-close" id="ob-close-btn" aria-label="${escapeHtml(t("onboard.v2.close_aria"))}" title="${escapeHtml(t("onboard.v2.close_aria"))}">${icon("x", "ico-sm")}</button>`;

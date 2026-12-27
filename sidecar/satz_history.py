@@ -115,6 +115,8 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "hide_sensitive": True,
     "search_engine": "duckduckgo",
     "remote_suggest": False,
+    # v0.44 D3: agent web search may use the user's own webview session for Kagi only (default off).
+    "agent_kagi_session": False,
 }
 SETTINGS_META_KEYS: dict[str, str] = {
     "enabled": "history.enabled",
@@ -124,6 +126,7 @@ SETTINGS_META_KEYS: dict[str, str] = {
     "hide_sensitive": "history.hide_sensitive",
     "search_engine": "search.engine",
     "remote_suggest": "search.remote_suggest",
+    "agent_kagi_session": "search.agent_kagi_session",
 }
 META_FLAG = "history.v1"
 META_BOOTSTRAP = "history.bootstrap_legacy"

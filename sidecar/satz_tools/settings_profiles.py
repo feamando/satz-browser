@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import secrets
+import sys
 from typing import Any
 
 from satz_tools.registry import satz_tool
@@ -170,14 +171,36 @@ def settings_prepare_unlock_or_switch_profile(
     pid = str(match["id"])
     pname = str(match.get("name") or pid)
     if bool(match.get("is_active")):
-        return {
-            "model_payload": {
-                "ok": True,
-                "already_active": True,
-                "profile_id": pid,
-                "profile_name": pname,
-            }
+        # v0.7.11 (E4): never offer an unlock / switch card for the profile that is already unlocked. A quick unlock
+        # (Touch ID / Windows Hello / keychain) ask gets the device unlock card instead.
+        ask = str(getattr(session, "user_msg", "") or "") if session is not None else ""
+        wants_device = bool(use_keychain)
+        if not wants_device and ask:
+            from satz_tools.fallback import is_device_unlock_intent
+
+            wants_device = is_device_unlock_intent(ask)
+        payload: dict[str, Any] = {
+            "ok": True,
+            "already_active": True,
+            "already_unlocked": True,
+            "profile_id": pid,
+            "profile_name": pname,
+            "instruction": f"'{pname}' is already unlocked; no unlock card is needed.",
         }
+        if wants_device:
+            existing = [c for c in (getattr(session, "ui_cards", None) or []) if isinstance(c, dict)]
+            if any(c.get("kind") == "device_unlock_card" for c in existing):
+                payload["ui_card_emitted"] = "device_unlock_card"
+                return {"model_payload": payload}
+            du = settings_get_device_unlock(runtime, session, profile_id=pid)
+            payload.update({"ui_card_emitted": "device_unlock_card", "instruction": (du.get("model_payload") or {}).get("instruction", "")})
+            return {"model_payload": payload, "ui_cards": list(du.get("ui_cards") or [])}
+        return {"model_payload": payload}
+
+    # One unlock card per profile per turn (a model calling the tool twice must not stack PIN cards).
+    for c in (getattr(session, "ui_cards", None) or []) if session is not None else []:
+        if isinstance(c, dict) and c.get("kind") == "profile_unlock_card" and str((c.get("data") or {}).get("profile_id") or "") == pid:
+            return {"model_payload": {"ok": True, "profile_id": pid, "ui_card_emitted": "profile_unlock_card", "note": "Unlock card already shown."}}
 
     if use_keychain and match.get("has_keychain_unlock"):
         tok = create_confirm_gate(
@@ -279,6 +302,146 @@ def settings_get_lock_settings(runtime: Any, session: Any = None) -> dict[str, A
     }
 
 
+_DEVICE_UNLOCK_PLATFORM_LABELS = {
+    "touch_id": "Touch ID",
+    "windows_hello": "Windows Hello",
+    "none": "device unlock",
+}
+
+
+def _device_unlock_platform_hint() -> str:
+    """Best-effort platform family. Real hardware availability and enrollment live in the Rust host; the UI resolves them."""
+    plat = sys.platform
+    if plat == "darwin":
+        return "touch_id"
+    if plat.startswith("win"):
+        return "windows_hello"
+    return "none"
+
+
+def _pick_device_unlock_profile(st: dict[str, Any], wanted: str) -> dict[str, Any] | None:
+    profiles = [p for p in (st.get("profiles") or []) if isinstance(p, dict)]
+    want = (wanted or "").strip().lower()
+    if want:
+        hit = next(
+            (
+                p
+                for p in profiles
+                if str(p.get("id") or "").lower() == want or str(p.get("name") or "").lower() == want
+            ),
+            None,
+        )
+        if hit is not None:
+            return hit
+    active = next((p for p in profiles if p.get("is_active")), None)
+    if active is not None:
+        return active
+    if not profiles:
+        return None
+    return max(profiles, key=lambda p: str(p.get("last_active_at") or p.get("created_at") or ""))
+
+
+@satz_tool(
+    name="settings_get_device_unlock",
+    domain="settings",
+    mode="read",
+    mcp_safe=True,
+    description=(
+        "Show quick unlock with Touch ID (macOS) or Windows Hello (Windows) for a Satz profile, including fingerprint "
+        "or face unlock requests. Read-only: returns the platform hint and emits a card that opens Settings > Profiles "
+        "at the device unlock control; the user turns it on or off there with their PIN and the OS prompt. If the "
+        "profile is locked, an unlock card is shown first. Never ask for the PIN in chat."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "profile_id": {
+                "type": "string",
+                "description": "Optional profile id or name. Defaults to the active (or most recently used) profile.",
+            },
+        },
+        "required": [],
+    },
+)
+def settings_get_device_unlock(
+    runtime: Any,
+    session: Any = None,
+    profile_id: str = "",
+    **_ignored: Any,
+) -> dict[str, Any]:
+    # `_ignored` swallows any extra model/page supplied arguments (e.g. a "pin" or "enroll" flag): this tool has no
+    # write path, never reads a PIN, and never forwards arguments to the device-auth host.
+    st = runtime.passwords.list_profiles()
+    platform_hint = _device_unlock_platform_hint()
+    method = _DEVICE_UNLOCK_PLATFORM_LABELS.get(platform_hint, "device unlock")
+    target = _pick_device_unlock_profile(st, str(profile_id or "")[:64])
+    if target is None:
+        created = settings_prepare_create_profile(runtime, session, profile_name="default")
+        payload = dict(created.get("model_payload") or {})
+        payload.update(
+            {
+                "device_unlock": {"platform_hint": platform_hint, "needs_profile": True},
+                "instruction": (
+                    f"No profile exists yet. A profile creation card is shown; after the profile is created the user "
+                    f"can turn on {method} in Settings > Profiles."
+                ),
+            }
+        )
+        return {"model_payload": payload, "ui_cards": list(created.get("ui_cards") or [])}
+
+    pid = str(target.get("id") or "")
+    pname = str(target.get("name") or pid)
+    needs_unlock = not (bool(st.get("unlocked")) and bool(target.get("is_active")))
+    cards: list[dict[str, Any]] = []
+    if needs_unlock:
+        unlock_res = settings_prepare_unlock_or_switch_profile(runtime, session, profile_id=pid, use_keychain=False)
+        cards.extend(c for c in (unlock_res.get("ui_cards") or []) if isinstance(c, dict))
+
+    title = f"Unlock {pname} first" if needs_unlock else f"Set up {method}"
+    subtitle = (
+        f"After unlocking, open Settings > Profiles and turn on {method} with your PIN."
+        if needs_unlock
+        else f"Opens Settings > Profiles at {method}. Enter your PIN there and confirm with {method}."
+    )
+    cards.append(
+        {
+            "id": f"card_{secrets.token_hex(4)}",
+            "kind": "device_unlock_card",
+            "title": title,
+            "subtitle": subtitle,
+            "data": {
+                "section": "profiles",
+                "open_device_unlock": True,
+                "profile_id": pid,
+                "profile_name": pname,
+                "needs_unlock": needs_unlock,
+                "platform_hint": platform_hint,
+                "user_controlled_only": True,
+            },
+        }
+    )
+    return {
+        "model_payload": {
+            "ok": True,
+            "profile_id": pid,
+            "profile_name": pname,
+            "needs_unlock": needs_unlock,
+            "platform_hint": platform_hint,
+            "availability": "checked_by_app",
+            "enrollment": "checked_by_app",
+            "user_controlled_only": True,
+            "ui_card_emitted": [c.get("kind") for c in cards],
+            "instruction": (
+                "A device unlock card is shown below. Tell the user to "
+                + ("unlock the profile in the unlock card first, then " if needs_unlock else "")
+                + f"click the card's button: Settings > Profiles opens at the {method} control, where they enter "
+                "their PIN and confirm with the OS prompt. The card shows whether it is already on. Never ask for the PIN in chat."
+            ),
+        },
+        "ui_cards": cards,
+    }
+
+
 @satz_tool(
     name="settings_get_personalization",
     domain="settings",
@@ -318,6 +481,7 @@ def settings_get_personalization(runtime: Any, session: Any = None) -> dict[str,
         "data": {
             "section": "profiles",
             "open_personalization_settings": True,
+            "scroll_target": "kb-personalization-section",
             "personalization": prefs,
             "user_controlled_only": True,
         },

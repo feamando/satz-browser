@@ -222,3 +222,21 @@ cases:
   category: quota_or_network
   check_type: runtime_regression
   count: 1
+- id: auto-err-6b4d728e
+  captured_at: '2026-12-27T01:35:58Z'
+  source_event: pre_tool_deny
+  category: policy_or_guard
+  check_type: security_audit
+  count: 1
+- id: auto-err-61fbaf12
+  captured_at: '2026-12-27T01:35:58Z'
+  source_event: pre_tool_deny
+  category: policy_or_guard
+  check_type: manifest_parity
+  count: 1
+- id: auto-err-f0314e97
+  captured_at: '2026-12-27T01:51:18Z'
+  source_event: pre_tool_deny
+  category: policy_or_guard
+  check_type: security_audit
+  count: 1

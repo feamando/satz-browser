@@ -96,5 +96,26 @@
     "source": "pre_tool_deny",
     "category": "policy_or_guard",
     "count": 1
+  },
+  {
+    "sig": "b2af3ca9460b",
+    "ts": "2026-12-27T01:35:58Z",
+    "source": "pre_tool_deny",
+    "category": "policy_or_guard",
+    "count": 1
+  },
+  {
+    "sig": "ec604146f893",
+    "ts": "2026-12-27T01:35:58Z",
+    "source": "pre_tool_deny",
+    "category": "policy_or_guard",
+    "count": 1
+  },
+  {
+    "sig": "66e642f69262",
+    "ts": "2026-12-27T01:51:18Z",
+    "source": "pre_tool_deny",
+    "category": "policy_or_guard",
+    "count": 1
   }
 ]

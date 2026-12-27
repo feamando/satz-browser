@@ -21,7 +21,8 @@ try {
       renderEmailAccordionHtml,
     } from ${JSON.stringify(path.join(ROOT, "src/mail.ts"))};
     export { renderNewsStoryCardHtml } from ${JSON.stringify(path.join(ROOT, "src/news.ts"))};
-    export { bindChatThreadEvents, buildHoverPopoverPayload, formatCitationsInText, renderMessageBlock, renderTaskCardBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
+    export { bindChatThreadEvents, bindDeviceUnlockCardEvents, bindSettingsSectionLinkEvents, buildHoverPopoverPayload, formatCitationsInText, renderMessageBlock, renderTaskCardBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
+    export { refreshDeviceAuth } from ${JSON.stringify(path.join(ROOT, "src/device_unlock.ts"))};
     export { isNewTabModClick, shouldActivateOnClick } from ${JSON.stringify(path.join(ROOT, "src/keys.ts"))};
     export { renderBigBarHtml } from ${JSON.stringify(path.join(ROOT, "src/start.ts"))};
     export { renderSiteFaviconHtml } from ${JSON.stringify(path.join(ROOT, "src/favicon.ts"))};
@@ -51,6 +52,9 @@ try {
     renderEmailAccordionHtml,
     renderNewsStoryCardHtml,
     bindChatThreadEvents,
+    bindDeviceUnlockCardEvents,
+    bindSettingsSectionLinkEvents,
+    refreshDeviceAuth,
     buildHoverPopoverPayload,
     formatCitationsInText,
     renderMessageBlock,
@@ -1148,7 +1152,166 @@ try {
   const favHtml = renderSiteFaviconHtml("https://example.org", "https://example.org/icon.png", "globe");
   assert.ok(favHtml.includes('referrerpolicy="no-referrer"'), "Favicon img must enforce referrerpolicy=no-referrer");
 
-  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards collapsed+cap=6, inline bold+italic links, escaping, tokens/dashes, default web toggle, collapsed refs, cmd/ctrl+click new tab, email chat template, email iframe links, grounded previews, routing suggestions, mailto confirm card, link/citation order)");
+  // 16. v0.7.11 Settings chat device unlock card: live state (locked / off / on / unavailable) + deep link
+  {
+    const prevWinDu = globalThis.window;
+    const prevProfile = state.knowledge.profile;
+    const host = { available: true, enrolled: new Set() };
+    globalThis.window = {
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        async invoke(cmd, args) {
+          if (cmd === "device_auth_status") {
+            const pid = args?.profileId || "";
+            return { available: host.available, kind: "touch_id", enrolled: Boolean(pid) && host.enrolled.has(pid), reason: "" };
+          }
+          return null;
+        },
+      },
+    };
+    try {
+      const duCard = {
+        id: "card_du1",
+        kind: "device_unlock_card",
+        title: "Set up Touch ID",
+        subtitle: "Opens Settings > Profiles at Touch ID.",
+        data: { profile_id: "prof-a", profile_name: "Ada <b>", open_device_unlock: true, needs_unlock: false, platform_hint: "touch_id" },
+      };
+      const renderDu = () =>
+        renderMessageBlock("msg-du", "assistant", "Use the card below.", null, null, ...Array(12).fill(undefined), [duCard]);
+      const duState = (html) => (html.match(/data-sc-du-state="([a-z]+)"/) || [])[1];
+
+      state.knowledge.profile = { unlocked: false, active_profile: null, profiles: [] };
+      await refreshDeviceAuth(["prof-a"]);
+      const lockedHtml = renderDu();
+      assert.equal(duState(lockedHtml), "locked", "Locked profile must render the locked device unlock state");
+      assert.ok(lockedHtml.includes("Unlock Ada &lt;b&gt; first"), "Locked card names the profile (escaped)");
+      assert.ok(/data-sc-open-device-unlock="prof-a"[^>]*disabled/.test(lockedHtml), "Deep link stays disabled until the profile is unlocked");
+
+      state.knowledge.profile = { unlocked: true, active_profile: { id: "prof-a" }, profiles: [] };
+      const offHtml = renderDu();
+      assert.equal(duState(offHtml), "off", "Unlocked, not enrolled profile must render the setup state");
+      assert.ok(offHtml.includes("Set up Touch ID"), "Setup title uses the platform label from deviceUnlockLabel()");
+      assert.ok(!/data-sc-open-device-unlock="prof-a"[^>]*disabled/.test(offHtml), "Setup deep link is enabled");
+      assert.ok(!/type="password"|data-device-unlock-pin/.test(offHtml), "Chat card never collects the PIN");
+
+      host.enrolled.add("prof-a");
+      await refreshDeviceAuth(["prof-a"]);
+      const onHtml = renderDu();
+      assert.equal(duState(onHtml), "on", "Enrolled profile must render the on state");
+      assert.ok(onHtml.includes("Touch ID is on for Ada &lt;b&gt;") && onHtml.includes("Turn off"), "On state offers Turn off");
+
+      host.available = false;
+      host.enrolled.clear();
+      await refreshDeviceAuth(["prof-a"]);
+      assert.equal(duState(renderDu()), "unavailable", "No Touch ID / Windows Hello hardware renders the unavailable state");
+
+      const duBtn = (() => {
+        const listeners = [];
+        return {
+          getAttribute: (k) => (k === "data-sc-open-device-unlock" ? "prof-a" : null),
+          addEventListener: (type, fn) => { if (type === "click") listeners.push(fn); },
+          click: () => listeners.forEach((fn) => fn()),
+        };
+      })();
+      const duContainer = { querySelectorAll: (sel) => (sel === "[data-sc-open-device-unlock]" ? [duBtn] : []) };
+      const opened = [];
+      bindDeviceUnlockCardEvents(duContainer, { onSettingsCardOpenDeviceUnlock: (pid) => opened.push(pid) });
+      duBtn.click();
+      assert.deepEqual(opened, ["prof-a"], "Device unlock card button deep-links to Settings > Profiles for its profile");
+      for (const k of Object.keys(EN_CATALOG).filter((key) => key.startsWith("chat.sc_device_unlock_"))) {
+        assert.ok(!/[—–]/.test(EN_CATALOG[k].text), `No em/en dash in ${k}`);
+      }
+    } finally {
+      state.knowledge.profile = prevProfile;
+      globalThis.window = prevWinDu;
+    }
+  }
+
+  // 17. v0.7.11 Settings chat coverage: profile photo card states, shortcuts card, generic Settings deep link
+  {
+    const prevProfile = state.knowledge.profile;
+    try {
+      const phCard = {
+        id: "card_ph1",
+        kind: "profile_photo_card",
+        title: "Add a profile photo",
+        subtitle: "",
+        data: { profile_id: "prof-a", profile_name: "Ada <b>", section: "profiles", scroll_target: "kb-profile-photo", has_photo: false, show_on_lock_screen: true },
+      };
+      const renderPh = () =>
+        renderMessageBlock("msg-ph", "assistant", "Use the card below.", null, null, ...Array(12).fill(undefined), [phCard]);
+      const phState = (html) => (html.match(/data-sc-photo-state="([a-z_]+)"/) || [])[1];
+
+      state.knowledge.profile = { unlocked: false, active_profile: null, profiles: [] };
+      const lockedPh = renderPh();
+      assert.equal(phState(lockedPh), "locked", "Locked profile renders the locked photo state");
+      assert.ok(lockedPh.includes("Unlock Ada &lt;b&gt; first"), "Locked photo card names the profile (escaped)");
+      assert.ok(/data-sc-open-settings-target="kb-profile-photo"[^>]*disabled/.test(lockedPh), "Photo deep link disabled while locked");
+
+      state.knowledge.profile = { unlocked: true, active_profile: { id: "prof-a" }, profiles: [{ id: "prof-a", name: "Ada", has_avatar: false, avatar_on_lock_screen: true }] };
+      const noPh = renderPh();
+      assert.equal(phState(noPh), "no_photo", "Unlocked profile without a photo renders the add state");
+      assert.ok(noPh.includes("Add a photo") && !noPh.includes("Remove photo"), "No photo offers Add a photo only");
+      assert.ok(!/type="file"|data:image/.test(noPh), "Chat photo card never uploads or embeds an image");
+
+      state.knowledge.profile = { unlocked: true, active_profile: { id: "prof-a" }, profiles: [{ id: "prof-a", name: "Ada", has_avatar: true, avatar_on_lock_screen: false }] };
+      const hasPh = renderPh();
+      assert.equal(phState(hasPh), "has_photo", "Profile with a photo renders the change state");
+      assert.ok(hasPh.includes("Change photo") && hasPh.includes("Remove photo"), "Photo set offers Change and Remove");
+      assert.ok(hasPh.includes('data-sc-photo-lock="off"') && hasPh.includes("Hidden on lock screen"), "Lock screen toggle state comes from the live profile");
+
+      const scCard = {
+        id: "card_sc1",
+        kind: "shortcuts_card",
+        title: "Keyboard shortcuts",
+        data: {
+          shortcuts: [
+            { id: "new_tab", label: "New tab", mac: "Cmd+T", win: "Ctrl+T" },
+            { id: "new_note", label: "New note <i>", mac: "Cmd+Option+N", win: "Ctrl+Alt+N" },
+          ],
+          highlight: ["new_note"],
+        },
+      };
+      const scHtml = renderMessageBlock("msg-sc", "assistant", "Here.", null, null, ...Array(12).fill(undefined), [scCard]);
+      assert.ok(scHtml.indexOf('data-sc-shortcut="new_note"') < scHtml.indexOf('data-sc-shortcut="new_tab"'), "Matched shortcut is listed first");
+      assert.ok(scHtml.includes("New note &lt;i&gt;"), "Shortcut labels are escaped");
+      assert.ok(/Cmd\+Option\+N|Ctrl\+Alt\+N/.test(scHtml), "Shortcut keys render for the platform");
+
+      const stCard = { id: "card_st1", kind: "settings_status_card", title: "Search engine", data: { section: "history", scroll_target: "kb-history-engine" } };
+      const stHtml = renderMessageBlock("msg-st", "assistant", "Here.", null, null, ...Array(12).fill(undefined), [stCard]);
+      assert.ok(stHtml.includes('data-sc-open-settings-target="kb-history-engine"') && stHtml.includes("Open in Settings"), "Status card with a scroll target offers Open in Settings");
+      const badCard = { id: "card_st2", kind: "settings_status_card", title: "X", data: { section: "history", scroll_target: "x\" onclick=\"y" } };
+      const badHtml = renderMessageBlock("msg-st2", "assistant", "Here.", null, null, ...Array(12).fill(undefined), [badCard]);
+      assert.ok(!badHtml.includes("data-sc-open-settings-target"), "Invalid scroll target renders no deep link");
+
+      const mkBtn = (attrs) => {
+        const listeners = [];
+        return {
+          getAttribute: (k) => (k in attrs ? attrs[k] : null),
+          addEventListener: (type, fn) => { if (type === "click") listeners.push(fn); },
+          click: () => listeners.forEach((fn) => fn()),
+        };
+      };
+      const okBtn = mkBtn({ "data-sc-open-settings-section": "profiles", "data-sc-open-settings-target": "kb-profile-photo" });
+      const evilBtn = mkBtn({ "data-sc-open-settings-section": "profiles", "data-sc-open-settings-target": "kb-x, #y" });
+      const links = [];
+      bindSettingsSectionLinkEvents(
+        { querySelectorAll: (sel) => (sel === "[data-sc-open-settings-target]" ? [okBtn, evilBtn] : []) },
+        { onSettingsCardOpenSettingsSection: (section, target) => links.push([section, target]) }
+      );
+      okBtn.click();
+      evilBtn.click();
+      assert.deepEqual(links, [["profiles", "kb-profile-photo"]], "Deep link passes section + target; invalid selectors are dropped");
+      for (const k of Object.keys(EN_CATALOG).filter((key) => key.startsWith("chat.sc_photo_") || key.startsWith("chat.sc_shortcuts_") || key === "chat.sc_open_settings_btn")) {
+        assert.ok(!/[—–]/.test(EN_CATALOG[k].text), `No em/en dash in ${k}`);
+      }
+    } finally {
+      state.knowledge.profile = prevProfile;
+    }
+  }
+
+  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards collapsed+cap=6, inline bold+italic links, escaping, tokens/dashes, default web toggle, collapsed refs, cmd/ctrl+click new tab, email chat template, email iframe links, grounded previews, routing suggestions, mailto confirm card, link/citation order, device unlock card, profile photo + shortcuts cards, settings deep link)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

@@ -216,7 +216,7 @@ export function renderInlineProfileGateHtml(opts: {
   const prof = state.knowledge.profile;
   const profiles = prof?.profiles ?? [];
   const hasProfiles = profiles.length > 0;
-  const unlocking = state.profileUnlocking;
+  const unlocking = Boolean(state.profileUnlocking || state.postUnlockLoading);
   const progressText = state.profileUnlockLabel || t("profile.unlocking_progress");
 
   const heading = hasProfiles

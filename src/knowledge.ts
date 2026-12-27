@@ -1915,8 +1915,8 @@ export function renderKnowledgeView(
                       ${
                         p.is_active && deviceAuthAvailable()
                           ? deviceUnlockEnrolled(p.id)
-                            ? `<button type="button" class="btn" data-device-unlock-off="${escapeHtml(p.id)}" title="${escapeHtml(t("device.disable_title"))}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("device.disable_btn", { method: deviceUnlockLabel() }))}</button>`
-                            : `<input class="input pin" type="password" inputmode="numeric" maxlength="6" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${escapeHtml(t("profile.pin_placeholder"))}" data-device-unlock-pin="${escapeHtml(p.id)}" aria-label="${escapeHtml(t("device.enable_pin_label"))}" ${state.profileUnlocking ? "disabled" : ""} />
+                            ? `<button type="button" class="btn" id="kb-device-unlock" data-focus-on-deeplink="1" data-device-unlock-off="${escapeHtml(p.id)}" title="${escapeHtml(t("device.disable_title"))}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("device.disable_btn", { method: deviceUnlockLabel() }))}</button>`
+                            : `<input class="input pin" id="kb-device-unlock" data-focus-on-deeplink="1" type="password" inputmode="numeric" maxlength="6" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${escapeHtml(t("profile.pin_placeholder"))}" data-device-unlock-pin="${escapeHtml(p.id)}" aria-label="${escapeHtml(t("device.enable_pin_label"))}" ${state.profileUnlocking ? "disabled" : ""} />
                                <button type="button" class="btn" data-device-unlock-on="${escapeHtml(p.id)}" title="${escapeHtml(t("device.enable_title"))}" ${state.profileUnlocking ? "disabled" : ""}>${escapeHtml(t("device.enable_btn", { method: deviceUnlockLabel() }))}</button>`
                           : ""
                       }
@@ -2840,6 +2840,8 @@ export function renderKnowledgeView(
     if (scrollEl) {
       state.settingsScrollTarget = null;
       scrollEl.scrollIntoView({ behavior: "auto", block: "nearest" });
+      // v0.7.11 deep links (e.g. the chat device unlock card) focus the target control itself.
+      if (scrollEl.hasAttribute("data-focus-on-deeplink")) scrollEl.focus({ preventScroll: true });
     }
   }
 
@@ -3098,7 +3100,8 @@ function renderNotificationsSectionHtml(accOpen: boolean): string {
     retention_days: 30,
     os_permission_hint_dismissed: false,
   };
-  const perms = state.notifSitePermissions ?? [];
+  // A malformed host reply must not break every Settings section (seen with a generic invoke mock in 0.7.11).
+  const perms = Array.isArray(state.notifSitePermissions) ? state.notifSitePermissions : [];
   const dndUntilText =
     s.dnd_until && s.dnd_until.trim()
       ? t("notif.settings_dnd_until", { time: formatRelativeTime(s.dnd_until) })
@@ -3220,7 +3223,7 @@ function renderTelemetrySectionHtml(accOpen: boolean): string {
             <span class="badge soft">${escapeHtml(t("settings.telemetry_pending"))}: ${pendingEvents}</span>
             <span>${escapeHtml(t("settings.telemetry_instance"))}: <code>${escapeHtml(instShort)}</code></span>
           </div>
-          <div class="lm-inline-meta">${escapeHtml(t("settings.telemetry_folder"))}: ${escapeHtml(sum.dev_dir)}</div>
+          <div class="lm-inline-meta">${escapeHtml(t("settings.telemetry_folder"))}: ${escapeHtml(String(sum.dev_dir ?? ""))}</div>
           ${
             subsystems.length === 0
               ? ""

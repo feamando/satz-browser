@@ -27,6 +27,7 @@ PACKAGE_JSON = REPO_ROOT / "package.json"
 PACKAGE_LOCK = REPO_ROOT / "package-lock.json"
 CARGO_TOML = REPO_ROOT / "src-tauri" / "Cargo.toml"
 TAURI_CONF = REPO_ROOT / "src-tauri" / "tauri.conf.json"
+SIDECAR_VERSION_PY = REPO_ROOT / "sidecar" / "satz_version.py"
 CHANGELOG_MD = REPO_ROOT / "dev" / "versions" / "CHANGELOG.md"
 PLANCK_DIR = REPO_ROOT / "sidecar" / "models" / "planck"
 MAX_SHARD_BYTES = 90 * 1024 * 1024
@@ -67,6 +68,7 @@ def read_versions() -> dict[str, str]:
         "package_json": str(pkg.get("version") or ""),
         "cargo_toml": m.group(1).strip() if m else "",
         "tauri_conf": str(tauri_cfg.get("version") or ""),
+        "sidecar_fallback": pre_commit_dev_sync.read_sidecar_fallback_version(REPO_ROOT),
     }
 
 
@@ -170,7 +172,7 @@ def apply_version_bump(
             "models": models,
         }
 
-    # Update package.json, package-lock.json, tauri.conf.json, and Cargo.toml atomically.
+    # Update package.json, package-lock.json, tauri.conf.json, Cargo.toml and the sidecar fallback atomically.
     pkg = json.loads(PACKAGE_JSON.read_text(encoding="utf-8"))
     pkg["version"] = target
     PACKAGE_JSON.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
@@ -192,6 +194,8 @@ def apply_version_bump(
     if count != 1:
         raise RuntimeError("Could not update version field in src-tauri/Cargo.toml")
     CARGO_TOML.write_text(cargo_new, encoding="utf-8")
+
+    write_sidecar_fallback_version(target)
 
     if model_version and PLANCK_DIR.is_dir():
         for manifest_path in sorted(PLANCK_DIR.glob("*/manifest.json")):
@@ -229,6 +233,18 @@ def apply_version_bump(
     }
 
 
+def write_sidecar_fallback_version(target: str, path: Path | None = None) -> None:
+    """Rewrite `SATZ_FALLBACK_VERSION` in sidecar/satz_version.py (v0.46 E1)."""
+    sidecar_py = path or SIDECAR_VERSION_PY
+    raw = sidecar_py.read_text(encoding="utf-8")
+    new_raw, count = pre_commit_dev_sync.SIDECAR_FALLBACK_RE.subn(
+        f'SATZ_FALLBACK_VERSION = "{target}"', raw, count=1
+    )
+    if count != 1:
+        raise RuntimeError("Could not update SATZ_FALLBACK_VERSION in sidecar/satz_version.py")
+    sidecar_py.write_text(new_raw, encoding="utf-8")
+
+
 def read_versions_for_root(repo_root: Path | None = None) -> dict[str, str]:
     root = (repo_root or REPO_ROOT).resolve()
     pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
@@ -244,6 +260,7 @@ def read_versions_for_root(repo_root: Path | None = None) -> dict[str, str]:
     if lock_path.is_file():
         lock_cfg = json.loads(lock_path.read_text(encoding="utf-8"))
         out["package_lock"] = str(lock_cfg.get("version") or "")
+    out["sidecar_fallback"] = pre_commit_dev_sync.read_sidecar_fallback_version(root)
     return out
 
 
@@ -256,6 +273,10 @@ def run_ci_preflight(*, tag: str = "", repo_root: Path | None = None) -> dict[st
     aligned = versions["package_json"]
     if "package_lock" in versions and versions["package_lock"] != aligned:
         raise AssertionError(f"package-lock.json version {versions['package_lock']!r} != {aligned!r}")
+    if versions["sidecar_fallback"] != aligned:
+        raise AssertionError(
+            f"sidecar/satz_version.py SATZ_FALLBACK_VERSION {versions['sidecar_fallback']!r} != {aligned!r}"
+        )
 
     clean_tag = tag.strip()
     if clean_tag:

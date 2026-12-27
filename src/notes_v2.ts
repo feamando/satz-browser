@@ -29,6 +29,7 @@ import {
   MOD_LABEL,
   setNotesEditorMode,
   state,
+  unlockProgressHoldsPrompt,
 } from "./state";
 import type {
   NoteActionItem,
@@ -741,7 +742,8 @@ export function renderNotesV2View(
   deps: NotesV2Deps
 ): void {
   const profile = state.knowledge.profile;
-  const isUnlocked = Boolean(profile?.unlocked && profile?.active_profile);
+  // v0.45: the gate keeps streaming the unlock rows until the hand-off rule fires.
+  const isUnlocked = Boolean(profile?.unlocked && profile?.active_profile) && !unlockProgressHoldsPrompt();
 
   if (!isUnlocked) {
     destroyNotesBodyEditorIfActive();

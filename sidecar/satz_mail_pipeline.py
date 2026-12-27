@@ -24,6 +24,9 @@ RETRAIN_THRESHOLD = 20
 MAX_SEQ_LENGTH = 256
 MAX_MAIL_REGEX_CHARS = 65536
 DEFAULT_MESSAGE_BUDGET_SECONDS = 5.0
+# v0.46 E10: text handed to the heavy per-message steps (classify incl. local Gemma, extract,
+# Brain/passage linking) is capped; parts/FTS still store the full split text.
+MAIL_HEAVY_STEP_MAX_CHARS = 16_000
 BATCH_SIZE = 16
 
 
@@ -2322,15 +2325,18 @@ class SatzMailPipeline:
         budget_sec = self._get_message_budget_seconds()
         deadline = time.monotonic() + budget_sec
         t0 = time.monotonic()
+        step_ms: dict[str, float] = {}
         try:
             res_obj = self._process_single_message_impl(
                 message_id,
                 profile_id=profile_id,
                 deadline=deadline,
                 budget_sec=budget_sec,
+                step_ms=step_ms,
             )
         except _MessageBudgetExceeded as exc:
-            self.runtime.record_error("mail_pipeline_budget", f"{message_id}: {exc}")
+            slow = self._note_budget_overrun(step_ms)
+            self.runtime.record_error("mail_pipeline_budget", f"{message_id}: {exc}{slow}")
             self._persist_budget_fallback_label(message_id)
             return {
                 "ok": False,
@@ -2340,11 +2346,31 @@ class SatzMailPipeline:
             }
         elapsed = time.monotonic() - t0
         if elapsed > budget_sec:
+            slow = self._note_budget_overrun(step_ms)
             self.runtime.record_error(
                 "mail_pipeline_budget",
-                f"{message_id}: exceeded per-message budget ({elapsed:.2f}s > {budget_sec:.2f}s)",
+                f"{message_id}: exceeded per-message budget ({elapsed:.2f}s > {budget_sec:.2f}s){slow}",
             )
         return res_obj
+
+    def _note_budget_overrun(self, step_ms: dict[str, float]) -> str:
+        """v0.46 E10: count which step was slowest when a message overran (step names and counts only)."""
+        timed = {k: v for k, v in step_ms.items() if not k.startswith("skipped_")}
+        if not timed:
+            return ""
+        slowest = max(timed, key=lambda k: timed[k])
+        counts = getattr(self, "budget_overrun_steps", None)
+        if not isinstance(counts, dict):
+            counts = {}
+            self.budget_overrun_steps = counts
+        counts[slowest] = int(counts.get(slowest, 0)) + 1
+        skipped = sorted(k[len("skipped_"):] for k in step_ms if k.startswith("skipped_"))
+        skipped_txt = f", skipped={'+'.join(skipped)}" if skipped else ""
+        return f" [slowest step={slowest} {int(timed[slowest])}ms{skipped_txt}]"
+
+    @staticmethod
+    def _over_budget(deadline: float) -> bool:
+        return time.monotonic() > deadline
 
     def _check_message_deadline(self, message_id: str, stage: str, deadline: float, budget_sec: float) -> None:
         if time.monotonic() > deadline:
@@ -2359,7 +2385,17 @@ class SatzMailPipeline:
         profile_id: str | None = "__UNSET__",
         deadline: float = float("inf"),
         budget_sec: float = DEFAULT_MESSAGE_BUDGET_SECONDS,
+        step_ms: dict[str, float] | None = None,
     ) -> dict[str, Any] | None:
+        steps: dict[str, float] = step_ms if step_ms is not None else {}
+        t_step = time.monotonic()
+
+        def _lap(name: str) -> None:
+            nonlocal t_step
+            now_m = time.monotonic()
+            steps[name] = steps.get(name, 0.0) + (now_m - t_step) * 1000.0
+            t_step = now_m
+
         pm = getattr(self.runtime, "passwords", None)
         if profile_id != "__UNSET__":
             # Section 4 (M18): Pipeline binds the Brain at enqueue.
@@ -2406,10 +2442,15 @@ class SatzMailPipeline:
         raw_html = html_path.read_text(encoding="utf-8", errors="replace") if html_path.exists() else None
 
         # 1. Split into `new`, `quote`, `signature`, `footer`
+        _lap("load")
         split_res = split_email_parts(msg["body_text"] or "", raw_html=raw_html)
+        _lap("split")
         self._check_message_deadline(message_id, "split", deadline, budget_sec)
         new_text = split_res["new"] or (msg["body_text"] or "").strip()
         full_body_for_extract = "\n".join(filter(None, [new_text, split_res.get("footer", "")])).strip() or (msg["body_text"] or "").strip()
+        # v0.46 E10: heavy steps see a bounded slice of very large bodies.
+        heavy_new_text = new_text[:MAIL_HEAVY_STEP_MAX_CHARS]
+        heavy_full_body = full_body_for_extract[:MAIL_HEAVY_STEP_MAX_CHARS]
         sig_meta = extract_signature_metadata(split_res["signature"])
 
         # 2. Classify (preserving user correction if already corrected by user)
@@ -2423,13 +2464,14 @@ class SatzMailPipeline:
                 from_name=msg["from_name"],
                 from_addr=msg["from_addr"],
                 subject=msg["subject"],
-                new_text=new_text,
+                new_text=heavy_new_text,
                 list_unsubscribe=msg["list_unsubscribe"] or "",
-                full_body_text=full_body_for_extract,
+                full_body_text=heavy_full_body,
                 sender_header=sender_header,
                 has_calendar_part=has_calendar_part,
                 is_calendar_mime=is_calendar_mime,
             )
+        _lap("classify")
         self._check_message_deadline(message_id, "classify", deadline, budget_sec)
 
         # 3. Extract per label
@@ -2441,7 +2483,7 @@ class SatzMailPipeline:
                 detect_calendar_notification(
                     from_addr=msg["from_addr"],
                     subject=msg["subject"],
-                    body_text=full_body_for_extract,
+                    body_text=heavy_full_body,
                     sender_header=sender_header,
                     has_calendar_part=has_calendar_part,
                     is_calendar_mime=is_calendar_mime,
@@ -2455,7 +2497,7 @@ class SatzMailPipeline:
                 subject=msg["subject"],
                 from_name=msg["from_name"],
                 from_addr=msg["from_addr"],
-                new_text=full_body_for_extract,
+                new_text=heavy_full_body,
                 reader_fn=None,
             )
         elif label == "promotion":
@@ -2463,7 +2505,7 @@ class SatzMailPipeline:
                 subject=msg["subject"],
                 from_name=msg["from_name"],
                 from_addr=msg["from_addr"],
-                new_text=full_body_for_extract,
+                new_text=heavy_full_body,
                 reader_fn=None,
             )
         elif label == "email":
@@ -2498,9 +2540,10 @@ class SatzMailPipeline:
                         already_replied = True
 
             if not is_automated and age_days <= 14.0 and user_in_to and not already_replied:
-                action_data = detect_email_action_heuristic(msg["subject"], new_text)
+                action_data = detect_email_action_heuristic(msg["subject"], heavy_new_text)
 
         # 4. Save parts, labels, extracts, actions, and update FTS5 (`new` text only)
+        _lap("extract")
         self._check_message_deadline(message_id, "extract", deadline, budget_sec)
         now = time.time()
         snippet_new = re.sub(r"\s+", " ", new_text).strip()[:220]
@@ -2559,15 +2602,22 @@ class SatzMailPipeline:
                     ),
                 )
             conn.commit()
+        _lap("save")
 
         # Check if we now have >= 50 labelled samples to train the classifier
-        retrained_in_proc = self.maybe_trigger_training()
+        # (optional here: once this message's budget is spent, a later message triggers it)
+        retrained_in_proc = False
+        if self._over_budget(deadline):
+            steps["skipped_training"] = 1.0
+        else:
+            retrained_in_proc = self.maybe_trigger_training()
+            _lap("training")
 
         # 5. Store and link in Brain & Knowledge Store (Section 4.5.5)
         self._check_message_deadline(message_id, "brain_link", deadline, budget_sec)
         self._store_and_link_brain_and_passages(
             msg=msg,
-            new_text=new_text,
+            new_text=heavy_new_text,
             label=label,
             extracts_map=extracts_map,
             sig_meta=sig_meta,
@@ -2576,6 +2626,7 @@ class SatzMailPipeline:
             profile_id=bound_profile_id,
             prev_label=prev_label,
         )
+        _lap("brain_link")
 
         # 6. Enqueue non-blocking background translation when unsupported language
         self._maybe_enqueue_message_translation(
@@ -2584,12 +2635,18 @@ class SatzMailPipeline:
             new_text=new_text,
             profile_id=bound_profile_id,
         )
+        _lap("translation_enqueue")
 
-        # 6.5 Encode vector into `mail_embeddings` incrementally
-        try:
-            self.mail.backfill_embeddings(batch_limit=4, message_ids=[message_id])
-        except Exception:
-            pass
+        # 6.5 Encode vector into `mail_embeddings` incrementally (optional: the idle worker's
+        # `backfill_embeddings(batch_limit=40)` picks it up when this message is over budget)
+        if self._over_budget(deadline):
+            steps["skipped_embeddings"] = 1.0
+        else:
+            try:
+                self.mail.backfill_embeddings(batch_limit=4, message_ids=[message_id])
+            except Exception:
+                pass
+            _lap("embeddings")
 
         return {
             "message_id": message_id,

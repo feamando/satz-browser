@@ -34,6 +34,7 @@ import {
   isContentLanguageAllowed,
   isOnboardingNetworkHold,
   state,
+  unlockProgressHoldsPrompt,
 } from "./state";
 import type { NewsLane, NewsStoryCluster } from "./types";
 import {
@@ -934,7 +935,8 @@ export function renderNewsLaneView(
   actions: NewsViewActions
 ): void {
   const prof = state.knowledge.profile;
-  const isUnlocked = Boolean(prof?.unlocked && prof?.active_profile);
+  // v0.45: the gate keeps streaming the unlock rows until the hand-off rule fires.
+  const isUnlocked = Boolean(prof?.unlocked && prof?.active_profile) && !unlockProgressHoldsPrompt();
   const hasProfiles = (prof?.profiles.length ?? 0) > 0;
   if (!isUnlocked || !hasProfiles) {
     container.innerHTML = `
@@ -1052,7 +1054,8 @@ export function renderNewsSettingsManualView(
   actions: NewsViewActions
 ): void {
   const prof = state.knowledge.profile;
-  const isUnlocked = Boolean(prof?.unlocked && prof?.active_profile);
+  // v0.45: the gate keeps streaming the unlock rows until the hand-off rule fires.
+  const isUnlocked = Boolean(prof?.unlocked && prof?.active_profile) && !unlockProgressHoldsPrompt();
   const hasProfiles = (prof?.profiles.length ?? 0) > 0;
   if (!isUnlocked || !hasProfiles) {
     container.innerHTML = `

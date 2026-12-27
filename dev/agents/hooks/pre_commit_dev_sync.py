@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pre-commit / dev-sync validator:
-1. Verifies version parity across package.json, src-tauri/Cargo.toml, tauri.conf.json.
+1. Verifies version parity across package.json, src-tauri/Cargo.toml, tauri.conf.json and the
+   sidecar fallback constant in sidecar/satz_version.py.
 2. Ensures no em/en dashes in src/i18n/catalog.ts UI text and all model chunks < 90 MB.
 3. Re-indexes dev/brain/ cleanly with SQLite journal_mode=DELETE (no leftover WAL/SHM).
 """
@@ -20,15 +21,34 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 import security_audit  # noqa: E402
 
 
-def check_version_parity() -> str:
-    pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"].strip()
-    tauri_cfg = json.loads((REPO_ROOT / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))["version"].strip()
-    cargo_raw = (REPO_ROOT / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
+SIDECAR_VERSION_FILE = Path("sidecar") / "satz_version.py"
+SIDECAR_FALLBACK_RE = re.compile(r'(?m)^SATZ_FALLBACK_VERSION\s*=\s*"([^"]*)"')
+
+
+def read_sidecar_fallback_version(repo_root: Path | None = None) -> str:
+    """Return the sidecar fallback version constant (v0.46 E1), or '' when the file is missing."""
+    path = (repo_root or REPO_ROOT) / SIDECAR_VERSION_FILE
+    if not path.is_file():
+        return ""
+    m = SIDECAR_FALLBACK_RE.search(path.read_text(encoding="utf-8"))
+    return m.group(1).strip() if m else ""
+
+
+def check_version_parity(repo_root: Path | None = None) -> str:
+    root = repo_root or REPO_ROOT
+    pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))["version"].strip()
+    tauri_cfg = json.loads((root / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))["version"].strip()
+    cargo_raw = (root / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_raw)
     cargo_ver = m.group(1).strip() if m else ""
     if not (pkg == tauri_cfg == cargo_ver):
         raise AssertionError(
             f"Version mismatch: package.json={pkg!r}, Cargo.toml={cargo_ver!r}, tauri.conf.json={tauri_cfg!r}"
+        )
+    sidecar_ver = read_sidecar_fallback_version(root)
+    if sidecar_ver != pkg:
+        raise AssertionError(
+            f"Version mismatch: package.json={pkg!r}, sidecar/satz_version.py SATZ_FALLBACK_VERSION={sidecar_ver!r}"
         )
     return pkg
 

@@ -11,7 +11,7 @@
 ![Local first](https://img.shields.io/badge/AI-local%20first-2e7d5b)
 ![Built with Tauri v2](https://img.shields.io/badge/Tauri-v2-24c8db)
 
-[**Download**](https://github.com/feamando/satz-browser/releases/latest) · [What makes it different](#why-satz) · [What's new](#whats-new-in-0710) · [Build from source](#build-from-source)
+[**Download**](https://github.com/feamando/satz-browser/releases/latest) · [What makes it different](#why-satz) · [What's new](#whats-new-in-0711) · [Build from source](#build-from-source)
 
 ![Satz Home: one command bar for URLs, questions, mail, notes, and your Brain](docs/screenshots/home.png)
 
@@ -49,7 +49,21 @@ Top Stories, For You, Followed Stories, Perspectives, and a chat-driven **News S
 
 Satz turns that into six tracked topics with their own keywords, discovers verified RSS feeds for each beat (from a curated directory or live on the web), and offers them with one-click enable. It all keeps working when your cloud model is down.
 
-## What's new in 0.7.10
+## What's new in 0.7.11
+
+- **An unlock you can watch.** After your PIN or Touch ID / Windows Hello, the Satz disc fills dot by dot as each real step finishes (vault, notes and Brain, mail, news), then dissolves into the canvas as the app appears. Slow mail keeps loading in a small chip instead of holding you up.
+- **Agent search without an API key.** The assistant reads your chosen search engine in a private, hidden tab. Your Brave or Kagi key stays as a fallback. It stops at CAPTCHAs and consent pages and never logs in or accepts anything for you.
+- **New note from anywhere:** `Cmd+Option+N` / `Ctrl+Alt+N`, even with focus inside a web page.
+- **Settings chat knows every setting.** Ask about your profile photo, Touch ID / Windows Hello, history, search engine or shortcuts and you get a card that opens the right place, typos included.
+- **Fixes:**
+  - Settings chat shows the real app version.
+  - Empty model replies become a visible Retry.
+  - The For you feed no longer crashes.
+  - Re-linking a mail account keeps your mail.
+  - Mail labels survive a re-sync.
+  - A timed-out send is never sent twice.
+
+### Also new in 0.7.10
 
 - **One unlock, everywhere.** The lock screen, the startup unlock and the Mail, News, Drive and Notes gates now share one unlock panel, with the same animation, timing and error feedback.
 - **Touch ID and Windows Hello after autolock.** The fingerprint or Windows Hello prompt is offered again when you come back to a Satz that locked itself from inactivity, sleep or startup, not only after a manual unlock.
@@ -65,7 +79,7 @@ Satz turns that into six tracked topics with their own keywords, discovers verif
 
 </div>
 
-### Also new in 0.7.9
+### And in 0.7.9
 
 - **Browsing history and autosuggest.** Past pages, searches and requests in the command bar and the address bar, a History view, reopen closed tabs (`Mod+Shift+T`), Clear browsing data, and imports from Chrome, Edge, Brave, Arc, Vivaldi, Firefox and Safari. Search-engine suggestions are off unless you turn them on.
 - **A new first run.** Your language is detected, Touch ID or Windows Hello is offered right after you set a PIN, a recommended model is preselected, and one "Your defaults" screen shows every setting that learns from you or uses the cloud, with the same warnings as Settings. Bring passwords, bookmarks and history from your other browser, pick topics to follow, then finish with a Get started checklist.
@@ -114,6 +128,7 @@ Everything runs on your machine. No account and no cloud key are required, and n
 | `Mod+F` | Find in page |
 | `Mod+Shift+H` | Home |
 | `Cmd+Option+L` / `Ctrl+Alt+L` | Lock Satz |
+| `Cmd+Option+N` / `Ctrl+Alt+N` | New note (works from anywhere, including inside a web page) |
 | `Esc` | Close overlay or exit Compare View |
 
 ### Mail (when no input is focused)

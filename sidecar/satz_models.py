@@ -64,7 +64,9 @@ if _MODULE_SIDECAR_DIR in sys.path:
     sys.path.remove(_MODULE_SIDECAR_DIR)
 sys.path.insert(0, _MODULE_SIDECAR_DIR)
 
-SATZ_SIDECAR_VERSION = "0.5.0"
+from satz_version import resolve_app_version as _resolve_app_version  # noqa: E402
+
+SATZ_SIDECAR_VERSION = _resolve_app_version()
 ALLOWED_CORS_ORIGINS = frozenset({
     "http://tauri.localhost",
     "tauri://localhost",
@@ -5318,6 +5320,25 @@ class SatzSidecarRuntime:
         - Stores `changed_at` when content changes from a previous version
         """
         from src.planck3.web import domain_of, extract_main_text
+        from satz_bookmark_hosts import (  # v0.46 E7: per-host backoff + login-host skip
+            BOOKMARK_HOST_FAIL_THRESHOLD,
+            bookmark_host_backoff_secs,
+            needs_login_host,
+        )
+
+        def _host_state_event(host: str, backed_off: bool, errors: int, secs: float) -> None:
+            tel = getattr(self, "telemetry", None)
+            if tel is None:
+                return
+            try:
+                tel.record(
+                    "bookmarks",
+                    "indexer_host_backoff" if backed_off else "indexer_host_recovered",
+                    ok=not backed_off,
+                    metrics={"host": str(host)[:80], "errors": int(errors), "backoff_secs": int(secs)},
+                )
+            except Exception:
+                pass
 
         cur_now = float(now if now is not None else time.time())
         interval_secs = float(getattr(self, "bookmark_refresh_interval_secs", self.bookmark_Refresh_interval_secs))
@@ -5362,11 +5383,17 @@ class SatzSidecarRuntime:
             new_etag = old_etag
             new_lm = old_lm
             used_dom_capture = False
+            login_host = needs_login_host(url)
+            was_host_backed_off = int(dom_state.get("errors", 0.0)) >= BOOKMARK_HOST_FAIL_THRESHOLD
 
             try:
                 # 1. Fetch public/authenticated content via cached live DOM first if authenticated, else fetch
-                if url.startswith(("http://", "https://")):
+                # (login-only calendar/mail hosts are never fetched session-less; tab capture only)
+                if url.startswith(("http://", "https://")) and not login_host:
                     fetch_res = self._fetch_bookmark_url(url, etag=old_etag, last_modified=old_lm)
+                    if was_host_backed_off:
+                        _host_state_event(dom, False, 0, 0.0)
+                        was_host_backed_off = False
                     new_etag = fetch_res.get("etag") or old_etag
                     new_lm = fetch_res.get("last_modified") or old_lm
                     if fetch_res.get("not_modified"):
@@ -5403,6 +5430,16 @@ class SatzSidecarRuntime:
                                 extracted_html = None
                                 wall_reason = ""
                                 used_dom_capture = True
+
+                if login_host and not used_dom_capture:
+                    self.bookmark_stats["skipped_login"] = int(self.bookmark_stats.get("skipped_login", 0)) + 1
+                    with self.store_lock:
+                        self.store.db.execute(
+                            "UPDATE satz_bookmarks SET last_indexed_at = ?, status = 'login_required' WHERE bookmark_id = ?",
+                            (cur_now, bid),
+                        )
+                        self.store.db.commit()
+                    continue
 
                 # 3. Detected consent/login/captcha wall -> mark `wall`, never `changed`
                 if wall_reason or stc.is_wall_or_consent_page(title, extracted_text, url):
@@ -5499,10 +5536,15 @@ class SatzSidecarRuntime:
                     self.store.db.commit()
             except Exception as exc:
                 self.bookmark_stats["errors"] += 1
-                self.record_error("bookmark_indexer", f"{dom} ({url}): {exc}")
                 prev_errs = int(dom_state.get("errors", 0.0))
                 next_errs = prev_errs + 1
-                backoff_secs = min(21600.0, 60.0 * (2 ** (next_errs - 1)))
+                backoff_secs = bookmark_host_backoff_secs(next_errs)
+                if prev_errs < BOOKMARK_HOST_FAIL_THRESHOLD <= next_errs:
+                    # Host state change (retrying -> backed off): one error + telemetry event.
+                    self.record_error("bookmark_indexer", f"{dom}: {next_errs} failures, host skipped {int(backoff_secs)}s: {exc}")
+                    _host_state_event(dom, True, next_errs, backoff_secs)
+                else:
+                    print(f"[satz-sidecar] [bookmark_indexer] {dom}: failure {next_errs}: {str(exc)[:160]}", flush=True)
                 backoff_until = cur_now + backoff_secs
                 self.domain_backoff[dom] = {
                     "errors": float(next_errs),
@@ -7118,36 +7160,99 @@ class SatzSidecarRuntime:
         delta_chunks: list[str] = []
         done_ev: dict[str, Any] = {}
         err_msg = ""
+        # v0.46 E2: an empty final answer is never `ok` (one retry on the next effort tier, then a
+        # visible error); a stalled turn ends cleanly; a client disconnect never records `ok`.
+        from satz_chat_guard import (
+            CLIENT_DISCONNECT_CODE,
+            EMPTY_ANSWER_CODE,
+            EMPTY_ANSWER_ERROR,
+            STALLED_CODE,
+            STALLED_ERROR,
+            STALLED_MARKER,
+            chat_stall_seconds,
+            is_empty_answer,
+            iter_with_stall_guard,
+            next_effort_tier,
+        )
+
+        turn_status = ""
+        turn_err_code = ""
+        attempt_effort = effort_override
+        stall_s = float(getattr(self, "chat_stall_s", 0.0) or 0.0) or chat_stall_seconds(effort_override)
         try:
-            for ev in self._stream_chat_impl(
-                messages,
-                sources,
-                web_enabled=web_enabled,
-                conversation_summary=conversation_summary,
-                mail_enabled=mail_enabled,
-                model_id=model_id,
-                conversation_id=conversation_id,
-                images=images,
-                open_tabs=open_tabs,
-                user_overrode_model=user_overrode_model,
-                origin=origin,
-                staged_files=staged_files,
-                drives_enabled=drives_enabled,
-                effort_override=effort_override,
-                min_effort=min_effort,
-                in_tab_panel=in_tab_panel,
-                ephemeral=ephemeral,
-                no_personalization=no_personalization,
-                _eval_ctx=capture_ctx,
-            ):
-                if isinstance(ev, dict):
-                    if ev.get("replace_text") is not None:
-                        delta_chunks = [str(ev.get("replace_text") or "")]
-                    elif ev.get("delta"):
-                        delta_chunks.append(str(ev.get("delta") or ""))
-                    if ev.get("done"):
-                        done_ev = ev
-                yield ev
+            for attempt in range(2):
+                attempt_ctx: dict[str, Any] = {}
+                capture_ctx, delta_chunks, done_ev = attempt_ctx, [], {}
+                stalled = False
+
+                def _make_impl(_eff: str = attempt_effort, _ctx: dict[str, Any] = attempt_ctx):
+                    return self._stream_chat_impl(
+                        messages,
+                        sources,
+                        web_enabled=web_enabled,
+                        conversation_summary=conversation_summary,
+                        mail_enabled=mail_enabled,
+                        model_id=model_id,
+                        conversation_id=conversation_id,
+                        images=images,
+                        open_tabs=open_tabs,
+                        user_overrode_model=user_overrode_model,
+                        origin=origin,
+                        staged_files=staged_files,
+                        drives_enabled=drives_enabled,
+                        effort_override=_eff,
+                        min_effort=min_effort,
+                        in_tab_panel=in_tab_panel,
+                        ephemeral=ephemeral,
+                        no_personalization=no_personalization,
+                        _eval_ctx=_ctx,
+                    )
+
+                for ev in iter_with_stall_guard(_make_impl, stall_s=stall_s):
+                    if isinstance(ev, dict):
+                        if ev.get(STALLED_MARKER):
+                            stalled = True
+                            break
+                        if ev.get("replace_text") is not None:
+                            delta_chunks = [str(ev.get("replace_text") or "")]
+                        elif ev.get("delta"):
+                            delta_chunks.append(str(ev.get("delta") or ""))
+                        if ev.get("done"):
+                            done_ev = ev
+                            continue  # held back until the answer is known to be non-empty
+                    yield ev
+                attempt_done = done_ev
+                answer_txt = str(attempt_done.get("annotated_text") or "").strip() or "".join(delta_chunks).strip()
+                if stalled:
+                    turn_status = "empty" if not answer_txt else "error"
+                    turn_err_code = STALLED_CODE
+                    done_ev = {
+                        **attempt_done,
+                        "done": True,
+                        "source_ids": list(attempt_done.get("source_ids") or []),
+                        "error": STALLED_ERROR,
+                        "error_code": STALLED_CODE,
+                        "ms": round((time.perf_counter() - t_wrap) * 1000.0, 1),
+                    }
+                    yield done_ev
+                    break
+                if not attempt_done or attempt_done.get("error") or not is_empty_answer(answer_txt, attempt_done):
+                    if attempt_done:
+                        yield attempt_done
+                    break
+                r_info0 = attempt_done.get("routing_info") if isinstance(attempt_done.get("routing_info"), dict) else {}
+                if attempt == 0:
+                    attempt_effort = next_effort_tier(str(r_info0.get("effort_level") or attempt_effort or "low"))
+                    yield {"status": f"no answer; retrying at {attempt_effort} effort...", "phase": "retry"}
+                    continue
+                turn_status = "empty"
+                turn_err_code = EMPTY_ANSWER_CODE
+                done_ev = {**attempt_done, "error": EMPTY_ANSWER_ERROR, "error_code": EMPTY_ANSWER_CODE}
+                yield done_ev
+        except GeneratorExit:
+            # Client went away mid-stream (BrokenPipe in the server): never record this turn as ok.
+            turn_err_code = turn_err_code or CLIENT_DISCONNECT_CODE
+            raise
         except Exception as exc:
             err_msg = str(exc)
             raise
@@ -7185,7 +7290,9 @@ class SatzSidecarRuntime:
                     if done_ev.get("ms") is not None
                     else (time.perf_counter() - t_wrap) * 1000.0
                 )
-                err_val = err_msg or str(done_ev.get("error") or "")
+                err_val = err_msg or turn_err_code or str(done_ev.get("error") or "")
+                if not turn_status and turn_err_code and not resp_txt:
+                    turn_status = "empty"
                 self.record_eval_exchange(
                     user_request=req_txt,
                     model_response=resp_txt,
@@ -7198,10 +7305,23 @@ class SatzSidecarRuntime:
                     tool_calls=tool_calls,
                     sources_meta=sources_meta,
                     context_snippets=capture_ctx.get("context_snippets"),
-                    status="error" if err_val else "ok",
+                    status=turn_status or ("error" if err_val else "ok"),
                     error_code=err_val,
                     latency_ms=latency_val,
                 )
+                if turn_err_code:
+                    tel = getattr(self, "telemetry", None)
+                    if tel is not None:
+                        try:
+                            tel.record(
+                                "chat",
+                                "turn_outcome",
+                                ok=False,
+                                error_code=turn_err_code,
+                                metrics={"status": turn_status or "error", "model": eff_model[:80], "effort": eff_effort[:16]},
+                            )
+                        except Exception:
+                            pass
 
     def _stream_chat_impl(
         self,
@@ -7923,6 +8043,7 @@ class SatzSidecarRuntime:
         }
 
         local_web_rewrites: list[dict[str, Any]] = []
+        local_web_backends: list[str] = []
         if should_run_web and user_msg and cloud_parsed is None:
             try:
                 search_q = resolved_search_q or user_msg
@@ -7951,6 +8072,7 @@ class SatzSidecarRuntime:
                     no_personalization=bool(no_personalization),
                 )
                 search_res = local_web_harness.execute_web_search(search_q, max_results=4)
+                local_web_backends.extend(getattr(local_web_harness, "search_backends_used", None) or [])
                 if local_web_harness.search_rewrites:
                     local_web_rewrites.extend(local_web_harness.search_rewrites)
                     for rw_ev in local_web_harness.search_rewrites:
@@ -8115,6 +8237,7 @@ class SatzSidecarRuntime:
             ephemeral=bool(ephemeral),
             no_personalization=bool(no_personalization),
         )
+        session_harness.active_model_id = str(model_id or "")  # v0.7.11 E4: Settings fallback names the real model
 
         should_spec_presearch = bool(
             cloud_parsed is not None
@@ -8961,6 +9084,45 @@ class SatzSidecarRuntime:
                     yield {"delta": cleaned_final}
                     emitted_len += len(cleaned_final)
 
+        # v0.7.11 claimed-card guard: the reply says a card/button is shown but the turn emitted no ui_cards.
+        if is_any_settings_origin and not getattr(session_harness, "ui_cards", None):
+            try:
+                from satz_tools.claimed_card_guard import apply_claimed_card_guard
+
+                guard_res = apply_claimed_card_guard(
+                    self,
+                    session_harness,
+                    user_msg=user_msg,
+                    reply_text=cleaned_final or "",
+                    news_settings=bool(is_news_settings_origin),
+                    staged_files=staged_files,
+                    fallback_already_ran=pre_fb_trace_cnt == 0,
+                )
+                if guard_res.get("action") in ("attached", "rewritten"):
+                    guard_text = str(guard_res.get("text") or "")
+                    add_guard = guard_text[len(cleaned_final or ""):] if guard_text.startswith(cleaned_final or "") else f"\n\n{guard_text}"
+                    cleaned_final = guard_text
+                    if add_guard.strip():
+                        yield {"delta": add_guard}
+                        emitted_len += len(add_guard)
+            except Exception as guard_exc:
+                self.record_error("settings_claimed_card_guard", guard_exc)
+
+        # v0.7.11 (E5): a reply claiming every model role changed is checked against the saved roles.
+        if is_settings_origin and not is_news_settings_origin:
+            try:
+                from satz_tools.claimed_card_guard import apply_roles_claim_guard
+
+                roles_res = apply_roles_claim_guard(self, session_harness, reply_text=cleaned_final or "")
+                if roles_res.get("action") == "corrected":
+                    add_roles = str(roles_res.get("text") or "")[len(cleaned_final or ""):]
+                    cleaned_final = str(roles_res.get("text") or "")
+                    if add_roles.strip():
+                        yield {"delta": add_roles}
+                        emitted_len += len(add_roles)
+            except Exception as roles_exc:
+                self.record_error("settings_roles_claim_guard", roles_exc)
+
         if (
             not is_any_settings_origin
             and not getattr(session_harness, "tool_trace", None)
@@ -9531,6 +9693,16 @@ class SatzSidecarRuntime:
         ]
         if all_search_rewrites:
             done_payload["search_rewrites"] = all_search_rewrites
+        # v0.44: distinct search backends for the chat "Searched with" chip (e.g. "browser:duckduckgo").
+        all_search_backends = list(
+            dict.fromkeys(
+                str(b)
+                for b in [*local_web_backends, *list(getattr(session_harness, "search_backends_used", None) or [])]
+                if str(b or "").strip()
+            )
+        )
+        if all_search_backends:
+            done_payload["search_backends"] = all_search_backends[:4]
         chat_artifacts_out = getattr(session_harness, "chat_artifacts", None)
         if chat_artifacts_out:
             done_payload["chat_artifacts"] = chat_artifacts_out
@@ -17562,8 +17734,9 @@ def make_sidecar_server(
                 self.send_header("Connection", "close")
                 self.end_headers()
 
+                chat_events = None
                 try:
-                    for event in runtime.stream_chat(
+                    chat_events = runtime.stream_chat(
                         messages,
                         sources,
                         web_enabled=web_enabled,
@@ -17582,11 +17755,24 @@ def make_sidecar_server(
                         in_tab_panel=in_tab_panel,
                         ephemeral=ephemeral_req,
                         no_personalization=no_pers_req,
-                    ):
+                    )
+                    for event in chat_events:
                         line = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                         self.wfile.write(line.encode("utf-8"))
                         self.wfile.flush()
                 except Exception as e:
+                    from satz_chat_guard import is_client_disconnect, log_client_disconnect
+
+                    if is_client_disconnect(e):
+                        # v0.46 E11: the client went away; one log line, and closing the generator
+                        # records the turn as not ok (never a traceback, never an error reply).
+                        log_client_disconnect("/chat", e)
+                        if chat_events is not None:
+                            try:
+                                chat_events.close()
+                            except Exception:
+                                pass
+                        return
                     runtime.record_error("chat_stream", e)
                     try:
                         last_q = next(
@@ -17610,8 +17796,13 @@ def make_sidecar_server(
                         "source_ids": [],
                     }
                     err_line = f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
-                    self.wfile.write(err_line.encode("utf-8"))
-                    self.wfile.flush()
+                    try:
+                        self.wfile.write(err_line.encode("utf-8"))
+                        self.wfile.flush()
+                    except Exception as write_exc:
+                        if not is_client_disconnect(write_exc):
+                            raise
+                        log_client_disconnect("/chat error reply", write_exc)
                 return
 
             return self._json({"error": "not found"}, 404)
@@ -17658,6 +17849,16 @@ def make_sidecar_server(
                 super().process_request_thread(request, client_address)
             finally:
                 conn_semaphore.release()
+
+        def handle_error(self, request, client_address):
+            # v0.46 E11: client disconnects (BrokenPipe / ConnectionReset) are one line, not a traceback.
+            from satz_chat_guard import is_client_disconnect, log_client_disconnect
+
+            exc = sys.exc_info()[1]
+            if is_client_disconnect(exc):
+                log_client_disconnect("request", exc)
+                return
+            super().handle_error(request, client_address)
 
     srv = ExclusiveThreadingHTTPServer((host, port), Handler)
     srv.auth_token = effective_token  # type: ignore[attr-defined]

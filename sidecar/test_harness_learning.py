@@ -137,6 +137,10 @@ class TestHarnessLearning(unittest.TestCase):
     def _send_outbox_sync(self, outbox_id: str, confirm_token: str) -> None:
         """Executes real send-gate `confirm_and_queue_send(..., immediate_for_test=True)` with mocked SMTP."""
         fake_smtp = mock.MagicMock()
+        # 0.7.11 (v0.46 E14) sends MAIL / RCPT / DATA step by step and checks each reply, like smtplib returns.
+        fake_smtp.mail.return_value = (250, b"OK")
+        fake_smtp.rcpt.return_value = (250, b"OK")
+        fake_smtp.data.return_value = (250, b"OK queued")
         orig_open = self.runtime.mail._open_smtp_client
         orig_auth = self.runtime.mail._smtp_authenticate
         self.runtime.mail._open_smtp_client = lambda *_a, **_kw: fake_smtp

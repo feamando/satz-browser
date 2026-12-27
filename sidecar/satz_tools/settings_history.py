@@ -65,7 +65,7 @@ def settings_get_history_settings(runtime: Any, session: Any = None) -> dict[str
         "kind": "settings_status_card",
         "title": "History settings",
         "subtitle": f"History: {'on' if s['enabled'] else 'off'} · Keep for: {ret} · Search engine: {s['search_engine']}",
-        "data": {"section": "history", "open_history_settings": True, "history_settings": s, "user_controlled_only": True},
+        "data": {"section": "history", "scroll_target": "kb-history-enabled", "open_history_settings": True, "history_settings": s, "user_controlled_only": True},
     }
     return {
         "model_payload": {

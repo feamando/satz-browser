@@ -5,6 +5,7 @@ from typing import Any
 
 from satz_tools.registry import REGISTRY, SETTINGS_UNIFIED_DOMAINS, satz_tool
 from satz_tools.settings_staging import get_staged_file_entry
+from satz_tools.settings_surface import all_card_kinds, describe_surfaces
 
 
 @satz_tool(
@@ -330,26 +331,9 @@ def settings_list_capabilities(
                 "translation",
                 "news",
             ],
-            "ui_card_kinds": [
-                "settings_status_card",
-                "profile_unlock_card",
-                "profile_create_card",
-                "google_oauth_connect_card",
-                "api_key_stage_card",
-                "mail_account_card",
-                "language_translation_card",
-                "app_updates_card",
-                "appearance_card",
-                "telemetry_feedback_card",
-                "content_translation_card",
-                "news_settings_status_card",
-                "news_topic_suggestions_card",
-                "news_source_suggestions_card",
-                "news_perspectives_preview_card",
-                "news_source_trust_card",
-                "news_add_feed_card",
-                "confirm_gate_card",
-            ],
+            # v0.7.11: generated from the Settings surface map (the old list named two kinds no tool emits).
+            "ui_card_kinds": all_card_kinds(),
+            "surfaces": describe_surfaces(),
             "tools_count": len(tools),
             "mcp_safe_tools_count": sum(1 for t in tools if t["mcp_safe"]),
             "tools": tools,

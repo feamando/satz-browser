@@ -965,126 +965,10 @@ html, body, #app {
   color: var(--ink);
   font-size: var(--fs-sm);
 }
-.glass-load-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 85;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-6);
-  background: color-mix(in srgb, var(--ground) 44%, transparent);
-  -webkit-backdrop-filter: blur(22px) saturate(1.35);
-  backdrop-filter: blur(22px) saturate(1.35);
-}
-.glass-load-panel {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--sp-3);
-  width: min(368px, calc(100% - 32px));
-  padding: var(--sp-7) var(--sp-6) var(--sp-6);
-  text-align: center;
-  border-radius: var(--r-glass);
-}
-.glass-load-panel canvas {
-  display: block;
-}
-.glass-load-title {
-  font-family: var(--font-display);
-  font-size: var(--fs-lg);
-  font-weight: 700;
-  color: var(--ink);
-  letter-spacing: -0.01em;
-}
-.glass-load-status {
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--ink);
-  line-height: 1.45;
-  min-height: 18px;
-}
+/* v0.45: the post-unlock glass overlay (.glass-load-*) is retired; see "Unlock progress" below. */
 @keyframes satz-step-pulse {
   0%, 100% { transform: scale(0.9); opacity: 0.55; }
   50% { transform: scale(1.15); opacity: 1; }
-}
-.glass-load-steps {
-  list-style: none;
-  margin: var(--sp-2) 0 0;
-  padding: var(--sp-3) 0 0;
-  width: 100%;
-  border-top: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.glass-load-steps:empty {
-  display: none;
-}
-.glass-load-step {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  font-size: var(--fs-xs);
-  line-height: 1.35;
-  color: var(--muted);
-  text-align: left;
-  transition: color var(--dur-1) var(--ease-out);
-}
-.glass-load-step[data-status="running"] {
-  color: var(--ink);
-}
-.glass-load-step[data-status="done"] {
-  color: var(--muted);
-}
-.glass-load-step[data-status="error"] {
-  color: var(--warn);
-}
-.glass-step-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  flex: none;
-}
-.glass-step-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--line);
-}
-.glass-load-step[data-status="running"] .glass-step-dot {
-  background: var(--accent);
-  animation: satz-step-pulse var(--dur-pulse) var(--ease-emph) infinite;
-}
-.glass-load-step[data-status="done"] .glass-step-mark {
-  color: var(--good);
-}
-.glass-load-step[data-status="error"] .glass-step-dot {
-  background: var(--warn);
-}
-.glass-step-label {
-  font-weight: 500;
-  white-space: nowrap;
-}
-.glass-step-detail {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 195px;
-}
-.glass-load-step[data-status="running"] .glass-step-detail {
-  color: var(--ink);
-}
-@media (prefers-reduced-motion: reduce) {
-  .glass-load-step[data-status="running"] .glass-step-dot {
-    animation: none;
-  }
 }
 
 /* Mail */
@@ -6574,15 +6458,13 @@ html, body, #app {
   box-shadow: var(--thumb-shadow);
 }
 .modal-backdrop,
-.cmd-backdrop,
-.glass-load-backdrop {
+.cmd-backdrop {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   background: color-mix(in srgb, var(--ground) 55%, transparent);
 }
 .menu:not(.glass),
 .modal-backdrop > .card,
-.glass-load-panel,
 .telemetry-pop,
 .err-log-pop,
 .notif-feed {
@@ -6593,8 +6475,7 @@ html, body, #app {
   border-radius: var(--r-inner);
   box-shadow: 0 18px 36px -16px var(--glass-shadow);
 }
-.modal-backdrop > .card,
-.glass-load-panel {
+.modal-backdrop > .card {
   border-radius: var(--r-glass);
 }
 .modal-backdrop > .card,
@@ -7894,8 +7775,7 @@ html, body, #app {
   .err-log-pop,
   .notif-feed,
   .toast,
-  #region-tab-strip .tab.tab-opening,
-  .glass-load-step[data-status="running"] .glass-step-dot {
+  #region-tab-strip .tab.tab-opening {
     animation: none;
   }
   .shell,
@@ -7926,8 +7806,7 @@ html, body, #app {
 :root[data-motion="reduce"] .err-log-pop,
 :root[data-motion="reduce"] .notif-feed,
 :root[data-motion="reduce"] .toast,
-:root[data-motion="reduce"] #region-tab-strip .tab.tab-opening,
-:root[data-motion="reduce"] .glass-load-step[data-status="running"] .glass-step-dot {
+:root[data-motion="reduce"] #region-tab-strip .tab.tab-opening {
   animation: none;
 }
 :root[data-motion="reduce"] .shell,
@@ -8974,14 +8853,15 @@ html, body, #app {
   from { opacity: 0; }
   to { opacity: 1; }
 }
+/* v0.45: with the disc, the layer fades from --dur-1 + --dur-2 (`--unlock-leave-delay` = --dur-2, set at leave). */
 .lock-screen.is-leaving {
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--dur-2) var(--ease-out);
+  transition: opacity var(--dur-2) var(--ease-out) var(--unlock-leave-delay);
 }
 .lock-screen.is-leaving .lock-screen-card {
   transform: scale(0.98);
-  transition: transform var(--dur-2) var(--ease-out);
+  transition: transform var(--dur-2) var(--ease-out) var(--unlock-leave-delay);
 }
 
 /* Unlock panel (v0.7.10): the one unlock component for the lock screen and every unlock prompt */
@@ -9171,11 +9051,18 @@ html, body, #app {
 .avatar-crop-acts {
   justify-content: flex-end;
 }
+.lock-screen,
+.unlock-panel {
+  --unlock-leave-delay: 0ms;
+}
 .unlock-panel {
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
   min-width: 0;
+}
+.unlock-panel:focus {
+  outline: none;
 }
 .unlock-panel--inline {
   gap: var(--sp-3);
@@ -9190,7 +9077,7 @@ html, body, #app {
 .unlock-panel.is-leaving {
   opacity: 0;
   transform: scale(0.98);
-  transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
+  transition: opacity var(--dur-2) var(--ease-out) var(--unlock-leave-delay), transform var(--dur-2) var(--ease-out) var(--unlock-leave-delay);
 }
 .unlock-head {
   display: flex;
@@ -9368,16 +9255,291 @@ html, body, #app {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Unlock progress (v0.45, Direction A "dither disc"): the PIN form cross-fades into the disc, one streamed status
+   line and the step list (screen) or a small disc beside the status line (inline). Opacity and transform only. */
+.unlock-swap {
+  display: grid;
+  min-width: 0;
+}
+.unlock-swap > .unlock-form,
+.unlock-swap > .unlock-progress {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+.unlock-progress {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-4);
+  min-width: 0;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.unlock-panel.is-progress .unlock-form {
+  animation: unlock-swap-out var(--dur-1) var(--ease-out) both;
+  pointer-events: none;
+}
+.unlock-panel.is-progress .unlock-progress {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  animation: unlock-swap-in var(--dur-2) var(--ease-out) var(--dur-1) both;
+}
+/* Wrong PIN after a progress run: the field comes back, the (unlit) disc fades out. */
+.unlock-panel--return .unlock-form {
+  animation: unlock-swap-in var(--dur-2) var(--ease-out) both;
+}
+.unlock-panel--return .unlock-progress {
+  animation: unlock-swap-out var(--dur-2) var(--ease-emph) both;
+}
+@keyframes unlock-swap-out {
+  from { opacity: 1; transform: none; visibility: visible; }
+  to { opacity: 0; transform: translateY(-4px); visibility: hidden; }
+}
+@keyframes unlock-swap-in {
+  from { opacity: 0; transform: translateY(-4px); visibility: visible; }
+  to { opacity: 1; transform: none; visibility: visible; }
+}
+.unlock-disc {
+  display: block;
+  width: 76px;
+  height: 76px;
+  flex: none;
+}
+.unlock-status {
+  min-height: 18px;
+  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  color: var(--ink);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.unlock-status-text {
+  display: inline-block;
+  animation: unlock-stream var(--dur-2) var(--ease-out) both;
+}
+@keyframes unlock-stream {
+  from { opacity: 0; filter: blur(2px); }
+  to { opacity: 1; filter: none; }
+}
+.unlock-panel.is-success .unlock-status {
+  color: var(--good);
+}
+.unlock-steps {
+  list-style: none;
+  margin: 0;
+  padding: var(--sp-4) 0 0;
+  width: 100%;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.unlock-step {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+  color: var(--faint);
+}
+.unlock-panel.is-progress .unlock-step {
+  animation: unlock-row-in var(--dur-2) var(--ease-emph) both;
+}
+.unlock-panel.is-progress .unlock-step:nth-child(2) { animation-delay: 60ms; }
+.unlock-panel.is-progress .unlock-step:nth-child(3) { animation-delay: 120ms; }
+.unlock-panel.is-progress .unlock-step:nth-child(4) { animation-delay: 180ms; }
+@keyframes unlock-row-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.unlock-step[data-status="running"] {
+  color: var(--ink);
+}
+.unlock-step[data-status="done"] {
+  color: var(--muted);
+}
+.unlock-step[data-status="error"] {
+  color: var(--warn);
+}
+.unlock-step-mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.unlock-step-mark > * {
+  grid-area: 1 / 1;
+}
+.unlock-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line);
+  transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-emph);
+}
+.unlock-step[data-status="running"] .unlock-step-dot,
+.unlock-step-mark[data-status="running"] .unlock-step-dot {
+  background: var(--accent);
+  animation: satz-step-pulse var(--dur-pulse) var(--ease-out) infinite;
+}
+.unlock-step[data-status="error"] .unlock-step-dot,
+.unlock-step-mark[data-status="error"] .unlock-step-dot {
+  width: 8px;
+  height: 8px;
+  background: var(--warn);
+}
+.unlock-step-ok {
+  display: inline-flex;
+  color: var(--good);
+  opacity: 0;
+  transform: scale(0.6);
+  transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-emph);
+}
+.unlock-step[data-status="done"] .unlock-step-ok,
+.unlock-step-mark[data-status="done"] .unlock-step-ok {
+  opacity: 1;
+  transform: none;
+}
+.unlock-step[data-status="done"] .unlock-step-dot,
+.unlock-step-mark[data-status="done"] .unlock-step-dot {
+  opacity: 0;
+}
+.unlock-step-label {
+  min-width: 0;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.unlock-step-detail {
+  margin-inline-start: auto;
+  max-width: 52%;
+  font-family: var(--font-mono);
+  color: var(--muted);
+  text-align: end;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.unlock-step[data-status="running"] .unlock-step-detail {
+  color: var(--ink);
+}
+.unlock-step[data-status="error"] .unlock-step-detail,
+.unlock-step.is-slow .unlock-step-detail {
+  color: var(--warn);
+}
+.unlock-retry:not([hidden]) {
+  display: flex;
+  width: 100%;
+}
+.unlock-retry-btn {
+  width: 100%;
+}
+.unlock-panel--inline .unlock-progress {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.unlock-panel--inline .unlock-disc {
+  width: 30px;
+  height: 30px;
+}
+.unlock-panel--inline .unlock-status {
+  flex: 1 1 0;
+  min-width: 0;
+  text-align: start;
+}
+/* Rows still running after hand-off: one small chip in the shell. */
+.unlock-tail-chip {
+  position: fixed;
+  inset-block-end: var(--sp-5);
+  inset-inline-end: var(--sp-5);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: calc(100vw - 2 * var(--sp-5));
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-xs);
+  color: var(--ink);
+  background: var(--solid);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+  animation: unlock-row-in var(--dur-2) var(--ease-out) both;
+}
+.unlock-tail-chip.is-out {
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out);
+}
+.unlock-tail-label {
+  min-width: 0;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.unlock-tail-detail {
+  min-width: 0;
+  font-family: var(--font-mono);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.unlock-tail-chip[data-status="error"] .unlock-tail-label {
+  color: var(--warn);
+}
+.unlock-announce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+/* The app lands after hand-off: Home cards rise with a 60 ms stagger. */
+.unlock-landing .home > * {
+  animation: unlock-row-in var(--dur-2) var(--ease-emph) both;
+}
+.unlock-landing .home > :nth-child(2) { animation-delay: 60ms; }
+.unlock-landing .home > :nth-child(3) { animation-delay: 120ms; }
+.unlock-landing .home > :nth-child(4) { animation-delay: 180ms; }
 @media (prefers-reduced-motion: reduce) {
   .lock-screen--enter,
   .unlock-panel--enter,
-  .unlock-pin.shake {
+  .unlock-pin.shake,
+  .unlock-status-text,
+  .unlock-panel.is-progress .unlock-step,
+  .unlock-step[data-status="running"] .unlock-step-dot,
+  .unlock-step-mark[data-status="running"] .unlock-step-dot,
+  .unlock-tail-chip,
+  .unlock-landing .home > * {
     animation: none;
   }
 }
 :root[data-motion="reduce"] .lock-screen--enter,
 :root[data-motion="reduce"] .unlock-panel--enter,
-:root[data-motion="reduce"] .unlock-pin.shake {
+:root[data-motion="reduce"] .unlock-pin.shake,
+:root[data-motion="reduce"] .unlock-status-text,
+:root[data-motion="reduce"] .unlock-panel.is-progress .unlock-step,
+:root[data-motion="reduce"] .unlock-step[data-status="running"] .unlock-step-dot,
+:root[data-motion="reduce"] .unlock-step-mark[data-status="running"] .unlock-step-dot,
+:root[data-motion="reduce"] .unlock-tail-chip,
+:root[data-motion="reduce"] .unlock-landing .home > * {
   animation: none;
 }
 .lock-startup-links {

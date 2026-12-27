@@ -1758,6 +1758,7 @@ def build_local_tool_system_addendum(
             '  * News topic + feed sync: <tool_call>{"name": "news_settings_manage_topic", "arguments": {"action": "add", "name": "Climate Policy"}}</tool_call>\n'
             "- ZERO-SECRET BOUNDARY: Never ask the user to paste raw PINs, API keys, passwords, or OAuth client_secret text into chat! Call `settings_prepare_create_profile`, `settings_prepare_unlock_or_switch_profile`, `settings_stage_api_key_or_env`, `settings_configure_google_oauth`, or `settings_prepare_add_mail_account` so the inline UI card gathers secrets directly into encrypted vault.enc.\n"
             "- BROWSER & APP CONTROLS: Use `settings_get_summary(section=...)`, `settings_list_capabilities`, `settings_manage_app_updates`, `settings_manage_appearance`, `settings_manage_telemetry_and_feedback`, `settings_manage_content_translation`, and `settings_set_model_roles`.\n"
+            f"{_settings_surface_block(compact=True)}\n"
             f"{_NEWS_SETTINGS_LOCAL_RULES}\n"
             "- When a tool succeeds and emits an inline UI card, concisely tell the user what card is ready below and what button/input to use next."
             + (f"\n\n{news_state_block}" if news_state_block else "")
@@ -1799,6 +1800,16 @@ def build_local_tool_system_addendum(
     )
 
 
+def _settings_surface_block(*, compact: bool = False) -> str:
+    """v0.7.11: model-facing Settings map generated from `satz_tools.settings_surface.SURFACES` (bounded size)."""
+    try:
+        from satz_tools.settings_surface import format_surface_prompt_block
+
+        return format_surface_prompt_block(compact=compact)
+    except Exception:
+        return ""
+
+
 def build_cloud_web_system_addendum(
     allow_web_tools: bool,
     allow_actor_tools: bool = False,
@@ -1833,6 +1844,7 @@ def build_cloud_web_system_addendum(
             "- MCP & CAPABILITIES DIRECTORY: Call `settings_list_capabilities` to inspect all exposed Browser Settings and News Settings tools (plus read-only `mcp_safe` status) or `settings_get_summary(section=...)` (sections include `all`, `profiles`, `models`, `oauth`, `drives`, `mail`, `providers`, `updates`, `appearance`, `telemetry`, `routing`, `translation`, and `news`).\n"
             "- MODEL ROLES: When resolving friendly model names (like 'mistral 3-5', 'gemini flash', 'gemma', 'planck', 'hertz'), call `settings_get_model_roles` if unsure of the exact model ID string, then pass the exact model ID (e.g. `mistral:mistral-medium-3-5 (cloud)`) to `settings_set_model_roles` (set `apply_to_all=True` / `all_roles_model` when the user asks to use one model across all settings roles; Mail classifier and Brain encoder stay local).\n"
             "- ZERO-SECRET BOUNDARY: Never ask the user to type or paste raw 6-digit PINs, API keys, app passwords, or OAuth client_secret strings into chat messages. Always call `settings_prepare_*` / `settings_stage_api_key_or_env` / `settings_configure_google_oauth` / `settings_start_google_oauth` so the inline interactive UI card captures secrets out-of-band into encrypted `vault.enc`.\n"
+            f"{_settings_surface_block()}\n"
             "- APP-WIDE & RECENT CONTROLS: Use `settings_manage_app_updates` (toggle automatic update checks / background update downloads, trigger checks), `settings_manage_appearance` (theme/layout), `settings_manage_telemetry_and_feedback` (telemetry summary, opt-in sync, bug report popup, routing reset confirmation), and `settings_manage_content_translation` (Mail/News translation).\n"
             f"{_NEWS_SETTINGS_CLOUD_RULES}\n"
             "- When staged files are listed below (from dropping `.json` or `.env` files), reference their exact `staging_id` when calling `settings_inspect_staged_file`, `settings_configure_google_oauth`, or `settings_stage_api_key_or_env`.\n"
@@ -1982,6 +1994,10 @@ class WebSearchSessionHarness:
         self.ephemeral = bool(ephemeral)
         self.no_personalization = bool(no_personalization)
         self.search_rewrites: list[dict[str, Any]] = []
+        # v0.44: backends that served each web_search this turn (e.g. "browser:duckduckgo", "brave", "ddgs").
+        self.search_backends_used: list[str] = []
+        # v0.44 G2: browser search capture only runs inside an active user request (this per-turn harness).
+        self.allow_browser_search_capture: bool = True
         self.combined_sources = combined_sources
         self.hydrated_sources = hydrated_sources
         self.used_source_ids = used_source_ids
@@ -2851,6 +2867,54 @@ class WebSearchSessionHarness:
 
         raise RuntimeError(f"Unsupported search_api driver: {driver}")
 
+    def _run_browser_search_capture(self, scrubbed_q: str, limit: int) -> tuple[list[dict[str, Any]], str, str]:
+        """v0.44 D1: one hidden private-tab capture of the user's engine. Returns ``(hits, backend, note)``.
+
+        ``scrubbed_q`` is the same scrubbed (and possibly rewritten) query the API drivers receive (G7)."""
+        if not getattr(self, "allow_browser_search_capture", True):
+            return [], "", ""
+        rt = self.runtime
+        has_bridge = getattr(rt, "has_webview_bridge", None)
+        if not callable(getattr(rt, "call_webview_bridge", None)) or not (callable(has_bridge) and has_bridge()):
+            return [], "", ""
+        try:
+            from satz_search_capture import BrowserSearchCapture, engine_label, normalize_engine
+        except Exception:
+            return [], "", ""
+        engine = "duckduckgo"
+        kagi_session = False
+        hist = getattr(rt, "history", None)
+        if hist is not None:
+            try:
+                st = hist.get_settings()
+                engine = normalize_engine(st.get("search_engine"))
+                kagi_session = bool(st.get("agent_kagi_session"))
+            except Exception:
+                engine = "duckduckgo"
+        private_chat = bool(getattr(self, "ephemeral", False)) or bool(getattr(rt, "guest_session", False))
+        use_user_session = engine == "kagi" and kagi_session and not private_chat
+        label = engine_label(engine)
+        if engine == "kagi" and not use_user_session:
+            return [], "", f"{label} needs your login for browser capture; using the API or fallback"
+        self._emit_status(f"searching {label} in a private tab...", "web_search")
+        res = BrowserSearchCapture(rt).run(
+            scrubbed_q,
+            engine,
+            limit=limit,
+            use_user_session=use_user_session,
+            allow_cache=not private_chat,
+            active_request=True,
+        )
+        outcome = str(res.get("outcome") or "error")
+        hits = list(res.get("items") or [])
+        if outcome in ("ok", "cache_hit") and hits:
+            return hits, str(res.get("backend") or f"browser:{engine}"), ""
+        if outcome in ("challenge", "consent", "login"):
+            note = f"{label} showed a {outcome} page; skipping it for 10 minutes and falling back"
+            self._emit_status(note, "web_search")
+            return [], "", note
+        return [], "", f"{label} browser capture: {outcome}; falling back"
+
     def execute_web_search(
         self,
         query: str,
@@ -2978,7 +3042,18 @@ class WebSearchSessionHarness:
         backend_used = ""
         failover_notes: list[str] = []
 
-        if not is_patched_web_search and prov_mgr is not None:
+        # v0.44 D1: render the user's chosen engine in a hidden private tab first; API drivers, then ddgs, follow.
+        cat_general = (category or "").strip().lower() in ("", "search.general")
+        if cat_general:
+            cap_hits, cap_backend, cap_note = self._run_browser_search_capture(scrubbed_q, limit)
+            if cap_note:
+                failover_notes.append(cap_note)
+            if cap_hits:
+                raw_results = _filter_offtopic_wiki(cap_hits, cap_backend)
+                if raw_results:
+                    backend_used = cap_backend
+
+        if not raw_results and not is_patched_web_search and prov_mgr is not None:
             candidates: list[dict[str, Any]] = []
             cat_clean = (category or "").strip().lower()
             if cat_clean and cat_clean != "search.general":
@@ -3192,6 +3267,8 @@ class WebSearchSessionHarness:
                 }
             )
 
+        with self._state_lock:
+            self.search_backends_used.append(backend_used or "ddgs")
         out_dict: dict[str, Any] = {
             "ok": True,
             "query_used": scrubbed_q,

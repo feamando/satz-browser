@@ -41,16 +41,17 @@ class TestM16PlatformParityAndDoctor(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_version_and_health_device_and_doctor_roles(self):
-        self.assertEqual(SATZ_SIDECAR_VERSION, "0.5.0")
+        pkg_version = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(SATZ_SIDECAR_VERSION, pkg_version)
         health = self.runtime.get_health()
         self.assertTrue(health["online"])
-        self.assertEqual(health.get("version"), "0.5.0")
+        self.assertEqual(health.get("version"), pkg_version)
         gemma_entry = next(m for m in health["models"] if m["id"] == "gemma-4-e4b")
         self.assertIn(gemma_entry.get("device"), ("cuda", "mps", "cpu"))
 
         doctor = self.runtime.get_doctor()
         self.assertTrue(doctor["ok"])
-        self.assertEqual(doctor["version"], "0.5.0")
+        self.assertEqual(doctor["version"], pkg_version)
         roles = {r["role"]: r for r in doctor["roles"]}
         self.assertEqual(
             set(roles.keys()),
