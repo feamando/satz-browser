@@ -262,6 +262,14 @@ class TestNotesV2Search(unittest.TestCase):
             )
             db.commit()
 
+        # Warm the shared Planck13 encoder first. It loads lazily on the first semantic query (torch import,
+        # weight init, checkpoint hash: about 1.5 s), and the app loads it in the background at startup.
+        # Without this the needle timing measured model loading whenever no earlier test in the process had
+        # loaded the encoder, so the result depended on test order (0.7.12 release gate).
+        brain = getattr(self.rt, "brain", None)
+        if brain is not None and hasattr(brain, "_get_encoder"):
+            brain._get_encoder()
+
         # Run multiple realistic queries across the 10,000 notes and measure latency
         timings_ms: dict[str, float] = {}
 

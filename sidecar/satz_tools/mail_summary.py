@@ -10,6 +10,7 @@ M4 Mail Summary pipeline:
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -238,6 +239,11 @@ def classify_candidate_message(
             return ("hidden_promotion", "promotion_label")
         if is_bulk:
             return ("hidden_promotion", "bulk_sender")
+        # v0.47: classifier said `email` but deterministic features say marketing (sender + wording)
+        from satz_tools.mail_importance import is_promo_like
+
+        if is_promo_like(row):
+            return ("hidden_promotion", "promo_features")
 
     subj = str(row.get("subject") or "")
     from_addr = str(row.get("from_addr") or "").strip().lower()
@@ -383,6 +389,16 @@ def _format_window_date_range(now_ts: float, window_days: int) -> str:
     return f"{start_dt.strftime('%b %d')} to {end_dt.strftime('%b %d')}"
 
 
+def _format_explicit_range(since_ts: float, until_ts: float) -> str:
+    s_dt = datetime.fromtimestamp(since_ts)
+    e_dt = datetime.fromtimestamp(until_ts)
+    if s_dt.date() == e_dt.date():
+        return s_dt.strftime("%b %d")
+    if s_dt.month == e_dt.month and s_dt.year == e_dt.year:
+        return f"{s_dt.strftime('%b %d')} to {e_dt.strftime('%d')}"
+    return f"{s_dt.strftime('%b %d')} to {e_dt.strftime('%b %d')}"
+
+
 def _candidate_priority_score(item: dict[str, Any]) -> tuple[int, int, int, int, int, float]:
     cue = str(item.get("reason") or "")
     from_addr = str(item.get("from_addr") or "").strip().lower()
@@ -459,6 +475,7 @@ def _run_bounded_topic_llm(
     model_id: str,
     window_days: int,
     threads: list[dict[str, Any]],
+    coverage_line: str = "",
 ) -> list[dict[str, Any]] | None:
     if runtime is None or not threads:
         return None
@@ -517,7 +534,8 @@ def _run_bounded_topic_llm(
 
     user_prompt = (
         f"{profile_prefix}"
-        f"Summarize actionable topics from the last {window_days} days across these {len(prompt_items)} threads:\n"
+        + (f"Coverage: {coverage_line.strip().lstrip('[').rstrip(']')}\n" if coverage_line else "")
+        + f"Summarize actionable topics from the last {window_days} days across these {len(prompt_items)} threads:\n"
         f"{json.dumps(prompt_items, ensure_ascii=False)}"
     )
 
@@ -547,9 +565,12 @@ def build_mail_summary(
     runtime: Any = None,
     model_id: str = "",
     now_ts: float | None = None,
+    time_window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build the full grounded `mail_summary` payload + drop diagnostics for M4.
+    v0.47: `time_window` (`{since_ts, until_ts, label, phrase}` from `analyze_search_query`) overrides the
+    rolling day window so "today" / "yesterday" / "last 24 hours" select exactly that range in SQL.
     Strictly excludes promotions & bulk senders (unless explicitly requested),
     gates automated notices by action cues, groups threads by `thread_id`,
     runs bounded topic synthesis on the same configured mail model, and applies
@@ -559,6 +580,11 @@ def build_mail_summary(
     eff_days = int(window_days) if window_days is not None else parse_summary_window_days(query, now_ts=now)
     eff_days = max(1, min(365, eff_days))
     since_ts = now - eff_days * 86400.0
+    until_ts = now + 300.0
+    if isinstance(time_window, dict) and time_window.get("since_ts") is not None:
+        since_ts = float(time_window["since_ts"])
+        until_ts = float(time_window.get("until_ts") or now) + 1.0
+        eff_days = max(1, min(365, int(math.ceil(max(0.0, until_ts - since_ts) / 86400.0)) or 1))
     include_promos = bool(_PROMOTION_REQUEST_RE.search(str(query or "")))
 
     raw_rows: list[dict[str, Any]] = []
@@ -595,7 +621,7 @@ def build_mail_summary(
                 WHERE m.hidden = 0 AND m.date >= ? AND m.date <= ?
                 ORDER BY m.date DESC
                 """,
-                (since_ts, now + 300.0),
+                (since_ts, until_ts),
             ).fetchall()
             raw_rows = [dict(r) for r in fetched]
 
@@ -701,9 +727,24 @@ def build_mail_summary(
 
     valid_candidate_ids = {str(m["message_id"]) for m in ordered_messages}
 
+    window_phrase = f"from the last {eff_days} day(s)"
+    if isinstance(time_window, dict) and time_window.get("phrase"):
+        window_phrase = str(time_window["phrase"])
+    cov_window = (
+        dict(time_window)
+        if isinstance(time_window, dict) and time_window.get("since_ts") is not None
+        else {"since_ts": since_ts, "until_ts": now, "phrase": window_phrase}
+    )
+    from satz_tools.mail_importance import format_mail_coverage_line
+
+    coverage_line = format_mail_coverage_line(
+        total_in_window=len(raw_rows),
+        window=cov_window,
+        shown=min(len(ordered_messages), MAX_BODY_CANDIDATES),
+    )
     topics: list[dict[str, Any]] = []
     if grouped_threads:
-        raw_llm_topics = _run_bounded_topic_llm(runtime, model_id, eff_days, grouped_threads)
+        raw_llm_topics = _run_bounded_topic_llm(runtime, model_id, eff_days, grouped_threads, coverage_line)
         if raw_llm_topics is not None:
             topics = validate_mail_summary(
                 raw_llm_topics,
@@ -721,7 +762,7 @@ def build_mail_summary(
             )
 
     why_parts = [
-        f"Included {len(ordered_messages)} non-promotional message(s) from the last {eff_days} day(s)"
+        f"Included {len(ordered_messages)} non-promotional message(s) {window_phrase}"
         + (f" across {len(grouped_threads)} thread(s)" if grouped_threads else ""),
     ]
     if hidden_promotions:
@@ -741,7 +782,14 @@ def build_mail_summary(
     summary_payload = {
         "kind": "mail_summary",
         "window_days": eff_days,
-        "date_range": _format_window_date_range(now, eff_days),
+        "window_label": str((time_window or {}).get("label") or "") if isinstance(time_window, dict) else "",
+        "window_phrase": window_phrase,
+        "coverage": coverage_line,
+        "date_range": (
+            _format_window_date_range(now, eff_days)
+            if not (isinstance(time_window, dict) and time_window.get("since_ts") is not None)
+            else _format_explicit_range(float(time_window["since_ts"]), float(time_window.get("until_ts") or now))
+        ),
         "counts": {
             "total_in_window": len(raw_rows),
             "candidates": len(ordered_messages),

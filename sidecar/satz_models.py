@@ -7790,6 +7790,44 @@ class SatzSidecarRuntime:
                         mail_candidates = list(self.mail.query_mail_for_chat_context(user_msg, limit=20) or [])
                 if early_mail_summary_intent:
                     pass
+                elif mail_meta.get("ranked_window"):
+                    # v0.47: window/importance retrieval already ran inside a SQL date window; never fall
+                    # back to the global triage set and always tell the model what the sample covers.
+                    w_cov = str(mail_meta.get("coverage_line") or "").strip()
+                    w_lines: list[str] = []
+                    for w_idx, mc in enumerate(mail_candidates[:8], 1):
+                        w_reason = str(mc.get("importance_reason") or "").strip()
+                        w_sender = str(mc.get("from_name") or mc.get("from_addr") or "unknown").strip()
+                        w_subj = str(mc.get("subject") or "(no subject)").strip()
+                        w_lines.append(f"{w_idx}. {w_sender}: {w_subj[:120]}" + (f" (why: {w_reason})" if w_reason else ""))
+                    if w_lines and mail_meta.get("ranking_mode") in ("importance", "search_importance"):
+                        w_cov = (
+                            f"{w_cov}\nImportance order (deterministic: people, questions and replies rank up; "
+                            f"promotions and automated notices rank down):\n" + "\n".join(w_lines)
+                        )
+                    mail_search_note = w_cov
+                    w_total = int(mail_meta.get("total_in_window") or 0)
+                    w_phrase = str((mail_meta.get("time_window") or {}).get("phrase") or "").strip()
+                    if mail_candidates:
+                        mail_turn_is_triage = bool(mail_meta.get("is_triage_query"))
+                        yield {
+                            "status": f"ranked {w_total} email(s) {w_phrase}; using {min(8, len(mail_candidates))}".strip(),
+                            "phase": "mail_search",
+                        }
+                    elif mail_meta.get("is_triage_query"):
+                        mail_turn_is_triage = True
+                    else:
+                        mail_turn_no_match = True
+                        qa_terms_w = list(((mail_meta.get("query_analysis") or {}).get("all_search_terms")) or [])
+                        mail_no_match_terms = ", ".join(qa_terms_w[:6]) or w_phrase or user_msg[:48]
+                        combined_sources = [
+                            s for s in combined_sources
+                            if not (str(s.get("domain") or "").lower() == "mail" or str(s.get("url") or "").startswith("satzmail://"))
+                        ]
+                        yield {
+                            "status": "no matching emails found in local mailbox",
+                            "phase": "mail_search",
+                        }
                 elif mail_candidates:
                     mail_turn_is_triage = bool(mail_meta.get("is_triage_query"))
                     tids_matched = {
@@ -8429,6 +8467,7 @@ class SatzSidecarRuntime:
             not is_any_settings_origin
             and not is_news_origin_here
             and not mail_turn_no_match
+            and not (mail_meta.get("ranked_window") and not mail_turn_is_triage)
             and getattr(self, "mail", None) is not None
             and self.passwords.unlocked
             and (is_mail_origin_here or (mail_enabled and is_explicit_mail_query and not caller_has_mail_sources))
@@ -8446,12 +8485,21 @@ class SatzSidecarRuntime:
                 "status": "summarizing recent emails...",
                 "phase": "mail_summary",
             }
+            sum_time_window = (mail_meta.get("time_window") if mail_meta.get("ranked_window") else None) or None
+            if sum_time_window is None:
+                try:
+                    from satz_search import analyze_search_query as _aq_sum
+
+                    sum_time_window = _aq_sum(user_msg, domain="mail").get("time_window")
+                except Exception:
+                    sum_time_window = None
             precomputed_mail_summary = build_mail_summary(
                 self.mail,
                 query=user_msg,
                 window_days=parse_summary_window_days(user_msg),
                 runtime=self,
                 model_id=model_id,
+                time_window=sum_time_window,
             )
             sum_shape = precomputed_mail_summary["result_shape"]
             sum_msgs = list(sum_shape.get("messages") or [])
@@ -8486,8 +8534,14 @@ class SatzSidecarRuntime:
             if sum_shape.get("empty_reason") or not sum_shape.get("topics"):
                 w_days = int(sum_shape.get("window_days") or 7)
                 h_promos = int((sum_shape.get("counts") or {}).get("hidden_promotions") or 0)
+                w_phrase_sum = str(sum_shape.get("window_phrase") or "") if sum_shape.get("window_label") else ""
+                w_total_sum = int((sum_shape.get("counts") or {}).get("total_in_window") or 0)
                 full_raw = (
-                    f"Nothing needs action in the last {w_days} day{'s' if w_days != 1 else ''}."
+                    (
+                        f"Nothing needs action {w_phrase_sum} ({w_total_sum} email{'s' if w_total_sum != 1 else ''} checked)."
+                        if w_phrase_sum
+                        else f"Nothing needs action in the last {w_days} day{'s' if w_days != 1 else ''}."
+                    )
                     + (f" ({h_promos} promotion{'s' if h_promos != 1 else ''} hidden.)" if h_promos else "")
                 )
             else:
@@ -8495,7 +8549,10 @@ class SatzSidecarRuntime:
                 h_promos = int((sum_shape.get("counts") or {}).get("hidden_promotions") or 0)
                 date_lbl = str(sum_shape.get("date_range") or "").strip()
                 header_bits = [f"{len(topics_list)} topic{'s' if len(topics_list) != 1 else ''}"]
-                if date_lbl:
+                if sum_shape.get("window_label"):
+                    w_tot_hdr = int((sum_shape.get("counts") or {}).get("total_in_window") or 0)
+                    header_bits.append(f"{sum_shape['window_label']} · {w_tot_hdr} email{'s' if w_tot_hdr != 1 else ''}")
+                elif date_lbl:
                     header_bits.append(date_lbl)
                 if h_promos > 0:
                     header_bits.append(f"{h_promos} promotion{'s' if h_promos != 1 else ''} hidden")
@@ -9371,6 +9428,7 @@ class SatzSidecarRuntime:
                     (is_mail_origin and mail_turn_is_triage)
                     or (
                         not mail_turn_no_match
+                        and not (mail_meta.get("ranked_window") and not mail_turn_is_triage)
                         and is_mail_summary_query(
                             user_msg,
                             mail_turn_is_triage and (is_mail_origin or not caller_has_mail_sources),
@@ -9386,6 +9444,7 @@ class SatzSidecarRuntime:
                     window_days=eff_window_days,
                     runtime=self,
                     model_id=model_id,
+                    time_window=(mail_meta.get("time_window") if mail_meta.get("ranked_window") else None),
                 )
                 result_shape = dict(computed_sum["result_shape"])
                 email_cards = list(result_shape.get("messages") or [])

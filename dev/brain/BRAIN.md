@@ -1,5 +1,5 @@
 # BRAIN.md - Satz Personal Knowledge Graph Index
-<!-- Generated: 2026-12-27T04:25:29Z | Architecture: PM-OS / SGS-Brain v2 -->
+<!-- Generated: 2026-12-28T06:40:40Z | Architecture: PM-OS / SGS-Brain v2 -->
 
 ## Core User Entities, Accounts, People & Places (Tier 1)
 id|type|name|status|summary|attributes
@@ -139,10 +139,10 @@ dev-plans-v0-43-profile-pictures-tasks|project|v0.43 Profile Pictures Tasks|Comp
 dev-plans-v0-44-browser-search-capture-tasks|project|v0.44 Browser Search Capture Tasks|Implemented, release pending (2026-12-27; see [NOTES_v0.44.md](../../versions/NOTES_v0.44.md))|../plans/v0.44-browser-search-capture/tasks.md|Status:** Implemented, release pending (2026-12-27; see [NOTES_v0.44.md](../../versions/NO
 dev-plans-v0-45-unlock-animation-tasks|project|v0.45 Unlock animation · tasks|active|../plans/v0.45-unlock-animation/tasks.md|Status: Approved. Plan: [v1.md](v1.md). Notes: [NOTES_v0.45.md](../../versions/NOTES_v0.45
 dev-plans-v0-46-eval-error-hardening-tasks|project|v0.46 Eval & Error Hardening Tasks (ships in 0.7.11)|Complete (ships in 0.7.11)|../plans/v0.46-eval-error-hardening/tasks.md|Status:** Complete (ships in 0.7.11)
+dev-plans-v0-47-mail-time-window-importance-tasks|project|v0.47 Mail time windows & importance ranking: tasks|Complete (ships in 0.7.12; owner approved the release on 2026-12-28)|../plans/v0.47-mail-time-window-importance/tasks.md|Status:** Complete (ships in 0.7.12; owner approved the release on 2026-12-28)
 dev-plans-v0-5-parity-trust-agents-tasks|project|Tasks: `v0.5-parity-trust-agents`|Complete (Historical Baseline)|../plans/v0.5-parity-trust-agents/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-5p-action-providers-tasks|project|Tasks: `v0.5p-action-providers`|Complete (Historical Baseline)|../plans/v0.5p-action-providers/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-6-satz-news-tasks|project|Tasks: `v0.6-satz-news`|Complete (Historical Baseline)|../plans/v0.6-satz-news/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-7-design-system-tasks|project|Tasks: `v0.7-design-system`|Complete (Historical Baseline)|../plans/v0.7-design-system/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-8-settings-chat-tasks|project|Tasks: `v0.8-settings-chat`|Complete (Historical Baseline)|../plans/v0.8-settings-chat/tasks.md|Status:** Complete (Historical Baseline)
 dev-plans-v0-9-localization-tasks|project|Tasks: `v0.9-localization`|Complete (Historical Baseline)|../plans/v0.9-localization/tasks.md|Status:** Complete (Historical Baseline)
-dev-readme|note|Satz Browser Development Hub (`dev/`)|active|../README.md|Central engineering workspace for managing Satz Browser architecture, documentation, relea

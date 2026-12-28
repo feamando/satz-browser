@@ -2,6 +2,20 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.12] - 2026-12-28
+### Fixed
+- **"Most important email from the last 24 hours" picked a promo (`v0.47`, see [`NOTES_v0.47.md`](NOTES_v0.47.md)):** mail chat treated "last 24 hours" as search words, not a date range, and searched all mail for "hours". Old "expires in 24 HOURS" and "final hours" mails were sent to the model, and only 1 of the emails from the last 24 hours reached it.
+  - **Time ranges:** questions with a time range ("last 24 hours", "today", "yesterday", "this week", "last 3 days", and German basics) now search only mail received in that range.
+  - **Importance questions:** "most important", "urgent", "what did I miss" and "what should I reply to" (typos included) rank every email in the range by importance instead of keyword matching.
+  - **Ranking:**
+    - people asking you something come first;
+    - then active conversations, including platform host threads you answered in the platform's app;
+    - then deadline reminders, then booking, travel, order and payment updates;
+    - promotions and newsletters rank last, even when they sit in your main inbox;
+    - one thread counts once, and one automated sender takes at most two places;
+    - booking and billing wording is understood in English, German, Russian, Spanish and French.
+  - **Coverage:** the model is told what it is looking at, for example "76 messages in the last 24 hours, 8 most important shown", so it can no longer call a keyword sample the most important email.
+
 ## [0.7.11] - 2026-12-27
 ### Added
 - **New note hotkey:** `Cmd+Option+N` (macOS) / `Ctrl+Alt+N` (Windows) opens Notes and starts a new note from anywhere, including while focus is inside a web page (native menu accelerator on macOS, WebView2 accelerator on Windows). It does nothing while locked and only opens the Notes unlock gate when no profile is unlocked.

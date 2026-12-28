@@ -13,7 +13,7 @@ import os
 import re
 from pathlib import Path
 
-SATZ_FALLBACK_VERSION = "0.7.11"
+SATZ_FALLBACK_VERSION = "0.7.12"
 
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?$")
 _REPO_PACKAGE_JSON = Path(__file__).resolve().parent.parent / "package.json"

@@ -19,6 +19,8 @@ from __future__ import annotations
 import math
 import re
 import struct
+import time
+from datetime import datetime, timedelta
 from typing import Any
 
 try:
@@ -56,6 +58,17 @@ _STOPWORDS_MAIL: frozenset[str] = _STOPWORDS_COMMON | frozenset(
         "important", "deal", "action", "actions", "item", "items", "task", "tasks",
         "pending", "follow", "followup", "follow-up", "work", "personal", "private",
         "home", "folder", "account", "satz",
+        # v0.47: conversational filler and time-expression words never become mail search terms
+        "whats", "what's", "show", "last", "past", "since", "ago", "within", "during",
+        "hour", "hours", "day", "days", "weeks", "months", "morning", "tonight", "evening",
+        "afternoon", "recently", "importance", "priority", "priorities", "prioritize",
+        "miss", "missed", "act", "matter", "matters", "first", "top",
+        # German basics
+        "heute", "gestern", "morgen", "woche", "stunden", "stunde", "tage", "tagen", "letzte",
+        "letzten", "letzter", "diese", "dieser", "diesen", "seit", "wichtig", "wichtige",
+        "wichtigen", "wichtigste", "wichtigsten", "dringend", "dringende", "dringenden",
+        "was", "ist", "sind", "die", "der", "das", "den", "von", "meine", "meiner", "mir",
+        "zeig", "zeige", "alle", "gibt", "habe", "verpasst", "nachrichten",
     }
 )
 
@@ -160,6 +173,222 @@ _TRIAGE_PHRASE_RE = re.compile(
 )
 
 
+# ---------------------------------------------------------------------------
+# v0.47: mail time windows ("last 24 hours", "today", "gestern") and importance intents
+# ---------------------------------------------------------------------------
+
+_TW_NUM_WORDS: dict[str, int] = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "fourteen": 14, "twenty": 20, "thirty": 30,
+    "ein": 1, "eine": 1, "einen": 1, "zwei": 2, "drei": 3, "vier": 4, "fünf": 5, "sechs": 6,
+    "sieben": 7, "zehn": 10, "vierzehn": 14,
+}
+_TW_WEEKDAYS: dict[str, int] = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4, "saturday": 5, "sunday": 6,
+    "montag": 0, "dienstag": 1, "mittwoch": 2, "donnerstag": 3, "freitag": 4, "samstag": 5, "sonntag": 6,
+}
+_TW_LEAD = r"(?:(?:from|in|over|during|within|for|of|since|aus|in|von|seit)\s+)?(?:(?:the|den|der|die)\s+)?"
+_TW_NUM = r"(\d{1,3}|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fourteen|twenty|thirty|ein|eine|einen|zwei|drei|vier|fünf|sechs|sieben|zehn|vierzehn)"
+_TW_UNIT_EN = r"(h|hrs?|hours?|d|days?|w|wks?|weeks?|months?)"
+_TW_UNIT_DE = r"(stunden?|tagen?|tage?|wochen?|monaten?|monate?)"
+
+# Order matters: the first matching pattern wins and its span is removed from the search text.
+_TW_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("rel_n", re.compile(rf"\b{_TW_LEAD}(?:last|past|previous|recent)\s+{_TW_NUM}\s*{_TW_UNIT_EN}\b", re.IGNORECASE)),
+    ("rel_n_de", re.compile(rf"\b{_TW_LEAD}(?:letzten?|letzter|vergangenen?)\s+{_TW_NUM}\s*{_TW_UNIT_DE}\b", re.IGNORECASE)),
+    ("ago_n", re.compile(rf"\b{_TW_NUM}\s*{_TW_UNIT_EN}\s+ago\b", re.IGNORECASE)),
+    ("rel_1", re.compile(rf"\b{_TW_LEAD}(?:last|past)\s+(hour|day|24h|month)\b", re.IGNORECASE)),
+    ("past_week", re.compile(rf"\b{_TW_LEAD}past\s+week\b", re.IGNORECASE)),
+    ("this_morning", re.compile(rf"\b{_TW_LEAD}(?:this\s+morning|heute\s+(?:morgen|früh|frueh|vormittag))\b", re.IGNORECASE)),
+    ("since_yesterday", re.compile(r"\b(?:since|seit)\s+(?:yesterday|gestern)\b", re.IGNORECASE)),
+    ("today", re.compile(rf"\b{_TW_LEAD}(?:today'?s?|heute|heutigen?|so\s+far\s+today)\b", re.IGNORECASE)),
+    ("yesterday", re.compile(rf"\b{_TW_LEAD}(?:yesterday'?s?|gestern|gestrigen?)\b", re.IGNORECASE)),
+    ("this_week", re.compile(rf"\b{_TW_LEAD}(?:this\s+week'?s?|diese[rn]?\s+woche)\b", re.IGNORECASE)),
+    ("last_week", re.compile(rf"\b{_TW_LEAD}(?:last\s+week'?s?|letzte[rn]?\s+woche|vergangene[rn]?\s+woche)\b", re.IGNORECASE)),
+    ("since_wd", re.compile(r"\b(?:since|seit)\s+(?:last\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)\b", re.IGNORECASE)),
+    ("recent", re.compile(r"\b(?:recent|recently|lately|kürzlich|neulich)\b", re.IGNORECASE)),
+]
+_TW_DEFAULT_RECENT_DAYS = 7
+
+
+def _local_midnight(ts: float, day_offset: int = 0) -> float:
+    """Local-time midnight for the calendar day containing `ts`, shifted by `day_offset` days (DST-safe)."""
+    lt = time.localtime(ts)
+    d = datetime(lt.tm_year, lt.tm_mon, lt.tm_mday) + timedelta(days=day_offset)
+    return float(time.mktime((d.year, d.month, d.day, 0, 0, 0, 0, 0, -1)))
+
+
+def _local_clock(ts: float, hour: int) -> float:
+    lt = time.localtime(ts)
+    return float(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hour, 0, 0, 0, 0, -1)))
+
+
+def _tw_qty(raw: str) -> int:
+    low = str(raw or "").strip().lower()
+    if low.isdigit():
+        return max(1, min(999, int(low)))
+    return _TW_NUM_WORDS.get(low, 1)
+
+
+def _tw_rel_label(qty: int, unit: str) -> tuple[float, str]:
+    u = unit.lower()
+    if u.startswith(("h", "stund")):
+        return qty * 3600.0, f"last {qty} hour{'s' if qty != 1 else ''}"
+    if u.startswith(("w", "woch")):
+        return qty * 7 * 86400.0, f"last {qty} week{'s' if qty != 1 else ''}"
+    if u.startswith(("month", "monat")):
+        return qty * 30 * 86400.0, f"last {qty} month{'s' if qty != 1 else ''}"
+    return qty * 86400.0, f"last {qty} day{'s' if qty != 1 else ''}"
+
+
+def parse_time_window(text: str, now_ts: float | None = None) -> tuple[dict[str, Any] | None, str]:
+    """
+    Extract one time window from a natural mail query and return `(window, text_without_window)`.
+    `window` is `{since_ts, until_ts, label, phrase, kind}` in absolute epoch seconds; calendar
+    expressions ("today", "yesterday", "this week") use the system local timezone and are DST-safe.
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return None, raw
+    now = float(now_ts if now_ts is not None else time.time())
+    for kind, pat in _TW_PATTERNS:
+        m = pat.search(raw)
+        if not m:
+            continue
+        since = until = now
+        label = phrase = ""
+        if kind in ("rel_n", "rel_n_de", "ago_n"):
+            span_s, label = _tw_rel_label(_tw_qty(m.group(1)), m.group(2))
+            since = now - span_s
+            phrase = f"in the {label}"
+        elif kind == "rel_1":
+            unit = m.group(1).lower()
+            if unit in ("day", "24h"):
+                since, label = now - 86400.0, "last 24 hours"
+            elif unit == "hour":
+                since, label = now - 3600.0, "last hour"
+            else:
+                since, label = now - 30 * 86400.0, "last 30 days"
+            phrase = f"in the {label}"
+        elif kind == "past_week":
+            since, label = now - 7 * 86400.0, "last 7 days"
+            phrase = f"in the {label}"
+        elif kind == "this_morning":
+            since = _local_midnight(now)
+            until = min(now, _local_clock(now, 12))
+            label = phrase = "this morning"
+        elif kind == "since_yesterday":
+            since = _local_midnight(now, -1)
+            label = phrase = "since yesterday"
+        elif kind == "today":
+            since = _local_midnight(now)
+            label = phrase = "today"
+        elif kind == "yesterday":
+            since = _local_midnight(now, -1)
+            until = _local_midnight(now)
+            label = phrase = "yesterday"
+        elif kind == "this_week":
+            wd = time.localtime(now).tm_wday
+            since = _local_midnight(now, -wd)
+            label = phrase = "this week"
+        elif kind == "last_week":
+            wd = time.localtime(now).tm_wday
+            since = _local_midnight(now, -wd - 7)
+            until = _local_midnight(now, -wd)
+            label = phrase = "last week"
+        elif kind == "since_wd":
+            target = _TW_WEEKDAYS[m.group(1).lower()]
+            wd = time.localtime(now).tm_wday
+            delta = (wd - target) % 7
+            since = _local_midnight(now, -delta)
+            day_name = [k for k, v in _TW_WEEKDAYS.items() if v == target][0].capitalize()
+            label = phrase = f"since {day_name}"
+        elif kind == "recent":
+            since = now - _TW_DEFAULT_RECENT_DAYS * 86400.0
+            label = f"last {_TW_DEFAULT_RECENT_DAYS} days"
+            phrase = f"in the {label}"
+        stripped = (raw[: m.start()] + " " + raw[m.end():]).strip()
+        stripped = re.sub(r"\s{2,}", " ", stripped)
+        return (
+            {
+                "since_ts": round(float(since), 3),
+                "until_ts": round(float(until), 3),
+                "label": label,
+                "phrase": phrase,
+                "kind": kind,
+                # "recent" is a soft window: a topical search may widen when nothing matches inside it
+                "soft": kind == "recent",
+            },
+            stripped,
+        )
+    return None, raw
+
+
+def format_time_window_range(window: dict[str, Any]) -> str:
+    """Local-time range such as `Dec 26 14:05 to Dec 27 14:05` (end date omitted when same day)."""
+    try:
+        s_lt = time.localtime(float(window.get("since_ts") or 0.0))
+        e_lt = time.localtime(float(window.get("until_ts") or 0.0))
+    except Exception:
+        return ""
+    s_txt = time.strftime("%b %d %H:%M", s_lt)
+    same_day = (s_lt.tm_year, s_lt.tm_yday) == (e_lt.tm_year, e_lt.tm_yday)
+    e_txt = time.strftime("%H:%M" if same_day else "%b %d %H:%M", e_lt)
+    return f"{s_txt} to {e_txt}"
+
+
+_IMPORTANCE_BASES: tuple[str, ...] = (
+    "important", "importance", "urgent", "urgently", "priority", "priorities", "prioritize",
+    "attention", "wichtig", "wichtige", "wichtigen", "wichtigste", "wichtigsten", "dringend", "dringende",
+)
+_IMPORTANCE_TOP_RE = re.compile(
+    r"\b(?:most\s+important|top\s+(?:email|mail|message|priority|priorities|item)s?|"
+    r"(?:highest|top|main|biggest)\s+priorit(?:y|ies)|priorit(?:y|ies|ize)|"
+    r"what\s+should\s+i\s+(?:reply|respond|answer|read|look\s+at|focus\s+on)(?:\s+to)?(?:\s+first)?|"
+    r"(?:reply|respond)\s+to\s+first|who\s+(?:should|do)\s+i\s+(?:need\s+to\s+)?(?:reply|respond|answer)|"
+    r"(?:anything|something|what)\s+(?:do\s+)?i\s+(?:need|have)\s+to\s+act\s+on|need\s+to\s+act\s+on|"
+    r"wichtigste[nr]?)\b",
+    re.IGNORECASE,
+)
+_IMPORTANCE_DIGEST_RE = re.compile(
+    r"\b(?:important|urgent|urgently|attention|what\s+did\s+i\s+miss|did\s+i\s+miss\s+anything|"
+    r"anything\s+i\s+missed|wichtig\w*|dringend\w*|was\s+habe\s+ich\s+verpasst)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_importance_typos(text: str) -> str:
+    """Rewrite typo'd importance words ("importatn", "imporant", "urgnet") to their base (length >= 6)."""
+    out: list[str] = []
+    for piece in re.split(r"(\s+)", str(text or "")):
+        core = re.sub(r"^[^\wäöüß]+|[^\wäöüß]+$", "", piece.lower())
+        if len(core) >= 6 and core not in _IMPORTANCE_BASES:
+            max_d = 2 if len(core) >= 8 else 1
+            best: str | None = None
+            for base in _IMPORTANCE_BASES:
+                if abs(len(base) - len(core)) > max_d:
+                    continue
+                if damerau_levenshtein(core, base, max_dist=max_d) <= max_d:
+                    best = base
+                    break
+            if best:
+                out.append(piece.lower().replace(core, best))
+                continue
+        out.append(piece)
+    return "".join(out)
+
+
+def detect_importance_intent(text: str) -> str:
+    """Return `"top"` (pick the most important), `"digest"` (what needs attention), or `""`."""
+    norm = _normalize_importance_typos(text)
+    if _IMPORTANCE_TOP_RE.search(norm):
+        return "top"
+    if _IMPORTANCE_DIGEST_RE.search(norm):
+        return "digest"
+    return ""
+
+
 def damerau_levenshtein(a: str, b: str, *, max_dist: int = 1) -> int:
     """Bounded optimal string alignment distance (returns `max_dist + 1` on early exit)."""
     la, lb = len(a), len(b)
@@ -207,10 +436,18 @@ def analyze_search_query(
     *,
     domain: str = "mail",
     extra_ignore: set[str] | None = None,
+    now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Parses a natural Mail or News query into clean primary terms, acronyms, intent flags, and synonyms."""
     raw = str(raw_text or "").strip()
     norm_domain = "news" if str(domain or "").strip().lower() == "news" else "mail"
+    time_window: dict[str, Any] | None = None
+    importance_kind = ""
+    term_text = raw
+    if norm_domain == "mail" and raw:
+        # v0.47: time expressions become a SQL date window and never search terms
+        time_window, term_text = parse_time_window(raw, now_ts=now_ts)
+        importance_kind = detect_importance_intent(raw)
     stop_exact = _STOPWORDS_NEWS if norm_domain == "news" else _STOPWORDS_MAIL
     stop_fuzzy = _FUZZY_STOP_BASES_NEWS if norm_domain == "news" else _FUZZY_STOP_BASES_MAIL
     syn_map = _SYNONYMS_NEWS if norm_domain == "news" else _SYNONYMS_MAIL
@@ -221,7 +458,7 @@ def analyze_search_query(
     canonical_stop_hits: set[str] = set()
     seen_low: set[str] = set()
 
-    for piece in raw.split():
+    for piece in term_text.split():
         cleaned = re.sub(r"^[^A-Za-z0-9@._äöüÄÖÜß-]+|[^A-Za-z0-9@._äöüÄÖÜß-]+$", "", piece)
         if not cleaned:
             continue
@@ -242,13 +479,16 @@ def analyze_search_query(
         if fuzzy_hit:
             canonical_stop_hits.add(fuzzy_hit)
             continue
+        if norm_domain == "mail" and len(low_c) >= 6 and _normalize_importance_typos(low_c) != low_c:
+            canonical_stop_hits.add(_normalize_importance_typos(low_c))
+            continue
         if low_c not in seen_low:
             content_tokens.append(cleaned)
             seen_low.add(low_c)
 
     sender_hints: list[str] = []
     seen_senders: set[str] = set()
-    for m in _SENDER_HINT_RE.finditer(raw):
+    for m in _SENDER_HINT_RE.finditer(term_text):
         cand = re.sub(r"^[^A-Za-z0-9@._äöüÄÖÜß-]+|[^A-Za-z0-9@._äöüÄÖÜß-]+$", "", m.group(1))
         low_s = cand.lower()
         if not cand or low_s in stop_exact or low_s in ignore_low:
@@ -277,6 +517,9 @@ def analyze_search_query(
     is_triage_query = bool((not raw or not has_specific) or (_TRIAGE_PHRASE_RE.search(raw) and not has_specific))
 
     return {
+        "time_window": time_window,
+        "importance_intent": bool(importance_kind),
+        "importance_kind": importance_kind,
         "raw": raw,
         "domain": norm_domain,
         "content_tokens": content_tokens,

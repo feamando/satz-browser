@@ -11,7 +11,7 @@
 ![Local first](https://img.shields.io/badge/AI-local%20first-2e7d5b)
 ![Built with Tauri v2](https://img.shields.io/badge/Tauri-v2-24c8db)
 
-[**Download**](https://github.com/feamando/satz-browser/releases/latest) · [What makes it different](#why-satz) · [What's new](#whats-new-in-0711) · [Build from source](#build-from-source)
+[**Download**](https://github.com/feamando/satz-browser/releases/latest) · [What makes it different](#why-satz) · [What's new](#whats-new-in-0712) · [Build from source](#build-from-source)
 
 ![Satz Home: one command bar for URLs, questions, mail, notes, and your Brain](docs/screenshots/home.png)
 
@@ -49,7 +49,11 @@ Top Stories, For You, Followed Stories, Perspectives, and a chat-driven **News S
 
 Satz turns that into six tracked topics with their own keywords, discovers verified RSS feeds for each beat (from a curated directory or live on the web), and offers them with one-click enable. It all keeps working when your cloud model is down.
 
-## What's new in 0.7.11
+## What's new in 0.7.12
+
+- **Ask Mail what matters.** "What's the most important email from the last 24 hours?" now looks at exactly that time range and ranks it: people who need an answer first, then active conversations, deadlines and bookings, and promotions last. The answer says how many emails it looked at.
+
+### Also new in 0.7.11
 
 - **An unlock you can watch.** After your PIN or Touch ID / Windows Hello, the Satz disc fills dot by dot as each real step finishes (vault, notes and Brain, mail, news), then dissolves into the canvas as the app appears. Slow mail keeps loading in a small chip instead of holding you up.
 - **Agent search without an API key.** The assistant reads your chosen search engine in a private, hidden tab. Your Brave or Kagi key stays as a fallback. It stops at CAPTCHAs and consent pages and never logs in or accepts anything for you.
@@ -63,7 +67,7 @@ Satz turns that into six tracked topics with their own keywords, discovers verif
   - Mail labels survive a re-sync.
   - A timed-out send is never sent twice.
 
-### Also new in 0.7.10
+### And in 0.7.10
 
 - **One unlock, everywhere.** The lock screen, the startup unlock and the Mail, News, Drive and Notes gates now share one unlock panel, with the same animation, timing and error feedback.
 - **Touch ID and Windows Hello after autolock.** The fingerprint or Windows Hello prompt is offered again when you come back to a Satz that locked itself from inactivity, sleep or startup, not only after a manual unlock.

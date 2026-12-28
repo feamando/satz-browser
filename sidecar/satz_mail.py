@@ -4894,6 +4894,8 @@ class SatzMailManager:
         days: float | int | None = None,
         _query_info: dict[str, Any] | None = None,
         _extra_ignore: set[str] | None = None,
+        _since_ts: float | None = None,
+        _until_ts: float | None = None,
     ) -> dict[str, Any]:
         """
         Pre-generation hybrid Mail search:
@@ -4961,6 +4963,13 @@ class SatzMailManager:
             cutoff_ts = time.time() - days_val * 86400.0
             where_parts.append("m.date >= ?")
             filter_params.append(cutoff_ts)
+        # v0.47: explicit time windows restrict every candidate ladder (FTS, LIKE, acronym, embeddings) in SQL
+        if _since_ts is not None:
+            where_parts.append("m.date >= ?")
+            filter_params.append(float(_since_ts))
+        if _until_ts is not None:
+            where_parts.append("m.date <= ?")
+            filter_params.append(float(_until_ts))
 
         where_sql = " AND ".join(where_parts)
         lim = max(1, min(100, int(limit or 50)))
@@ -5399,6 +5408,110 @@ class SatzMailManager:
             }
         return out
 
+    def _query_mail_window_for_chat(
+        self,
+        q_raw: str,
+        qa: dict[str, Any],
+        *,
+        time_window: dict[str, Any] | None,
+        limit: int,
+        account_id: str = "",
+        extra_ignore: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+        """
+        v0.47 window-restricted chat retrieval:
+        - window, no topical terms -> importance-rank everything in the window (no keyword search)
+        - window + topical terms -> hybrid search restricted to the window in SQL
+        - importance intent + terms -> in-window search hits ordered by importance
+        Always returns an honest coverage line (`[MAIL: N messages in ...; showing ...]`).
+        Returns None only for a soft window ("recent") whose topical search found nothing, so the
+        legacy unwindowed search can run.
+        """
+        from satz_tools.mail_importance import format_mail_coverage_line
+
+        now = time.time()
+        if time_window:
+            win = dict(time_window)
+        else:
+            win = {
+                "since_ts": now - 7 * 86400.0,
+                "until_ts": now,
+                "label": "last 7 days",
+                "phrase": "in the last 7 days",
+                "kind": "default_importance",
+                "soft": False,
+            }
+        since_ts = float(win.get("since_ts") or 0.0)
+        until_ts = float(win.get("until_ts") or now)
+        lim = max(1, min(25, int(limit or 8)))
+        show_n = min(lim, 8)
+        terms = list(qa.get("all_search_terms") or [])
+        importance_kind = str(qa.get("importance_kind") or "")
+        t0 = time.perf_counter()
+
+        full = self.rank_mail_window(since_ts=since_ts, until_ts=until_ts, limit=show_n, account_id=account_id or None)
+        total = int(full.get("total_in_window") or 0)
+        meta: dict[str, Any] = {
+            "ranked_window": True,
+            "time_window": win,
+            "total_in_window": total,
+            "threads_in_window": int(full.get("threads_in_window") or 0),
+            "is_triage_query": bool(not terms and importance_kind != "top"),
+            "importance_kind": importance_kind,
+        }
+        if terms:
+            res = self.search_messages(
+                q_raw,
+                limit=lim,
+                account_id=account_id or None,
+                _query_info=qa,
+                _extra_ignore=extra_ignore,
+                _since_ts=since_ts,
+                _until_ts=until_ts,
+            )
+            hits = list(res.get("rows") or [])
+            rm = res.get("retrieval_meta") or {}
+            for k in ("lexical_hits", "semantic_hits", "top_relevance", "used_semantic"):
+                if k in rm:
+                    meta[k] = rm[k]
+            if not hits and win.get("soft"):
+                return None
+            mode = "search"
+            rows = hits
+            if hits and importance_kind:
+                ranked_sub = self.rank_mail_window(
+                    since_ts=since_ts,
+                    until_ts=until_ts,
+                    limit=len(hits),
+                    account_id=account_id or None,
+                    message_ids=[str(h.get("id") or "") for h in hits],
+                )
+                rows = list(ranked_sub.get("items") or []) or hits
+                mode = "search_importance"
+            meta["is_triage_query"] = False
+            coverage = format_mail_coverage_line(
+                total_in_window=total, window=win, shown=len(rows), mode=mode, terms=terms, matched=len(hits)
+            )
+        else:
+            mode = "importance"
+            rows = list(full.get("items") or [])
+            coverage = format_mail_coverage_line(
+                total_in_window=total,
+                window=win,
+                shown=len(rows),
+                mode=mode,
+                threads=int(full.get("threads_in_window") or 0),
+            )
+        clean_rows: list[dict[str, Any]] = []
+        for r in rows:
+            rc = dict(r)
+            rc.pop("_promo_like", None)
+            clean_rows.append(rc)
+        meta["ranking_mode"] = mode
+        meta["coverage_line"] = coverage
+        meta["retrieval_ms"] = int((time.perf_counter() - t0) * 1000)
+        return clean_rows, meta
+
     def query_mail_for_chat_context(
         self,
         user_msg: str,
@@ -5499,6 +5612,24 @@ class SatzMailManager:
             "thread_expanded": False,
             "retrieval_ms": 0,
         }
+
+        # v0.47: an explicit time window (or a "most important" question) ranks inside a SQL date window.
+        time_window = qa.get("time_window") if isinstance(qa.get("time_window"), dict) else None
+        importance_kind = str(qa.get("importance_kind") or "")
+        if time_window is not None or (importance_kind and not content_tokens):
+            win_out = self._query_mail_window_for_chat(
+                q_raw,
+                qa,
+                time_window=time_window,
+                limit=lim,
+                account_id=acct_id,
+                extra_ignore=acct_words,
+            )
+            if win_out is not None:
+                w_rows, w_meta = win_out
+                ret_meta.update(w_meta)
+                ret_meta["matched_count"] = len(w_rows)
+                return (w_rows, ret_meta) if return_meta else w_rows
 
         def _append_rows(rows_in: list[dict[str, Any]], cap: int | None = None) -> None:
             max_cap = cap if cap is not None else lim
@@ -7080,6 +7211,260 @@ class SatzMailManager:
         }
 
     # ── Milestone M14: Triage Set, Active Promo Codes, Digest & Eval Mode ──
+
+    def rank_mail_window(
+        self,
+        *,
+        since_ts: float,
+        until_ts: float,
+        limit: int = 8,
+        account_id: str | None = None,
+        message_ids: list[str] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """
+        v0.47: importance-rank every received message whose `date` lies inside `[since_ts, until_ts]`.
+        The window is applied in SQL (never post-filtered from a global top-K). Returns
+        `{items, total_in_window, since_ts, until_ts}`; each item carries `importance_score` and a
+        short `importance_reason`. `message_ids` restricts ranking to a pre-retrieved in-window subset.
+        """
+        from satz_tools.mail_importance import score_mail_importance
+
+        self.passwords._check_autolock()
+        if not self.passwords.unlocked:
+            return {"items": [], "total_in_window": 0, "since_ts": since_ts, "until_ts": until_ts}
+        eff_acct = (account_id or "").strip()
+        if eff_acct.lower() == "all":
+            eff_acct = ""
+        where = [
+            "m.hidden = 0",
+            "m.date >= ?",
+            "m.date <= ?",
+            "LOWER(m.from_addr) NOT IN (SELECT LOWER(email) FROM accounts)",
+            "LOWER(m.folder) NOT LIKE '%spam%'",
+            "LOWER(m.folder) NOT LIKE '%junk%'",
+            "LOWER(m.folder) NOT LIKE '%trash%'",
+        ]
+        params: list[Any] = [float(since_ts), float(until_ts) + 1.0]
+        if eff_acct:
+            where.append("m.account_id = ?")
+            params.append(eff_acct)
+        id_filter = [str(x) for x in (message_ids or []) if str(x).strip()]
+        if message_ids is not None:
+            if not id_filter:
+                return {"items": [], "total_in_window": 0, "since_ts": since_ts, "until_ts": until_ts}
+            where.append(f"m.id IN ({','.join('?' for _ in id_filter)})")
+            params.extend(id_filter)
+        where_sql = " AND ".join(where)
+        t_target = self._primary_translation_target()
+        with self.db_lock:
+            conn = self._ensure_connection()
+            acct_emails = {
+                str(r["email"] or "").strip().lower()
+                for r in conn.execute("SELECT email FROM accounts").fetchall()
+                if str(r["email"] or "").strip()
+            }
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.account_id, COALESCE(ac.email, '') AS account_email,
+                       COALESCE(ac.label, '') AS account_label,
+                       m.thread_id, m.from_name, m.from_addr, m.subject, m.snippet, m.date,
+                       m.seen, m.answered, m.flagged, m.has_attachments, m.to_json, m.cc_json,
+                       m.list_unsubscribe, m.list_unsubscribe_post,
+                       COALESCE(m.auto_submitted, '') AS auto_submitted,
+                       COALESCE(m.is_calendar, 0) AS is_calendar,
+                       COALESCE(l.label, 'email') AS label,
+                       COALESCE(a.needs_reply, 0) AS needs_reply, COALESCE(a.ask, '') AS ask, a.due_date AS due_date,
+                       COALESCE(mt.subject_tr, '') AS translated_subject,
+                       COALESCE(mt.snippet_tr, '') AS translated_snippet,
+                       SUBSTR(COALESCE(p.text, m.body_text, ''), 1, 1600) AS new_text
+                FROM messages m
+                LEFT JOIN accounts ac ON ac.id = m.account_id
+                LEFT JOIN labels l ON l.message_id = m.id
+                LEFT JOIN actions a ON a.message_id = m.id
+                LEFT JOIN parts p ON p.message_id = m.id AND p.kind = 'new'
+                LEFT JOIN message_translations mt ON mt.message_id = m.id AND mt.target_lang = ?
+                WHERE {where_sql}
+                ORDER BY m.date DESC
+                LIMIT 2000
+                """,
+                (t_target, *params),
+            ).fetchall()
+            row_dicts = [dict(r) for r in rows]
+            tids = sorted({str(r.get("thread_id") or "") for r in row_dicts if str(r.get("thread_id") or "").strip()})
+            replied: set[str] = set()
+            if tids and acct_emails:
+                for i in range(0, len(tids), 400):
+                    chunk = tids[i : i + 400]
+                    q_rows = conn.execute(
+                        f"SELECT DISTINCT thread_id FROM messages WHERE thread_id IN ({','.join('?' for _ in chunk)}) "
+                        f"AND LOWER(from_addr) IN ({','.join('?' for _ in acct_emails)})",
+                        (*chunk, *sorted(acct_emails)),
+                    ).fetchall()
+                    replied.update(str(r["thread_id"]) for r in q_rows)
+            # Addresses the user has written to (any time), for "waiting for your reply" gating
+            contacted: set[str] = set()
+            # (normalized subject, recipient domain) of the user's own mail: platform relays vary the address
+            # and sometimes the thread id, so "RE: <same subject>" from the same domain counts as the user's thread
+            replied_subjects: set[tuple[str, str]] = set()
+            if acct_emails:
+                sent_rows = conn.execute(
+                    f"SELECT to_json, cc_json, subject FROM messages WHERE LOWER(from_addr) IN ({','.join('?' for _ in acct_emails)}) "
+                    f"ORDER BY date DESC LIMIT 3000",
+                    tuple(sorted(acct_emails)),
+                ).fetchall()
+                from satz_tools.mail_importance import _addr_list, normalize_subject
+
+                for sr in sent_rows:
+                    rcpts = _addr_list(sr["to_json"] or "[]") + _addr_list(sr["cc_json"] or "[]")
+                    contacted.update(rcpts)
+                    n_subj = normalize_subject(str(sr["subject"] or ""))
+                    if n_subj:
+                        for rc in rcpts:
+                            if "@" in rc:
+                                replied_subjects.add((n_subj, rc.split("@", 1)[1]))
+                contacted -= acct_emails
+        known: set[str] = set()
+        ct_mgr = getattr(self, "contacts", None) or getattr(self.runtime, "contacts", None)
+        if ct_mgr is not None:
+            for addr in {str(r.get("from_addr") or "").strip().lower() for r in row_dicts}:
+                if not addr:
+                    continue
+                try:
+                    ct = ct_mgr.get_contact_by_email(addr)
+                except Exception:
+                    ct = None
+                if ct and str(ct.get("status") or "active") == "active" and (
+                    int(ct.get("pinned") or 0) == 1 or str(ct.get("source") or "mail_received") != "mail_received"
+                ):
+                    known.add(addr)
+        now = float(now_ts if now_ts is not None else time.time())
+        scored: list[dict[str, Any]] = []
+        for rd in row_dicts:
+            sc, reasons = score_mail_importance(
+                rd,
+                account_emails=acct_emails,
+                known_contacts=known,
+                replied_threads=replied,
+                contacted_addrs=contacted,
+                replied_subjects=replied_subjects,
+                now_ts=now,
+            )
+            item = dict(rd)
+            item.pop("new_text", None)
+            item.pop("list_unsubscribe_post", None)
+            item["importance_score"] = sc
+            item["importance_reason"] = "; ".join(reasons[:3])
+            item["_promo_like"] = any(r.startswith("promotional") for r in reasons)
+            scored.append(item)
+        # One item per thread: the newest message represents it, carrying the thread's best score and reasons.
+        # Threads are joined by thread_id and by (normalized reply subject, sender domain), because platform
+        # relays often vary the thread id and address per message.
+        from satz_tools.mail_importance import normalize_subject
+
+        parent: dict[str, str] = {}
+
+        def _find(k: str) -> str:
+            while parent.setdefault(k, k) != k:
+                parent[k] = parent[parent[k]]
+                k = parent[k]
+            return k
+
+        def _union(a: str, b: str) -> None:
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        for it in scored:
+            mk = f"msg:{it['id']}"
+            _find(mk)
+            tid_k = str(it.get("thread_id") or "").strip()
+            if tid_k:
+                _union(mk, f"tid:{tid_k}")
+            subj_raw = str(it.get("subject") or "")
+            if re.match(r"^\s*(?:re|aw|antw|sv|fwd?|wg|ответ|отв)\s*:", subj_raw, re.IGNORECASE):
+                n_subj = normalize_subject(subj_raw)
+                dom = str(it.get("from_addr") or "").strip().lower().partition("@")[2]
+                if n_subj and dom:
+                    _union(mk, f"subj:{n_subj}|{dom}")
+        by_thread: dict[str, list[dict[str, Any]]] = {}
+        for it in scored:
+            by_thread.setdefault(_find(f"msg:{it['id']}"), []).append(it)
+        collapsed: list[dict[str, Any]] = []
+        for members in by_thread.values():
+            newest = max(members, key=lambda x: float(x.get("date") or 0.0))
+            best = max(members, key=lambda x: (float(x["importance_score"]), float(x.get("date") or 0.0)))
+            rep_item = dict(newest)
+            rep_item["importance_score"] = best["importance_score"]
+            reason = str(best.get("importance_reason") or "")
+            rep_item["thread_count"] = len(members)
+            # An active back-and-forth (3+ reply-subject messages in the window, not promo-like) is a live
+            # conversation even when the user answered in the platform's own app, so no sent mail of theirs
+            # exists in the thread (booking host relays; owner mailbox re-check, 0.7.12).
+            reply_members = sum(
+                1
+                for m in members
+                if re.match(r"^\s*(?:re|aw|antw|sv|ответ|отв)\s*:", str(m.get("subject") or ""), re.IGNORECASE)
+            )
+            reason_l = reason.lower()
+            already_person = any(
+                k in reason_l for k in ("from a person", "thread you replied to", "someone you have written to")
+            )
+            if reply_members >= 3 and not best.get("_promo_like") and not already_person:
+                rep_item["importance_score"] = float(rep_item["importance_score"]) + 1.5
+                reason = f"active conversation; {reason}" if reason else "active conversation"
+            if len(members) > 1:
+                reason = f"{reason}; {len(members)} messages in this thread" if reason else f"{len(members)} messages in this thread"
+            rep_item["importance_reason"] = reason
+            rep_item["_promo_like"] = bool(best.get("_promo_like"))
+            collapsed.append(rep_item)
+        collapsed.sort(key=lambda x: (float(x["importance_score"]), float(x.get("date") or 0.0)), reverse=True)
+        # Sender diversity: at most 2 items per sender organisation; further ones fold into that sender's first
+        # (highest-scoring, i.e. most urgent) item as "and N more from <sender>". Organisations often send from
+        # several addresses (billing@, noreply@), so automated senders are keyed by their mail host with generic
+        # first labels (mail., noreply., news., ...) stripped. Not the registrable domain: that would fold every
+        # subdomain of one platform, or every sender under a shared parent domain, into one slot (0.7.12).
+        def _sender_org_key(item: dict[str, Any]) -> str:
+            addr = str(item.get("from_addr") or "").strip().lower()
+            reason_l = str(item.get("importance_reason") or "").lower()
+            # People are keyed by their own address: grouping by domain would fold every gmail.com sender
+            # (or every colleague at one company) into one slot. Only automated, brand and billing senders
+            # group by organisation.
+            if "from a person" in reason_l or "someone you have written to" in reason_l or "thread you replied to" in reason_l:
+                return addr or f"id:{item['id']}"
+            host = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+            generic_first = {"mail", "email", "e", "em", "m", "news", "newsletter", "info", "noreply", "no-reply",
+                             "notify", "notification", "notifications", "mailer", "bounce", "mx", "send", "reply"}
+            labels = [p for p in host.split(".") if p]
+            while len(labels) > 2 and labels[0] in generic_first:
+                labels = labels[1:]
+            org = ".".join(labels)
+            return org or addr or f"id:{item['id']}"
+
+        diverse: list[dict[str, Any]] = []
+        per_sender: dict[str, list[dict[str, Any]]] = {}
+        folded: dict[str, int] = {}
+        for it in collapsed:
+            s_key = _sender_org_key(it)
+            kept = per_sender.setdefault(s_key, [])
+            if len(kept) >= 2:
+                folded[s_key] = folded.get(s_key, 0) + 1
+                continue
+            kept.append(it)
+            diverse.append(it)
+        for s_key, n_more in folded.items():
+            first = per_sender[s_key][0]
+            s_disp = str(first.get("from_name") or first.get("from_addr") or "this sender").strip()
+            first["folded_more"] = n_more
+            first["importance_reason"] = f"{first.get('importance_reason') or ''}; and {n_more} more from {s_disp}".lstrip("; ")
+        lim = max(1, min(50, int(limit or 8)))
+        return {
+            "items": diverse[:lim],
+            "total_in_window": len(row_dicts),
+            "threads_in_window": len(collapsed),
+            "since_ts": float(since_ts),
+            "until_ts": float(until_ts),
+        }
 
     def get_triage_set(self, account_id: str | None = None) -> dict[str, Any]:
         """
