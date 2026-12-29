@@ -1740,15 +1740,14 @@ def _install_brain_snapshot(brain_dir: Path, snap_tmp: Path) -> dict[str, Any] |
             store.set_meta(tx, "imported_from_bundle_at", repr(time.time()))
     finally:
         store.close()
-    fd = os.open(str(snap_tmp), os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    # Windows: fsync needs a writable handle, and a just-written file can be held briefly by an indexer.
+    from satz_brain_migration import _fsync_path, _replace_with_retry
+
+    _fsync_path(snap_tmp)
     with _brain_process_lock(brain_dir) as got:
         if not got or db.exists():
             return None
-        os.replace(snap_tmp, db)
+        _replace_with_retry(snap_tmp, db)
     live = _store_brain_for(brain_dir)
     if live is None:
         return {"mode": "installed", "scan": {}}

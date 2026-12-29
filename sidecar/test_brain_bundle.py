@@ -471,5 +471,36 @@ def export_bundle(rt: Any) -> dict[str, Any]:
     return spb.export_profile_bundle(rt, pin="246810", passphrase=PASS)
 
 
+class TestWindowsFsyncSemantics(unittest.TestCase):
+    """Re-runs the snapshot install and merge flows under Windows' fsync rule (EBADF on a read-only descriptor).
+
+    The first 0.7.13 tag failed these flows on Windows CI only; this keeps macOS and Linux runs honest.
+    """
+
+    def test_install_and_merge_under_windows_fsync_rule(self) -> None:
+        if os.name == "nt":
+            self.skipTest("real Windows semantics already apply")
+        import fcntl
+
+        real_fsync = os.fsync
+
+        def windows_like(fd: int) -> None:
+            if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY:
+                raise OSError(9, "Bad file descriptor")
+            real_fsync(fd)
+
+        suite = unittest.TestSuite(
+            [
+                TestBrainBundleImport("test_new_to_fresh_installs_snapshot"),
+                TestBrainBundleImport("test_new_to_new_merge_second_precision"),
+                TestBrainBundleRuntime("test_export_snapshot_and_fresh_import_opens_store"),
+            ]
+        )
+        result = unittest.TestResult()
+        with mock.patch("os.fsync", side_effect=windows_like):
+            suite.run(result)
+        self.assertTrue(result.wasSuccessful(), [str(f[1])[-300:] for f in result.failures + result.errors])
+
+
 if __name__ == "__main__":
     unittest.main()

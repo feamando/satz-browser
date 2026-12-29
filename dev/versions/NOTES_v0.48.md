@@ -145,6 +145,8 @@ The notes list p95 meets the plan's 300 ms target with little margin; the remain
 The first `v0.7.13` tag's Windows CI failed and the release was not published (`publish-release` skipped):
 - **Every migration rolled back on Windows** (`exception:OSError`): the commit step fsynced a read-only descriptor (EBADF on Windows). Now fsync uses a writable handle and the rename retries briefly.
 - **`.migrating` left behind after a failed build on Windows:** `_build` did not close its store when it raised; it now always closes before the cleanup.
+- **Bundle snapshot install had the same read-only fsync** (`satz_profile_bundle._install_brain_snapshot`), so on Windows imports fell back to the file path and lost history; it now uses the same helpers. `TestWindowsFsyncSemantics` re-runs the install and merge flows under the Windows fsync rule on every platform.
+- **Migration time budget on Windows CI:** 2,000 entities took 7.7 s on the shared Windows runner; the CI allowance is 4x the plan budget on Windows (2x elsewhere), the plan budget still applies locally.
 - **Server-busy 503 lost on Windows** (`WinError 10053`): the busy path now half-closes and drains the client's request before closing.
 - **Dev Brain index** listed the untracked `docs/design/mobile/index.html`; re-indexed without the other session's mobile files.
 - Regression test `test_windows_semantics_fsync_needs_write_handle_and_failed_build_closes_store` simulates the Windows fsync rule; it fails on the old code and passes on the fix. Postmortem `err-windows-migration-fsync-and-leak`.

@@ -346,7 +346,9 @@ class TestBrainMigration(unittest.TestCase):
             secs = time.perf_counter() - t0
             print(f"\n[migration] {n} entities: {secs:.2f}s outcome={res.outcome} counts={res.counts}")
             self.assertEqual(res.outcome, "done", res.to_dict())
-            self.assertLess(secs, budget * (2.0 if os.environ.get("CI") else 1.0))
+            # Plan budget on a user machine; shared CI runners (Windows filesystem especially) are slower.
+            ci_factor = (4.0 if os.name == "nt" else 2.0) if os.environ.get("CI") else 1.0
+            self.assertLess(secs, budget * ci_factor)
             bstore.BrainStore.close_dir(d)
 
 
