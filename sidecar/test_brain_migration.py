@@ -346,8 +346,10 @@ class TestBrainMigration(unittest.TestCase):
             secs = time.perf_counter() - t0
             print(f"\n[migration] {n} entities: {secs:.2f}s outcome={res.outcome} counts={res.counts}")
             self.assertEqual(res.outcome, "done", res.to_dict())
-            # Plan budget on a user machine; shared CI runners (Windows filesystem especially) are slower.
-            ci_factor = (4.0 if os.name == "nt" else 2.0) if os.environ.get("CI") else 1.0
+            # The plan budget applies on a user machine (measured in scripts/bench_brain_store.py). Shared CI runners
+            # vary several-fold (2,000 entities took 7.7 s and 13.2 s on the same Windows runner image), so CI only
+            # guards against pathological slowdowns.
+            ci_factor = 10.0 if os.environ.get("CI") else 1.0
             self.assertLess(secs, budget * ci_factor)
             bstore.BrainStore.close_dir(d)
 
