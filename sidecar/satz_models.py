@@ -28,6 +28,7 @@ import hmac
 import base64
 import html as html_lib
 import satz_text_clean as stc
+import satz_lock_metrics
 import satz_onboarding
 import satz_profile_avatar
 import io
@@ -65,6 +66,42 @@ if _MODULE_SIDECAR_DIR in sys.path:
 sys.path.insert(0, _MODULE_SIDECAR_DIR)
 
 from satz_version import resolve_app_version as _resolve_app_version  # noqa: E402
+
+
+# v0.48 (plan v2 §2.12): the only `brain.*` telemetry events; each carries counts, buckets and codes only.
+BRAIN_TELEMETRY_EVENTS = frozenset(
+    {"store_open", "migration", "recovery", "write_latency", "mirror_flush", "vectors", "integrity_audit", "sensitivity", "connections"}
+)
+
+
+def _brain_graph_store_enabled() -> bool:
+    """`brain.graph_store` (plan v2 §2.14): `SATZ_BRAIN_GRAPH_STORE=0` turns it off, `1` on."""
+    raw = os.environ.get("SATZ_BRAIN_GRAPH_STORE", "").strip().lower()
+    if raw in ("0", "false", "off"):
+        return False
+    if raw in ("1", "true", "on"):
+        return True
+    return BRAIN_GRAPH_STORE_DEFAULT
+
+
+BRAIN_GRAPH_STORE_DEFAULT = True  # v0.48 M9: on by default; SATZ_BRAIN_GRAPH_STORE=0 is the kill switch
+
+
+def _count_bucket(n: int) -> int:
+    """Coarse count buckets for telemetry: 0, 1, 10, 100, 500, 1000, 2000, 5000, 10000, 50000."""
+    out = 0
+    for b in (1, 10, 100, 500, 1000, 2000, 5000, 10000, 50000):
+        if n >= b:
+            out = b
+    return out
+
+
+def _post_unlock_quiet_seconds() -> float:
+    """Post-unlock quiet window length (v0.48 M8); `SATZ_POST_UNLOCK_QUIET_S` overrides the 10 s default."""
+    try:
+        return max(0.0, min(60.0, float(os.environ.get("SATZ_POST_UNLOCK_QUIET_S", "10") or 10)))
+    except ValueError:
+        return 10.0
 
 SATZ_SIDECAR_VERSION = _resolve_app_version()
 ALLOWED_CORS_ORIGINS = frozenset({
@@ -757,7 +794,8 @@ class SatzSidecarRuntime:
         finally:
             os.chdir(orig_cwd)
 
-        self.store_lock = threading.RLock()
+        # v0.48 M0: instrumented so lock waits per route are measurable and slow work under it is detectable.
+        self.store_lock = satz_lock_metrics.InstrumentedRLock("store_lock", guarded=True)
         self.model_lock = threading.RLock()
         self.gemma_infer_lock = threading.Lock()
         self.tasks_lock = threading.RLock()
@@ -773,6 +811,9 @@ class SatzSidecarRuntime:
         self._webview_bridge_url: str = ""
         self._webview_bridge_token: str = ""
         self._unlock_defer_heavy: bool = False
+        # v0.48 M8 (plan v2 §2.8): heavy background work waits until this wall-clock time after an interactive unlock.
+        self.post_unlock_quiet_until: float = 0.0
+        self._brain_migration_last: dict[str, Any] | None = None
         self._unlock_busy_until: float = 0.0
         self._warmup_gen: int = 0
         self.last_unlock_to_ready_ms: float | None = None
@@ -844,6 +885,10 @@ class SatzSidecarRuntime:
         self.history = SatzHistory(self)
         if os.environ.get("SATZ_DISABLE_AUTO_NEWS_SYNC", "").strip() != "1":
             self.scheduler.start()
+        # v0.48 M0: one counts-only `perf.lock_wait` event per lock and route every 5 minutes.
+        self._lock_metrics_emitter = satz_lock_metrics.WindowEmitter(self._emit_lock_wait_rows, interval_s=300.0)
+        if os.environ.get("SATZ_DISABLE_LOCK_METRICS", "").strip() != "1":
+            self._lock_metrics_emitter.start()
         # v0.40 M10: unified feed and adaptive profile on by default.
         self.feed_v2_enabled: bool = True
         self.profile_model_enabled: bool = True
@@ -937,6 +982,16 @@ class SatzSidecarRuntime:
             except Exception:
                 pass
         return entry
+
+    def record_error_code(self, scope: str, code: str, exc: BaseException | None = None) -> dict[str, Any]:
+        """Records an error as a stable code plus the exception class name only (v0.48 M0, plan v2 §2.12).
+
+        Brain and notes errors use this instead of `record_error`, because `str(exc)` of a path-bearing exception
+        leaks entity slugs and note titles into the sidecar log, telemetry and bug reports.
+        """
+        safe_code = re.sub(r"[^a-z0-9_:\-]+", "_", str(code or "error").lower())[:64]
+        cls = type(exc).__name__ if exc is not None else ""
+        return self.record_error(scope, f"{safe_code}{f' ({cls})' if cls else ''}")
 
     def get_errors(self) -> list[dict[str, Any]]:
         with self.error_lock:
@@ -1294,6 +1349,289 @@ class SatzSidecarRuntime:
         while time.time() < min(self._unlock_busy_until, deadline):
             time.sleep(0.08)
 
+    def _open_profile_brain(self, pid: str | None, is_unlocked: bool) -> Any:
+        """Opens the active profile's Brain, migrating it to the graph store once when enabled (v0.48 M3)."""
+        from satz_brain import SatzBrain
+
+        brain_dir = self.passwords.get_profile_brain_dir(pid)
+        old = getattr(self, "brain", None)
+        if old is not None and getattr(old, "backend", "legacy") == "store":
+            try:
+                old.flush_mirrors(sync=True)
+            except Exception as exc:
+                self.record_error_code("brain_flush", "flush_on_switch_failed", exc)
+            if not is_unlocked or Path(getattr(old, "brain_dir", "")) != Path(brain_dir):
+                try:
+                    import satz_brain_store
+
+                    satz_brain_store.BrainStore.close_dir(old.brain_dir)
+                except Exception as exc:
+                    self.record_error_code("brain_close", "close_on_switch_failed", exc)
+
+        # Switch off: None lets SatzBrain resolve `SATZ_BRAIN_BACKEND` (tests) or default to legacy.
+        backend: str | None = None
+        self._brain_migration_last = None
+        if is_unlocked and pid and _brain_graph_store_enabled():
+            backend = "legacy"
+            import satz_brain_migration as bmig
+
+            try:
+                if bmig.needs_migration(brain_dir):
+                    def _progress(done: int, total: int) -> None:
+                        self.emit_unlock_progress("brain_upgrade", "running", detail="brain_upgrade", count=done, total=total)
+
+                    def _abort() -> bool:
+                        return not (self.passwords.unlocked and self.passwords.active_profile_id == pid)
+
+                    res = bmig.migrate(brain_dir, progress=_progress, should_abort=_abort)
+                    self._brain_migration_last = res.to_dict()
+                    self._record_brain_migration(res)
+                if not bmig.needs_migration(brain_dir):
+                    backend = "store"
+            except Exception as exc:
+                self.record_error_code("brain_migration", "migration_crashed", exc)
+                backend = "legacy"
+
+        brain = SatzBrain(
+            brain_dir,
+            sgs_root=self.sgs_root,
+            locked=not is_unlocked,
+            local_models=self.local_models,
+            backend=backend if is_unlocked else "legacy",
+        )
+        if is_unlocked and getattr(brain, "backend", "legacy") == "store":
+            try:
+                store = getattr(brain, "store", None) or getattr(brain, "_store", None)
+                if store is not None and not store.quick_check():
+                    import satz_brain_migration as bmig
+
+                    res = bmig.recover_corrupt(brain_dir)
+                    self._record_brain_migration(res)
+                    brain = SatzBrain(
+                        brain_dir,
+                        sgs_root=self.sgs_root,
+                        locked=False,
+                        local_models=self.local_models,
+                        backend="store" if res.outcome == "recovered" else "legacy",
+                    )
+            except Exception as exc:
+                self.record_error_code("brain_store_open", "quick_check_failed", exc)
+        return brain
+
+    def _start_brain_vector_backfill(self, gen: int) -> None:
+        """Fills missing entity vectors in the background within a CPU budget (v0.48 M5, plan v2 §2.10)."""
+        b = getattr(self, "brain", None)
+        if b is None or getattr(b, "backend", "legacy") != "store" or b.locked or not callable(getattr(b, "backfill_vectors", None)):
+            return
+
+        def _alive() -> bool:
+            return not getattr(self, "_closed", False) and gen == self._warmup_gen and self.brain is b and not b.locked
+
+        def _loop() -> None:
+            written = 0
+            waits = 0
+            t_start = time.perf_counter()
+            res: dict[str, Any] = {}
+            while _alive():
+                t0 = time.perf_counter()
+                try:
+                    res = b.backfill_vectors(batch=64, max_batches=1, should_stop=lambda: not _alive())
+                except Exception as exc:
+                    self.record_error_code("brain_vectors", "backfill_failed", exc)
+                    return
+                if not res.get("ok"):
+                    waits += 1
+                    if waits > 60:  # encoder never became ready (about 5 minutes)
+                        return
+                    time.sleep(5.0)
+                    continue
+                written += int(res.get("written") or 0)
+                if int(res.get("remaining") or 0) <= 0:
+                    break
+                # CPU budget: about 10 s per minute on AC power, 2 s per minute on battery.
+                spent = time.perf_counter() - t0
+                on_ac = True
+                try:
+                    on_ac = bool(self.scheduler.current_power_state().get("on_ac_power", True))
+                except Exception:
+                    pass
+                time.sleep(spent * (5.0 if on_ac else 29.0))
+            if written or res.get("ok"):
+                st = b.vector_status() if callable(getattr(b, "vector_status", None)) else {}
+                self.record_brain_event(
+                    "vectors",
+                    ok=True,
+                    duration_ms=(time.perf_counter() - t_start) * 1000.0,
+                    metrics={
+                        "written_bucket": _count_bucket(written),
+                        "ready_bucket": _count_bucket(int(st.get("ready") or 0)),
+                        "total_bucket": _count_bucket(int(st.get("total") or 0)),
+                        "model_kind": str(res.get("model_id") or "").split(":", 1)[0],
+                    },
+                )
+
+        threading.Thread(target=_loop, daemon=True, name="satz-brain-vectors").start()
+
+    def _maybe_run_brain_audit(self, *, max_age_s: float = 86400.0) -> dict[str, Any] | None:
+        """At most once a day after the post-unlock quiet window: relationship audit and quick_check (v0.48 M4)."""
+        b = getattr(self, "brain", None)
+        if b is None or getattr(b, "backend", "legacy") != "store" or b.locked or not callable(getattr(b, "run_audit", None)):
+            return None
+        last = b.last_audit() or {}
+        if time.time() - float(last.get("at") or 0.0) < max_age_s:
+            return None
+        try:
+            res = b.run_audit()
+        except Exception as exc:
+            self.record_error_code("brain_audit", "audit_failed", exc)
+            return None
+        if res.get("ok"):
+            self.record_brain_event(
+                "integrity_audit",
+                ok=bool(res.get("quick_check_ok")),
+                duration_ms=float(res.get("duration_ms") or 0.0),
+                metrics={k: _count_bucket(int(res.get(k) or 0)) for k in (
+                    "relationships", "unresolved_targets", "dangling_targets", "self_loops", "duplicate_edges", "entities_without_file"
+                )},
+            )
+        return res
+
+    def _mark_sensitive_entities(self, summary: dict[str, Any]) -> dict[str, Any]:
+        """Adds `sensitive` (bool, no content) to each entity record for the Brain view (v0.48 M6)."""
+        b = getattr(self, "brain", None)
+        if b is None or getattr(b, "locked", True) or not isinstance(summary, dict):
+            return summary
+        for ent in summary.get("entities") or []:
+            if not isinstance(ent, dict):
+                continue
+            attrs = ent.get("attributes") if isinstance(ent.get("attributes"), dict) else {}
+            text = f"{ent.get('name') or ''} {ent.get('summary') or ''} " + " ".join(str(v) for v in attrs.values())
+            try:
+                ent["sensitive"] = bool(b.entity_text_is_sensitive(str(ent.get("slug") or ""), text))
+            except Exception:
+                ent["sensitive"] = True
+        return summary
+
+    def brain_upgrade_status(self) -> dict[str, Any]:
+        """Settings > Brain status: backend, migration state and backup count (no content)."""
+        h = self._brain_health()
+        return {"ok": True, "backend": h.get("backend"), "graph_store_enabled": h.get("graph_store_enabled"),
+                "migration": h.get("migration") or {}, "store": h.get("store") or {}}
+
+    def brain_ack_notice(self) -> dict[str, Any]:
+        import satz_brain_migration as bmig
+
+        b = getattr(self, "brain", None)
+        if b is None or getattr(b, "locked", True):
+            return {"ok": False, "error": "locked"}
+        bmig.acknowledge_notice(b.brain_dir)
+        return {"ok": True}
+
+    def brain_retry_upgrade(self) -> dict[str, Any]:
+        """Settings "Retry upgrade": clears the retry stop and migrates now (blocks for the migration time)."""
+        import satz_brain_migration as bmig
+
+        pid = self.passwords.active_profile_id if self.passwords.unlocked else None
+        if not pid:
+            return {"ok": False, "error": "locked"}
+        if not _brain_graph_store_enabled():
+            return {"ok": False, "error": "disabled"}
+        brain_dir = self.passwords.get_profile_brain_dir(pid)
+        bmig.reset_retry_policy(brain_dir)
+        self.brain = self._open_profile_brain(pid, True)
+        return {"ok": getattr(self.brain, "backend", "legacy") == "store", **self.brain_upgrade_status()}
+
+    def brain_restore_previous(self, *, confirm: bool) -> dict[str, Any]:
+        """Settings "Restore previous Brain": confirm-gated; restores the backup and reopens the legacy Brain."""
+        import satz_brain_migration as bmig
+        from satz_brain import SatzBrain
+
+        if not confirm:
+            return {"ok": False, "error": "confirm_required"}
+        pid = self.passwords.active_profile_id if self.passwords.unlocked else None
+        if not pid:
+            return {"ok": False, "error": "locked"}
+        brain_dir = self.passwords.get_profile_brain_dir(pid)
+        old = getattr(self, "brain", None)
+        if old is not None and getattr(old, "backend", "legacy") == "store":
+            try:
+                old.flush_mirrors(sync=True)
+            except Exception:
+                pass
+        out = bmig.restore_previous(brain_dir)
+        if out.get("ok"):
+            self.brain = SatzBrain(brain_dir, sgs_root=self.sgs_root, locked=False, local_models=self.local_models, backend="legacy")
+            self.record_brain_event("migration", ok=True, metrics={"outcome": "restored_by_user"})
+        return out
+
+    def brain_entity_relationships(self, slug: str, direction: str = "both") -> dict[str, Any]:
+        b = getattr(self, "brain", None)
+        if b is None or getattr(b, "locked", True):
+            return {"ok": False, "error": "locked"}
+        if not callable(getattr(b, "get_relationships", None)):
+            return {"ok": True, "relationships": []}
+        d = direction if direction in ("out", "in", "both") else "both"
+        return {"ok": True, "slug": slug, "relationships": b.get_relationships(slug, direction=d)}
+
+    def _record_brain_migration(self, res: Any) -> None:
+        """Counts-only telemetry and one log line for a migration attempt (plan v2 §2.12)."""
+        d = res.to_dict() if hasattr(res, "to_dict") else dict(res or {})
+        counts = dict(d.get("counts") or {})
+        self.record_brain_event(
+            "migration",
+            ok=d.get("outcome") in ("done", "new_store", "already", "recovered"),
+            duration_ms=float(d.get("duration_ms") or 0.0),
+            error_code=str(d.get("failed_check") or "")[:64],
+            metrics={
+                "outcome": d.get("outcome"),
+                "source": d.get("source"),
+                "entity_bucket": _count_bucket(int(counts.get("entities") or 0)),
+                "relationship_reject_bucket": _count_bucket(int(counts.get("relationship_rejects") or 0)),
+                "collapsed_slug_bucket": _count_bucket(int(counts.get("collapsed_slugs") or 0)),
+                "shared_ref_bucket": _count_bucket(int(counts.get("shared_ref_split") or 0)),
+                "sensitive_bucket": _count_bucket(int(counts.get("sensitive") or 0)),
+                "yaml_c_loader": bool(d.get("yaml_c_loader")),
+            },
+        )
+        print(
+            f"[satz-sidecar] [brain] migration {d.get('outcome')} source={d.get('source')} "
+            f"entities={counts.get('entities', 0)} rels={counts.get('relationships', 0)} "
+            f"rejects={counts.get('relationship_rejects', 0)} check={d.get('failed_check') or '-'} "
+            f"ms={int(float(d.get('duration_ms') or 0))}",
+            flush=True,
+        )
+
+    def record_brain_event(self, event: str, *, ok: bool = True, duration_ms: float | None = None,
+                           error_code: str = "", metrics: dict[str, Any] | None = None) -> None:
+        """Records one allowlisted `brain.<event>` telemetry event (counts, buckets and codes only)."""
+        if event not in BRAIN_TELEMETRY_EVENTS:
+            raise ValueError("unknown brain telemetry event")
+        tel = getattr(self, "telemetry", None)
+        if tel is None:
+            return
+        try:
+            tel.record("brain", event, ok=ok, duration_ms=duration_ms, error_code=error_code or None, metrics=metrics or {})
+        except Exception:
+            pass
+
+    def post_unlock_quiet_remaining(self) -> float:
+        """Seconds left in the post-unlock quiet window (0.0 when none). Background jobs wait; user actions never do."""
+        return max(0.0, float(getattr(self, "post_unlock_quiet_until", 0.0) or 0.0) - time.time())
+
+    def wait_post_unlock_quiet(self, *, stop_event: threading.Event | None = None, gen: int | None = None) -> None:
+        """Blocks a background job until the quiet window ends, the runtime closes, or a newer unlock starts."""
+        while True:
+            rem = self.post_unlock_quiet_remaining()
+            if rem <= 0.0 or getattr(self, "_closed", False):
+                return
+            if gen is not None and gen != getattr(self, "_warmup_gen", gen):
+                return
+            if stop_event is not None:
+                if stop_event.wait(timeout=min(0.5, rem)):
+                    return
+            else:
+                time.sleep(min(0.5, rem))
+
     def _run_post_unlock_warmup(self, pid: str | None, gen: int) -> None:
         try:
             if gen != self._warmup_gen:
@@ -1328,19 +1666,24 @@ class SatzSidecarRuntime:
                     except Exception as me:
                         self.record_error("mail_sync_warmup", me)
 
-                if hasattr(self, "drives") and self.drives is not None:
+                # v0.48 (plan v2 §2.2): pick up Markdown edits made outside Satz (and a downgrade period), and
+                # flush mirrors a hard kill left dirty, before notes reconcile.
+                b_w = getattr(self, "brain", None)
+                if b_w is not None and getattr(b_w, "backend", "legacy") == "store" and not b_w.locked:
                     try:
-                        d_st = self.drives.get_status()
-                        if d_st["google"]["connected"] or d_st["onedrive"]["connected"]:
-                            self.drives.trigger_background_sync()
-                    except Exception as de:
-                        self.record_error("drives_sync_warmup", de)
+                        b_w.scan_external_edits()
+                    except Exception as se:
+                        self.record_error_code("brain_external_scan", "scan_failed", se)
+                    try:
+                        b_w.flush_mirrors(sync=True)
+                    except Exception as fe:
+                        self.record_error_code("brain_flush", "startup_flush_failed", fe)
 
                 if hasattr(self, "notes") and self.notes is not None:
                     try:
                         self.notes.reconcile_from_disk()
                     except Exception as nte:
-                        self.record_error("notes_reconcile_warmup", nte)
+                        self.record_error_code("notes_reconcile_warmup", "reconcile_failed", nte)
 
                 # Release Gemma preload priority right after critical DB/sync setup finishes
                 self._unlock_busy_until = 0.0
@@ -1352,6 +1695,21 @@ class SatzSidecarRuntime:
                         self.brain.prewarm_encoder()
                     except Exception:
                         pass
+
+                # v0.48 M8: drives sync, the news-to-Brain pass, bookmark indexing and proposal mining wait for the
+                # post-unlock quiet window, so the first notes, chat and feed requests after hand-off do not queue.
+                self.wait_post_unlock_quiet(gen=gen)
+                if getattr(self, "_closed", False) or gen != self._warmup_gen:
+                    return
+                self._maybe_run_brain_audit()
+                self._start_brain_vector_backfill(gen)
+                if hasattr(self, "drives") and self.drives is not None:
+                    try:
+                        d_st = self.drives.get_status()
+                        if d_st["google"]["connected"] or d_st["onedrive"]["connected"]:
+                            self.drives.trigger_background_sync()
+                    except Exception as de:
+                        self.record_error("drives_sync_warmup", de)
 
                 if getattr(self, "_closed", False) or gen != self._warmup_gen:
                     return
@@ -1443,14 +1801,19 @@ class SatzSidecarRuntime:
                 self.pause_learning = self._load_pause_learning()
                 self._load_gemini_thinking_caps(clear_missing=True)
 
-            self.brain = SatzBrain(
-                self.passwords.get_profile_brain_dir(pid),
-                sgs_root=self.sgs_root,
-                locked=not is_unlocked,
-                local_models=self.local_models,
-            )
-            if is_unlocked:
-                self.emit_unlock_progress("store", "done")
+        # v0.48 (plan v2 R6, R19, §2.4): the Brain is opened after store_lock is released; the one-time graph
+        # store migration runs here, inside the required Brain unlock row.
+        self.brain = self._open_profile_brain(pid, is_unlocked)
+        if is_unlocked:
+            self.emit_unlock_progress("store", "done")
+
+        # v0.48 M0 (plan v2 R1): warm the encoder in its own thread as soon as the Brain is open, not after mail,
+        # drives and notes have started; request paths use `encoder_if_ready()` and never load it themselves.
+        if is_unlocked and getattr(self, "brain", None) is not None:
+            try:
+                self.brain.start_encoder_warmup()
+            except Exception:
+                pass
 
         if getattr(self, "history", None) is not None:
             # Clears suggestion pools and the remote-suggest cache; applies retention on unlock (v1.md §2.6).
@@ -1466,6 +1829,8 @@ class SatzSidecarRuntime:
             self.notes.rebind_profile(defer_sync_start=use_defer)
 
         if use_defer and is_unlocked:
+            # Hand-off follows the unlock response within about 1.2 s (optional-row grace); then 10 s of quiet.
+            self.post_unlock_quiet_until = time.time() + 1.5 + _post_unlock_quiet_seconds()
             self._warmup_gen += 1
             gen = self._warmup_gen
             t = threading.Thread(
@@ -1992,6 +2357,100 @@ class SatzSidecarRuntime:
             "roles": roles,
         }
 
+    def _emit_lock_wait_rows(self, rows: list[dict[str, Any]]) -> None:
+        """Records drained lock-wait windows: lock name, route label, buckets and the holder label only."""
+        tel = getattr(self, "telemetry", None)
+        if tel is None:
+            return
+        for row in rows[:24]:
+            try:
+                tel.record(
+                    "perf",
+                    "lock_wait",
+                    duration_ms=float(row.get("wait_p95_raw") or 0.0),
+                    metrics={
+                        "lock": row.get("lock"),
+                        "route": row.get("label"),
+                        "count_bucket": row.get("count_bucket"),
+                        "wait_p50_bucket_ms": row.get("wait_p50_ms"),
+                        "wait_p95_bucket_ms": row.get("wait_p95_ms"),
+                        "holder": row.get("holder") or "",
+                    },
+                )
+            except Exception:
+                pass
+
+    def _brain_health(self) -> dict[str, Any]:
+        """v0.48 M0: counts and states only (no names, slugs, titles or paths)."""
+        brain_obj = getattr(self, "brain", None)
+        out: dict[str, Any] = {
+            "backend": str(getattr(brain_obj, "backend", "legacy") or "legacy"),
+            "graph_store_enabled": _brain_graph_store_enabled(),
+            "post_unlock_quiet_s": round(self.post_unlock_quiet_remaining(), 1),
+        }
+        if brain_obj is not None and not getattr(brain_obj, "locked", True):
+            try:
+                diag = brain_obj.diagnostics() if callable(getattr(brain_obj, "diagnostics", None)) else {}
+                diag = diag if isinstance(diag, dict) else {}
+                # `/health` brain.store carries the store counts directly (entities, relationships, ...), as the UI reads them.
+                out["store"] = dict(diag["store"]) if isinstance(diag.get("store"), dict) else diag
+                if isinstance(diag.get("counters"), dict):
+                    out["counters"] = dict(diag["counters"])
+                if callable(getattr(brain_obj, "last_audit", None)):
+                    out["last_audit"] = brain_obj.last_audit()
+                if callable(getattr(brain_obj, "vector_status", None)):
+                    out["vectors"] = brain_obj.vector_status()
+            except Exception:
+                out["store"] = {"error": "diagnostics_failed"}
+            try:
+                import satz_brain_migration as bmig
+
+                st = bmig.read_state(brain_obj.brain_dir)
+                out["migration"] = {
+                    "state": (
+                        "done" if out["backend"] == "store"
+                        else ("stopped" if st.get("stopped") else ("failed_will_retry" if st.get("last_outcome") == "rolled_back" else "none"))
+                    ),
+                    "migrated_at": st.get("migrated_at"),
+                    "last_outcome": st.get("last_outcome") or "",
+                    "failed_check": st.get("last_failed_check") or "",
+                    "notice_pending": bool(st.get("notice_pending")),
+                    "backups": len(bmig.list_backups(brain_obj.brain_dir)),
+                    "last": self._brain_migration_last,
+                }
+            except Exception:
+                out["migration"] = {"state": "unknown"}
+        try:
+            from satz_brain import encoder_state
+
+            out["encoder"] = encoder_state()
+        except Exception:
+            out["encoder"] = {"state": "unknown"}
+        pipe = getattr(getattr(self, "mail", None), "pipeline", None)
+        steps = getattr(pipe, "budget_overrun_steps", None)
+        out["mail_budget_overrun_steps"] = dict(steps) if isinstance(steps, dict) else {}
+        if pipe is not None and callable(getattr(pipe, "brain_link_stats_summary", None)):
+            try:
+                out["mail_brain_link"] = pipe.brain_link_stats_summary()
+            except Exception:
+                pass
+        out["sensitive_withheld"] = {
+            "notes": int(getattr(self, "_sensitive_notes_withheld", 0)),
+            "brain_context": int(getattr(getattr(self, "brain", None), "sensitive_withheld_count", 0) or 0),
+        }
+        return out
+
+    def _bug_report_brain_block(self) -> dict[str, Any]:
+        """Brain health plus the worst lock waits and guard violations, for the bug-report context (counts only)."""
+        block = self._brain_health()
+        snap = satz_lock_metrics.STATS.snapshot(top=5)
+        block["locks"] = [
+            {k: r.get(k) for k in ("lock", "label", "count", "wait_p95_ms", "wait_max_ms", "slow_holders")}
+            for r in snap.get("keys") or []
+        ]
+        block["guard_violations"] = snap.get("guard_violations") or {}
+        return block
+
     def get_health(self) -> dict[str, Any]:
         gemma_dir = self._gemma_dir()
         hertz_ckpt = self._hertz_reader_ckpt()
@@ -2099,6 +2558,8 @@ class SatzSidecarRuntime:
             "watch_badges": self.get_unread_watch_conversations(),
             "model_config": self.get_model_management_config(),
             "digest_revision": self._compute_digest_revision(mail_status, news_status),
+            "brain": self._brain_health(),
+            "perf": {"locks": satz_lock_metrics.STATS.snapshot(top=10)},
         }
 
     def _compute_digest_revision(
@@ -2147,10 +2608,7 @@ class SatzSidecarRuntime:
         brain_sig = "0"
         if unlocked and not getattr(self.brain, "locked", True):
             try:
-                reg_path = self.brain.registry_path
-                if reg_path.exists():
-                    st = reg_path.stat()
-                    brain_sig = f"{int(st.st_mtime_ns)}:{st.st_size}"
+                brain_sig = str(self.brain.revision_signature())
             except Exception:
                 pass
         m = mail_status or {}
@@ -5569,6 +6027,7 @@ class SatzSidecarRuntime:
             self.bookmark_wake_event.clear()
             if getattr(self, "_closed", False) or self.pause_learning:
                 continue
+            self.wait_post_unlock_quiet()
             try:
                 self.run_bookmark_index_pass()
             except Exception as e:
@@ -5629,6 +6088,7 @@ class SatzSidecarRuntime:
             self.news_wake_event.clear()
             if getattr(self, "_closed", False) or getattr(self, "_news_sync_disabled", False):
                 break
+            self.wait_post_unlock_quiet()
             if not self.pause_learning:
                 try:
                     self.run_news_sync_pass(force=False, include_topic_search=False, process_brain=True)
@@ -5640,6 +6100,23 @@ class SatzSidecarRuntime:
     def close(self) -> None:
         self._closed = True
         self._news_sync_disabled = True
+        # v0.48: flush the Brain mirrors and close the graph store (checkpoints the WAL).
+        b_close = getattr(self, "brain", None)
+        if b_close is not None and getattr(b_close, "backend", "legacy") == "store":
+            try:
+                b_close.flush_mirrors(sync=True)
+            except Exception:
+                pass
+            try:
+                import satz_brain_store
+
+                satz_brain_store.BrainStore.close_dir(b_close.brain_dir)
+            except Exception:
+                pass
+        try:
+            self._lock_metrics_emitter.stop()
+        except Exception:
+            pass
         self._warmup_gen = getattr(self, "_warmup_gen", 0) + 1
         try:
             while not self.ingest_queue.empty():
@@ -6237,7 +6714,7 @@ class SatzSidecarRuntime:
         emb_scores = [0.0] * n
         if total_raw > self.total_context_char_budget:
             try:
-                enc = self.brain._get_encoder() if getattr(self, "brain", None) is not None else None
+                enc = self.brain.encoder_if_ready() if getattr(self, "brain", None) is not None else None
                 if enc is not None:
                     texts_to_enc = [q_clean] + [
                         f"{it['title']} ({it['domain']})\n{it['text'][:800]}"
@@ -7068,8 +7545,14 @@ class SatzSidecarRuntime:
         query: str,
         open_sources: list[dict[str, Any]] | None = None,
         max_chars: int = 3400,
+        *,
+        for_cloud: bool = True,
     ) -> tuple[str, list[dict[str, Any]]]:
-        """Merges user chat-pinned notes cleanly into Brain context `[B1]..[Bn]` citations."""
+        """Merges user chat-pinned notes cleanly into Brain context `[B1]..[Bn]` citations.
+
+        v0.48 M0: a sensitive pinned note is withheld when the turn goes to a cloud model (`for_cloud`, default
+        True so an unknown caller fails safe); a local model can still use it, since the user pinned it.
+        """
         ctx, b_sources = self.brain.build_model_context_with_citations(
             query,
             open_sources,
@@ -7092,6 +7575,16 @@ class SatzSidecarRuntime:
             if pslug in existing_by_slug:
                 existing_by_slug[pslug]["chat_pinned"] = True
                 continue
+            if for_cloud:
+                from satz_notes import note_sensitivity_codes
+
+                pn_reasons, _pn_low = note_sensitivity_codes(
+                    f"{pn.get('title') or ''}\n{pn.get('summary') or ''}\n{pn.get('content') or ''}"
+                )
+                if pn_reasons or pn.get("private") or pn.get("sensitive_reasons"):
+                    self._sensitive_notes_withheld = int(getattr(self, "_sensitive_notes_withheld", 0)) + 1
+                    self._pinned_withheld_ids = list(dict.fromkeys([*getattr(self, "_pinned_withheld_ids", []), str(pn.get("note_id") or "")]))[-8:]
+                    continue
             lbl = f"B{next_idx}"
             next_idx += 1
             body_snip = sanitize_untrusted_text(str(pn.get("content") or pn.get("summary") or "").strip()[:750])
@@ -7947,12 +8440,26 @@ class SatzSidecarRuntime:
                 notes_res = self.notes.list_notes(query=user_msg, mode="all", limit=6, offset=0)
                 if not (notes_res.get("notes") or []) and is_notes_origin:
                     notes_res = self.notes.list_notes(query="", mode="all", limit=6, offset=0)
+                from satz_notes import note_sensitivity_codes
+
                 for nrow in (notes_res.get("notes") or [])[:5]:
                     nid = str(nrow.get("note_id") or "")
                     nsid = f"note:{nid}"
                     if not nid or nsid in existing_note_sids:
                         continue
                     ndet = self.notes.get_note_detail(nid) or nrow
+                    # v0.48 M0 (plan v2 R20): automatic note retrieval never sends a sensitive note to any model.
+                    sens_reasons, _low = note_sensitivity_codes(
+                        "\n".join(
+                            str(x or "")
+                            for x in (ndet.get("title"), ndet.get("summary"), ndet.get("notes_body"))
+                        )
+                        + "\n"
+                        + "\n".join(str(s.get("text") or "") for s in (ndet.get("transcript") or []) if isinstance(s, dict))
+                    )
+                    if sens_reasons or ndet.get("private"):
+                        self._sensitive_notes_withheld = int(getattr(self, "_sensitive_notes_withheld", 0)) + 1
+                        continue
                     tr_lines = [
                         f"[{s.get('ts_label') or '00:00'}] {s.get('speaker') or 'You'}: {s.get('text') or ''}"
                         for s in (ndet.get("transcript") or [])[:60]
@@ -8306,6 +8813,7 @@ class SatzSidecarRuntime:
                     context_rank_q,
                     brain_src_snap,
                     max_chars=brain_char_budget,
+                    for_cloud=cloud_parsed is not None,
                 )
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pre_pool:
@@ -8348,6 +8856,7 @@ class SatzSidecarRuntime:
                     context_rank_q,
                     hydrated_sources or combined_sources,
                     max_chars=brain_char_budget,
+                    for_cloud=cloud_parsed is not None,
                 )
             session_harness.brain_sources = brain_sources
 
@@ -10038,6 +10547,18 @@ class SatzSidecarRuntime:
             except Exception as me:
                 self.record_error("digest_mail", me)
 
+        # v0.48 M0 (plan v2 R19): read and sort Brain entities before taking store_lock. A registry cache miss
+        # re-parses the whole registry (1.8 MB on large profiles), which used to block notes behind the digest.
+        prefetched_brain_sorted: list[tuple[str, dict[str, Any]]] = []
+        if getattr(self, "brain", None) is not None and not getattr(self.brain, "locked", True):
+            try:
+                # v0.48 M2: public iterator (newest `updated` first) instead of the private registry dict.
+                prefetched_brain_sorted = [
+                    (str(ent.get("slug") or ""), ent) for ent in self.brain.iter_entities(limit=200)
+                ]
+            except Exception as be:
+                self.record_error_code("digest_brain", "registry_read_failed", be)
+
         with self.store_lock:
             rep_row = self.store.db.execute(
                 "SELECT value FROM satz_meta WHERE key = 'bookmark_entities_repaired_v1'"
@@ -10399,14 +10920,9 @@ class SatzSidecarRuntime:
                     self.record_error("digest_news", ne)
 
             # Recently generated / updated Brain entities when unlocked
-            if getattr(self, "brain", None) is not None and not getattr(self.brain, "locked", True):
+            if prefetched_brain_sorted:
                 try:
-                    reg = self.brain._load_registry()
-                    ents_sorted = sorted(
-                        (reg.get("entities") or {}).items(),
-                        key=lambda kv: str(kv[1].get("updated") or ""),
-                        reverse=True,
-                    )
+                    ents_sorted = prefetched_brain_sorted
                     added_brain = 0
                     for slug, meta in ents_sorted:
                         ename = str(meta.get("name") or slug).strip()
@@ -10684,6 +11200,8 @@ class SatzSidecarRuntime:
             self.record_error("digest_translate", exc)
 
     def get_knowledge_summary(self) -> dict[str, Any]:
+        # v0.48 M0 (plan v2 R19): the Brain summary can re-parse the registry; build it before taking store_lock.
+        brain_summary = self._mark_sensitive_entities(self.brain.get_brain_summary())
         with self.store_lock:
             dom_rows = self.store.db.execute(
                 "SELECT domain, visits, dwell_seconds FROM satz_domain_visits ORDER BY visits DESC, last_visited DESC LIMIT 20"
@@ -10853,7 +11371,7 @@ class SatzSidecarRuntime:
             return {
                 "pause_learning": self.pause_learning,
                 "queue_len": self.ingest_queue.qsize(),
-                "brain": self.brain.get_brain_summary(),
+                "brain": brain_summary,
                 "drives": self.drives.get_status() if hasattr(self, "drives") and self.drives else None,
                 "bookmarks_indexed": self.get_bookmarks_status(),
                 "profile": self.passwords.list_profiles(),
@@ -10924,101 +11442,108 @@ class SatzSidecarRuntime:
         """
         q_str = (query or "").strip()
         entities = self.brain.search_entities(q_str, limit=limit)
+        entities = list((self._mark_sensitive_entities({"entities": list(entities or [])}) or {}).get("entities") or [])
 
         passages_out: list[dict[str, Any]] = []
+        p_rows: list[sqlite3.Row] = []
+        all_rows: list[sqlite3.Row] = []
+        ranked_local: list[dict[str, Any]] = []
+        # v0.48 M0 (plan v2 R19): only SQL runs under store_lock; ranking and encoding run after it is released.
         with self.store_lock:
             if not q_str:
                 p_rows = self.store.db.execute(
                     "SELECT id, url, domain, title, text, entity, ts FROM passages ORDER BY ts DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
-                for r in p_rows:
-                    passages_out.append(
-                        {
-                            "id": str(r["id"]),
-                            "url": r["url"],
-                            "domain": r["domain"],
-                            "title": r["title"],
-                            "text": r["text"],
-                            "entity": r["entity"],
-                            "ts": r["ts"],
-                            "score": 1.0,
-                        }
-                    )
             else:
-                q_low = q_str.lower()
-                q_tokens = [t for t in re.findall(r"[a-z0-9äöüß]{3,}", q_low)]
                 all_rows = self.store.db.execute(
                     "SELECT id, url, domain, title, text, entity, ts FROM passages ORDER BY ts DESC LIMIT 500"
                 ).fetchall()
                 ranked_local = self.store.local_passages(q_str, k=limit)
-                ranked_text_scores = {
-                    str(rp.get("text") or ""): float(rp.get("score") or 0.5)
-                    for rp in ranked_local
-                }
-
-                cand_rows: list[sqlite3.Row] = []
-                lex_scores: list[float] = []
-                for r in all_rows:
-                    hay = f"{r['title'] or ''} {r['entity'] or ''} {r['domain'] or ''} {r['text'] or ''}".lower()
-                    sc = ranked_text_scores.get(str(r["text"] or ""), 0.0) * 3.0
-                    if q_low in hay:
-                        sc += 4.0
-                    for tok in q_tokens:
-                        if tok in hay:
-                            sc += 1.5
-                    if sc > 0.0 or len(cand_rows) < 32:
-                        cand_rows.append(r)
-                        lex_scores.append(sc)
-
-                sim_scores = [0.0] * len(cand_rows)
-                enc = self.brain._get_encoder()
-                if enc is not None and cand_rows:
-                    try:
-                        import numpy as np
-
-                        batch_texts = [q_str[:400]] + [
-                            f"{r['title'] or ''} {r['entity'] or ''} {str(r['text'] or '')[:300]}"
-                            for r in cand_rows
-                        ]
-                        vecs = enc.encode(batch_texts).astype(np.float32)
-                        q_vec = vecs[0]
-                        dots = vecs[1:] @ q_vec
-                        for i in range(len(cand_rows)):
-                            sim_scores[i] = float(dots[i])
-                    except Exception:
-                        pass
-
-                scored_passages: list[tuple[float, sqlite3.Row]] = []
-                now_p = time.time()
-                wants_recent_p = any(
-                    w in q_low
-                    for w in ("latest", "recent", "today", "news", "story", "stories", "breaking", "current")
+        if not q_str:
+            for r in p_rows:
+                passages_out.append(
+                    {
+                        "id": str(r["id"]),
+                        "url": r["url"],
+                        "domain": r["domain"],
+                        "title": r["title"],
+                        "text": r["text"],
+                        "entity": r["entity"],
+                        "ts": r["ts"],
+                        "score": 1.0,
+                    }
                 )
-                for i, r in enumerate(cand_rows):
-                    total_sc = lex_scores[i] + (sim_scores[i] * 2.5 if sim_scores[i] > 0.15 else 0.0)
-                    ts_p = float(r["ts"] or 0.0)
-                    if ts_p > 0.0 and total_sc > 0.15:
-                        age_h = max(0.0, (now_p - ts_p) / 3600.0)
-                        rec_w = 2.0 if wants_recent_p else 0.5
-                        total_sc += rec_w * math.exp(-age_h / 48.0)
-                    if total_sc > 0.25:
-                        scored_passages.append((total_sc, r))
+        else:
+            q_low = q_str.lower()
+            q_tokens = [t for t in re.findall(r"[a-z0-9äöüß]{3,}", q_low)]
+            ranked_text_scores = {
+                str(rp.get("text") or ""): float(rp.get("score") or 0.5)
+                for rp in ranked_local
+            }
 
-                scored_passages.sort(key=lambda item: -item[0])
-                for sc_val, r in scored_passages[:limit]:
-                    passages_out.append(
-                        {
-                            "id": str(r["id"]),
-                            "url": r["url"],
-                            "domain": r["domain"],
-                            "title": r["title"],
-                            "text": r["text"],
-                            "entity": r["entity"],
-                            "ts": r["ts"],
-                            "score": round(float(sc_val), 3),
-                        }
-                    )
+            cand_rows: list[sqlite3.Row] = []
+            lex_scores: list[float] = []
+            for r in all_rows:
+                hay = f"{r['title'] or ''} {r['entity'] or ''} {r['domain'] or ''} {r['text'] or ''}".lower()
+                sc = ranked_text_scores.get(str(r["text"] or ""), 0.0) * 3.0
+                if q_low in hay:
+                    sc += 4.0
+                for tok in q_tokens:
+                    if tok in hay:
+                        sc += 1.5
+                if sc > 0.0 or len(cand_rows) < 32:
+                    cand_rows.append(r)
+                    lex_scores.append(sc)
+
+            sim_scores = [0.0] * len(cand_rows)
+            enc = self.brain.encoder_if_ready()
+            if enc is not None and cand_rows:
+                try:
+                    import numpy as np
+
+                    batch_texts = [q_str[:400]] + [
+                        f"{r['title'] or ''} {r['entity'] or ''} {str(r['text'] or '')[:300]}"
+                        for r in cand_rows
+                    ]
+                    vecs = enc.encode(batch_texts).astype(np.float32)
+                    q_vec = vecs[0]
+                    dots = vecs[1:] @ q_vec
+                    for i in range(len(cand_rows)):
+                        sim_scores[i] = float(dots[i])
+                except Exception:
+                    pass
+
+            scored_passages: list[tuple[float, sqlite3.Row]] = []
+            now_p = time.time()
+            wants_recent_p = any(
+                w in q_low
+                for w in ("latest", "recent", "today", "news", "story", "stories", "breaking", "current")
+            )
+            for i, r in enumerate(cand_rows):
+                total_sc = lex_scores[i] + (sim_scores[i] * 2.5 if sim_scores[i] > 0.15 else 0.0)
+                ts_p = float(r["ts"] or 0.0)
+                if ts_p > 0.0 and total_sc > 0.15:
+                    age_h = max(0.0, (now_p - ts_p) / 3600.0)
+                    rec_w = 2.0 if wants_recent_p else 0.5
+                    total_sc += rec_w * math.exp(-age_h / 48.0)
+                if total_sc > 0.25:
+                    scored_passages.append((total_sc, r))
+
+            scored_passages.sort(key=lambda item: -item[0])
+            for sc_val, r in scored_passages[:limit]:
+                passages_out.append(
+                    {
+                        "id": str(r["id"]),
+                        "url": r["url"],
+                        "domain": r["domain"],
+                        "title": r["title"],
+                        "text": r["text"],
+                        "entity": r["entity"],
+                        "ts": r["ts"],
+                        "score": round(float(sc_val), 3),
+                    }
+                )
 
         mail_out: list[dict[str, Any]] = []
         if getattr(self, "mail", None) is not None and self.passwords.unlocked and q_str:
@@ -12324,11 +12849,10 @@ class SatzSidecarRuntime:
         ent_src_url = ""
         if not getattr(self.brain, "locked", False):
             try:
-                reg = self.brain._load_registry()
-                meta = (reg.get("entities") or {}).get(slug) or {}
-                ent_name = str(meta.get("name") or "")
-                attrs = meta.get("attributes") or {}
-                ent_src_url = str(attrs.get("source_url") or attrs.get("$source") or "")
+                ent = self.brain.get_entity(slug) or {}
+                if str(ent.get("slug") or "") == slug:
+                    ent_name = str(ent.get("name") or "")
+                    ent_src_url = str(ent.get("source_url") or "")
             except Exception:
                 pass
         deleted = self.brain.delete_entity(slug)
@@ -12376,10 +12900,9 @@ class SatzSidecarRuntime:
                 )
                 if not getattr(self.brain, "locked", False):
                     try:
-                        reg = self.brain._load_registry()
                         to_del = [
-                            slug
-                            for slug, meta in (reg.get("entities") or {}).items()
+                            str(meta.get("slug") or "")
+                            for meta in self.brain.iter_entities()
                             if str((meta.get("attributes") or {}).get("$source") or "") == src_id
                             or str((meta.get("attributes") or {}).get("source_url") or "") in (src_id, mail_url)
                         ]
@@ -14559,6 +15082,7 @@ def make_sidecar_server(
                 return self._json({"error": "forbidden host"}, 403)
             parsed_url = urllib.parse.urlsplit(self.path)
             route_path = parsed_url.path
+            satz_lock_metrics.set_request_label(satz_lock_metrics.route_label("GET", route_path))
             query_params = dict(urllib.parse.parse_qsl(parsed_url.query))
             if route_path == "/health":
                 actual_port = int(self.server.server_address[1])
@@ -14622,6 +15146,10 @@ def make_sidecar_server(
                         if safe_roles.get(k)
                     },
                 }
+                try:
+                    r_meta["brain"] = runtime._bug_report_brain_block()
+                except Exception:
+                    pass
                 return self._json(
                     runtime.telemetry.build_bug_report_context(
                         window_minutes=win_mins,
@@ -14823,6 +15351,14 @@ def make_sidecar_server(
                 return self._json(runtime.get_conversation_source_previews(cid))
             if route_path == "/knowledge":
                 return self._json(runtime.get_knowledge_summary())
+            if route_path == "/brain/upgrade/status":
+                return self._json(runtime.brain_upgrade_status())
+            if route_path == "/brain/entity/relationships":
+                return self._json(
+                    runtime.brain_entity_relationships(
+                        str(query_params.get("slug") or ""), str(query_params.get("direction") or "both")
+                    )
+                )
             if route_path == "/brain/search":
                 q = query_params.get("q", "")
                 lim = int(query_params.get("limit", "20") or 20)
@@ -15047,6 +15583,7 @@ def make_sidecar_server(
 
             parsed_post = urllib.parse.urlsplit(self.path)
             post_route = parsed_post.path
+            satz_lock_metrics.set_request_label(satz_lock_metrics.route_label("POST", post_route))
             post_qs = dict(urllib.parse.parse_qsl(parsed_post.query))
 
             if post_route in native_only_post_routes:
@@ -15177,6 +15714,7 @@ def make_sidecar_server(
                             conversation_id=data.get("conversation_id") if "conversation_id" in data else None,
                             pinned=data.get("pinned") if "pinned" in data else None,
                             chat_pinned=data.get("chat_pinned") if "chat_pinned" in data else None,
+                            private=bool(data.get("private")) if "private" in data else None,
                         )
                         return self._json({"ok": True, "note": updated})
                     created = runtime.notes.create_note(
@@ -15195,6 +15733,7 @@ def make_sidecar_server(
                         conversation_id=str(data.get("conversation_id") or ""),
                         pinned=bool(data.get("pinned", False)),
                         chat_pinned=bool(data.get("chat_pinned", False)),
+                        private=bool(data.get("private", False)),
                     )
                     return self._json({"ok": True, "note": created})
                 except PermissionError as pe:
@@ -15582,6 +16121,25 @@ def make_sidecar_server(
                     return self._json({"ok": False, "error": str(pe)}, 403)
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
+
+            if self.path == "/brain/entity/privacy":
+                slug_p = str(data.get("slug") or "")
+                try:
+                    if "private" in data:
+                        res_p = runtime.brain.set_entity_private(slug_p, bool(data.get("private")))
+                    elif "not_sensitive" in data:
+                        res_p = runtime.brain.set_sensitive_override(slug_p, bool(data.get("not_sensitive")))
+                    else:
+                        res_p = {"ok": False, "error": "nothing_to_change"}
+                    return self._json(res_p)
+                except PermissionError:
+                    return self._json({"ok": False, "error": "locked"}, 403)
+            if self.path == "/brain/notice/ack":
+                return self._json(runtime.brain_ack_notice())
+            if self.path == "/brain/upgrade/retry":
+                return self._json(runtime.brain_retry_upgrade())
+            if self.path == "/brain/upgrade/restore":
+                return self._json(runtime.brain_restore_previous(confirm=bool(data.get("confirm"))))
 
             if self.path == "/brain/reject":
                 proposal_id = str(data.get("proposal_id") or "")

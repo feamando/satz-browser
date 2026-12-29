@@ -319,6 +319,50 @@ def _staged_python_exe(py_root: Path) -> Path:
     return py_root / "bin" / "python3"
 
 
+_LAST_VERIFY_FAILURE = ""
+
+# Probe run inside the staged interpreter for the v0.48 Brain graph store
+# (sidecar/satz_brain_store.py). Prints "OK ..." or "MISSING <feature>" and exits non-zero.
+_BRAIN_STORE_CAPABILITY_CHECK = r"""
+import os, sqlite3, sys, tempfile
+def fail(name):
+    print("MISSING " + name)
+    sys.exit(3)
+ver = tuple(int(p) for p in sqlite3.sqlite_version.split(".")[:3])
+if ver < (3, 38, 0):
+    fail("sqlite>=3.38 (found " + sqlite3.sqlite_version + ")")
+con = sqlite3.connect(":memory:")
+for tok, feature in (("unicode61 remove_diacritics 2", "fts5_unicode61"), ("trigram", "fts5_trigram")):
+    try:
+        con.execute("CREATE VIRTUAL TABLE t_%s USING fts5(a, tokenize='%s')" % (feature, tok))
+    except sqlite3.Error:
+        fail("fts5" if feature == "fts5_unicode61" else feature)
+try:
+    if con.execute("SELECT json_extract('{\"a\": 1}', '$.a')").fetchone()[0] != 1:
+        fail("json1")
+except sqlite3.Error:
+    fail("json1")
+con.close()
+tmp = tempfile.mkdtemp(prefix="satz-cap-")
+try:
+    wal_con = sqlite3.connect(os.path.join(tmp, "probe.sqlite"))
+    mode = str(wal_con.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+    wal_con.execute("CREATE TABLE x (a)")
+    wal_con.commit()
+    wal_con.close()
+    if mode != "wal":
+        fail("wal")
+except sqlite3.Error:
+    fail("wal")
+try:
+    import yaml
+    yaml.CSafeLoader
+except Exception:
+    fail("yaml.CSafeLoader")
+print("OK sqlite " + sqlite3.sqlite_version)
+"""
+
+
 def _verify_staged_python(py_exe: Path) -> bool:
     if not py_exe.is_file():
         return False
@@ -327,16 +371,42 @@ def _verify_staged_python(py_exe: Path) -> bool:
         "cryptography, argon2, keyring, yaml, httpx, requests, lxml, trafilatura, "
         "ddgs, PIL, sklearn, numpy, nh3; print('OK', torch.__version__)"
     )
+    global _LAST_VERIFY_FAILURE
+    _LAST_VERIFY_FAILURE = ""
+    check_env = {**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1"}
     proc = subprocess.run(
         [str(py_exe), "-I", "-c", check_code],
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1"},
+        env=check_env,
     )
-    if proc.returncode == 0:
-        print(f"[stage] runtime check passed: {proc.stdout.strip()}", flush=True)
+    if proc.returncode != 0:
+        _LAST_VERIFY_FAILURE = "import check failed"
+        print(f"[stage] runtime check failed: {proc.stderr.strip()}", flush=True)
+        return False
+    print(f"[stage] runtime check passed: {proc.stdout.strip()}", flush=True)
+    cap = subprocess.run(
+        [str(py_exe), "-I", "-c", _BRAIN_STORE_CAPABILITY_CHECK],
+        capture_output=True,
+        text=True,
+        env=check_env,
+    )
+    out = (cap.stdout or "").strip()
+    if cap.returncode == 0 and out.startswith("OK"):
+        print(f"[stage] brain store capability check passed: {out}", flush=True)
         return True
-    print(f"[stage] runtime check failed: {proc.stderr.strip()}", flush=True)
+    missing = ""
+    for line in out.splitlines():
+        if line.startswith("MISSING "):
+            missing = line[len("MISSING "):].strip()
+    if not missing:
+        missing = "capability probe crashed: " + ((cap.stderr or "").strip().splitlines() or ["unknown"])[-1]
+    _LAST_VERIFY_FAILURE = f"brain store capability missing: {missing}"
+    print(
+        f"[stage] runtime check failed: staged Python lacks a Brain graph store requirement ({missing}). "
+        "Need SQLite >= 3.38 with FTS5 (unicode61, trigram), JSON1, WAL and PyYAML CSafeLoader.",
+        flush=True,
+    )
     return False
 
 
@@ -450,7 +520,9 @@ def stage_python_runtime(
         _slim_python_tree(tmp_root)
 
     if not _verify_staged_python(staged_py_tmp):
-        raise RuntimeError("Staged python-runtime failed verification import check.")
+        raise RuntimeError(
+            "Staged python-runtime failed verification: " + (_LAST_VERIFY_FAILURE or "import check failed") + "."
+        )
 
     (tmp_root / ".satz_runtime_stamp").write_text(stamp_val + "\n", encoding="utf-8")
     if py_root.exists():

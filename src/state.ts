@@ -1428,6 +1428,7 @@ export interface AppState {
   notesBrainConnections: {
     backlinks: Array<{ note_id: string; slug: string; title: string; anchor: string; kind: string }>;
     related: Array<{ note_id: string; slug: string; title: string; kind: string; score: number }>;
+    suppressed?: string;
   } | null;
   notifUnreadCount: number;
   notifBanners: Array<{

@@ -13,6 +13,7 @@ Canonical storage:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -779,6 +780,7 @@ def parse_note_markdown(raw_text: str, *, fallback_title: str = "Untitled Note")
     )
     pinned = bool(fm.get("pinned") or attrs.get("pinned") or False)
     chat_pinned = bool(fm.get("chat_pinned") or attrs.get("chat_pinned") or False)
+    private = bool(fm.get("private") or attrs.get("private") or False)
     try:
         duration_secs = float(
             fm.get("duration_secs") if fm.get("duration_secs") is not None else attrs.get("duration_secs") or 0.0
@@ -813,6 +815,7 @@ def parse_note_markdown(raw_text: str, *, fallback_title: str = "Untitled Note")
         "duration_secs": max(0.0, duration_secs),
         "pinned": pinned,
         "chat_pinned": chat_pinned,
+        "private": private,
         "created_at": created_ts,
         "updated_at": updated_ts,
     }
@@ -950,6 +953,7 @@ def render_note_markdown(note: dict[str, Any]) -> str:
     duration_secs = round(max(0.0, float(note.get("duration_secs") or 0.0)), 2)
     pinned = bool(note.get("pinned", False))
     chat_pinned = bool(note.get("chat_pinned", False))
+    private = bool(note.get("private", False))
     tags = normalize_tags([*(note.get("tags") or []), *extract_inline_tags(notes_body)])
     schema_version = int(note.get("schema_version") or (2 if blocks is not None else 1))
     md_rel_path = str(note.get("md_rel_path") or "")
@@ -968,6 +972,8 @@ def render_note_markdown(note: dict[str, Any]) -> str:
     }
     if chat_pinned:
         attrs["chat_pinned"] = True
+    if private:
+        attrs["private"] = True
     if note_id:
         attrs["note_id"] = note_id
     if source_url:
@@ -991,6 +997,7 @@ def render_note_markdown(note: dict[str, Any]) -> str:
         "tier": tier,
         "pinned": pinned,
         "chat_pinned": chat_pinned,
+        "private": private,
         "status": "active",
         "summary": re.sub(r"\s+", " ", summary).strip()[:220],
         "duration_secs": duration_secs,
@@ -1073,6 +1080,69 @@ def render_note_markdown(note: dict[str, Any]) -> str:
                 lines.append(f"- **[{ts_lbl} \u00b7 {spk}]** {txt}")
     lines.append("")
     return "\n".join(lines)
+
+
+# v0.48 Brain Connections rules (plan v2 §2.5), calibrated in M8 on sidecar/fixtures/connections_fixture.json with
+# the shipped Planck13 encoder (`scripts/calibrate_connections.py`): precision 0.93, recall 0.68, zero links to
+# number-only or sensitive notes. Planck similarities between unrelated notes often exceed 0.6, so semantic
+# similarity alone links only from 0.80; below that it needs evidence.
+CONNECTIONS_SEMANTIC_FLOOR = 0.45       # semantic similarity below this never counts
+CONNECTIONS_SEMANTIC_STRONG = 0.80      # at or above this, semantic similarity alone is enough
+CONNECTIONS_TOKEN_EVIDENCE = 0.06       # token overlap (Jaccard over letter tokens) that counts as evidence
+_CONNECTION_TOKEN_RE = re.compile(r"[^\W\d_]{3,}", re.UNICODE)
+_CONNECTION_STOPWORDS = frozenset(
+    "the and for with that this from have are was were you your our not but all any can will about into "
+    "der die das und mit von für ist nicht ein eine auf den dem des "
+    "les des une pour avec dans est pas "
+    "los las una para con por del que "
+    "это как что для или".split()
+)
+
+
+def connection_tokens(text: str) -> set[str]:
+    """Letter-only tokens (Unicode aware); digits never create overlap, so number-heavy notes do not match."""
+    return {t for t in _CONNECTION_TOKEN_RE.findall((text or "").lower()) if t not in _CONNECTION_STOPWORDS}
+
+
+def connection_score(*, semantic: float, shared_tags: int, token_overlap: float) -> float:
+    """Scores one related-note candidate; 0.0 means "not related".
+
+    Semantic similarity counts from the floor; below the strong threshold it also needs evidence (a shared tag or
+    enough token overlap). Without semantic support, a shared tag or strong token overlap alone can still link.
+    """
+    has_evidence = shared_tags > 0 or token_overlap >= CONNECTIONS_TOKEN_EVIDENCE
+    lexical = min(0.95, token_overlap * 1.4 + 0.15 * shared_tags) if has_evidence else 0.0
+    sem = float(semantic or 0.0)
+    if sem >= CONNECTIONS_SEMANTIC_STRONG:
+        return max(sem, lexical)
+    if sem >= CONNECTIONS_SEMANTIC_FLOOR and has_evidence:
+        return max(sem, lexical)
+    return lexical
+
+
+def note_sensitivity_codes(text: str) -> tuple[str, int]:
+    """Returns (comma-separated reason codes, low-information flag) for a note's full text (v0.48 M0).
+
+    Fails closed: if the detector cannot run, the note is treated as sensitive (`detector_error`).
+    """
+    try:
+        from satz_brain_sensitivity import detect_sensitive, is_low_information
+
+        res = detect_sensitive(text or "")
+        return ",".join(res.reasons), (1 if is_low_information(text or "") else 0)
+    except Exception:
+        return "detector_error", 0
+
+
+def note_is_sensitive(row: Any) -> bool:
+    """True when a notes row (dict or sqlite3.Row) is marked private by the user or carries sensitivity codes."""
+    def _get(key: str) -> Any:
+        try:
+            return row.get(key) if isinstance(row, dict) else row[key]
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    return bool(_get("private")) or bool(str(_get("sensitive_reasons") or "").strip())
 
 
 def init_notes_tables(db_conn: sqlite3.Connection) -> None:
@@ -1159,6 +1229,14 @@ def init_notes_tables(db_conn: sqlite3.Connection) -> None:
             summary TEXT DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_satz_notes_versions_note ON satz_notes_versions(note_id, saved_at DESC);
+        -- v0.48 M5: persisted Brain Connections vectors (int8 blobs from satz_search.encode_vec_i8).
+        CREATE TABLE IF NOT EXISTS satz_notes_vectors (
+            note_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            text_sha TEXT NOT NULL,
+            vec BLOB NOT NULL,
+            PRIMARY KEY (note_id, model_id)
+        );
         """
     )
 
@@ -1173,8 +1251,12 @@ def init_notes_tables(db_conn: sqlite3.Connection) -> None:
         ("schema_version", "INTEGER NOT NULL DEFAULT 1"),
         ("deleted_at", "REAL NOT NULL DEFAULT 0.0"),
         ("chat_pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("private", "INTEGER NOT NULL DEFAULT 0"),
         ("snippet_preview", "TEXT NOT NULL DEFAULT ''"),
         ("transcript_preview", "TEXT NOT NULL DEFAULT ''"),
+        # v0.48 M0: reason codes from `satz_brain_sensitivity` (never matched text) and the low-information flag.
+        ("sensitive_reasons", "TEXT NOT NULL DEFAULT ''"),
+        ("low_info", "INTEGER NOT NULL DEFAULT 0"),
     )
     for col_name, col_def in additive_cols:
         if col_name not in existing_cols:
@@ -1458,7 +1540,8 @@ class NotesManager:
             ]
             other_rows = db.execute(
                 """
-                SELECT note_id, slug, title, kind, mode, tags_json, summary, snippet_preview, updated_at
+                SELECT note_id, slug, title, kind, mode, tags_json, summary, snippet_preview, updated_at,
+                       sensitive_reasons, low_info, private
                 FROM satz_notes_meta
                 WHERE COALESCE(deleted_at, 0.0) <= 0.0 AND note_id != ?
                 ORDER BY updated_at DESC
@@ -1468,8 +1551,30 @@ class NotesManager:
             ).fetchall()
 
         exclude_ids = {b["note_id"] for b in backlinks}
-        candidates = [dict(r) for r in other_rows if str(r["note_id"]) not in exclude_ids]
+        # v0.48 M0 (plan v2 §2.5, §2.6): sensitive notes are never linked, in either direction.
+        candidates = [
+            dict(r) for r in other_rows if str(r["note_id"]) not in exclude_ids and not note_is_sensitive(r)
+        ]
         related: list[dict[str, Any]] = []
+        source_text_full = "\n".join(
+            filter(
+                None,
+                [
+                    detail.get("title") or "",
+                    detail.get("summary") or "",
+                    detail.get("notes_body") or "",
+                    " ".join(str(a.get("text") or "") for a in (detail.get("action_items") or []) if isinstance(a, dict)),
+                ],
+            )
+        )
+        source_reasons, source_low_info = note_sensitivity_codes(source_text_full)
+        suppressed = ""
+        if detail.get("private"):
+            suppressed = "private"
+            candidates = []
+        elif source_reasons:
+            suppressed = "sensitive"
+            candidates = []
         if candidates:
             target_text = "\n".join(
                 filter(
@@ -1484,44 +1589,44 @@ class NotesManager:
             )[:1800]
             scores: dict[str, float] = {}
             brain = getattr(self.runtime, "brain", None)
-            if brain is not None and not getattr(brain, "locked", True):
+            # Low-information notes (mostly numbers or codes) get no semantic links; evidence-based ones still count.
+            if not source_low_info and brain is not None and not getattr(brain, "locked", True):
                 try:
-                    enc = brain._get_encoder() if hasattr(brain, "_get_encoder") else None
-                    if enc is not None:
+                    enc = brain.encoder_if_ready() if hasattr(brain, "encoder_if_ready") else None
+                    # The hash fallback encoder is not semantic; its similarities are never used for links.
+                    if enc is not None and "hash" not in type(enc).__name__.lower():
                         from satz_search import cosine_top_k, encode_texts_normalized, encode_vec_i8
 
                         q_arr = encode_texts_normalized(enc, [target_text])
                         if q_arr is not None and len(q_arr) > 0:
-                            c_texts = [
-                                f"{c.get('title') or ''}\n{c.get('summary') or ''}\n{c.get('snippet_preview') or ''}"[:1200]
-                                for c in candidates
-                            ]
-                            c_vecs = encode_texts_normalized(enc, c_texts)
-                            if c_vecs is not None:
-                                id_blobs = [(str(c["note_id"]), encode_vec_i8(v)) for c, v in zip(candidates, c_vecs)]
-                                for cid, sim in cosine_top_k(q_arr[0], id_blobs, top_k=limit * 2, min_sim=0.18):
+                            sem_cands = [c for c in candidates if not int(c.get("low_info") or 0)]
+                            id_blobs = self._connection_vectors(brain, enc, sem_cands)
+                            if id_blobs:
+                                for cid, sim in cosine_top_k(
+                                    q_arr[0], id_blobs, top_k=limit * 2, min_sim=CONNECTIONS_SEMANTIC_FLOOR
+                                ):
                                     scores[cid] = float(sim)
                 except Exception:
                     scores = {}
 
-            # Blend with lexical & tag overlap fallback so related works deterministically even offline/mocked
-            src_tokens = set(re.findall(r"[0-9a-zA-Z_]{3,}", target_text.lower()))
+            src_tokens = connection_tokens(target_text)
             src_tags = {str(t).lower() for t in (detail.get("tags") or [])}
             scored_list: list[tuple[float, dict[str, Any]]] = []
             for c in candidates:
                 cid = str(c["note_id"])
-                c_txt = f"{c.get('title') or ''} {c.get('summary') or ''} {c.get('snippet_preview') or ''}".lower()
-                c_tokens = set(re.findall(r"[0-9a-zA-Z_]{3,}", c_txt))
+                c_txt = f"{c.get('title') or ''} {c.get('summary') or ''} {c.get('snippet_preview') or ''}"
+                c_tokens = connection_tokens(c_txt)
                 try:
                     c_tags = {str(x).lower() for x in json.loads(str(c.get("tags_json") or "[]"))}
                 except Exception:
                     c_tags = set()
-                tok_overlap = len(src_tokens & c_tokens) / max(4, len(src_tokens | c_tokens))
-                tag_overlap = len(src_tags & c_tags) * 0.15
-                sem = scores.get(cid, 0.0)
-                comb = max(sem, min(0.95, tok_overlap * 1.4 + tag_overlap))
-                if comb >= 0.15:
-                    scored_list.append((comb, c))
+                score = connection_score(
+                    semantic=scores.get(cid, 0.0),
+                    shared_tags=len(src_tags & c_tags),
+                    token_overlap=len(src_tokens & c_tokens) / max(4, len(src_tokens | c_tokens)),
+                )
+                if score > 0.0:
+                    scored_list.append((score, c))
 
             scored_list.sort(key=lambda item: (-item[0], -float(item[1].get("updated_at") or 0.0)))
             for sc, c in scored_list[: max(1, limit)]:
@@ -1535,7 +1640,66 @@ class NotesManager:
                     }
                 )
 
-        return {"ok": True, "note_id": nid, "backlinks": backlinks, "related": related}
+        out: dict[str, Any] = {"ok": True, "note_id": nid, "backlinks": backlinks, "related": related}
+        if suppressed:
+            out["related_suppressed"] = suppressed
+        return out
+
+    def _connection_vectors(self, brain: Any, enc: Any, cands: list[dict[str, Any]]) -> list[tuple[str, bytes]]:
+        """(note_id, int8 blob) for candidates, reusing persisted vectors and encoding only new or changed notes.
+
+        SQL runs under store_lock; encoding runs after it is released (v0.48 M5, plan v2 R19).
+        """
+        from satz_search import encode_texts_normalized, encode_vec_i8
+
+        if not cands:
+            return []
+        texts = {
+            str(c["note_id"]): f"{c.get('title') or ''}\n{c.get('summary') or ''}\n{c.get('snippet_preview') or ''}"[:1200]
+            for c in cands
+        }
+        shas = {nid: hashlib.sha256(t.encode("utf-8")).hexdigest() for nid, t in texts.items()}
+        model_id = brain.vector_model_id(enc) if callable(getattr(brain, "vector_model_id", None)) else None
+        cached: dict[str, bytes] = {}
+        if model_id:
+            ids = list(texts)
+            with self.runtime.store_lock:
+                db = self.runtime.store.db
+                for i in range(0, len(ids), 400):
+                    part = ids[i : i + 400]
+                    rows = db.execute(
+                        f"SELECT note_id, text_sha, vec FROM satz_notes_vectors WHERE model_id = ? AND note_id IN ({','.join('?' * len(part))})",
+                        (model_id, *part),
+                    ).fetchall()
+                    for r in rows:
+                        if shas.get(str(r["note_id"])) == str(r["text_sha"]):
+                            cached[str(r["note_id"])] = bytes(r["vec"])
+        missing = [nid for nid in texts if nid not in cached]
+        fresh: dict[str, bytes] = {}
+        if missing:
+            vecs = encode_texts_normalized(enc, [texts[nid] for nid in missing])
+            if vecs is not None:
+                fresh = {nid: encode_vec_i8(v) for nid, v in zip(missing, vecs)}
+        if fresh and model_id:
+            with self.runtime.store_lock:
+                db = self.runtime.store.db
+                db.executemany(
+                    "INSERT OR REPLACE INTO satz_notes_vectors (note_id, model_id, text_sha, vec) VALUES (?, ?, ?, ?)",
+                    [(nid, model_id, shas[nid], blob) for nid, blob in fresh.items()],
+                )
+                db.commit()
+        self.connection_vector_stats = {"cached": len(cached), "encoded": len(fresh)}
+        return [(nid, cached.get(nid) or fresh.get(nid)) for nid in texts if (cached.get(nid) or fresh.get(nid))]
+
+    def note_withheld_from_cloud(self, note_id: str) -> bool:
+        """True when a note is private or sensitive (v0.48 M6): it never goes to a cloud model."""
+        if not note_id:
+            return False
+        with self.runtime.store_lock:
+            row = self.runtime.store.db.execute(
+                "SELECT private, sensitive_reasons FROM satz_notes_meta WHERE note_id = ?", (str(note_id),)
+            ).fetchone()
+        return bool(row) and note_is_sensitive(row)
 
     def get_chat_pinned_notes(self, *, max_notes: int = 4) -> list[dict[str, Any]]:
         """Returns notes pinned by user as persistent Chat context."""
@@ -1546,7 +1710,8 @@ class NotesManager:
             init_notes_tables(db)
             rows = db.execute(
                 """
-                SELECT note_id, slug, title, kind, mode, tags_json, summary, snippet_preview, updated_at
+                SELECT note_id, slug, title, kind, mode, tags_json, summary, snippet_preview, updated_at, private,
+                       sensitive_reasons
                 FROM satz_notes_meta
                 WHERE COALESCE(deleted_at, 0.0) <= 0.0 AND chat_pinned != 0
                 ORDER BY updated_at DESC
@@ -1572,6 +1737,8 @@ class NotesManager:
                     "summary": str(r["summary"] or ""),
                     "content": content[:900],
                     "updated_at": float(r["updated_at"] or 0.0),
+                    "private": bool(r["private"]),
+                    "sensitive_reasons": str(r["sensitive_reasons"] or ""),
                 }
             )
         return out
@@ -1643,6 +1810,7 @@ class NotesManager:
         duration_secs: float,
         pinned: bool,
         chat_pinned: bool = False,
+        private: bool = False,
         created_at: float,
         updated_at: float,
     ) -> dict[str, Any]:
@@ -1655,15 +1823,18 @@ class NotesManager:
         word_count = _compute_word_count(summary, action_items, notes_body, transcript)
         snippet_preview = re.sub(r"\s+", " ", str(summary or notes_body or transcript_plain or "")).strip()[:240]
         transcript_preview = re.sub(r"\s+", " ", str(transcript_plain or "")).strip()[:240]
+        sensitive_reasons, low_info = note_sensitivity_codes(
+            "\n".join(p for p in (title, summary, notes_body, action_plain, transcript_plain) if p)
+        )
 
         conn.execute(
             """
             INSERT INTO satz_notes_meta (
                 note_id, slug, entity_type, mode, kind, schema_version, tags_json,
                 title, md_rel_path, summary, action_items_json, source_url, source_title,
-                conversation_id, duration_secs, word_count, pinned, chat_pinned,
-                deleted_at, snippet_preview, transcript_preview, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?)
+                conversation_id, duration_secs, word_count, pinned, chat_pinned, private,
+                deleted_at, snippet_preview, transcript_preview, sensitive_reasons, low_info, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(note_id) DO UPDATE SET
                 slug = excluded.slug,
                 entity_type = excluded.entity_type,
@@ -1682,9 +1853,12 @@ class NotesManager:
                 word_count = excluded.word_count,
                 pinned = excluded.pinned,
                 chat_pinned = excluded.chat_pinned,
+                private = excluded.private,
                 deleted_at = 0.0,
                 snippet_preview = excluded.snippet_preview,
                 transcript_preview = excluded.transcript_preview,
+                sensitive_reasons = excluded.sensitive_reasons,
+                low_info = excluded.low_info,
                 created_at = excluded.created_at,
                 updated_at = excluded.updated_at
             """,
@@ -1707,8 +1881,11 @@ class NotesManager:
                 int(word_count),
                 1 if pinned else 0,
                 1 if chat_pinned else 0,
+                1 if private else 0,
                 snippet_preview,
                 transcript_preview,
+                sensitive_reasons,
+                low_info,
                 float(created_at),
                 float(updated_at),
             ),
@@ -1779,6 +1956,7 @@ class NotesManager:
             "word_count": word_count,
             "pinned": bool(pinned),
             "chat_pinned": bool(chat_pinned),
+            "private": bool(private),
             "created_at": float(created_at),
             "updated_at": float(updated_at),
             "created_iso": _utc_iso(created_at),
@@ -1796,6 +1974,7 @@ class NotesManager:
             "duration_secs": note["duration_secs"],
             "pinned": note["pinned"],
             "chat_pinned": bool(note.get("chat_pinned", False)),
+            "private": bool(note.get("private", False)),
             "updated_at": note["updated_iso"],
         }
         if note.get("tags"):
@@ -1872,6 +2051,7 @@ class NotesManager:
                 duration_secs=note_data["duration_secs"],
                 pinned=bool(note_data["pinned"]),
                 chat_pinned=bool(note_data.get("chat_pinned", False)),
+                private=bool(note_data.get("private", False)),
                 created_at=note_data["created_at"],
                 updated_at=note_data["updated_at"],
             )
@@ -1940,6 +2120,7 @@ class NotesManager:
         duration_secs: float = 0.0,
         pinned: bool = False,
         chat_pinned: bool = False,
+        private: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             self._require_unlocked()
@@ -2004,6 +2185,7 @@ class NotesManager:
                 "duration_secs": round(max(0.0, float(duration_secs or 0.0)), 2),
                 "pinned": bool(pinned),
                 "chat_pinned": bool(chat_pinned),
+                "private": bool(private),
                 "created_at": now,
                 "updated_at": now,
             }
@@ -2065,6 +2247,7 @@ class NotesManager:
                 kind = parsed["kind"] if parsed["kind"] in VALID_NOTE_KINDS else str(row_d.get("kind") or _mode_to_kind(mode))
                 pinned = bool(parsed.get("pinned")) if ("pinned" in parsed.get("frontmatter", {})) else bool(row_d.get("pinned"))
                 chat_pinned = bool(parsed.get("chat_pinned")) if ("chat_pinned" in parsed.get("frontmatter", {})) else bool(row_d.get("chat_pinned"))
+                private = bool(parsed.get("private")) if ("private" in parsed.get("frontmatter", {})) else bool(row_d.get("private"))
 
                 try:
                     db_tags = json.loads(str(row_d.get("tags_json") or "[]"))
@@ -2084,6 +2267,7 @@ class NotesManager:
                     "title": title,
                     "md_rel_path": md_rel,
                     "abs_path": str(abs_path),
+                    "sensitive_reasons": str(row_d.get("sensitive_reasons") or ""),
                     "summary": summary,
                     "action_items": action_items,
                     "notes_body": notes_body,
@@ -2101,6 +2285,7 @@ class NotesManager:
                     "word_count": _compute_word_count(summary, action_items, notes_body, transcript),
                     "pinned": pinned,
                     "chat_pinned": chat_pinned,
+                    "private": private,
                     "created_at": float(row_d.get("created_at") or parsed["created_at"]),
                     "updated_at": eff_updated,
                     "created_iso": _utc_iso(float(row_d.get("created_at") or parsed["created_at"])),
@@ -2147,6 +2332,7 @@ class NotesManager:
                 "word_count": int(row_d.get("word_count") or 0),
                 "pinned": bool(row_d.get("pinned")),
                 "chat_pinned": bool(row_d.get("chat_pinned")),
+                "private": bool(row_d.get("private")),
                 "created_at": float(row_d.get("created_at") or 0.0),
                 "updated_at": float(row_d.get("updated_at") or 0.0),
                 "created_iso": _utc_iso(float(row_d.get("created_at") or 0.0)),
@@ -2174,6 +2360,7 @@ class NotesManager:
         duration_secs: float | None = None,
         pinned: bool | None = None,
         chat_pinned: bool | None = None,
+        private: bool | None = None,
         rebuild_index: bool = True,
         force_version: bool = False,
     ) -> dict[str, Any]:
@@ -2253,6 +2440,7 @@ class NotesManager:
                 ),
                 "pinned": bool(pinned if pinned is not None else existing["pinned"]),
                 "chat_pinned": bool(chat_pinned if chat_pinned is not None else existing.get("chat_pinned", False)),
+                "private": bool(private if private is not None else existing.get("private", False)),
                 "created_at": existing["created_at"],
                 "updated_at": now,
             }
@@ -2307,6 +2495,7 @@ class NotesManager:
                 "duration_secs": eff_dur,
                 "pinned": existing["pinned"],
                 "chat_pinned": existing.get("chat_pinned", False),
+                "private": existing.get("private", False),
                 "created_at": existing["created_at"],
                 "updated_at": now,
             }
@@ -2361,6 +2550,7 @@ class NotesManager:
                 duration_secs=parsed["duration_secs"],
                 pinned=parsed["pinned"],
                 chat_pinned=parsed.get("chat_pinned", False),
+                private=parsed.get("private", False),
                 force_version=True,
             )
 
@@ -2443,6 +2633,7 @@ class NotesManager:
             "word_count": int(row_d.get("word_count") or 0),
             "pinned": bool(row_d.get("pinned")),
             "chat_pinned": bool(row_d.get("chat_pinned")),
+            "private": bool(row_d.get("private")),
             "created_at": created_at,
             "updated_at": updated_at,
             "created_iso": _utc_iso(created_at),
@@ -2627,6 +2818,19 @@ class NotesManager:
             updated = 0
             removed = 0
             seen_rel_paths: set[str] = set()
+            # v0.48 M0 (plan v2 R19): file reads and parsing happen before store_lock, and Brain registration
+            # (a full registry rewrite per note on the legacy Brain) happens after it is released.
+            pre_parsed: list[tuple[Path, str, dict[str, Any], float]] = []
+            for p in disk_files:
+                try:
+                    raw_text = p.read_text(encoding="utf-8", errors="replace")
+                    pre_parsed.append(
+                        (p, p.relative_to(brain_dir).as_posix(), parse_note_markdown(raw_text, fallback_title=p.stem), p.stat().st_mtime)
+                    )
+                except OSError:
+                    continue
+            brain_register: list[dict[str, Any]] = []
+            brain_unregister: list[str] = []
 
             with self.runtime.store_lock:
                 db = self.runtime.store.db
@@ -2636,10 +2840,7 @@ class NotesManager:
                     for r in db.execute("SELECT * FROM satz_notes_meta").fetchall()
                 }
 
-                for p in disk_files:
-                    rel_path = p.relative_to(brain_dir).as_posix()
-                    raw_text = p.read_text(encoding="utf-8", errors="replace")
-                    parsed = parse_note_markdown(raw_text, fallback_title=p.stem)
+                for p, rel_path, parsed, disk_mtime in pre_parsed:
                     fm = parsed["frontmatter"]
                     fm_type = str(fm.get("type") or "").strip().lower()
                     if fm_type == "fact" and not fm.get("note_id") and not fm.get("mode"):
@@ -2654,7 +2855,6 @@ class NotesManager:
                     )
                     base_slug = parsed["slug"] or (str(existing["slug"]) if existing else _slugify(p.stem))
                     slug = self._unique_slug(db, base_slug, exclude_note_id=note_id)
-                    disk_mtime = p.stat().st_mtime
                     eff_updated = max(float(parsed["updated_at"] or 0.0), float(disk_mtime or 0.0))
                     eff_created = float(parsed["created_at"] or disk_mtime)
 
@@ -2707,6 +2907,7 @@ class NotesManager:
                         duration_secs=parsed["duration_secs"],
                         pinned=bool(parsed["pinned"]),
                         chat_pinned=bool(parsed.get("chat_pinned", False)),
+                        private=bool(parsed.get("private", False)),
                         created_at=eff_created,
                         updated_at=eff_updated,
                     )
@@ -2714,7 +2915,7 @@ class NotesManager:
                     if needs_update:
                         updated += 1
                         self._note_vec_cache.pop(note_id, None)
-                        self._register_in_brain(detail, rebuild_index=False)
+                        brain_register.append(detail)
                         changed_brain = True
 
                 for old_rel, old_row in existing_rows.items():
@@ -2728,12 +2929,19 @@ class NotesManager:
                         db.execute("DELETE FROM satz_notes_backlinks WHERE from_note_id = ? OR to_note_id = ?", (old_id, old_id))
                         db.execute("DELETE FROM satz_notes_versions WHERE note_id = ?", (old_id,))
                         if getattr(self.runtime, "brain", None) is not None and not self.runtime.brain.locked:
-                            self.runtime.brain.unregister_note(str(old_row["slug"]), delete_file=False, rebuild_index=False)
+                            brain_unregister.append(str(old_row["slug"]))
                             changed_brain = True
                         self._note_vec_cache.pop(old_id, None)
                         removed += 1
 
                 db.commit()
+
+            brain_rt = getattr(self.runtime, "brain", None)
+            for detail in brain_register:
+                self._register_in_brain(detail, rebuild_index=False)
+            if brain_unregister and brain_rt is not None and not brain_rt.locked:
+                for old_slug in brain_unregister:
+                    brain_rt.unregister_note(old_slug, delete_file=False, rebuild_index=False)
 
             if changed_brain and rebuild_brain_md and getattr(self.runtime, "brain", None) is not None and not self.runtime.brain.locked:
                 self.runtime.brain.regenerate_brain_md()

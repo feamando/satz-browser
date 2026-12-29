@@ -1122,6 +1122,28 @@ def apply_classification_thresholds(pred_label: str, confidence: float) -> tuple
     return "email", False
 
 
+class _TimedBrainUpserts:
+    """Thin proxy that times `upsert_entity` calls for brain_link diagnostics; everything else passes through."""
+
+    def __init__(self, brain: Any, stats: dict[str, Any]) -> None:
+        self._brain = brain
+        self._stats = stats
+
+    def upsert_entity(self, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.monotonic()
+        try:
+            return self._brain.upsert_entity(*args, **kwargs)
+        finally:
+            ms = (time.monotonic() - t0) * 1000.0
+            self._stats["upserts"] += 1
+            self._stats["upsert_ms_total"] += ms
+            if ms > self._stats["upsert_ms_max"]:
+                self._stats["upsert_ms_max"] = ms
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._brain, name)
+
+
 class SatzMailPipeline:
     """
     Section 4.5 (M12): Background mail processing pipeline:
@@ -1670,6 +1692,10 @@ class SatzMailPipeline:
             self._wake_event.clear()
             if self._stop_event.is_set() or not self.auto_wake:
                 continue
+            # v0.48 M8: backlog processing (incl. Brain linking) waits for the post-unlock quiet window.
+            quiet_wait = getattr(self.runtime, "wait_post_unlock_quiet", None)
+            if callable(quiet_wait):
+                quiet_wait(stop_event=self._stop_event)
             while not self._stop_event.is_set() and self.auto_wake:
                 job = None
                 tr_job = None
@@ -2353,6 +2379,35 @@ class SatzMailPipeline:
             )
         return res_obj
 
+    def _brain_link_stats(self) -> dict[str, Any]:
+        st = getattr(self, "brain_link_stats", None)
+        if not isinstance(st, dict):
+            st = {
+                "messages": 0,
+                "instance_builds": 0,
+                "instance_build_ms_total": 0.0,
+                "upserts": 0,
+                "upsert_ms_total": 0.0,
+                "upsert_ms_max": 0.0,
+            }
+            self.brain_link_stats = st
+        return st
+
+    def brain_link_stats_summary(self) -> dict[str, Any]:
+        """Counts and averages for `/health` (no message ids, names or addresses)."""
+        st = dict(self._brain_link_stats())
+        ups = max(1, int(st["upserts"]))
+        builds = max(1, int(st["instance_builds"]))
+        return {
+            "messages": int(st["messages"]),
+            "upserts": int(st["upserts"]),
+            "upserts_per_message": round(st["upserts"] / max(1, st["messages"]), 2),
+            "upsert_ms_avg": round(st["upsert_ms_total"] / ups, 1),
+            "upsert_ms_max": round(st["upsert_ms_max"], 1),
+            "instance_builds": int(st["instance_builds"]),
+            "instance_build_ms_avg": round(st["instance_build_ms_total"] / builds, 1),
+        }
+
     def _note_budget_overrun(self, step_ms: dict[str, float]) -> str:
         """v0.46 E10: count which step was slowest when a message overran (step names and counts only)."""
         timed = {k: v for k, v in step_ms.items() if not k.startswith("skipped_")}
@@ -2696,6 +2751,8 @@ class SatzMailPipeline:
         from satz_brain import SatzBrain
 
         active_brain = getattr(self.runtime, "brain", None)
+        t_build = time.monotonic()
+        built_new = False
         if active_brain is not None and not getattr(active_brain, "locked", False) and pm.active_profile_id == target_pid:
             brain = active_brain
         else:
@@ -2704,6 +2761,14 @@ class SatzMailPipeline:
                 sgs_root=getattr(self.runtime, "sgs_root", None),
                 locked=False,
             )
+            built_new = True
+        # v0.48 M0 (plan v2 R21): time the brain_link sub-steps (counts and milliseconds only).
+        stats = self._brain_link_stats()
+        stats["messages"] += 1
+        if built_new:
+            stats["instance_builds"] += 1
+            stats["instance_build_ms_total"] += (time.monotonic() - t_build) * 1000.0
+        brain = _TimedBrainUpserts(brain, stats)
 
         message_id = msg["id"]
         acct_id = str(msg.get("account_id") or "")

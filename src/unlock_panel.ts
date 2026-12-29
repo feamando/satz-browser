@@ -312,7 +312,13 @@ const VAULT_DETAILS: Record<string, [UiKey, UiKey]> = {
 };
 
 /** Maps one sidecar SSE event from `POST /profile/unlock` (and create/import) onto row updates. */
-export function unlockStreamEventUpdates(ev: { step?: unknown; status?: unknown; detail?: unknown }): UnlockStepUpdate[] {
+export function unlockStreamEventUpdates(ev: {
+  step?: unknown;
+  status?: unknown;
+  detail?: unknown;
+  count?: unknown;
+  total?: unknown;
+}): UnlockStepUpdate[] {
   const step = String(ev.step || "").toLowerCase();
   const status = String(ev.status || "running").toLowerCase();
   const detail = String(ev.detail || "").toLowerCase();
@@ -344,6 +350,19 @@ export function unlockStreamEventUpdates(ev: { step?: unknown; status?: unknown;
       ];
     }
     return [];
+  }
+  if (step === "brain_upgrade") {
+    // v0.48 one-time Brain graph store migration, inside the required Brain row (plan v2 §2.4).
+    const done = Math.max(0, Number(ev.count) || 0);
+    const total = Math.max(done, Number(ev.total) || 0);
+    return [
+      {
+        id: "brain",
+        status: "running",
+        detail: total > 0 ? t("unlock.brain_upgrade_count", { done: done.toLocaleString(), total: total.toLocaleString() }) : t("unlock.brain_upgrade_detail"),
+        headline: t("unlock.brain_upgrade_headline"),
+      },
+    ];
   }
   if (step === "mail") {
     return detail === "repairing_calendar"

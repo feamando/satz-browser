@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node dev/agents/hooks/hook_runner.mjs session_start_context"
+            "command": "node \"$CLAUDE_PROJECT_DIR/dev/agents/hooks/hook_runner.mjs\" session_start_context"
           }
         ]
       }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node dev/agents/hooks/hook_runner.mjs pre_invocation_context"
+            "command": "node \"$CLAUDE_PROJECT_DIR/dev/agents/hooks/hook_runner.mjs\" pre_invocation_context"
           }
         ]
       }
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node dev/agents/hooks/hook_runner.mjs pre_tool_guard"
+            "command": "node \"$CLAUDE_PROJECT_DIR/dev/agents/hooks/hook_runner.mjs\" pre_tool_guard"
           }
         ]
       }
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node dev/agents/hooks/hook_runner.mjs post_edit_brain_sync"
+            "command": "node \"$CLAUDE_PROJECT_DIR/dev/agents/hooks/hook_runner.mjs\" post_edit_brain_sync"
           }
         ]
       }
@@ -50,7 +50,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node dev/agents/hooks/hook_runner.mjs stop_gate_check"
+            "command": "node \"$CLAUDE_PROJECT_DIR/dev/agents/hooks/hook_runner.mjs\" stop_gate_check"
           }
         ]
       }

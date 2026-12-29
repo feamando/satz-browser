@@ -2,6 +2,10 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.13] - 2026-12-29
+### Changed
+- Brain graph store (v0.48): local SQLite graph with typed relationships, history and saved search vectors, migrated automatically once at unlock with backup and rollback; notes no longer slow after unlock; private and sensitive notes (passport, ID, IBAN, card, password) never linked or sent to cloud models; Private toggle for notes and Brain entries; Brain diagnostics in Settings and bug reports.
+
 ## [0.7.12] - 2026-12-28
 ### Fixed
 - **"Most important email from the last 24 hours" picked a promo (`v0.47`, see [`NOTES_v0.47.md`](NOTES_v0.47.md)):** mail chat treated "last 24 hours" as search words, not a date range, and searched all mail for "hours". Old "expires in 24 HOURS" and "final hours" mails were sent to the model, and only 1 of the emails from the last 24 hours reached it.

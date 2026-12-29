@@ -1,4 +1,4 @@
-import { apiSetNotificationSettings } from "./api";
+import { apiSetNotificationSettings, sidecarFetchHealth, sidecarRestorePreviousBrain, sidecarRetryBrainUpgrade } from "./api";
 import {
   armCreatePhoto,
   bindCreatePhotoField,
@@ -90,6 +90,7 @@ export interface KnowledgeActions {
   onTogglePauseLearning: (paused: boolean) => void;
   onDeletePassage: (passageId: string) => void;
   onDeleteBrainEntity?: (slug: string) => void;
+  onSetBrainEntityPrivacy?: (slug: string, change: { private?: boolean; not_sensitive?: boolean }) => void;
   onSetDomainTrust?: (domain: string, personalScore: number | null) => void;
   onSearchBrain?: (query: string) => void;
   onOpenSourceUrl?: (url: string, title?: string) => void;
@@ -3190,6 +3191,47 @@ function renderNotificationsSectionHtml(accOpen: boolean): string {
   });
 }
 
+/** v0.48: one Brain line in the diagnostics card, plus the support actions when they apply (plan v2 §2.12). */
+function renderBrainDiagnosticsHtml(): string {
+  const b = state.sidecar?.brain;
+  if (!b || !state.sidecar?.profile?.unlocked) return "";
+  const mig = b.migration ?? {};
+  const fmt = (n: number | undefined) => Number(n || 0).toLocaleString();
+  let line: string;
+  if (b.backend === "store") {
+    const when = mig.migrated_at ? new Date(Number(mig.migrated_at) * 1000).toLocaleDateString() : "";
+    line = t("settings.brain_diag_store", {
+      date: when || "-",
+      entries: fmt(b.store?.entities as number | undefined),
+      ready: fmt(b.vectors?.ready),
+      total: fmt(b.vectors?.total),
+    });
+  } else {
+    line = t("settings.brain_diag_legacy");
+  }
+  const failed = mig.state === "failed_will_retry" || mig.state === "stopped";
+  const failLine = failed
+    ? `<div class="muted">${escapeHtml(
+        mig.state === "stopped" ? t("settings.brain_diag_stopped") : t("settings.brain_diag_retry_next")
+      )}</div>`
+    : "";
+  const retryBtn =
+    failed && b.graph_store_enabled
+      ? `<button id="kb-brain-retry-btn" type="button" class="btn btn--s">${escapeHtml(t("settings.brain_retry_upgrade"))}</button>`
+      : "";
+  const restoreBtn =
+    b.backend === "store" && Number(mig.backups || 0) > 0
+      ? `<button id="kb-brain-restore-btn" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("settings.brain_restore_previous"))}</button>`
+      : "";
+  return `
+    <div class="kb-tel-meta-row" id="kb-brain-diag">
+      <span class="badge soft">${escapeHtml(t("settings.brain_diag_label"))}</span>
+      <span>${escapeHtml(line)}</span>
+      ${retryBtn}${restoreBtn}
+    </div>
+    ${failLine}`;
+}
+
 function renderTelemetrySectionHtml(accOpen: boolean): string {
   const sum = state.telemetrySummary;
   const totalEvents = sum?.totals?.total_events ?? 0;
@@ -3213,6 +3255,7 @@ function renderTelemetrySectionHtml(accOpen: boolean): string {
 
   const telemetryBodyHtml = `<div class="section">
         <div class="muted">${escapeHtml(t("settings.telemetry_desc"))}</div>
+        ${renderBrainDiagnosticsHtml()}
         ${
           !sum
             ? `<div class="muted">${escapeHtml(t("settings.telemetry_empty"))}</div>`
@@ -3351,6 +3394,22 @@ function bindTelemetryListeners(container: HTMLElement, actions: KnowledgeAction
 
   container.querySelector("#kb-telemetry-refresh-btn")?.addEventListener("click", () => {
     void actions.onRefreshTelemetry?.();
+  });
+
+  const refreshBrainHealth = async (): Promise<void> => {
+    try {
+      state.sidecar = await sidecarFetchHealth();
+    } catch {
+      // Keep the previous health snapshot when the sidecar is busy.
+    }
+    void actions.onRefreshTelemetry?.();
+  };
+  container.querySelector("#kb-brain-retry-btn")?.addEventListener("click", () => {
+    void sidecarRetryBrainUpgrade().then(refreshBrainHealth);
+  });
+  container.querySelector("#kb-brain-restore-btn")?.addEventListener("click", () => {
+    if (!window.confirm(t("settings.brain_restore_confirm"))) return;
+    void sidecarRestorePreviousBrain().then(refreshBrainHealth);
   });
 
   container.querySelector("#kb-telemetry-save-btn")?.addEventListener("click", () => {
@@ -3724,6 +3783,24 @@ function renderBrainEntityCardHtml(e: BrainEntityItem): string {
         : `<span class="badge soft">${escapeHtml(t("brain.gate_pending"))}</span>`
       : "";
 
+  // v0.48: private and sensitive entries never reach cloud models, chat tools, connections or BRAIN.md.
+  const isPrivate = Boolean(e.attributes?.private);
+  const notSensitive = Boolean(e.attributes?.["$sensitive_override"]);
+  const isSensitive = Boolean(e.sensitive) && !notSensitive;
+  const privacyBtnsHtml = `
+    <button type="button" class="btn btn--ghost btn--s" data-brain-private-toggle="${escapeHtml(e.slug)}" data-brain-private-next="${isPrivate ? "0" : "1"}" aria-pressed="${isPrivate ? "true" : "false"}">${escapeHtml(
+      isPrivate ? t("brain.private_on") : t("brain.make_private")
+    )}</button>
+    ${
+      isSensitive
+        ? `<button type="button" class="btn btn--ghost btn--s" data-brain-not-sensitive="${escapeHtml(e.slug)}">${escapeHtml(t("brain.not_sensitive"))}</button>`
+        : ""
+    }`;
+  const privacyChipHtml =
+    isPrivate || isSensitive
+      ? `<div><span class="badge warn">${escapeHtml(isPrivate ? t("brain.private_chip") : t("brain.sensitive_chip"))}</span></div>`
+      : "";
+
   return `
     <div
       class="source-row ${isHighlighted ?"on" : ""}"
@@ -3739,8 +3816,10 @@ function renderBrainEntityCardHtml(e: BrainEntityItem): string {
         </span>
         ${runSkillBtnHtml}
         ${sourceBtnHtml}
+        ${privacyBtnsHtml}
         <button type="button" class="btn btn--ghost btn--s" data-delete-brain-entity="${escapeHtml(e.slug)}">${escapeHtml(t("brain.forget"))}</button>
       </div>
+      ${privacyChipHtml}
       <div>${escapeHtml(e.summary)}</div>
       ${attrEntries ? `<div class="source-row-meta">${escapeHtml(attrEntries)}</div>` : ""}
       ${
@@ -4334,6 +4413,24 @@ export function renderBrainView(
       const slug = (btn as HTMLElement).getAttribute("data-delete-brain-entity");
       if (slug && actions.onDeleteBrainEntity) {
         actions.onDeleteBrainEntity(slug);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-brain-private-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const slug = el.getAttribute("data-brain-private-toggle");
+      if (slug && actions.onSetBrainEntityPrivacy) {
+        actions.onSetBrainEntityPrivacy(slug, { private: el.getAttribute("data-brain-private-next") === "1" });
+      }
+    });
+  });
+  container.querySelectorAll("[data-brain-not-sensitive]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const slug = (btn as HTMLElement).getAttribute("data-brain-not-sensitive");
+      if (slug && actions.onSetBrainEntityPrivacy && window.confirm(t("brain.not_sensitive_confirm"))) {
+        actions.onSetBrainEntityPrivacy(slug, { not_sensitive: true });
       }
     });
   });

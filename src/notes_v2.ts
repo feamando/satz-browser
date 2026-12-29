@@ -970,7 +970,10 @@ export function renderNotesV2View(
         count: brainRows.length,
         triggerAttrs: `data-nv2-toggle-disc="brain"`,
         containerAttrs: `id="nv2-brain"`,
-        bodyHtml: brainRows.length > 0 ? brainRows.join("") : `<div class="muted">${escapeHtml(t("notes.brain_empty"))}</div>`,
+        bodyHtml:
+          brainRows.length > 0
+            ? brainRows.join("")
+            : `<div class="muted">${escapeHtml(conn?.suppressed ? t("notes.brain_suppressed") : t("notes.brain_empty"))}</div>`,
       })
     : "";
 
@@ -1005,7 +1008,17 @@ export function renderNotesV2View(
               ? `<span class="nv2-md-hint">${escapeHtml(t("notes.editor.md_blocks_hint"))}</span>`
               : ""
           }
+          ${
+            detail.private || detail.sensitive_reasons
+              ? `<span class="badge warn" id="nv2-private-chip" title="${escapeHtml(t("notes.private_chip_hint"))}">${escapeHtml(
+                  detail.private ? t("notes.private_chip") : t("notes.sensitive_chip")
+                )}</span>`
+              : ""
+          }
           <div class="nv2-editor-acts">
+            <button id="nv2-private-btn" type="button" class="btn btn--secondary btn--s ${detail.private ? "btn--primary" : ""}" aria-pressed="${detail.private ? "true" : "false"}">${escapeHtml(
+              detail.private ? t("notes.private_on") : t("notes.make_private")
+            )}</button>
             <button id="nv2-pin-chat-btn" type="button" class="btn btn--secondary btn--s ${detail.chat_pinned ? "btn--primary" : ""}">${escapeHtml(
               detail.chat_pinned ? t("notes.pinned_to_chat") : t("notes.pin_to_chat")
             )}</button>
@@ -2031,6 +2044,16 @@ function bindNotesV2Events(
       }
     });
   });
+  container.querySelector("#nv2-private-btn")?.addEventListener("click", () => {
+    void sidecarSaveNoteV2({ note_id: detail.note_id, private: !detail.private }).then((res) => {
+      if (res.ok && res.note) {
+        state.notesActiveDetail = res.note;
+        state.notesBrainConnections = null;
+        renderNotesV2View(container, actions, deps);
+        void loadBrainConnections(detail.note_id, container, actions, deps);
+      }
+    });
+  });
   container.querySelector("#nv2-history-btn")?.addEventListener("click", () => {
     state.notesHistoryOpen = true;
     void sidecarFetchNoteVersions(detail.note_id).then((res) => {
@@ -2249,7 +2272,7 @@ function bindNotesV2Events(
           state.notesActiveDetail = res.note;
           renderNotesV2View(container, actions, deps);
         } else {
-          actions.onToast?.(res.error || t("notes.status_error"), "danger");
+          actions.onToast?.(assistErrorText(res.error), "danger");
         }
       });
     });
@@ -2264,7 +2287,7 @@ function bindNotesV2Events(
         use_cloud: true,
       }).then((prev) => {
         if (!prev.ok) {
-          actions.onToast?.(prev.error || t("notes.status_error"), "danger");
+          actions.onToast?.(assistErrorText(prev.error), "danger");
           return;
         }
         state.notesCloudPreview = {
@@ -2301,7 +2324,7 @@ function bindNotesV2Events(
         state.notesActiveDetail = res.note;
         renderNotesV2View(container, actions, deps);
       } else {
-        actions.onToast?.(res.error || t("notes.status_error"), "danger");
+        actions.onToast?.(assistErrorText(res.error), "danger");
       }
     });
   });
@@ -2445,6 +2468,12 @@ function bindNotesV2Events(
   });
 }
 
+/** v0.48: maps sidecar assist error codes to copy (private and sensitive notes never go to cloud models). */
+function assistErrorText(err: string | undefined): string {
+  if (err && err.includes("private_note_cloud")) return t("notes.assist_private_cloud");
+  return err || t("notes.status_error");
+}
+
 async function loadBrainConnections(
   noteId: string,
   container: HTMLElement,
@@ -2456,6 +2485,7 @@ async function loadBrainConnections(
     state.notesBrainConnections = {
       backlinks: res.backlinks ?? [],
       related: res.related ?? [],
+      suppressed: res.related_suppressed || "",
     };
     renderNotesV2View(container, actions, deps);
   }

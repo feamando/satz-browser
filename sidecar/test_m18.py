@@ -488,7 +488,9 @@ class TestM18BrainIntegrity(unittest.TestCase):
             outside_secret = outer / "outside.md"
             outside_secret.write_text("---\ntitle: Outside\n---\nSECRET_OUTSIDE_CONTENT\n", encoding="utf-8")
             brain_copy = outer / "brain_copy"
-            sb = SatzBrain(brain_copy, locked=False)
+            # Legacy registry format test (injects $ref values into registry.yaml); the store counterpart is
+            # sidecar.test_brain_graph TestStoreRefContainment.
+            sb = SatzBrain(brain_copy, locked=False, backend="legacy")
             sb.upsert_entity(entity_type="note", name="Local Note", summary="Safe inside brain")
             safe_doc = safe_brain_ref_path(brain_copy, "Notes/Local_Note.md")
             self.assertIsNotNone(safe_doc)
@@ -516,7 +518,7 @@ class TestM18BrainIntegrity(unittest.TestCase):
                 "updated": "2026-10-01T00:00:00Z",
             }
             sb._save_registry(reg)
-            sb2 = SatzBrain(brain_copy, locked=False)
+            sb2 = SatzBrain(brain_copy, locked=False, backend="legacy")
             cleaned_reg = sb2._load_registry()
             self.assertEqual(cleaned_reg["entities"]["escape-rel"]["$ref"], "")
             self.assertTrue(cleaned_reg["entities"]["escape-rel"].get("$invalid_ref"))

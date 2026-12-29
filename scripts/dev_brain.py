@@ -270,6 +270,7 @@ class DevBrain:
             locked=False,
             ref_root_dir=self.repo_root,
             require_md_ref=False,
+            backend="legacy",
         )
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:

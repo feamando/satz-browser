@@ -1460,10 +1460,10 @@ class SkillRunner:
             if str(ent.get("slug") or "").lower() == target or str(ent.get("name") or "").lower() == target:
                 brain_dir = getattr(self.runtime.brain, "brain_dir", None)
                 rel_path = ent.get("path")
-                if brain_dir and rel_path and hasattr(self.runtime.brain, "_parse_entity_file"):
+                if brain_dir and rel_path and hasattr(self.runtime.brain, "read_entity_file"):
                     from pathlib import Path
 
-                    fm, _ = self.runtime.brain._parse_entity_file(Path(brain_dir) / str(rel_path))
+                    fm, _ = self.runtime.brain.read_entity_file(Path(brain_dir) / str(rel_path))
                     if isinstance(fm, dict) and fm:
                         merged_attrs = dict(ent.get("attributes") or {})
                         if isinstance(fm.get("attributes"), dict):

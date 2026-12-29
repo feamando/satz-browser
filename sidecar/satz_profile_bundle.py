@@ -11,14 +11,18 @@ so bundles move freely offline between devices.
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from satz_passwords import (
     MAX_EXPORT_DECOMPRESS_BYTES,
@@ -33,6 +37,21 @@ from satz_passwords import (
     encrypt_portable_bundle_v2,
 )
 from satz_profile_avatar import export_avatar_for_bundle, merge_avatar_from_bundle
+
+# Per-file packing limit for directory members (`_read_dir_files`).
+BUNDLE_MAX_FILE_BYTES = 24 * 1024 * 1024
+# v0.48 M7 (plan v2 §2.7): the `brain_graph` snapshot member and its own size limit (same as a file by default).
+BRAIN_GRAPH_MEMBER = "brain_graph"
+BRAIN_GRAPH_FORMAT = "satz-brain-graph/1"
+BRAIN_GRAPH_MAX_BYTES = BUNDLE_MAX_FILE_BYTES
+# Brain dir entries never packed: the live store and its sidecar files, migration state, lock and backups
+# (names match satz_brain_store.DB_FILENAME and satz_brain_migration BACKUP_PREFIX/STATE_FILE/LOCK_FILE).
+BRAIN_DB_PREFIX = "brain_graph.sqlite"
+BRAIN_BACKUP_PREFIX = ".backup-0.48-"
+BRAIN_STATE_FILE = ".migration_state.json"
+BRAIN_LOCK_FILE = ".migrate.lock"
+BRAIN_IMPORT_TMP_PREFIX = ".brain_graph-import-"
+_SQLITE_MAGIC = b"SQLite format 3\x00"
 
 # Excludes bulky re-fetchable caches (mail bodies/HTML/attachments, drive file trees, news articles).
 SYNC_META_TABLES_CONFIG: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -119,8 +138,19 @@ def _fetch_table_dicts(conn: sqlite3.Connection, table_name: str) -> list[dict[s
     return out
 
 
-def _read_dir_files(root_dir: Path, *, max_file_bytes: int = 24 * 1024 * 1024) -> dict[str, dict[str, Any]]:
-    """Packs regular files inside `root_dir` as relative POSIX paths -> `{b64, mtime}`."""
+def _read_dir_files(
+    root_dir: Path,
+    *,
+    max_file_bytes: int | None = None,
+    exclude: Callable[[str], bool] | None = None,
+    skipped: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Packs regular files inside `root_dir` as relative POSIX paths -> `{b64, mtime}`.
+
+    `exclude(rel)` drops files before they are read; files over the per-file limit are left out and, when
+    `skipped` is given, their relative paths are appended to it (callers report the count only).
+    """
+    limit = BUNDLE_MAX_FILE_BYTES if max_file_bytes is None else int(max_file_bytes)
     files: dict[str, dict[str, Any]] = {}
     if not root_dir.exists() or not root_dir.is_dir():
         return files
@@ -130,9 +160,13 @@ def _read_dir_files(root_dir: Path, *, max_file_bytes: int = 24 * 1024 * 1024) -
         rel = fp.relative_to(root_dir).as_posix()
         if rel.endswith(".tmp") or rel.startswith(".trash/") or rel == ".DS_Store":
             continue
+        if exclude is not None and exclude(rel):
+            continue
         try:
             st = fp.stat()
-            if st.st_size > max_file_bytes:
+            if st.st_size > limit:
+                if skipped is not None:
+                    skipped.append(rel)
                 continue
             raw = fp.read_bytes()
             files[rel] = {
@@ -144,25 +178,39 @@ def _read_dir_files(root_dir: Path, *, max_file_bytes: int = 24 * 1024 * 1024) -
     return files
 
 
-def _frontmatter_epoch(md_bytes: bytes, fallback_mtime: float = 0.0) -> float:
-    """Extracts YAML frontmatter `updated` or `created` timestamp from a Brain Markdown note."""
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _frontmatter_stamp(md_bytes: bytes, fallback_mtime: float = 0.0) -> tuple[float, bool]:
+    """(epoch, precise) from a Brain Markdown note: `$updated` (ISO with time) first, then `updated`/`created`.
+
+    `precise` is False only when the stamp came from a bare date (`updated: 2026-12-29`); the file mtime fallback
+    counts as precise.
+    """
     try:
         text = md_bytes.decode("utf-8", errors="ignore")
         if text.startswith("---"):
             parts = text.split("---", 2)
             if len(parts) >= 3:
-                fm_text = parts[1]
-                for key in ("updated:", "created:"):
-                    for line in fm_text.splitlines():
-                        s = line.strip()
+                fm_lines = [line.strip() for line in parts[1].splitlines()]
+                for key in ("$updated:", "updated:", "created:"):
+                    for s in fm_lines:
                         if s.startswith(key):
                             val = s[len(key) :].strip().strip('"').strip("'")
                             ts = _to_epoch(val)
                             if ts > 0.0:
-                                return ts
+                                return ts, not bool(_DATE_ONLY_RE.match(val))
     except Exception:
         pass
-    return max(0.0, float(fallback_mtime or 0.0))
+    return max(0.0, float(fallback_mtime or 0.0)), True
+
+
+def _stamp_newer(inc: tuple[float, bool], loc: tuple[float, bool]) -> bool:
+    """True when `inc` is newer: second precision when both sides carry a time, else day precision."""
+    if inc[1] and loc[1]:
+        return int(inc[0]) > int(loc[0])
+    day = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).date()  # noqa: E731
+    return day(inc[0]) > day(loc[0])
 
 
 def ensure_planck_sync_triggers(conn: sqlite3.Connection) -> None:
@@ -1499,7 +1547,374 @@ def _merge_drives_snapshot(conn: sqlite3.Connection, snap: dict[str, Any], *, is
     conn.commit()
 
 
-def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any]], *, is_merge: bool) -> None:
+def _store_brain_for(brain_dir: Path) -> Any:
+    """A store-backed SatzBrain when this brain dir already has a graph store (v0.48 M2), else None."""
+    try:
+        from satz_brain import SatzBrain
+        from satz_brain_store import DB_FILENAME
+    except Exception:
+        return None
+    if not (brain_dir / DB_FILENAME).exists():
+        return None
+    try:
+        sb = SatzBrain(brain_dir, locked=False, backend="store")
+    except Exception:
+        return None
+    return sb if sb.is_store_backend else None
+
+
+def _brain_export_excluded(rel: str) -> bool:
+    """True for Brain dir entries that never go into a bundle (live store files, backups, migration state, lock)."""
+    parts = str(rel or "").split("/")
+    leaf = parts[-1]
+    return (
+        any(p.startswith(BRAIN_BACKUP_PREFIX) for p in parts[:-1])
+        or leaf in (BRAIN_STATE_FILE, BRAIN_LOCK_FILE)
+        or leaf.startswith(BRAIN_DB_PREFIX)
+        or leaf.startswith(BRAIN_IMPORT_TMP_PREFIX)
+    )
+
+
+def _snapshot_brain_graph(brain_dir: Path) -> tuple[dict[str, Any] | None, str]:
+    """Consistent, vector-free snapshot of the open graph store as a bundle member; (member, status).
+
+    Status is `included`, or `skipped_too_large` when the snapshot exceeds BRAIN_GRAPH_MAX_BYTES (the registry.yaml
+    and `.md` mirrors still carry the entities).
+    """
+    from satz_brain_store import SCHEMA_VERSION, BrainStore
+
+    store = BrainStore.for_dir(brain_dir)
+    with tempfile.TemporaryDirectory(prefix="satz-brain-export-") as td:
+        snap = store.backup_to(Path(td) / "snapshot.sqlite", strip_vectors=True)
+        size = snap.stat().st_size
+        if size > BRAIN_GRAPH_MAX_BYTES:
+            return None, "skipped_too_large"
+        raw = snap.read_bytes()
+        mirror_sha = ""
+        con = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT value FROM meta WHERE key='mirror_registry_sha256'").fetchone()
+            mirror_sha = str(row[0]) if row else ""
+        finally:
+            con.close()
+    member = {
+        "format": BRAIN_GRAPH_FORMAT,
+        "schema_version": SCHEMA_VERSION,
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "mirror_registry_sha256": mirror_sha,
+        "b64": base64.b64encode(raw).decode("ascii"),
+    }
+    return member, "included"
+
+
+def _collect_brain_bundle(brain_dir: Path) -> dict[str, Any]:
+    """Brain part of an export: flushed mirrors as `brain_files` plus the `brain_graph` snapshot when a store exists.
+
+    Returns {files, graph (member or None), graph_status (`included`/`skipped_too_large`/`none`),
+    files_skipped_too_large (count)}.
+    """
+    live = _store_brain_for(brain_dir)
+    graph: dict[str, Any] | None = None
+    status = "none"
+    if live is not None:
+        # Flush first so the snapshot's mirror_registry_sha256 matches the packed registry.yaml.
+        live.flush_mirrors(sync=True)
+        graph, status = _snapshot_brain_graph(brain_dir)
+    skipped: list[str] = []
+    files = _read_dir_files(brain_dir, exclude=_brain_export_excluded, skipped=skipped)
+    return {"files": files, "graph": graph, "graph_status": status, "files_skipped_too_large": len(skipped)}
+
+
+def _decode_brain_graph(brain_dir: Path, member: Any) -> Path | None:
+    """Writes a valid `brain_graph` member to a private temp file inside brain_dir (same volume for the rename)."""
+    if not isinstance(member, dict) or str(member.get("format") or "") != BRAIN_GRAPH_FORMAT:
+        return None
+    try:
+        raw = base64.b64decode(str(member.get("b64") or ""), validate=True)
+    except Exception:
+        return None
+    if not raw.startswith(_SQLITE_MAGIC) or len(raw) > MAX_EXPORT_DECOMPRESS_BYTES:
+        return None
+    want_sha = str(member.get("sha256") or "")
+    if want_sha and hashlib.sha256(raw).hexdigest() != want_sha:
+        return None
+    brain_dir.mkdir(parents=True, exist_ok=True)
+    tmp = brain_dir / f"{BRAIN_IMPORT_TMP_PREFIX}{secrets.token_hex(6)}.tmp"
+    atomic_write_bytes(tmp, raw, private=True)
+    return tmp
+
+
+def _remove_sqlite_files(path: Path) -> None:
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            os.remove(str(path) + suffix)
+
+
+def _snapshot_refs(snap_path: Path) -> dict[str, str]:
+    """{slug: ref} for every row of a snapshot file (read-only connection on the temp file)."""
+    con = sqlite3.connect(f"file:{snap_path}?mode=ro", uri=True)
+    try:
+        return {str(r[0]): str(r[1] or "") for r in con.execute("SELECT slug, ref FROM entities")}
+    finally:
+        con.close()
+
+
+@contextlib.contextmanager
+def _brain_process_lock(brain_dir: Path) -> Iterator[bool]:
+    """The migration's `.migrate.lock` so an install never races an unlock-time migration in another process."""
+    try:
+        from satz_brain_migration import _process_lock
+    except Exception:
+        yield True
+        return
+    with _process_lock(brain_dir, wait_s=10.0) as got:
+        yield bool(got)
+
+
+def _split_md(raw: bytes) -> tuple[dict[str, Any], str]:
+    """(frontmatter, body) of entity Markdown bytes, parsed like SatzBrain._parse_entity_file."""
+    from satz_brain import _load_yaml
+
+    text = raw.decode("utf-8", errors="replace")
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            try:
+                fm = _load_yaml(parts[1])
+            except Exception:
+                fm = {}
+            return (fm if isinstance(fm, dict) else {}), parts[2].strip()
+    return {}, text.strip()
+
+
+def _write_md_if_newer(dest: Path, raw_bytes: bytes, inc_mtime: float, now_ts: float) -> bool:
+    """Writes an incoming `.md` when the local file is missing or older (second precision via `$updated`)."""
+    inc_ts, inc_precise = _frontmatter_stamp(raw_bytes, fallback_mtime=inc_mtime)
+    inc = (min(inc_ts, now_ts), inc_precise)
+    write_file = not dest.exists()
+    if not write_file:
+        try:
+            loc = _frontmatter_stamp(dest.read_bytes(), fallback_mtime=dest.stat().st_mtime)
+            write_file = _stamp_newer(inc, loc)
+        except OSError:
+            write_file = True
+    if write_file:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(dest, raw_bytes, private=False)
+        if inc_mtime > 0.0:
+            with contextlib.suppress(OSError):
+                os.utime(dest, (inc_mtime, inc_mtime))
+    return write_file
+
+
+def _install_brain_snapshot(brain_dir: Path, snap_tmp: Path) -> dict[str, Any] | None:
+    """Installs a snapshot as `brain_graph.sqlite` in a Brain dir without a store (mirrors already written).
+
+    Unsafe refs are cleared, vectors dropped and the registry baseline set to the written registry.yaml, then the
+    file is renamed into place under the migration lock and opened once: mirrors flushed, scan run so file
+    fingerprints match the written files. Returns None when it could not install (the caller keeps the files).
+    """
+    from satz_brain import safe_brain_ref_path
+    from satz_brain_store import DB_FILENAME, BrainStore
+
+    db = brain_dir / DB_FILENAME
+    store = BrainStore(snap_tmp.parent, db_path=snap_tmp, journal_mode="delete")
+    try:
+        if not store.quick_check():
+            return None
+        reg = brain_dir / "registry.yaml"
+        with store.write(count=False) as tx:
+            for slug, ref in tx.execute("SELECT slug, ref FROM entities WHERE ref <> ''").fetchall():
+                if safe_brain_ref_path(brain_dir, ref) is None:
+                    tx.execute("UPDATE entities SET ref='' WHERE slug=?", (slug,))
+            tx.execute("DELETE FROM entity_vectors")
+            if reg.exists():
+                st_r = reg.stat()
+                store.set_meta(tx, "mirror_registry_sha256", hashlib.sha256(reg.read_bytes()).hexdigest())
+                store.set_meta(tx, "mirror_registry_stat", f"{int(st_r.st_mtime_ns)}:{int(st_r.st_size)}")
+            else:
+                store.delete_meta(tx, "mirror_registry_sha256")
+                store.delete_meta(tx, "mirror_registry_stat")
+            store.set_meta(tx, "mirror_last_flush_at", repr(time.time()))
+            store.set_meta(tx, "imported_from_bundle_at", repr(time.time()))
+    finally:
+        store.close()
+    fd = os.open(str(snap_tmp), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    with _brain_process_lock(brain_dir) as got:
+        if not got or db.exists():
+            return None
+        os.replace(snap_tmp, db)
+    live = _store_brain_for(brain_dir)
+    if live is None:
+        return {"mode": "installed", "scan": {}}
+    live.flush_mirrors(sync=True)
+    scan = live.scan_external_edits()
+    return {"mode": "installed", "scan": scan}
+
+
+def _merge_brain_snapshot_into_store(
+    brain_dir: Path,
+    brain_files: dict[str, dict[str, Any]],
+    snap_tmp: Path,
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Row-level merge of a snapshot into the Brain dir's graph store (live or not), through `BrainStore.for_dir`.
+
+    Winning entities get their `.md` written (bundle body, frontmatter rendered from the merged row); losers keep
+    their local files. Bundle `.md` files no snapshot entity owns use the per-file newer-wins rule. Then mirrors
+    are flushed and the external-edit scan runs. Returns None when no store could be opened.
+    """
+    import satz_brain_mapping as bmap
+    from satz_brain import SatzBrain, safe_brain_ref_path
+    from satz_brain_store import BrainStore
+
+    live = _store_brain_for(brain_dir)
+    if live is None:
+        return None
+    live.flush_mirrors(sync=True)
+    store = BrainStore.for_dir(brain_dir)
+    snap_refs = _snapshot_refs(snap_tmp)
+    winners: list[str] = []
+    counts = store.merge_from(snap_tmp, now=now, winners=winners)
+
+    brain_root = brain_dir.resolve()
+    bundle_md: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for rel, meta in (brain_files or {}).items():
+        resolved = _safe_bundle_rel_dest(brain_root, rel)
+        if resolved is None or not isinstance(meta, dict):
+            continue
+        rel_posix, dest = resolved
+        if rel_posix in ("BRAIN.md", "registry.yaml") or dest.suffix.lower() != ".md":
+            continue
+        bundle_md[SatzBrain._ref_key(rel_posix)] = (dest, meta)
+
+    def bundle_bytes(ref: str) -> bytes | None:
+        hit = bundle_md.get(SatzBrain._ref_key(ref)) if ref else None
+        if hit is None:
+            return None
+        try:
+            return base64.b64decode(hit[1].get("b64") or "")
+        except Exception:
+            return None
+
+    files_written = 0
+    files_skipped = 0
+    for slug in winners:
+        row = store.get_entity(slug)
+        ref = str((row or {}).get("ref") or "")
+        dest = safe_brain_ref_path(brain_dir, ref) if ref else None
+        if row is None or dest is None:
+            continue
+        if dest.exists():
+            owner = live._file_owner(live._parse_entity_file(dest)[0])
+            if owner and owner != slug:
+                files_skipped += 1
+                continue
+        snap_ref = snap_refs.get(slug, "")
+        raw = bundle_bytes(snap_ref) if SatzBrain._ref_key(snap_ref) == SatzBrain._ref_key(ref) else None
+        if bmap.internal_meta(row).get("owner") == "notes":
+            # Notes own their file format; write it as exported (the scan never imports notes files).
+            if raw is not None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(dest, raw, private=False)
+                files_written += 1
+            continue
+        body = _split_md(raw)[1] if raw is not None else (store.get_body_head(slug) or f"# {row.get('name') or slug}")
+        fm = bmap.row_to_frontmatter(
+            row, store.get_aliases(slug), store.get_relationships(slug), store.get_events(slug, bmap.EVENTS_IN_FILE)
+        )
+        with store.write(count=False) as tx:
+            live._store_write_md(tx, slug, dest, fm, body)
+        files_written += 1
+
+    owned = {SatzBrain._ref_key(r) for r in snap_refs.values() if r}
+    owned.update(SatzBrain._ref_key(str(r[0])) for r in store.query("SELECT ref FROM entities WHERE ref <> ''"))
+    now_ts = time.time()
+    other_files = 0
+    for key, (dest, meta) in bundle_md.items():
+        if key in owned:
+            continue
+        try:
+            raw = base64.b64decode(meta.get("b64") or "")
+        except Exception:
+            continue
+        if _write_md_if_newer(dest, raw, min(float(meta.get("mtime") or 0.0), now_ts), now_ts):
+            other_files += 1
+    live.flush_mirrors(sync=True)
+    scan = live.scan_external_edits()
+    return {
+        "mode": "merged",
+        "merge": counts,
+        "files_written": files_written,
+        "files_skipped_foreign": files_skipped,
+        "other_files_written": other_files,
+        "scan": scan,
+    }
+
+
+def _merge_brain_directory(
+    brain_dir: Path,
+    brain_files: dict[str, dict[str, Any]],
+    *,
+    is_merge: bool,
+    brain_graph: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Unpacks or merges the Brain part of a bundle; returns counts and codes only.
+
+    Decision table (v0.48 M7, plan v2 §2.7):
+      * snapshot + target with a graph store: row-level `BrainStore.merge_from`, then winners' `.md` files;
+      * snapshot + target without a store and without local Brain data (fresh or replace): mirrors written as
+        before, then the snapshot installed as `brain_graph.sqlite`;
+      * snapshot + legacy target with local Brain data: file merge only (the M3 migration runs at next unlock);
+      * no snapshot (old bundle or `skipped_too_large`): file merge; a store target imports it via the scan.
+    """
+    from satz_brain_store import DB_FILENAME
+
+    snap_tmp = _decode_brain_graph(brain_dir, brain_graph) if brain_graph is not None else None
+    graph_code = "absent" if brain_graph is None else ("invalid" if snap_tmp is None else "used")
+    try:
+        if snap_tmp is not None and (brain_dir / DB_FILENAME).exists():
+            try:
+                res = _merge_brain_snapshot_into_store(brain_dir, brain_files, snap_tmp, now=now)
+            except Exception as exc:  # codes only; fall back to the file merge below
+                res = None
+                graph_code = f"merge_failed:{type(exc).__name__}"
+            if res is not None:
+                return {**res, "brain_graph": graph_code}
+        fresh = not is_merge or not (brain_dir / "registry.yaml").exists()
+        live = _store_brain_for(brain_dir)
+        if live is not None:
+            live.flush_mirrors(sync=True)
+        _merge_brain_directory_files(brain_dir, brain_files, is_merge=is_merge)
+        if snap_tmp is not None and live is None and graph_code == "used":
+            if fresh:
+                try:
+                    res = _install_brain_snapshot(brain_dir, snap_tmp)
+                except Exception as exc:
+                    res = None
+                    graph_code = f"install_failed:{type(exc).__name__}"
+                if res is not None:
+                    return {**res, "brain_graph": graph_code}
+                if graph_code == "used":
+                    graph_code = "install_skipped"
+            else:
+                graph_code = "ignored_legacy_target"
+        live = live or _store_brain_for(brain_dir)
+        scan = live.scan_external_edits() if live is not None else {}
+        return {"mode": "files", "brain_graph": graph_code, "scan": scan}
+    finally:
+        if snap_tmp is not None:
+            _remove_sqlite_files(snap_tmp)
+
+
+def _merge_brain_directory_files(brain_dir: Path, brain_files: dict[str, dict[str, Any]], *, is_merge: bool) -> None:
     """Unpacks or most-recent-wins merges `brain/` Markdown notes and `registry.yaml`, then rebuilds `BRAIN.md`."""
     from satz_brain import SatzBrain, _dump_yaml, _load_yaml, safe_brain_ref_path
 
@@ -1562,7 +1977,7 @@ def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any
                     os.utime(dest, (mtime, mtime))
                 except OSError:
                     pass
-        sb = SatzBrain(brain_dir, locked=False)
+        sb = SatzBrain(brain_dir, locked=False, backend="legacy")
         sb.regenerate_brain_md()
         sb.invalidate_summary_cache()
         return
@@ -1589,28 +2004,12 @@ def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any
             # Regenerated from merged registry below; ignore non-markdown artifacts
             continue
 
-        inc_mtime = min(float(meta.get("mtime") or 0.0), now_ts)
-        inc_ts = min(_frontmatter_epoch(raw_bytes, fallback_mtime=inc_mtime), now_ts)
-        write_file = not dest.exists()
-        if dest.exists():
-            try:
-                loc_bytes = dest.read_bytes()
-                loc_ts = _frontmatter_epoch(loc_bytes, fallback_mtime=dest.stat().st_mtime)
-                if inc_ts > loc_ts:
-                    write_file = True
-            except OSError:
-                write_file = True
-        if write_file:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(dest, raw_bytes, private=False)
-            if inc_mtime > 0.0:
-                try:
-                    os.utime(dest, (inc_mtime, inc_mtime))
-                except OSError:
-                    pass
+        # Second precision via `$updated` when both files carry it; day precision only for bare `updated:` dates.
+        _write_md_if_newer(dest, raw_bytes, min(float(meta.get("mtime") or 0.0), now_ts), now_ts)
 
-    # Merge registry.yaml entities by newer `updated`/`created` timestamp
-    sb = SatzBrain(brain_dir, locked=False)
+    # Merge registry.yaml entities by newer `updated`/`created` timestamp (ISO with time, second precision).
+    # Without a `brain_graph` snapshot, a store-backed Brain on this dir imports the result through the scan.
+    sb = SatzBrain(brain_dir, locked=False, backend="legacy")
     loc_reg = sb._load_registry(copy_for_write=True)
     if incoming_reg and isinstance(incoming_reg.get("entities"), dict):
         loc_entities: dict[str, Any] = dict(loc_reg.get("entities") or {})
@@ -1631,7 +2030,7 @@ def _merge_brain_directory(brain_dir: Path, brain_files: dict[str, dict[str, Any
                 _to_epoch(loc_entry.get("updated")),
                 _to_epoch(loc_entry.get("created")),
             )
-            if inc_ets > loc_ets:
+            if int(inc_ets) > int(loc_ets):
                 loc_entities[slug] = inc_entry
         loc_reg["entities"] = loc_entities
         sb._save_registry(loc_reg)
@@ -1664,7 +2063,13 @@ def export_profile_bundle(
     vault_never_save = list(v2_payload.get("never_save") or [])
     pid = str(target_meta["id"])
     pdir = runtime.passwords.get_profile_dir(pid)
-    brain_files = _read_dir_files(pdir / "brain")
+    # v0.48 M7: a graph store flushes registry.yaml/BRAIN.md, then adds a vector-free `brain_graph` snapshot member;
+    # the live database files, backups, migration state and lock are never packed. Old importers read only the
+    # registry.yaml + `.md` mirrors and ignore the extra member.
+    brain_pack = _collect_brain_bundle(pdir / "brain")
+    brain_files = brain_pack["files"]
+    brain_graph = brain_pack["graph"]
+    brain_graph_status = str(brain_pack["graph_status"])
 
     max_ts = max(
         _to_epoch(target_meta.get("updated_at")),
@@ -1767,7 +2172,16 @@ def export_profile_bundle(
     }
     if avatar_entry:
         bundle_obj["avatar"] = avatar_entry
+    if brain_graph is not None:
+        bundle_obj[BRAIN_GRAPH_MEMBER] = brain_graph
+    bundle_obj["meta"] = {BRAIN_GRAPH_MEMBER: brain_graph_status}
     payload_bytes = json.dumps(bundle_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(payload_bytes) > MAX_EXPORT_DECOMPRESS_BYTES and brain_graph is not None:
+        # The importer caps the decompressed payload; drop the snapshot (the mirrors still carry the data).
+        bundle_obj.pop(BRAIN_GRAPH_MEMBER, None)
+        brain_graph_status = "skipped_too_large"
+        bundle_obj["meta"] = {BRAIN_GRAPH_MEMBER: brain_graph_status}
+        payload_bytes = json.dumps(bundle_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     enc_bytes, recovery_code, secret_kind = encrypt_portable_bundle_v2(
         payload_bytes,
         passphrase=passphrase,
@@ -1784,6 +2198,8 @@ def export_profile_bundle(
         "bundle_version": 2,
         "format": PORTABLE_BUNDLE_V2_FORMAT,
         "secret_kind": secret_kind,
+        "brain_graph": brain_graph_status,
+        "brain_files_skipped_too_large": int(brain_pack["files_skipped_too_large"]),
     }
     if recovery_code:
         out["recovery_code"] = recovery_code
@@ -1874,7 +2290,8 @@ def import_profile_bundle(
 
     # 1. Unpack / merge Brain directory
     brain_files = bundle_obj.get("brain_files") if isinstance(bundle_obj.get("brain_files"), dict) else {}
-    _merge_brain_directory(pdir / "brain", brain_files, is_merge=is_merge)
+    brain_graph = bundle_obj.get(BRAIN_GRAPH_MEMBER) if isinstance(bundle_obj.get(BRAIN_GRAPH_MEMBER), dict) else None
+    brain_import = _merge_brain_directory(pdir / "brain", brain_files, is_merge=is_merge, brain_graph=brain_graph)
 
     # 2. Unpack / merge planck_store.sqlite
     planck_snap = bundle_obj.get("planck_store") if isinstance(bundle_obj.get("planck_store"), dict) else {}
@@ -1946,6 +2363,7 @@ def import_profile_bundle(
     return {
         **res,
         "avatar_action": avatar_action,
+        "brain_import": brain_import,
         "import_action": prepared["action"],
         "imported_profile_id": pid,
         "imported_profile_uuid": prepared["uuid"],

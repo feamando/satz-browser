@@ -2336,12 +2336,16 @@ class SatzNewsEngine:
             synced += 1
         return synced
 
-    def _get_news_encoder_and_tag(self) -> tuple[Any, str]:
+    def _get_news_encoder_and_tag(self, *, nonblocking: bool = False) -> tuple[Any, str]:
+        """Background jobs may load the encoder; request paths pass `nonblocking=True` (v0.48 M0, plan v2 R2)."""
         brain = getattr(self.runtime, "brain", None)
         if brain is None or not callable(getattr(brain, "_get_encoder", None)):
             return None, ""
         try:
-            enc = brain._get_encoder()
+            if nonblocking and callable(getattr(brain, "encoder_if_ready", None)):
+                enc = brain.encoder_if_ready()
+            else:
+                enc = brain._get_encoder()
         except Exception:
             return None, ""
         if enc is None:
@@ -3998,7 +4002,7 @@ class SatzNewsEngine:
         # Ensure FTS + recent embeddings are populated even when tests/tools wrote articles directly to SQLite.
         need_fts_sync = False
         need_emb_sync = False
-        enc, enc_tag = self._get_news_encoder_and_tag()
+        enc, enc_tag = self._get_news_encoder_and_tag(nonblocking=True)
         with self.runtime.store_lock:
             db = self.runtime.store.db
             tot_arts = int(db.execute("SELECT COUNT(*) FROM satz_news_articles").fetchone()[0] or 0)

@@ -1,0 +1,34 @@
+{
+  "test_values": "{TEST_IBAN} is replaced in code by the documented example IBAN (kept out of this file for the repo security scan).",
+  "description": "Synthetic labelled notes for Brain Connections calibration (v0.48 M8). Notes in the same group are related; different groups and the 'noise' group are not. No real personal data.",
+  "notes": [
+    {"id": "trip1", "group": "lisbon_trip", "tags": ["travel"], "title": "Lisbon trip plan", "text": "Flights to Lisbon on the 14th, hotel in Alfama for four nights, day trip to Sintra."},
+    {"id": "trip2", "group": "lisbon_trip", "tags": [], "title": "Lisbon restaurants", "text": "Places to eat in Lisbon: a seafood tasca near Alfama, pasteis de nata in Belem, dinner in Bairro Alto."},
+    {"id": "trip3", "group": "lisbon_trip", "tags": ["travel"], "title": "Packing list for Portugal", "text": "Packing for the Lisbon trip: walking shoes, light jacket, adapter, sunscreen for Sintra hikes."},
+    {"id": "trip4", "group": "lisbon_trip", "tags": [], "title": "Sintra day trip", "text": "Train from Rossio to Sintra, Pena Palace tickets, Quinta da Regaleira in the afternoon."},
+
+    {"id": "mov1", "group": "movies", "tags": ["movies"], "title": "Movies to Watch", "text": "Movies to watch this winter: Dune, Arrival, Heat, Alien, Gattaca."},
+    {"id": "mov2", "group": "movies", "tags": [], "title": "Film night ideas", "text": "Film night with friends: science fiction double feature, maybe Arrival and Blade Runner."},
+    {"id": "mov3", "group": "movies", "tags": ["movies"], "title": "Director retrospective", "text": "Denis Villeneuve films in order: Incendies, Prisoners, Arrival, Blade Runner 2049, Dune."},
+
+    {"id": "bud1", "group": "budget", "tags": ["finance"], "title": "Monthly budget", "text": "Rent, groceries, transport and savings for this month; cut subscriptions to stay on budget."},
+    {"id": "bud2", "group": "budget", "tags": [], "title": "Savings goals", "text": "Saving for an emergency fund and a new laptop; move a fixed amount to savings each payday."},
+    {"id": "bud3", "group": "budget", "tags": ["finance"], "title": "Subscriptions to cancel", "text": "Review streaming and app subscriptions; cancel the ones not used to lower monthly costs."},
+
+    {"id": "run1", "group": "running", "tags": ["fitness"], "title": "Half marathon training", "text": "Twelve week half marathon plan: long run on Sundays, intervals on Tuesdays, easy runs in between."},
+    {"id": "run2", "group": "running", "tags": [], "title": "Running shoes", "text": "Compare running shoes for long distance training; need more cushioning for the half marathon."},
+    {"id": "run3", "group": "running", "tags": ["fitness"], "title": "Race day checklist", "text": "Race day: bib number, energy gels, warm up jog, pacing plan for the first five kilometres."},
+
+    {"id": "work1", "group": "launch", "tags": ["work"], "title": "Product launch timeline", "text": "Launch timeline: beta in March, marketing site in April, press briefing before the public launch."},
+    {"id": "work2", "group": "launch", "tags": [], "title": "Launch press briefing", "text": "Prepare the press briefing for the product launch: key messages, demo script, customer quotes."},
+    {"id": "work3", "group": "launch", "tags": ["work"], "title": "Beta feedback", "text": "Beta users asked for faster onboarding and an export option before the public product launch."},
+
+    {"id": "rec1", "group": "cooking", "tags": ["recipes"], "title": "Pasta recipes", "text": "Weeknight pasta: garlic and olive oil, tomato and basil, lemon ricotta with spinach."},
+    {"id": "rec2", "group": "cooking", "tags": [], "title": "Sunday dinner menu", "text": "Sunday dinner: roast vegetables, fresh pasta with tomato sauce, lemon tart for dessert."},
+
+    {"id": "num1", "group": "noise", "tags": [], "title": "Reference codes", "text": "Codes: 4471 9932 1180 7765 2231 0098 7712 6654 1029"},
+    {"id": "num2", "group": "noise", "tags": [], "title": "Locker numbers", "text": "17 42 99 103 7 65 88 12 4 31 70 2"},
+    {"id": "pass1", "group": "sensitive", "tags": ["travel"], "title": "Passports", "text": "Passport numbers for the trip:\nAnna C01X00T47\nBen X1234567\nCarl L898902C3"},
+    {"id": "iban1", "group": "sensitive", "tags": ["finance"], "title": "Bank details", "text": "Rent transfer IBAN {TEST_IBAN} every month."}
+  ]
+}

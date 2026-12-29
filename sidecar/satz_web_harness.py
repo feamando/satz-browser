@@ -4148,7 +4148,7 @@ class WebSearchSessionHarness:
             return {"ok": False, "error": str(exc)}
 
         ent_out: list[dict[str, Any]] = []
-        for ent in (res.get("entities") or [])[:5]:
+        for ent in [e for e in (res.get("entities") or []) if not self._entity_withheld(e)][:5]:
             b_tag = self.register_brain_source(ent)
             ent_out.append(
                 {
@@ -4200,6 +4200,9 @@ class WebSearchSessionHarness:
             return {"ok": False, "error": str(exc)}
         if not rec:
             return {"ok": False, "error": f"Brain entity '{raw_slug}' not found."}
+        if self._entity_withheld(rec):
+            self.withheld_private_count = int(getattr(self, "withheld_private_count", 0)) + 1
+            return {"ok": False, "withheld": True, "error": "This Brain entry is private and is not shared with the assistant."}
 
         b_tag = self.register_brain_source(rec)
         self.mark_private_context("brain")
@@ -4214,6 +4217,27 @@ class WebSearchSessionHarness:
             "relationships": rec.get("relationships") or [],
             "body_md": neutralize_brain_directives_in_source(str(rec.get("body_md") or ""))[:6000],
         }
+
+    def _note_withheld(self, note_id: str) -> bool:
+        notes = getattr(self.runtime, "notes", None)
+        fn = getattr(notes, "note_withheld_from_cloud", None)
+        try:
+            return bool(callable(fn) and note_id and fn(note_id))
+        except Exception:
+            return True
+
+    def _entity_withheld(self, ent: dict[str, Any]) -> bool:
+        brain = getattr(self.runtime, "brain", None)
+        if brain is None:
+            return False
+        try:
+            from satz_brain import entity_withheld
+
+            attrs = ent.get("attributes") if isinstance(ent.get("attributes"), dict) else {}
+            text = f"{ent.get('name') or ''} {ent.get('summary') or ''} {json.dumps(attrs, ensure_ascii=False, default=str)} {str(ent.get('body') or '')[:4000]}"
+            return entity_withheld(attrs, text, str(ent.get("slug") or ""), brain.entity_text_is_sensitive)
+        except Exception:
+            return True
 
     def execute_search_notes(self, query: str = "", mode: str = "", days: int | None = None) -> dict[str, Any]:
         """Searches local Notes & transcripts and registers matching notes for `[n]` citations."""
@@ -4246,6 +4270,10 @@ class WebSearchSessionHarness:
             except Exception:
                 pass
 
+        # v0.48 M6 (plan v2 §2.6): private and sensitive notes are never returned to the model by a tool.
+        kept_rows = [n for n in notes_rows if not self._note_withheld(str(n.get("note_id") or ""))]
+        self.withheld_private_count = int(getattr(self, "withheld_private_count", 0)) + (len(notes_rows) - len(kept_rows))
+        notes_rows = kept_rows
         out_notes: list[dict[str, Any]] = []
         for row in notes_rows[:6]:
             nid = str(row.get("note_id") or "")
@@ -4330,6 +4358,9 @@ class WebSearchSessionHarness:
             return {"ok": False, "error": str(exc)}
         if not det:
             return {"ok": False, "error": f"Note '{nid}' not found."}
+        if self._note_withheld(nid) or det.get("private"):
+            self.withheld_private_count = int(getattr(self, "withheld_private_count", 0)) + 1
+            return {"ok": False, "withheld": True, "error": "This note is private and is not shared with the assistant."}
 
         title = str(det.get("title") or det.get("slug") or nid).strip()
         summ = neutralize_brain_directives_in_source(str(det.get("summary") or "")).strip()

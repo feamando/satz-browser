@@ -268,6 +268,16 @@ class NotesAssistManager:
 
         eff_model, is_cloud = self._resolve_model(requested_model=model_id, use_cloud=use_cloud)
         detail, sources = self._gather_context(action=eff_action, note_id=note_id, prompt=prompt)
+        if is_cloud:
+            # v0.48 M6 (plan v2 §2.6): private and sensitive notes never go to a cloud model.
+            if detail and self.notes.note_withheld_from_cloud(str(detail.get("note_id") or "")):
+                raise PermissionError("private_note_cloud")
+            sources = [
+                s for s in sources
+                if not (s.get("note_id") and self.notes.note_withheld_from_cloud(str(s.get("note_id"))))
+            ]
+            for i, s in enumerate(sources, start=1):
+                s["index"] = i
         outgoing_text = self._build_outgoing_prompt(
             action=eff_action,
             detail=detail,

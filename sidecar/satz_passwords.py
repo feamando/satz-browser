@@ -2792,6 +2792,14 @@ class ProfilePasswordManager:
             if was_active:
                 self._notify_profile_change()
             if raw_pdir.exists():
+                # v0.48 (plan v2 R13): close the Brain graph store first; on Windows open SQLite, -wal and -shm
+                # handles make rmtree fail and leave a half-deleted profile.
+                try:
+                    import satz_brain_store
+
+                    satz_brain_store.BrainStore.close_dir(resolved_pdir / "brain")
+                except Exception:
+                    pass
                 shutil.rmtree(resolved_pdir)
             res["deleted_profile_id"] = clean_pid
             res["deleted_data_removed"] = not raw_pdir.exists()

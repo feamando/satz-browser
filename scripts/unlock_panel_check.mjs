@@ -231,6 +231,14 @@ try {
   assert.deepEqual(ev("mail", "running", "repairing_calendar").map((u) => u.id), ["mail"]);
   assert.deepEqual(ev("drives", "running").map((u) => u.id), ["drives"]);
   assert.deepEqual(ev("unknown", "running"), []);
+  // v0.48: the one-time Brain upgrade streams counts into the required Brain row and never finishes it on its own.
+  const upg = m.unlockStreamEventUpdates({ step: "brain_upgrade", status: "running", detail: "brain_upgrade", count: 1240, total: 1686 });
+  assert.equal(upg.length, 1);
+  assert.equal(upg[0].id, "brain");
+  assert.equal(upg[0].status, "running");
+  assert.match(upg[0].detail, /1.?240 of 1.?686/);
+  assert.equal(upg[0].headline, "Upgrading your Brain (one time)");
+  assert.equal(upg[0].storeDone, undefined);
 
   const up = (id, status, detail, at, extra = {}) => {
     steps = m.applyUnlockStepUpdate(steps, { id, status, detail, ...extra }, at).steps;

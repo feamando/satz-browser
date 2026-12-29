@@ -138,6 +138,8 @@ import {
   sidecarContinueSkill,
   sidecarCreateProfile,
   sidecarDeleteBrainEntity,
+  sidecarSetBrainEntityPrivacy,
+  sidecarAckBrainNotice,
   sidecarDeleteEval,
   sidecarDeletePassage,
   sidecarDeletePassword,
@@ -464,7 +466,7 @@ import {
   resetHistoryViewForLock,
 } from "./history_view";
 import { buildEngineSearchUrl, isHistoryV1Enabled, isSearchLikeAddressInput, rankCommandBarRoutes } from "./state";
-import type { HistoryQueryRoute, NavSource } from "./types";
+import type { HistoryQueryRoute, NavSource, SidecarHealth } from "./types";
 import {
   renderPasswordSaveBar,
   renderTabStrip,
@@ -1060,6 +1062,44 @@ function checkUnlockHandoff(): void {
   if (run.graceTimer) window.clearTimeout(run.graceTimer);
   run.graceTimer = null;
   run.waiters.splice(0).forEach((w) => w());
+  // v0.48: a Brain upgrade that rolled back during this unlock is announced after hand-off (toasts are off while locked).
+  window.setTimeout(() => void maybeShowBrainUpgradeNotice(), 1500);
+}
+
+let brainUpgradeNoticeShown = false;
+
+/** Shows "Brain upgrade will retry next time" once per app session, with a "Report a problem" action. */
+async function maybeShowBrainUpgradeNotice(): Promise<void> {
+  if (brainUpgradeNoticeShown || isAppLocked()) return;
+  let health: SidecarHealth | null = null;
+  try {
+    health = await sidecarFetchHealth();
+  } catch {
+    return;
+  }
+  if (!health?.brain?.migration?.notice_pending) return;
+  const host = document.getElementById("region-toast");
+  if (!host) return;
+  brainUpgradeNoticeShown = true;
+  const toast = document.createElement("div");
+  toast.className = "toast";
+  toast.setAttribute("role", "status");
+  const text = document.createElement("span");
+  text.textContent = t("brain.notice_upgrade_retry");
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn--s";
+  btn.textContent = t("brain.notice_report");
+  btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toast.remove();
+    openFeedbackDialog({ kind: "bug", subject: t("brain.notice_upgrade_retry"), includeTelemetry: true });
+  });
+  toast.append(text, " ", btn);
+  toast.addEventListener("click", () => toast.remove());
+  host.appendChild(toast);
+  window.setTimeout(() => toast.remove(), 12000);
+  void sidecarAckBrainNotice();
 }
 
 /** Resolves when the hand-off rule fires (or the run is gone). */
@@ -8066,6 +8106,16 @@ function renderBrainViewBlock(viewport: HTMLElement): void {
         }
         renderViewportRegion();
       },
+      onSetBrainEntityPrivacy: async (slug, change) => {
+        const res = await sidecarSetBrainEntityPrivacy(slug, change);
+        if (!res.ok) showAppToast(t("brain.privacy_failed"), "danger");
+        const kb = await sidecarFetchKnowledge();
+        if (kb) state.knowledge = kb;
+        if (state.brainSearchQuery) {
+          state.brainSearchResults = await sidecarSearchBrain(state.brainSearchQuery);
+        }
+        renderViewportRegion();
+      },
       onDeleteBrainEntity: async (slug) => {
         await sidecarDeleteBrainEntity(slug);
         const kb = await sidecarFetchKnowledge();
@@ -8318,6 +8368,16 @@ function getKnowledgeActions(): KnowledgeActions {
         await sidecarDeletePassage(passageId);
         const kb = await sidecarFetchKnowledge();
         if (kb) state.knowledge = kb;
+        renderViewportRegion();
+      },
+      onSetBrainEntityPrivacy: async (slug, change) => {
+        const res = await sidecarSetBrainEntityPrivacy(slug, change);
+        if (!res.ok) showAppToast(t("brain.privacy_failed"), "danger");
+        const kb = await sidecarFetchKnowledge();
+        if (kb) state.knowledge = kb;
+        if (state.brainSearchQuery) {
+          state.brainSearchResults = await sidecarSearchBrain(state.brainSearchQuery);
+        }
         renderViewportRegion();
       },
       onDeleteBrainEntity: async (slug) => {

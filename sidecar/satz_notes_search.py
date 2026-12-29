@@ -355,7 +355,7 @@ class NotesSearchManager:
         allow_encode = counts["all"] <= 250
         if brain is not None and not getattr(brain, "locked", True):
             try:
-                enc = brain._get_encoder() if hasattr(brain, "_get_encoder") else None
+                enc = brain.encoder_if_ready() if hasattr(brain, "encoder_if_ready") else None
                 if enc is not None:
                     q_vec_arr = encode_texts_normalized(enc, [clean_q])
                     if q_vec_arr is not None and len(q_vec_arr) > 0:

@@ -762,6 +762,35 @@ class SatzTelemetryManager:
         if isinstance(env_info.get("roles"), dict) and env_info["roles"]:
             role_pairs = ", ".join(f"{k}={v}" for k, v in list(env_info["roles"].items())[:8])
             lines.append(f"Model roles: {role_pairs}")
+        # v0.48 M0: Brain and lock diagnostics (counts, states and route labels only).
+        brain_meta = env_info.get("brain")
+        if isinstance(brain_meta, dict) and brain_meta:
+            enc = brain_meta.get("encoder") if isinstance(brain_meta.get("encoder"), dict) else {}
+            withheld = brain_meta.get("sensitive_withheld") if isinstance(brain_meta.get("sensitive_withheld"), dict) else {}
+            lines.append(
+                f"Brain: backend={brain_meta.get('backend') or 'legacy'} | encoder={enc.get('state') or 'unknown'}"
+                f"/{enc.get('kind') or '-'} load_ms={enc.get('load_ms')} | sensitive withheld: "
+                f"notes={int(withheld.get('notes') or 0)} brain_context={int(withheld.get('brain_context') or 0)}"
+            )
+            mbl = brain_meta.get("mail_brain_link") if isinstance(brain_meta.get("mail_brain_link"), dict) else {}
+            if mbl and int(mbl.get("messages") or 0) > 0:
+                lines.append(
+                    f"Mail brain_link: messages={mbl.get('messages')} upserts/msg={mbl.get('upserts_per_message')} "
+                    f"upsert_avg_ms={mbl.get('upsert_ms_avg')} upsert_max_ms={mbl.get('upsert_ms_max')}"
+                )
+            overruns = brain_meta.get("mail_budget_overrun_steps")
+            if isinstance(overruns, dict) and overruns:
+                lines.append("Mail budget overruns by slowest step: " + ", ".join(f"{k}={v}" for k, v in list(overruns.items())[:8]))
+            for row in (brain_meta.get("locks") or [])[:5]:
+                if isinstance(row, dict):
+                    holders = ",".join(f"{k}:{v}" for k, v in (row.get("slow_holders") or {}).items())
+                    lines.append(
+                        f"Lock wait: {row.get('lock')} {row.get('label')} n={row.get('count')} "
+                        f"p95={row.get('wait_p95_ms')}ms max={row.get('wait_max_ms')}ms holders={holders or '-'}"
+                    )
+            viol = brain_meta.get("guard_violations")
+            if isinstance(viol, dict) and viol:
+                lines.append("Slow work under store_lock: " + ", ".join(f"{k}={v}" for k, v in list(viol.items())[:8]))
 
         lines.append("")
         lines.append(f"--- Recent Events Leading Up To Report ({len(timeline)}) ---")

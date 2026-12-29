@@ -1409,6 +1409,65 @@ export async function sidecarDeleteBrainEntity(slug: string): Promise<void> {
   }
 }
 
+/** v0.48: Brain entity privacy controls (private toggle, "Not sensitive" override). */
+export async function sidecarSetBrainEntityPrivacy(
+  slug: string,
+  change: { private?: boolean; not_sensitive?: boolean }
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await sidecarFetch("/brain/entity/privacy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug, ...change }),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export interface BrainUpgradeStatus {
+  ok: boolean;
+  backend?: string;
+  graph_store_enabled?: boolean;
+  migration?: {
+    state?: string;
+    migrated_at?: number | null;
+    last_outcome?: string;
+    failed_check?: string;
+    notice_pending?: boolean;
+    backups?: number;
+  };
+  store?: Record<string, unknown>;
+  error?: string;
+}
+
+export async function sidecarFetchBrainUpgradeStatus(): Promise<BrainUpgradeStatus> {
+  try {
+    const res = await sidecarFetch("/brain/upgrade/status");
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+async function postBrainUpgrade(path: string, body: Record<string, unknown> = {}): Promise<BrainUpgradeStatus & Record<string, unknown>> {
+  try {
+    const res = await sidecarFetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export const sidecarRetryBrainUpgrade = () => postBrainUpgrade("/brain/upgrade/retry");
+export const sidecarRestorePreviousBrain = () => postBrainUpgrade("/brain/upgrade/restore", { confirm: true });
+export const sidecarAckBrainNotice = () => postBrainUpgrade("/brain/notice/ack");
+
 export async function sidecarSetDomainTrust(
   domain: string,
   personalScore: number | null
@@ -7142,6 +7201,7 @@ export async function sidecarSaveNoteV2(payload: {
   conversation_id?: string;
   pinned?: boolean;
   chat_pinned?: boolean;
+  private?: boolean;
 }): Promise<{ ok: boolean; note?: NoteDetail; error?: string }> {
   try {
     const res = await sidecarFetch("/notes/v2/save", {
@@ -7643,6 +7703,8 @@ export async function sidecarFetchNoteConnections(
   ok: boolean;
   backlinks: Array<{ note_id: string; slug: string; title: string; anchor: string; kind: string }>;
   related: Array<{ note_id: string; slug: string; title: string; kind: string; score: number }>;
+  /** v0.48: "private" or "sensitive" when connections are switched off for this note. */
+  related_suppressed?: string;
   error?: string;
 }> {
   try {

@@ -959,6 +959,26 @@ export interface SidecarHealth {
   watch_badges?: string[];
   model_config?: ModelManagementConfig;
   digest_revision?: string;
+  /** v0.48: Brain store diagnostics (counts and states only). */
+  brain?: SidecarBrainHealth;
+}
+
+export interface SidecarBrainHealth {
+  backend?: "legacy" | "store" | string;
+  graph_store_enabled?: boolean;
+  encoder?: { state?: string; kind?: string; load_ms?: number | null };
+  migration?: {
+    state?: "none" | "done" | "failed_will_retry" | "stopped" | "unknown" | string;
+    migrated_at?: number | null;
+    last_outcome?: string;
+    failed_check?: string;
+    notice_pending?: boolean;
+    backups?: number;
+  };
+  store?: { entities?: number; relationships?: number; journal_mode?: string } & Record<string, unknown>;
+  vectors?: { total?: number; ready?: number };
+  last_audit?: Record<string, unknown>;
+  sensitive_withheld?: { notes?: number; brain_context?: number };
 }
 
 export interface MailPreset {
@@ -1136,6 +1156,8 @@ export interface BrainEntityItem {
   body?: string;
   attributes: Record<string, unknown>;
   updated: string;
+  /** v0.48: local detection found ID, passport, card, IBAN, secret or password patterns (no content). */
+  sensitive?: boolean;
 }
 
 export interface BrainSearchResponse {
@@ -2489,6 +2511,10 @@ export interface NoteSummary {
   word_count: number;
   pinned: boolean;
   chat_pinned?: boolean;
+  /** v0.48: set by the user; private notes never reach cloud models, chat tools or Brain Connections. */
+  private?: boolean;
+  /** v0.48: comma-separated reason codes from local detection (passport, iban, ...); never the matched text. */
+  sensitive_reasons?: string;
   created_at: number;
   updated_at: number;
   created_iso: string;

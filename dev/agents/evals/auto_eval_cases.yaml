@@ -240,3 +240,21 @@ cases:
   category: policy_or_guard
   check_type: security_audit
   count: 1
+- id: auto-err-1d1bbe4f
+  captured_at: '2026-12-28T09:58:35Z'
+  source_event: stop_error
+  category: edit_or_path_retry
+  check_type: runtime_regression
+  count: 1
+- id: auto-err-ac725f51
+  captured_at: '2026-12-28T15:40:59Z'
+  source_event: pre_tool_deny
+  category: policy_or_guard
+  check_type: security_audit
+  count: 1
+- id: auto-err-db7befb2
+  captured_at: '2026-12-28T15:40:59Z'
+  source_event: pre_tool_deny
+  category: policy_or_guard
+  check_type: security_audit
+  count: 1

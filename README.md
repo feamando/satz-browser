@@ -156,7 +156,7 @@ Everything runs on your machine. No account and no cloud key are required, and n
 | **Local sidecar** (`127.0.0.1`) | Per-launch CSPRNG `X-Satz-Token`, strict `Host` and `Origin` allowlists. |
 | **Vault & exports** | `vault.enc` binds your PIN to an OS-keychain device key (AES-256-GCM, HKDF-SHA256 over Argon2id). `.satzprofile` exports use a standalone PIN-derived key with no plaintext headers. Wrong-PIN lockout, inactivity and sleep lock, Touch ID / Windows Hello re-unlock. |
 | **Zero-secret boundary** | API keys and app passwords are staged in RAM only, wiped on lock or profile switch, and never written to chat history, logs, or prompts. |
-| **Private by default** | Names, emails, and booking codes from your Brain are scrubbed before any external web query. Telemetry stays local unless you opt in, and is scrubbed of tokens, emails, IBANs, and home paths. |
+| **Private by default** | Notes and Brain entries with passport, ID, IBAN, card or password details, and anything you mark Private, never go to cloud models, chat tools or Brain Connections. Names, emails, and booking codes from your Brain are scrubbed before any external web query. Telemetry stays local unless you opt in, and is scrubbed of tokens, emails, IBANs, and home paths. |
 | **Safe fetching** | Dynamic feed discovery only reaches public hosts: private, loopback, link-local, and metadata addresses are blocked, DNS is checked fail-closed, and every redirect is re-validated. |
 | **30% personal trust cap** | `effective = 0.7 × system + 0.3 × personal`, with a counterfactual system-only view and divergence badges. |
 | **Read / act separation** | Untrusted page, email, and drive text never authorizes mutations. Sends, unsubscribes, and deletions need single-use confirmation. |
@@ -168,7 +168,7 @@ Everything runs on your machine. No account and no cloud key are required, and n
 
 - **Shell:** Tauri v2 with native webviews (WKWebView on macOS, WebView2 on Windows), a Rust core, and a TypeScript frontend on a tokenized design system (light / dark / system themes, floating or flush layouts).
 - **AI sidecar:** a bundled, relocatable Python runtime serving Planck 3.0 (sharded weights under 90 MB per file, no Git LFS), local LLMs, a DistilBERT mail classifier, and a bounded multi-step web + tool harness with adaptive effort routing across five tiers.
-- **Storage:** per-profile SQLite stores with FTS5 and quantized Planck13 embeddings for hybrid search across mail, news, and your Brain. The Brain itself is human-readable Markdown plus a registry you can open in any editor.
+- **Storage:** per-profile SQLite stores with FTS5 and quantized Planck13 embeddings for hybrid search across mail, news, and your Brain. The Brain is a local graph database (typed relationships, history, saved search vectors) with every entry mirrored as human-readable Markdown you can open in any editor. Existing Brains upgrade automatically once, at unlock, with a backup.
 - **Engineering hub:** [`dev/`](dev/README.md) holds architecture docs, versioned plans, release notes, agent instructions, hooks, skills, evals, and a searchable Dev Brain index of the project itself.
 
 ```text

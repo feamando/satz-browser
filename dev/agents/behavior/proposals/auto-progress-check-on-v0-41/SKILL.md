@@ -6,7 +6,7 @@ description: >-
 
 # Synthesized Workflow: `auto-progress-check-on-v0-41`
 
-- **Captured:** 2026-12-28T06:35:46Z
+- **Captured:** 2026-12-29T01:27:51Z
 - **Evidence Count:** 18 prompt(s) across 1 session(s)
 - **Status:** Proposal (Pending Review)
 

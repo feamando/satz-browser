@@ -695,8 +695,8 @@ def sanitize_text_for_eval(
         if brain is not None and not getattr(brain, "locked", True):
             try:
                 with brain.lock:
-                    reg = brain._load_registry()
-                for _slug, meta in (reg.get("entities") or {}).items():
+                    brain_entries = list(brain.iter_entities(type=["account", "person"]))
+                for meta in brain_entries:
                     etype = str(meta.get("$type") or "").lower()
                     attrs = meta.get("attributes") or {}
                     if etype == "account":
