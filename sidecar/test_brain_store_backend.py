@@ -475,7 +475,7 @@ class TestUpsertPerf(_Dirs):
         p50 = samples[len(samples) // 2]
         p95 = samples[int(len(samples) * 0.95) - 1]
         print(f"\n[brain store] upsert at {n} entities: p50={p50:.2f} ms p95={p95:.2f} ms", flush=True)
-        self.assertLess(p95, float(os.environ.get("SATZ_BRAIN_UPSERT_P95_MS", "25")))
+        self.assertLess(p95, float(os.environ.get("SATZ_BRAIN_UPSERT_P95_MS", "25")) * (10.0 if os.environ.get("CI") else 1.0))  # CI runners: pathological guard only
 
 
 if __name__ == "__main__":

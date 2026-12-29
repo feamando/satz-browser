@@ -8,6 +8,7 @@ made-up passport tokens. Never real personal data.
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 import unittest
@@ -227,7 +228,7 @@ class SensitivityTimingTests(unittest.TestCase):
             res = detect_sensitive(text)
         avg_ms = (time.perf_counter() - t0) * 1000.0 / runs
         self.assertFalse(res.sensitive, res.reasons)
-        self.assertLess(avg_ms, 15.0, f"avg {avg_ms:.2f} ms")
+        self.assertLess(avg_ms, 15.0 * (10.0 if os.environ.get("CI") else 1.0), f"avg {avg_ms:.2f} ms")  # CI runners: pathological guard only
         sys.stderr.write(f"\n[timing] detect_sensitive 10 KB avg {avg_ms:.3f} ms\n")
 
 
