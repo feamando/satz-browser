@@ -140,3 +140,11 @@ The notes list p95 meets the plan's 300 ms target with little margin; the remain
 
 ### Process notes
 - Project hooks now call `"$CLAUDE_PROJECT_DIR/dev/agents/hooks/hook_runner.mjs"`; relative paths failed whenever a tool's working directory moved into `sidecar/` (postmortem `err-hooks-relative-path-cwd`).
+
+### Windows fixes after the first `v0.7.13` tag (2026-12-29)
+The first `v0.7.13` tag's Windows CI failed and the release was not published (`publish-release` skipped):
+- **Every migration rolled back on Windows** (`exception:OSError`): the commit step fsynced a read-only descriptor (EBADF on Windows). Now fsync uses a writable handle and the rename retries briefly.
+- **`.migrating` left behind after a failed build on Windows:** `_build` did not close its store when it raised; it now always closes before the cleanup.
+- **Server-busy 503 lost on Windows** (`WinError 10053`): the busy path now half-closes and drains the client's request before closing.
+- **Dev Brain index** listed the untracked `docs/design/mobile/index.html`; re-indexed without the other session's mobile files.
+- Regression test `test_windows_semantics_fsync_needs_write_handle_and_failed_build_closes_store` simulates the Windows fsync rule; it fails on the old code and passes on the fix. Postmortem `err-windows-migration-fsync-and-leak`.

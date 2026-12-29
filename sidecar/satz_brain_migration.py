@@ -224,6 +224,27 @@ def needs_migration(brain_dir: Path) -> bool:
 # ---------- legacy reading ----------
 
 
+def _fsync_path(path: Path) -> None:
+    """Flushes a closed file to disk before the commit rename. Windows needs a writable handle for fsync."""
+    try:
+        with open(path, "r+b") as fh:
+            os.fsync(fh.fileno())
+    except OSError:
+        pass  # durability best effort; the rename below is still atomic
+
+
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 10) -> None:
+    """os.replace with short retries: on Windows an antivirus or indexer can hold a new file for a moment."""
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(0.05 * (i + 1))
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -435,6 +456,33 @@ def _build(
     from satz_brain_mapping import RESERVED_INTERNAL
 
     store = bstore.BrainStore(brain_dir, db_path=target, journal_mode="delete")
+    try:
+        return _build_into(store, brain_dir, legacy, progress=progress, should_abort=should_abort, counts=counts,
+                           detect_sensitive=detect_sensitive, safe_brain_ref_path=safe_brain_ref_path,
+                           reserved_internal=RESERVED_INTERNAL, legacy_to_row=legacy_to_row)
+    except BaseException:
+        # Close before the caller deletes `.migrating`: Windows cannot delete a file with an open handle.
+        try:
+            store.close()
+        except Exception:
+            pass
+        raise
+
+
+def _build_into(
+    store: bstore.BrainStore,
+    brain_dir: Path,
+    legacy: list[tuple[str, dict[str, Any], dict[str, Any], str]],
+    *,
+    progress: ProgressFn | None,
+    should_abort: AbortFn | None,
+    counts: dict[str, int],
+    detect_sensitive: Any,
+    safe_brain_ref_path: Any,
+    reserved_internal: str,
+    legacy_to_row: Any,
+) -> tuple[bstore.BrainStore, dict[str, int]]:
+    RESERVED_INTERNAL = reserved_internal
     expected_rels: dict[str, int] = {}
     total = len(legacy)
     done = 0
@@ -578,7 +626,7 @@ def migrate(
                     store.set_meta(tx, "migrated_at", str(time.time()))
                 store.close()
                 store = None
-                os.replace(target, db_path(brain_dir))
+                _replace_with_retry(target, db_path(brain_dir))
                 result.outcome = "new_store"
                 result.source = "none"
                 result.duration_ms = (time.perf_counter() - t0) * 1000.0
@@ -616,12 +664,8 @@ def migrate(
                 store.set_meta(tx, "mirror_last_flush_at", repr(time.time()))
             store.close()
             store = None
-            fd = os.open(str(target), os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(target, db_path(brain_dir))
+            _fsync_path(target)
+            _replace_with_retry(target, db_path(brain_dir))
             result.outcome = "done"
             prune_backups(brain_dir, now=now)
         except MigrationAborted:

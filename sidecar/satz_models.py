@@ -18451,6 +18451,16 @@ def make_sidecar_server(
                         b"Connection: close\r\n\r\n"
                         b'{"error":"server busy"}'
                     )
+                    # Half-close, then drain what the client already sent: closing a socket with unread input
+                    # makes Windows send RST, which discards the 503 before the client reads it (WinError 10053).
+                    import socket as _sock_busy
+
+                    request.shutdown(_sock_busy.SHUT_WR)
+                    request.settimeout(0.2)
+                    deadline_busy = time.monotonic() + 0.5
+                    while time.monotonic() < deadline_busy:
+                        if not request.recv(4096):
+                            break
                 except Exception:
                     pass
                 self.shutdown_request(request)

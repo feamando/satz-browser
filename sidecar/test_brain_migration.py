@@ -288,6 +288,41 @@ class TestBrainMigration(unittest.TestCase):
         self.assertEqual(int(sb.scan_external_edits().get("new_imported") or 0), 1)
         self.assertIsNotNone(sb.get_entity("new-person"))
 
+    def test_windows_semantics_fsync_needs_write_handle_and_failed_build_closes_store(self) -> None:
+        """Regression for the 0.7.13 Windows CI failure (every migration rolled back with OSError)."""
+        _quirky_brain(self.brain_dir)
+        real_fsync = os.fsync
+
+        def windows_like_fsync(fd: int) -> None:
+            # Windows' _commit() fails with EBADF on a read-only descriptor.
+            import fcntl
+
+            if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY:
+                raise OSError(9, "Bad file descriptor")
+            real_fsync(fd)
+
+        if os.name != "nt":
+            with mock.patch("satz_brain_migration.os.fsync", side_effect=windows_like_fsync):
+                self.assertEqual(mig.migrate(self.brain_dir).outcome, "done")
+            bstore.BrainStore.close_dir(self.brain_dir)
+            mig._remove_db_files(mig.db_path(self.brain_dir))
+
+        opened: list[bstore.BrainStore] = []
+        real_init = bstore.BrainStore.__init__
+
+        def tracking_init(self_store, *a, **k):
+            real_init(self_store, *a, **k)
+            opened.append(self_store)
+
+        with mock.patch.object(bstore.BrainStore, "__init__", tracking_init), mock.patch(
+            "satz_brain_mapping.legacy_to_row", side_effect=ValueError("boom")
+        ):
+            res = mig.migrate(self.brain_dir, force_retry=True)
+        self.assertEqual(res.outcome, "rolled_back")
+        self.assertTrue(opened, "the build opened a store")
+        self.assertTrue(all(s.closed for s in opened), "a failed build must close its store before cleanup")
+        self.assertFalse(Path(str(mig.db_path(self.brain_dir)) + mig.MIGRATING_SUFFIX).exists())
+
     def test_two_slugs_sharing_one_file_are_split(self) -> None:
         _quirky_brain(self.brain_dir)
         b = _legacy(self.brain_dir)
