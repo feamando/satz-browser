@@ -184,6 +184,32 @@ export function setChatArtifactsEnabled(enabled: boolean): void {
   }
 }
 
+const CHAT_ANSWER_BLOCKS_FLAG_KEY = "chat.answer_blocks";
+let chatAnswerBlocksFlagOverride: boolean | null = null;
+
+export function isChatAnswerBlocksEnabled(): boolean {
+  if (chatAnswerBlocksFlagOverride !== null) return chatAnswerBlocksFlagOverride;
+  try {
+    if (typeof window === "undefined") return true;
+    const raw = window.localStorage.getItem(CHAT_ANSWER_BLOCKS_FLAG_KEY);
+    if (raw === "false" || raw === "0") return false;
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function setChatAnswerBlocksEnabled(enabled: boolean): void {
+  chatAnswerBlocksFlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(CHAT_ANSWER_BLOCKS_FLAG_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 const NOTES_V2_FLAG_KEY = "notes.v2";
 let notesV2FlagOverride: boolean | null = null;
 
@@ -257,6 +283,46 @@ export function setNotesEditorMode(mode: "rich" | "markdown"): void {
   try {
     if (typeof window !== "undefined") {
       window.localStorage.setItem(NOTES_EDITOR_MODE_KEY, mode === "markdown" ? "markdown" : "rich");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+const NOTES_SHARE_SHEET_FLAG_KEY = "notes.share_sheet";
+let notesShareSheetFlagOverride: boolean | null = null;
+
+export function isNativeShareSheetPlatform(): boolean {
+  try {
+    if (typeof navigator === "undefined") return true;
+    const plat = `${navigator.platform || ""} ${navigator.userAgent || ""}`.toLowerCase();
+    if (plat.includes("linux") && !plat.includes("android")) return false;
+  } catch {
+    // Ignore navigator errors
+  }
+  return true;
+}
+
+export function isNotesShareSheetEnabled(): boolean {
+  if (!isNativeShareSheetPlatform()) return false;
+  if (notesShareSheetFlagOverride !== null) return notesShareSheetFlagOverride;
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(NOTES_SHARE_SHEET_FLAG_KEY);
+      if (raw === "false" || raw === "0") return false;
+      if (raw === "true" || raw === "1") return true;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function setNotesShareSheetEnabled(enabled: boolean): void {
+  notesShareSheetFlagOverride = Boolean(enabled);
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(NOTES_SHARE_SHEET_FLAG_KEY, enabled ? "true" : "false");
     }
   } catch {
     // Ignore storage access errors
@@ -1303,8 +1369,42 @@ export interface AppState {
   newsExploreMode: boolean;
   newsLoading: boolean;
   newsStatusMessage: string;
-  newsReaderArticleId: string | null;
-  newsReaderShowOriginal: boolean;
+  newsExpandedClusterIds: Set<string>;
+  newsExpandedStoryIds: Set<string>;
+  newsClusterArticles: Record<
+    string,
+    {
+      loading: boolean;
+      error?: string;
+      article?: import("./news_article").ArticleDoc;
+      cached?: boolean;
+      stale?: boolean;
+    }
+  >;
+  newsFollowedArticles: Record<
+    string,
+    {
+      loading: boolean;
+      error?: string;
+      article?: import("./news_article").ArticleDoc;
+      cached?: boolean;
+      stale?: boolean;
+    }
+  >;
+  newsClusterShowArticle: Record<string, boolean>;
+  newsArticleViewMode: Record<string, "article" | "timeline">;
+  newsSourcesExpanded: Record<string, boolean>;
+  newsExpandedSourceIds: Record<string, Set<string>>;
+  newsPerspectivesOpenKey: string | null;
+  newsPerspectivesCache: Record<
+    string,
+    {
+      loading?: boolean;
+      status?: string;
+      error?: string;
+      data?: import("./types").StoryPerspectivesV2;
+    }
+  >;
   newsStoryShowOriginal: Record<string, boolean>;
   newsStoryMenuId: string | null;
   newsStoriesFilterQuery: string;
@@ -1405,6 +1505,14 @@ export interface AppState {
   notesInsertBarOpen: boolean;
   notesInsertMode: "" | "link" | "assist" | "table" | "tag";
   notesRecMenuOpen: boolean;
+  notesShareMenuOpen: boolean;
+  notesExportConfirm: {
+    action: "save-md" | "save-zip" | "copy-md" | "native-share";
+    noteId: string;
+    privateFlag: boolean;
+    reasons: string;
+    anchor?: { x: number; y: number; w: number; h: number };
+  } | null;
   notesCmdSelectedIdx: number;
   notesAskResult: NoteAssistResult | null;
   notesCloudPreview: (NoteAssistPreview & {
@@ -1760,8 +1868,16 @@ export const state: AppState = {
   newsExploreMode: false,
   newsLoading: false,
   newsStatusMessage: "",
-  newsReaderArticleId: null,
-  newsReaderShowOriginal: false,
+  newsExpandedClusterIds: new Set<string>(),
+  newsExpandedStoryIds: new Set<string>(),
+  newsClusterArticles: {},
+  newsFollowedArticles: {},
+  newsClusterShowArticle: {},
+  newsArticleViewMode: {},
+  newsSourcesExpanded: {},
+  newsExpandedSourceIds: {},
+  newsPerspectivesOpenKey: null,
+  newsPerspectivesCache: {},
   newsStoryShowOriginal: {},
   newsStoryMenuId: null,
   newsStoriesFilterQuery: "",
@@ -1867,6 +1983,8 @@ export const state: AppState = {
   notesInsertBarOpen: false,
   notesInsertMode: "",
   notesRecMenuOpen: false,
+  notesShareMenuOpen: false,
+  notesExportConfirm: null,
   notesCmdSelectedIdx: 0,
   notesAskResult: null,
   notesCloudPreview: null,
@@ -2601,9 +2719,9 @@ export function rankCommandBarRoutes(
     ];
   }
 
-  // 3. Explicit news prefix (`news: ...`, `breaking: ...`, `perspectives: ...`)
+  // 3. Explicit news prefix (`news: ...`, `breaking: ...`, `perspectives: ...`, `perspectives on ...`)
   const newsPrefixMatch = trimmed.match(
-    /^(?:(?:news|breaking|perspectives|headlines)\s*:\s*|search\s+news\s+(?:for\s+)?)(.+)$/i
+    /^(?:(?:(?:compare|show|open|see|view)\s+)?perspectives\s*(?::|\s+(?:on|about)\b)\s*|(?:news|breaking|headlines)\s*:\s*|search\s+news\s+(?:for\s+)?)(.+)$/i
   );
   if (newsPrefixMatch) {
     const q = newsPrefixMatch[1].trim();

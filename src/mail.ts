@@ -233,18 +233,56 @@ export function parseMailtoHref(rawHref: string): {
   };
 }
 
-/** Escape plain text and convert http(s) URLs into safe clickable links. */
+export type MailBodySourceKind = "translated" | "html" | "plain";
+
+export interface MailExtractedLink {
+  text: string;
+  href: string;
+}
+
+export function resolveMailBodySource(opts: {
+  showOriginal?: boolean;
+  hasTranslatedHtml?: boolean;
+  hasHtml?: boolean;
+}): MailBodySourceKind {
+  if (!opts.showOriginal && opts.hasTranslatedHtml) return "translated";
+  if (opts.hasHtml) return "html";
+  return "plain";
+}
+
+function normalizeEmailLinksList(rawLinks: unknown): MailExtractedLink[] {
+  if (!Array.isArray(rawLinks)) return [];
+  const out: MailExtractedLink[] = [];
+  const seen = new Set<string>();
+  for (const item of rawLinks) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const normHref = normalizeEmailLinkUrl(String(rec.href ?? ""));
+    if (!normHref || !/^(?:https?:|mailto:)/i.test(normHref)) continue;
+    const cleanText = String(rec.text ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+    const dedupeKey = `${cleanText.toLowerCase()}\u0000${normHref}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push({ text: cleanText, href: normHref });
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+/** Escape plain text and convert http(s)/mailto URLs into safe clickable links. */
 function linkifyPlainTextToHtml(text: string): string {
-  const urlRe = /(https?:\/\/[^\s<>"')\]}]+)/gi;
+  const urlRe = /(https?:\/\/[^\s<>"')\]}]+|mailto:[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})/gi;
   let out = "";
   let lastIdx = 0;
   for (const m of text.matchAll(urlRe)) {
     const start = m.index ?? 0;
     let rawUrl = m[0];
     let trailing = "";
-    while (rawUrl.length > 8 && /[.,;:!?)]$/.test(rawUrl)) {
-      trailing = rawUrl.slice(-1) + trailing;
-      rawUrl = rawUrl.slice(0, -1);
+    if (/^https?:/i.test(rawUrl)) {
+      while (rawUrl.length > 8 && /[.,;:!?)]$/.test(rawUrl)) {
+        trailing = rawUrl.slice(-1) + trailing;
+        rawUrl = rawUrl.slice(0, -1);
+      }
     }
     out += escapeHtml(text.slice(lastIdx, start));
     out += `<a href="${escapeHtml(rawUrl)}" rel="noopener noreferrer">${escapeHtml(rawUrl)}</a>${escapeHtml(trailing)}`;
@@ -252,6 +290,84 @@ function linkifyPlainTextToHtml(text: string): string {
   }
   out += escapeHtml(text.slice(lastIdx));
   return out;
+}
+
+function linkifyPlainAndAnchorsToHtml(
+  text: string,
+  links: MailExtractedLink[]
+): { bodyHtml: string; unmatched: MailExtractedLink[] } {
+  if (!links.length) {
+    return { bodyHtml: linkifyPlainTextToHtml(text), unmatched: [] };
+  }
+  const urlRe = /(https?:\/\/[^\s<>"')\]}]+|mailto:[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})/gi;
+  const ranges: Array<{ start: number; end: number; href: string; label: string }> = [];
+  const bareHrefs = new Set<string>();
+  const occupied = (s: number, e: number) =>
+    ranges.some((r) => !(e <= r.start || s >= r.end));
+
+  for (const m of text.matchAll(urlRe)) {
+    const start = m.index ?? 0;
+    let rawUrl = m[0];
+    if (/^https?:/i.test(rawUrl)) {
+      while (rawUrl.length > 8 && /[.,;:!?)]$/.test(rawUrl)) {
+        rawUrl = rawUrl.slice(0, -1);
+      }
+    }
+    const end = start + rawUrl.length;
+    ranges.push({ start, end, href: rawUrl, label: rawUrl });
+    bareHrefs.add(rawUrl);
+  }
+
+  const lowerText = text.toLowerCase();
+  const unmatched: MailExtractedLink[] = [];
+  const seenUnmatchedHref = new Set<string>();
+  for (const lk of links) {
+    const label = lk.text;
+    const isBareInLabel = Boolean(label && bareHrefs.has(label));
+    if (isBareInLabel || (!label && bareHrefs.has(lk.href))) {
+      continue;
+    }
+    let placed = false;
+    if (label && label.length >= 2) {
+      const needleLow = label.toLowerCase();
+      let fromIdx = 0;
+      while (fromIdx < lowerText.length) {
+        const hit = lowerText.indexOf(needleLow, fromIdx);
+        if (hit === -1) break;
+        const end = hit + label.length;
+        if (!occupied(hit, end)) {
+          ranges.push({
+            start: hit,
+            end,
+            href: lk.href,
+            label: text.slice(hit, end),
+          });
+          placed = true;
+          break;
+        }
+        fromIdx = hit + 1;
+      }
+    }
+    if (!placed && !bareHrefs.has(lk.href) && !seenUnmatchedHref.has(lk.href)) {
+      seenUnmatchedHref.add(lk.href);
+      unmatched.push(lk);
+    }
+  }
+
+  ranges.sort((a, b) => a.start - b.start);
+  let bodyHtml = "";
+  let cursor = 0;
+  for (const r of ranges) {
+    if (r.start > cursor) {
+      bodyHtml += escapeHtml(text.slice(cursor, r.start));
+    }
+    bodyHtml += `<a href="${escapeHtml(r.href)}" rel="noopener noreferrer">${escapeHtml(r.label)}</a>`;
+    cursor = Math.max(cursor, r.end);
+  }
+  if (cursor < text.length) {
+    bodyHtml += escapeHtml(text.slice(cursor));
+  }
+  return { bodyHtml, unmatched };
 }
 
 const boundEmailDocs = new WeakSet<Document>();
@@ -520,7 +636,8 @@ export function bindMailIframeInteractions(
 export function buildMailIframeSrcdoc(
   rawHtml: string | undefined,
   plainFallback: string,
-  csp: string
+  csp: string,
+  links?: MailExtractedLink[]
 ): string {
   const hasDom =
     typeof document !== "undefined" && typeof getComputedStyle === "function";
@@ -539,6 +656,9 @@ export function buildMailIframeSrcdoc(
     pre { white-space: pre-wrap; word-break: break-word; font-family: inherit !important; margin: 0; }
     code, kbd { font-family: 'JetBrains Mono', monospace; }
     blockquote { border-left: 2px solid ${lineColor} !important; margin: 8px 0; padding-left: 12px; color: ${mutedColor} !important; }
+    .mail-plain-links { margin-top: 14px; padding-top: 12px; border-top: 1px solid ${lineColor} !important; }
+    .mail-plain-links h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: ${mutedColor} !important; }
+    .mail-plain-links ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
   </style>`;
 
   if (rawHtml) {
@@ -548,7 +668,18 @@ export function buildMailIframeSrcdoc(
     return `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">${themeMeta}${safeHtml}${themeOverrideCss}`;
   }
   if (!plainFallback) return "";
-  const fallbackDoc = `<!DOCTYPE html><html><head><meta charset="utf-8">${themeMeta}${themeOverrideCss}</head><body><pre>${linkifyPlainTextToHtml(plainFallback)}</pre></body></html>`;
+  const safeLinks = normalizeEmailLinksList(links);
+  const { bodyHtml, unmatched } = linkifyPlainAndAnchorsToHtml(plainFallback, safeLinks);
+  const linksSection =
+    unmatched.length > 0
+      ? `<section class="mail-plain-links"><h3>${escapeHtml(t("mail.links_in_email"))}</h3><ul>${unmatched
+          .map(
+            (lk) =>
+              `<li><a href="${escapeHtml(lk.href)}" rel="noopener noreferrer">${escapeHtml(lk.text || lk.href)}</a></li>`
+          )
+          .join("")}</ul></section>`
+      : "";
+  const fallbackDoc = `<!DOCTYPE html><html><head><meta charset="utf-8">${themeMeta}${themeOverrideCss}</head><body><pre>${bodyHtml}</pre>${linksSection}</body></html>`;
   return `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">${fallbackDoc}`;
 }
 
@@ -1607,10 +1738,16 @@ export function renderEmailAccordionHtml(
           !showOrig && cachedHtml?.translated_html
             ? cachedHtml.translated_html
             : cachedHtml?.html;
+        const bodySource = resolveMailBodySource({
+          showOriginal: showOrig,
+          hasTranslatedHtml: Boolean(cachedHtml?.translated_html),
+          hasHtml: Boolean(cachedHtml?.html),
+        });
+        const msgLinks = normalizeEmailLinksList(msg.links);
         const effectiveCsp = cachedHtml?.csp || DEFAULT_EMAIL_CSP;
         const iframeSrcdoc =
           rawHtml || displayPlain
-            ? buildMailIframeSrcdoc(rawHtml, displayPlain, effectiveCsp)
+            ? buildMailIframeSrcdoc(rawHtml, displayPlain, effectiveCsp, msgLinks)
             : "";
 
         const dueDate = String(
@@ -1677,6 +1814,7 @@ export function renderEmailAccordionHtml(
                     sandbox="allow-same-origin"
                     referrerpolicy="no-referrer"
                     data-mail-acc-frame="${escapeHtml(mid)}"
+                    data-body-source="${escapeHtml(bodySource)}"
                     srcdoc="${escapeHtml(iframeSrcdoc)}"
                   ></iframe>`
                 : `<div class="mail-body"><p class="muted">${escapeHtml(t("mail.loading_from", { sender: fromPrimary }))}</p></div>`
@@ -1810,12 +1948,14 @@ export function bindEmailAccordionEvents(
     ) => void;
   }
 ): void {
+  const failedHtmlAttemptIds = new Set<string>();
   const hydrateAccordionMessage = (mid: string, forceHtml: boolean) => {
     if (!mid || pendingAccordionHtmlIds.has(mid) || !state.knowledge.profile?.unlocked) {
       return;
     }
     const needDetail = !state.mailMessageDetails[mid];
-    const needHtml = state.mailMessageHtml[mid] === undefined && (forceHtml || needDetail);
+    const hasHtmlCached = Boolean(state.mailMessageHtml[mid]?.html?.trim());
+    const needHtml = !hasHtmlCached && !failedHtmlAttemptIds.has(mid) && (forceHtml || needDetail || Boolean(state.mailMessageDetails[mid]));
     if (!needDetail && !needHtml) return;
     pendingAccordionHtmlIds.add(mid);
     void (async () => {
@@ -1830,14 +1970,21 @@ export function bindEmailAccordionEvents(
           updatedAny = true;
         }
         if (htmlRes) {
-          state.mailMessageHtml[mid] = {
-            html: htmlRes.ok && htmlRes.html ? htmlRes.html : "",
-            csp: htmlRes.csp || DEFAULT_EMAIL_CSP,
-            translated_html: htmlRes.translated_html || undefined,
-            translation_source_lang: htmlRes.translation_source_lang || undefined,
-            translation_target_lang: htmlRes.translation_target_lang || undefined,
-          };
-          updatedAny = true;
+          if (htmlRes.ok && htmlRes.html && htmlRes.html.trim()) {
+            failedHtmlAttemptIds.delete(mid);
+            state.mailMessageHtml[mid] = {
+              html: htmlRes.html,
+              csp: htmlRes.csp || DEFAULT_EMAIL_CSP,
+              translated_html: htmlRes.translated_html || undefined,
+              translation_source_lang: htmlRes.translation_source_lang || undefined,
+              translation_target_lang: htmlRes.translation_target_lang || undefined,
+            };
+            updatedAny = true;
+          } else {
+            // Never cache a failed or empty HTML result so the next open retries cleanly once
+            delete state.mailMessageHtml[mid];
+            failedHtmlAttemptIds.add(mid);
+          }
         }
       } finally {
         pendingAccordionHtmlIds.delete(mid);
@@ -1858,6 +2005,7 @@ export function bindEmailAccordionEvents(
       const wasOpen = el.getAttribute("aria-expanded") === "true";
       state.expandedChatEmails[key] = !wasOpen;
       if (!wasOpen && mid) {
+        failedHtmlAttemptIds.delete(mid);
         hydrateAccordionMessage(mid, true);
       }
       opts.onRerender();
@@ -3213,23 +3361,27 @@ export function renderMailLaneView(
     return;
   }
 
+  const needSelectedDetail = !state.mailMessageDetails[selectedMsgId];
+  const needSelectedHtml = !state.mailMessageHtml[selectedMsgId]?.html?.trim();
   if (
     isSplitView &&
     selectedMsgId &&
-    !state.mailMessageDetails[selectedMsgId] &&
+    (needSelectedDetail || needSelectedHtml) &&
     !pendingPreviewIds.has(selectedMsgId)
   ) {
     pendingPreviewIds.add(selectedMsgId);
     void (async () => {
+      let hydratedAny = false;
       try {
         const [detailRes, htmlRes] = await Promise.all([
-          sidecarGetMailMessage(selectedMsgId),
-          sidecarGetMailMessageHtml(selectedMsgId),
+          needSelectedDetail ? sidecarGetMailMessage(selectedMsgId) : Promise.resolve(null),
+          needSelectedHtml ? sidecarGetMailMessageHtml(selectedMsgId) : Promise.resolve(null),
         ]);
-        if (detailRes.ok) {
+        if (detailRes && detailRes.ok) {
           state.mailMessageDetails[selectedMsgId] = detailRes;
+          hydratedAny = true;
         }
-        if (htmlRes.ok && htmlRes.html) {
+        if (htmlRes && htmlRes.ok && htmlRes.html && htmlRes.html.trim()) {
           state.mailMessageHtml[selectedMsgId] = {
             html: htmlRes.html,
             csp:
@@ -3239,11 +3391,12 @@ export function renderMailLaneView(
             translation_source_lang: htmlRes.translation_source_lang || undefined,
             translation_target_lang: htmlRes.translation_target_lang || undefined,
           };
+          hydratedAny = true;
         }
       } finally {
         pendingPreviewIds.delete(selectedMsgId);
       }
-      if (!container.isConnected || !state.activeTabId.startsWith("lane:")) {
+      if (!hydratedAny || !container.isConnected || !state.activeTabId.startsWith("lane:")) {
         return;
       }
       const curRows = state.mailSearchRows ?? state.mailLaneRows;

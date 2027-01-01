@@ -23,6 +23,7 @@ DEFAULT_HEARTBEAT_S = 5.0
 
 EMPTY_ANSWER_CODE = "empty_answer"
 STALLED_CODE = "stalled"
+STOPPED_CODE = "stopped"
 CLIENT_DISCONNECT_CODE = "client_disconnected"
 EMPTY_ANSWER_ERROR = "The model returned no answer."
 STALLED_ERROR = "The model stopped responding."
@@ -105,14 +106,16 @@ def iter_with_stall_guard(
     *,
     stall_s: float,
     heartbeat_s: float = DEFAULT_HEARTBEAT_S,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[Any]:
     """Yield events from ``make_iter()`` run on a worker thread.
 
     While the producer is busy, ``{"phase": "heartbeat"}`` is yielded every ``heartbeat_s`` so the client
     never trips its own watchdog. When the producer yields nothing at all (its own heartbeats count as
     progress) for ``stall_s``, ``{STALLED_MARKER: True}`` is yielded and the guard returns; the worker is
-    told to stop at its next event. Producer exceptions are re-raised here. Closing this generator
-    (client disconnect) stops the worker too.
+    told to stop at its next event. When ``cancel_event`` is set, stalls are never reported and the turn
+    ends cleanly once the producer finishes or a short grace window elapses. Producer exceptions are
+    re-raised here. Closing this generator (client disconnect) stops the worker too.
     """
     out_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=4)
     cancel = threading.Event()
@@ -149,20 +152,35 @@ def iter_with_stall_guard(
     worker = threading.Thread(target=_worker, daemon=True, name="satz-chat-turn")
     worker.start()
     hb = max(0.05, min(float(heartbeat_s), float(stall_s)))
+    poll_s = min(hb, 0.2) if cancel_event is not None else hb
+    cancel_grace_s = min(1.5, max(0.35, float(stall_s)))
     idle = 0.0
+    hb_idle = 0.0
+    cancel_idle = 0.0
     try:
         while True:
             try:
-                kind, payload = out_q.get(timeout=hb)
+                kind, payload = out_q.get(timeout=poll_s)
             except queue.Empty:
-                idle += hb
+                if cancel_event is not None and cancel_event.is_set():
+                    cancel_idle += poll_s
+                    if cancel_idle >= cancel_grace_s:
+                        cancel.set()
+                        return
+                    continue
+                idle += poll_s
+                hb_idle += poll_s
                 if idle >= stall_s:
                     cancel.set()
                     yield {STALLED_MARKER: True}
                     return
-                yield {"phase": "heartbeat"}
+                if hb_idle >= hb:
+                    hb_idle = 0.0
+                    yield {"phase": "heartbeat"}
                 continue
             idle = 0.0
+            hb_idle = 0.0
+            cancel_idle = 0.0
             if kind == "end":
                 return
             if kind == "err":

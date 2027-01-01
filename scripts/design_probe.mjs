@@ -107,6 +107,7 @@ function parseArgs(argv) {
     else if (a === "--check-passwords") opts.checkPasswords = true;
     else if (a === "--check-notifications") opts.checkNotifications = true;
     else if (a === "--check-notes-editor") opts.checkNotesEditor = true;
+    else if (a === "--check-news") opts.checkNews = true;
     else if (a === "--check-reduced-motion") opts.checkReducedMotion = true;
     else if (a === "--bench-glass") opts.benchGlass = true;
     else if (a === "--check-all-screens") opts.checkAllScreens = true;
@@ -132,6 +133,11 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
     note1Body: "Focus on wet granite grip and [[Ultraleicht Sock Note]]. #alpine #roadmap",
     note1UpdatedAt: nowSec - 300,
     note1SaveCalls: [],
+    note1Private: false,
+    note1SensitiveReasons: "",
+    note1ExportCalls: [],
+    chatCancelCalls: [],
+    activeChatStreams: new Map(),
   };
 
   const json = (res, data, status = 200) => {
@@ -155,7 +161,17 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
             if (typeof patch.slowUnlockMs === "number") mockState.slowUnlockMs = patch.slowUnlockMs;
             if (typeof patch.note1Body === "string") mockState.note1Body = patch.note1Body;
             if (typeof patch.note1UpdatedAt === "number") mockState.note1UpdatedAt = patch.note1UpdatedAt;
+            if (typeof patch.note1Private === "boolean") mockState.note1Private = patch.note1Private;
+            if (typeof patch.note1SensitiveReasons === "string") mockState.note1SensitiveReasons = patch.note1SensitiveReasons;
             if (patch.resetNotesSaveCalls) mockState.note1SaveCalls = [];
+            if (patch.resetNotesExportCalls) mockState.note1ExportCalls = [];
+            if (patch.resetChatCancelCalls) {
+              mockState.chatCancelCalls = [];
+              for (const fin of Array.from(mockState.activeChatStreams.values())) {
+                try { fin(false); } catch {}
+              }
+              mockState.activeChatStreams.clear();
+            }
           } catch {
             // ignore
           }
@@ -164,7 +180,11 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
         return;
       }
       if (allScreens && reqUrl === "/__probe/notes-calls") {
-        json(res, { ok: true, calls: mockState.note1SaveCalls, note1Body: mockState.note1Body });
+        json(res, { ok: true, calls: mockState.note1SaveCalls, exportCalls: mockState.note1ExportCalls, note1Body: mockState.note1Body });
+        return;
+      }
+      if (allScreens && reqUrl === "/__probe/chat-calls") {
+        json(res, { ok: true, cancelCalls: mockState.chatCancelCalls, activeCount: mockState.activeChatStreams.size });
         return;
       }
 
@@ -331,14 +351,16 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
             from_addr: "maya@example.org",
             to: ["alex@example.org"],
             date: nowSec - 1800,
+            has_html: 1,
             snippet: "Can you confirm the train arrival time?",
-            body_text: "Hi Alex,\n\nCan you confirm the train arrival time so we can book dinner?\n\nBest,\nMaya",
+            body_text: "Hi Alex,\n\nCan you confirm the train arrival time so we can book dinner? Check the Rail Timetable before Thursday.\n\nBest,\nMaya",
+            links: [{ text: "Rail Timetable", href: "https://rail.example/timetable" }],
             attachments: [],
           });
           return;
         }
         if (reqUrl.endsWith("/html") && reqUrl.startsWith("/mail/message/")) {
-          json(res, { ok: true, html: "<p>Hi Alex,</p><p>Can you confirm the train arrival time so we can book dinner?</p>" });
+          json(res, { ok: true, html: "<p>Hi Alex,</p><p>Can you confirm the train arrival time so we can book dinner? <a href=\"https://rail.example/timetable\">Rail Timetable</a></p>" });
           return;
         }
         if (reqUrl === "/news/stories") {
@@ -362,7 +384,30 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
                 outside_usual: false,
                 story_rank: 1,
                 updated_at: nowSec - 300,
-                articles: [{ article_id: "art-1", title: "Grid expansion update", url: "https://dw.com/grid", source_name: "DW", family_id: "dw", published_at: nowSec - 300, snippet: "Six grid operators approved..." }, { article_id: "art-2", title: "North Sea link", url: "https://ft.com/grid", source_name: "FT", family_id: "ft", published_at: nowSec - 400, snippet: "Capacity upgrades..." }],
+                articles: [
+                  {
+                    article_id: "art-1",
+                    domain: "dw.com",
+                    title: "Grid expansion update",
+                    url: "https://dw.com/grid",
+                    source_name: "DW",
+                    family_id: "dw",
+                    published_at: nowSec - 300,
+                    snippet: "Six grid operators approved capacity upgrades for offshore wind integration.",
+                    body_text: "Six European grid operators approved capacity upgrades for offshore wind links across the North Sea.",
+                  },
+                  {
+                    article_id: "art-2",
+                    domain: "ft.com",
+                    title: "North Sea link",
+                    url: "https://ft.com/grid",
+                    source_name: "FT",
+                    family_id: "ft",
+                    published_at: nowSec - 400,
+                    snippet: "Capacity upgrades target 2028 milestones.",
+                    body_text: "Revised funding schedules target 2028 offshore wind interconnector commissioning milestones.",
+                  },
+                ],
               },
               {
                 cluster_id: "c2",
@@ -378,7 +423,19 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
                 outside_usual: false,
                 story_rank: 2,
                 updated_at: nowSec - 3600,
-                articles: [{ article_id: "art-3", title: "Alpine tunnel notice", url: "https://rail.example/tunnel", source_name: "Rail", family_id: "rail", published_at: nowSec - 3600, snippet: "Night freight..." }],
+                articles: [
+                  {
+                    article_id: "art-3",
+                    domain: "rail.example",
+                    title: "Alpine tunnel notice",
+                    url: "https://rail.example/tunnel",
+                    source_name: "Rail",
+                    family_id: "rail",
+                    published_at: nowSec - 3600,
+                    snippet: "Night freight rerouting begins next month.",
+                    body_text: "Freight operators will route alpine night traffic through secondary passes next month.",
+                  },
+                ],
               },
             ],
           });
@@ -391,6 +448,7 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
               {
                 story_id: "ts1",
                 cluster_id: "c1",
+                seed_cluster_id: "c1",
                 title: "North Sea HVDC interconnectors",
                 summary_overview: "Grid operators finalized phase-2 links.",
                 confidence10: 8.6,
@@ -401,10 +459,184 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
                 updated_at: nowSec - 200,
                 created_at: nowSec - 900,
                 updates: [
-                  { update_id: "u1", article_id: "art-1", url: "https://dw.com/grid", domain: "dw.com", source_name: "DW", title: "Phase-2 approved", snippet: "Approved by six European transmission operators.", trust_effective: 8.6, published_at: nowSec - 200 },
+                  {
+                    update_id: "u1",
+                    article_id: "art-pin-1",
+                    url: "https://dw.com/grid-phase2",
+                    domain: "dw.com",
+                    source_name: "DW",
+                    title: "Phase-2 approved",
+                    snippet: "Approved by six European transmission operators.",
+                    body_text: "Approved by six European transmission operators following technical review of offshore cable routes.",
+                    trust_effective: 8.6,
+                    published_at: nowSec - 200,
+                  },
                 ],
               },
             ],
+          });
+          return;
+        }
+        if (reqUrl === "/news/story/article" || reqUrl === "/news/story/article/refresh") {
+          const qCid = fullUrl.searchParams.get("cluster_id") || "";
+          const qSid = fullUrl.searchParams.get("story_id") || "";
+          const buildArt = (cid, sid) => {
+            if (cid === "c2") {
+              return {
+                kind: "article",
+                headline: "Alpine rail tunnel schedules summer maintenance window",
+                dek: "Night freight rerouting begins next month.",
+                status: "settled",
+                updated_label: "Updated 1h ago",
+                lede: "Rail infrastructure managers confirmed scheduled summer track upgrades through the alpine bore [[ref:art-3]].",
+                sections: [
+                  {
+                    title: "Diversion window",
+                    time_label: "1h ago",
+                    paragraphs: ["Freight operators will route alpine night traffic through secondary passes next month [[ref:art-3]]."],
+                  },
+                ],
+                refs: [
+                  { id: "art-3", n: 1, title: "Alpine tunnel notice", domain: "rail.example", ago: "1h", url: "https://rail.example/tunnel", article_id: "art-3" },
+                ],
+              };
+            }
+            const pRefId = sid ? "art-pin-1" : "art-1";
+            return {
+              kind: "article",
+              headline: sid ? "North Sea HVDC interconnectors" : "European grid operators expand North Sea HVDC interconnectors",
+              dek: "Six operators approved offshore cable links for 2028 milestones.",
+              status: "developing",
+              updated_label: "Updated 5m ago",
+              lede: `Six European transmission operators finalized offshore wind interconnector upgrades across the North Sea basin [[ref:${pRefId}]].`,
+              sections: [
+                {
+                  title: "Grid agreement",
+                  time_label: "5m ago",
+                  paragraphs: [
+                    `Technical working groups signed joint procurement specs covering subsea converters [[ref:${pRefId}]].`,
+                    "Revised schedules move commissioning targets to early 2028 across participating terminals [[ref:art-2]].",
+                  ],
+                },
+                {
+                  title: "Funding timetable",
+                  time_label: "10m ago",
+                  paragraphs: [
+                    "National regulators reviewed shared tariff allocations for cross-border capacity [[ref:art-2]].",
+                  ],
+                },
+              ],
+              disagreements: "Regulators differed on onshore substation cost splits [[ref:art-2]].",
+              refs: [
+                { id: pRefId, n: 1, title: sid ? "Phase-2 approved" : "Grid expansion update", domain: "dw.com", ago: "5m", url: sid ? "https://dw.com/grid-phase2" : "https://dw.com/grid", article_id: pRefId },
+                { id: "art-2", n: 2, title: "North Sea link", domain: "ft.com", ago: "7m", url: "https://ft.com/grid", article_id: "art-2" },
+              ],
+            };
+          };
+          if (req.method === "POST") {
+            let raw = "";
+            req.on("data", (c) => (raw += c));
+            req.on("end", () => {
+              let parsed = {};
+              try { parsed = JSON.parse(raw || "{}"); } catch {}
+              json(res, { ok: true, article: buildArt(parsed.cluster_id || qCid, parsed.story_id || qSid), cached: false, stale: false, model: "mock:planck3" });
+            });
+          } else {
+            json(res, { ok: true, article: buildArt(qCid, qSid), cached: false, stale: false, model: "mock:planck3" });
+          }
+          return;
+        }
+        if (reqUrl === "/news/article/read" || reqUrl === "/news/followed_stories/read") {
+          json(res, { ok: true });
+          return;
+        }
+        if (reqUrl === "/news/story/perspectives" && req.method === "POST") {
+          let raw = "";
+          req.on("data", (c) => (raw += c));
+          req.on("end", () => {
+            let parsed = {};
+            try { parsed = JSON.parse(raw || "{}"); } catch {}
+            const cid = String(parsed.cluster_id || "");
+            const sid = String(parsed.story_id || "");
+            const pRefId = sid ? "art-pin-1" : "art-1";
+            const payload = {
+              done: true,
+              ok: true,
+              v: 2,
+              story_id: sid,
+              cluster_id: cid || "c1",
+              headline: sid ? "North Sea HVDC interconnectors" : "European grid operators expand North Sea HVDC interconnectors",
+              source_count: 2,
+              framings: [
+                {
+                  id: "f1",
+                  label: "Procurement & engineering schedule",
+                  summary: `Technical outlets highlight signed converter specifications for the subsea route [[ref:${pRefId}]].`,
+                  source_ref_ids: [pRefId],
+                  headline_ref_ids: [pRefId],
+                  headlines: [
+                    {
+                      ref_id: pRefId,
+                      title: sid ? "Phase-2 approved" : "Grid expansion update",
+                      domain: "dw.com",
+                      ago: "5m ago",
+                      url: sid ? "https://dw.com/grid-phase2" : "https://dw.com/grid",
+                      article_id: pRefId,
+                    },
+                  ],
+                  share: 50,
+                  color_slot: 1,
+                },
+                {
+                  id: "f2",
+                  label: "Tariffs & regulatory cost splits",
+                  summary: "Financial coverage emphasizes regulator negotiations over onshore substation funding [[ref:art-2]].",
+                  source_ref_ids: ["art-2"],
+                  headline_ref_ids: ["art-2"],
+                  headlines: [
+                    {
+                      ref_id: "art-2",
+                      title: "North Sea link",
+                      domain: "ft.com",
+                      ago: "7m ago",
+                      url: "https://ft.com/grid",
+                      article_id: "art-2",
+                    },
+                  ],
+                  share: 50,
+                  color_slot: 2,
+                },
+              ],
+              agreed: [
+                `Six European operators finalized the offshore interconnector upgrade [[ref:${pRefId}]].`,
+                "Onshore substation schedules remain tied to 2028 regulatory sign-off [[ref:art-2]].",
+              ],
+              blindspot: "Identified sources so far are European; no North American or Asia-Pacific outlets cover this yet.",
+              refs: [
+                {
+                  id: pRefId,
+                  n: 1,
+                  title: sid ? "Phase-2 approved" : "Grid expansion update",
+                  domain: "dw.com",
+                  ago: "5m ago",
+                  url: sid ? "https://dw.com/grid-phase2" : "https://dw.com/grid",
+                  article_id: pRefId,
+                },
+                {
+                  id: "art-2",
+                  n: 2,
+                  title: "North Sea link",
+                  domain: "ft.com",
+                  ago: "7m ago",
+                  url: "https://ft.com/grid",
+                  article_id: "art-2",
+                },
+              ],
+              cached: false,
+            };
+            res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+            res.write(`data: ${JSON.stringify({ status: "comparing framing across sources...", phase: "collecting" })}\n\n`);
+            res.end(`data: ${JSON.stringify(payload)}\n\n`);
           });
           return;
         }
@@ -527,6 +759,7 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
             if (reqUrl === "/notes/v2/save" && postData) {
               mockState.note1SaveCalls.push(postData);
               if (typeof postData.notes_body === "string") mockState.note1Body = postData.notes_body;
+              if (typeof postData.private === "boolean") mockState.note1Private = postData.private;
             }
             if (reqUrl === "/notes/v2/versions/restore") {
               mockState.note1Body = "Restored version snapshot #restored";
@@ -555,6 +788,8 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
                 word_count: 180,
                 pinned: true,
                 chat_pinned: true,
+                private: Boolean(mockState.note1Private),
+                sensitive_reasons: String(mockState.note1SensitiveReasons || ""),
                 created_at: nowSec - 900,
                 updated_at: mockState.note1UpdatedAt,
                 created_iso: nowIso,
@@ -675,6 +910,81 @@ function startStaticServer(rootDir, { allScreens = false, cspHeader = "" } = {})
                 assets: mockState.note1Assets,
               },
             });
+          });
+          return;
+        }
+        if (reqUrl === "/notes/v2/export") {
+          let raw = "";
+          req.on("data", (c) => (raw += c));
+          req.on("end", () => {
+            let p = {};
+            try { p = JSON.parse(raw || "{}"); } catch {}
+            mockState.note1ExportCalls.push(p);
+            const fmt = String(p.fmt || "md").toLowerCase();
+            const isPriv = Boolean(mockState.note1Private || String(mockState.note1SensitiveReasons || "").trim());
+            if (isPriv && !p.confirmed_private) {
+              json(res, { ok: false, error: "confirm_required", confirm_required: true, private: Boolean(mockState.note1Private), sensitive_reasons: String(mockState.note1SensitiveReasons || "") }, 409);
+              return;
+            }
+            const mdPayload = Buffer.from(`---\ntitle: Trail Route Sync and Gear Check\ntags:\n  - alpine\n  - roadmap\ncreated: ${nowIso}\nupdated: ${nowIso}\n---\n\n# Trail Route Sync and Gear Check\n\n${mockState.note1Body}\n`, "utf-8");
+            json(res, {
+              ok: true,
+              filename: fmt === "zip" ? "Trail Route Sync and Gear Check.zip" : "Trail Route Sync and Gear Check.md",
+              mime: fmt === "zip" ? "application/zip" : "text/markdown; charset=utf-8",
+              data_b64: mdPayload.toString("base64"),
+              warnings: fmt === "md" ? ["Images are not included; use Save with images"] : [],
+              bytes: mdPayload.length,
+              asset_count: fmt === "zip" ? 1 : 0,
+              private: isPriv,
+            });
+          });
+          return;
+        }
+        if (reqUrl === "/chat" && req.method === "POST") {
+          let raw = "";
+          req.on("data", (c) => (raw += c));
+          req.on("end", () => {
+            let p = {};
+            try { p = JSON.parse(raw || "{}"); } catch {}
+            const turnId = String(p.turn_id || "");
+            res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+            res.write(`data: ${JSON.stringify({ status: "Generating response...", phase: "streaming" })}\n\n`);
+            res.write(`data: ${JSON.stringify({ delta: "Partial mocked response before stop" })}\n\n`);
+            let closed = false;
+            const finishStream = (stoppedByCancel) => {
+              if (closed) return;
+              closed = true;
+              clearTimeout(timer);
+              if (turnId) mockState.activeChatStreams.delete(turnId);
+              try {
+                const payload = stoppedByCancel
+                  ? { done: true, stopped: true, answer: "Partial mocked response before stop", annotated_text: "Partial mocked response before stop", source_ids: ["src-1"] }
+                  : { done: true, source_ids: ["src-1"], annotated_text: "Completed mocked response" };
+                res.write(`data: ${JSON.stringify(payload)}\n\n`);
+                res.end();
+              } catch {}
+            };
+            const timer = setTimeout(() => finishStream(false), 15000);
+            if (turnId) mockState.activeChatStreams.set(turnId, finishStream);
+            req.on("close", () => {
+              closed = true;
+              clearTimeout(timer);
+              if (turnId) mockState.activeChatStreams.delete(turnId);
+            });
+          });
+          return;
+        }
+        if (reqUrl === "/chat/cancel" && req.method === "POST") {
+          let raw = "";
+          req.on("data", (c) => (raw += c));
+          req.on("end", () => {
+            let p = {};
+            try { p = JSON.parse(raw || "{}"); } catch {}
+            const turnId = String(p.turn_id || "");
+            mockState.chatCancelCalls.push(turnId);
+            const finishFn = turnId ? mockState.activeChatStreams.get(turnId) : null;
+            if (finishFn) finishFn(true);
+            json(res, { ok: true, found: Boolean(finishFn) });
           });
           return;
         }
@@ -984,6 +1294,11 @@ function tauriStubScript(baseUrl, { allScreens = false, hardening = false } = {}
     window.__probeNotifDebug = { seededNotifs, notifCalls };
     const convs = ${JSON.stringify(sampleConvs)};
     const bookmarks = ${JSON.stringify(sampleBookmarks)};
+    const extraConvMessages = {};
+    let extraMsgSeq = 1;
+    window.__probeResetExtraChat = () => {
+      for (const k of Object.keys(extraConvMessages)) delete extraConvMessages[k];
+    };
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
       transformCallback(fn, once) {
@@ -1080,10 +1395,31 @@ function tauriStubScript(baseUrl, { allScreens = false, hardening = false } = {}
                   ],
                 }),
                 created_at: ${JSON.stringify(now)}
-              }
-            ] : []
+              },
+              ...(extraConvMessages[convMeta.id] || [])
+            ] : [...(extraConvMessages[convMeta.id] || [])]
           };
         }
+        if (cmd === "add_message") {
+          const cid = (args && (args.conversationId || args.conversation_id)) || "conv-1";
+          const msg = {
+            id: "msg-extra-" + (extraMsgSeq++),
+            conversation_id: cid,
+            role: (args && args.role) || "user",
+            content: (args && args.content) || "",
+            model: (args && args.model) || null,
+            source_ids_json: (args && (args.sourceIdsJson ?? args.source_ids_json)) ?? null,
+            citations_ok: (args && (args.citationsOk ?? args.citations_ok)) ?? null,
+            citations_flagged: (args && (args.citationsFlagged ?? args.citations_flagged)) ?? null,
+            citation_check_json: (args && (args.citationCheckJson ?? args.citation_check_json)) ?? null,
+            extras_json: (args && (args.extrasJson ?? args.extras_json)) ?? null,
+            created_at: new Date().toISOString(),
+          };
+          extraConvMessages[cid] = extraConvMessages[cid] || [];
+          extraConvMessages[cid].push(msg);
+          return msg;
+        }
+        if (cmd === "capture_open_tabs") return 0;
         if (cmd === "list_conversations") return convs;
         if (cmd === "list_bookmarks") return bookmarks;
         if (cmd === "toggle_pin_conversation" || cmd === "pin_conversation") {
@@ -1486,7 +1822,7 @@ async function run() {
     if (!feedReport.ok) process.exitCode = 1;
     return;
   }
-  const useMockShell = Boolean(opts.checkAllScreens || opts.checkPasswords || opts.checkNotifications || opts.checkHardening || opts.checkNotesEditor);
+  const useMockShell = Boolean(opts.checkAllScreens || opts.checkPasswords || opts.checkNotifications || opts.checkHardening || opts.checkNotesEditor || opts.checkNews || opts.checkChat);
   const { server, baseUrl } = await startStaticServer(DIST_DIR, {
     allScreens: useMockShell,
     cspHeader: opts.checkHardening || opts.checkNotesEditor ? TARGET_MAIN_UI_CSP : "",
@@ -2104,6 +2440,163 @@ async function run() {
             metrics.chatScreenshot = chatShot;
           }
 
+          // M7 Stop generation verification (slow mocked /chat stream + /chat/cancel + click & Escape + Retry)
+          const sleepStop = (ms) => new Promise((r) => setTimeout(r, ms));
+          const evalStop = async (expression) => {
+            const r = await client.send("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+            return r.result?.value;
+          };
+          const waitStopCond = async (fnExpr, timeoutMs = 4000) => {
+            const t0s = Date.now();
+            while (Date.now() - t0s < timeoutMs) {
+              const v = await evalStop(fnExpr);
+              if (v) return v;
+              await sleepStop(40);
+            }
+            return null;
+          };
+          await evalStop(`(() => {
+            window.__probeResetExtraChat?.();
+            document.querySelector("#chat-model-chip")?.click();
+            document.querySelector('[data-select-model="gemma-4-e4b"]')?.click();
+          })()`);
+          await sleepStop(120);
+          await fetch(`${baseUrl}/__probe/config`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ resetChatCancelCalls: true }),
+          });
+          await evalStop(`(() => {
+            const inp = document.getElementById("chat-composer-input");
+            if (inp) inp.value = "Test stop via click";
+            document.getElementById("chat-send-btn")?.click();
+          })()`);
+          const streamingState1 = await waitStopCond(`(() => {
+            const btn = document.getElementById("chat-send-btn");
+            const inp = document.getElementById("chat-composer-input");
+            const txt = document.getElementById("streaming-msg-text")?.textContent || "";
+            if (!btn || !btn.classList.contains("stop") || btn.disabled) return null;
+            if (!txt.includes("Partial mocked response before stop")) return null;
+            return {
+              btnEnabled: !btn.disabled,
+              hasStopClass: btn.classList.contains("stop"),
+              ariaLabel: btn.getAttribute("aria-label") || "",
+              btnText: (btn.textContent || "").trim(),
+              inputDisabled: Boolean(inp?.disabled),
+            };
+          })()`);
+          await evalStop(`document.getElementById("chat-send-btn")?.click()`);
+          const afterClickStop = await waitStopCond(`(() => {
+            const btn = document.getElementById("chat-send-btn");
+            const inp = document.getElementById("chat-composer-input");
+            if (!btn || btn.classList.contains("stop") || !inp || inp.disabled) return null;
+            const retryBtn = document.querySelector('[data-retry-prompt="Test stop via click"]');
+            const msgBlock = retryBtn?.closest(".msg.asst");
+            const msgText = msgBlock?.textContent || "";
+            if (!retryBtn || !msgText.includes("Stopped") || !msgText.includes("Partial mocked response before stop")) return null;
+            return {
+              composerEnabledAgain: !inp.disabled,
+              hasStoppedText: msgText.includes("Stopped"),
+              hasPartialText: msgText.includes("Partial mocked response before stop"),
+              hasRetryBtn: Boolean(retryBtn),
+            };
+          })()`);
+          const callsAfterClick = await (await fetch(`${baseUrl}/__probe/chat-calls`)).json();
+
+          await fetch(`${baseUrl}/__probe/config`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ resetChatCancelCalls: true }),
+          });
+          await evalStop(`(() => {
+            const inp = document.getElementById("chat-composer-input");
+            if (inp) inp.value = "Test stop via Escape";
+            document.getElementById("chat-send-btn")?.click();
+          })()`);
+          const streamingState2 = await waitStopCond(`(() => {
+            const btn = document.getElementById("chat-send-btn");
+            const txt = document.getElementById("streaming-msg-text")?.textContent || "";
+            if (!btn || !btn.classList.contains("stop") || btn.disabled) return null;
+            if (!txt.includes("Partial mocked response before stop")) return null;
+            return true;
+          })()`);
+          await evalStop(`document.getElementById("chat-send-btn")?.focus()`);
+          await client.send("Input.dispatchKeyEvent", {
+            type: "rawKeyDown",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
+            nativeVirtualKeyCode: 27,
+          });
+          await client.send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
+            nativeVirtualKeyCode: 27,
+          });
+          const afterEscStop = await waitStopCond(`(() => {
+            const btn = document.getElementById("chat-send-btn");
+            const inp = document.getElementById("chat-composer-input");
+            if (!btn || btn.classList.contains("stop") || !inp || inp.disabled) return null;
+            const retryBtn = document.querySelector('[data-retry-prompt="Test stop via Escape"]');
+            const msgBlock = retryBtn?.closest(".msg.asst");
+            const msgText = msgBlock?.textContent || "";
+            if (!retryBtn || !msgText.includes("Stopped") || !msgText.includes("Partial mocked response before stop")) return null;
+            return {
+              composerEnabledAgain: !inp.disabled,
+              hasStoppedText: msgText.includes("Stopped"),
+              hasPartialText: msgText.includes("Partial mocked response before stop"),
+              hasRetryBtn: Boolean(retryBtn),
+            };
+          })()`);
+          const callsAfterEsc = await (await fetch(`${baseUrl}/__probe/chat-calls`)).json();
+
+          // Restore pristine conv-1 messages for subsequent checks
+          await evalStop(`(() => {
+            window.__probeResetExtraChat?.();
+            const conv2 = document.querySelector('#region-rail .conv-row[data-conv-id="conv-2"]');
+            const conv1 = document.querySelector('#region-rail .conv-row[data-conv-id="conv-1"]');
+            conv2?.click();
+            setTimeout(() => conv1?.click(), 20);
+          })()`);
+          await sleepStop(140);
+
+          const cancelId1 = String(callsAfterClick?.cancelCalls?.[0] || "");
+          const cancelId2 = String(callsAfterEsc?.cancelCalls?.[0] || "");
+          const stopCheck = {
+            ok: Boolean(
+              streamingState1?.btnEnabled &&
+              streamingState1?.hasStopClass &&
+              streamingState1?.ariaLabel === "Stop generating" &&
+              streamingState1?.btnText === "Stop" &&
+              streamingState1?.inputDisabled &&
+              afterClickStop?.composerEnabledAgain &&
+              afterClickStop?.hasStoppedText &&
+              afterClickStop?.hasRetryBtn &&
+              Boolean(streamingState2) &&
+              afterEscStop?.composerEnabledAgain &&
+              afterEscStop?.hasStoppedText &&
+              afterEscStop?.hasRetryBtn &&
+              callsAfterClick?.cancelCalls?.length === 1 &&
+              callsAfterEsc?.cancelCalls?.length === 1 &&
+              cancelId1.length >= 8 &&
+              cancelId2.length >= 8 &&
+              cancelId1 !== cancelId2
+            ),
+            streamingState1,
+            afterClickStop,
+            afterEscStop,
+            cancelId1Len: cancelId1.length,
+            cancelId2Len: cancelId2.length,
+            distinctTurnIds: cancelId1 !== cancelId2,
+          };
+          metrics.chatCheck = {
+            ...metrics.chatCheck,
+            stopCheck,
+            ok: Boolean(metrics.chatCheck?.ok && stopCheck.ok),
+          };
+
           if (opts.benchGlass && vp.name === "desktop-1200" && theme === "light") {
             await client.send("Performance.enable");
             const runGlassPass = async (disableBlur) => {
@@ -2525,6 +3018,10 @@ async function run() {
           metrics.notesEditorCheck = await runNotesEditorProbe({ baseUrl, client, vp, theme });
         }
 
+        if (opts.checkNews) {
+          metrics.newsCheck = await runNewsProbe({ baseUrl, client, vp, theme });
+        }
+
         if (opts.checkReducedMotion && vp.name === "desktop-1200") {
           await client.send("Emulation.setEmulatedMedia", {
             media: "screen",
@@ -2589,6 +3086,7 @@ async function run() {
           (!c.allScreens || c.allScreens.ok) &&
           (!c.hardeningCheck || c.hardeningCheck.ok) &&
           (!c.notesEditorCheck || c.notesEditorCheck.ok) &&
+          (!c.newsCheck || c.newsCheck.ok) &&
           (!c.reducedMotionCheck || c.reducedMotionCheck.ok)
       ),
       checkV2Tokens: opts.checkV2Tokens,
@@ -2801,6 +3299,18 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   await clickSel('[data-lane-tab="inbox"]');
   await waitForSel(".mail-row");
   await clickSel(".mail-row");
+  if (vp.width >= 1000) {
+    await waitForSel('iframe.email-frame[data-body-source="html"]');
+    const mailFrameCheck = await evalJs(`(() => {
+      const f = document.querySelector('iframe.email-frame');
+      const bs = f?.getAttribute('data-body-source') || '';
+      const a = f?.contentDocument?.querySelector('a[href="https://rail.example/timetable"]');
+      return { bs, hasLink: Boolean(a) };
+    })()`);
+    if (mailFrameCheck?.bs !== 'html' || !mailFrameCheck?.hasLink) {
+      throw new Error(`Mail reading pane failed M5 check: ${JSON.stringify(mailFrameCheck)}`);
+    }
+  }
   screens.push(await auditScreen("05_mail", "Mail: lanes, list, message", ".mail-row"));
   if (await waitForSel("#mail-compose-btn", 1200)) {
     await clickSel("#mail-compose-btn");
@@ -2809,15 +3319,17 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   await pressEscape();
   await evalJs(`document.getElementById("mail-compose-overlay")?.remove()`);
 
-  // 06 News: stories, tracked, perspectives, reader, news settings
+  // 06 News: Top stories & Pinned (two lanes only, accordions) and news settings
   await clickSel('#region-rail [data-conv-id="sys-news"]');
   await waitForSel('[data-news-lane-tab="stories"]');
+  const newsTabKeys = await evalJs(`Array.from(document.querySelectorAll('[data-news-lane-tab]')).map((el) => el.getAttribute('data-news-lane-tab'))`);
+  if (!Array.isArray(newsTabKeys) || newsTabKeys.length !== 2 || !newsTabKeys.includes('stories') || !newsTabKeys.includes('tracked') || newsTabKeys.includes('perspectives')) {
+    throw new Error(`Unexpected News lane tabs: ${JSON.stringify(newsTabKeys)}`);
+  }
   await clickSel('[data-news-lane-tab="stories"]');
-  screens.push(await auditScreen("06_news_stories", "News: stories", "article.story"));
+  screens.push(await auditScreen("06_news_stories", "News: Top stories", "article.art-acc-item"));
   await clickSel('[data-news-lane-tab="tracked"]');
-  screens.push(await auditScreen("06_news_tracked", "News: tracked", ".tracked-story-card"));
-  await clickSel('[data-news-lane-tab="perspectives"]');
-  screens.push(await auditScreen("06_news_perspectives", "News: perspectives", ".news-view"));
+  screens.push(await auditScreen("06_news_tracked", "News: Pinned", "article.art-acc-item"));
   await clickSel('[data-open-news-settings]');
   await waitForSel('[data-tab-id="chat"]');
   await waitForSel('[data-tab-id="settings-manual"]');
@@ -3014,6 +3526,14 @@ async function runAll18ScreensProbe({ baseUrl, client, vp, theme, screenshotsDir
   })()`);
   loggedErrors.probeErrors = [...preReloadErrors, ...(loggedErrors.probeErrors || [])];
   await setMockConfig({ unlocked: true, profilesEmpty: false, slowUnlockMs: 650 });
+  await evalJs(`(() => {
+    try {
+      localStorage.setItem("satz.ui.onboardingTourDone", "1");
+      localStorage.setItem("satz.ui.onboarding", JSON.stringify({ dismissed: true, completed: true }));
+    } catch {}
+  })()`);
+  await client.reloadAndWait(true);
+  await waitForSel(".shell");
 
   return {
     ok: screens.every((s) => s.ok) && loggedErrors.probeErrors.length === 0,
@@ -3048,6 +3568,8 @@ async function runNotesEditorProbe({ baseUrl, client, vp, theme }) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
+      unlocked: true,
+      profilesEmpty: false,
       resetNotesSaveCalls: true,
       note1Body: "Focus on wet granite grip and [[Ultraleicht Sock Note]]. #alpine #roadmap",
       note1UpdatedAt: Math.floor(Date.now() / 1000) - 300,
@@ -3845,8 +4367,82 @@ async function runNotesEditorProbe({ baseUrl, client, vp, theme }) {
       perfOpenMs < 150 &&
       inPageKeyP95 < 16
   );
-  // Restore tiny note body cleanly before fallbackCheck runs
+  // Restore tiny note body cleanly before M6 export check & fallbackCheck
   await sleep(600);
+
+  // M6 checks: Share menu items, Save as Markdown, Private confirm dialog, Save with images (.zip), flag hiding Share...
+  await fetch(`${baseUrl}/__probe/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      resetNotesExportCalls: true,
+      note1Private: false,
+      note1SensitiveReasons: "",
+    }),
+  });
+  await evalJs(`localStorage.removeItem("notes.share_sheet")`);
+  await evalJs(`document.getElementById("nv2-share-btn")?.click()`);
+  await sleep(60);
+  const shareMenuActs = await evalJs(`Array.from(document.querySelectorAll("#nv2-share-menu.is-open [data-nv2-share-act]")).map((b) => b.getAttribute("data-nv2-share-act"))`);
+  await evalJs(`document.querySelector('#nv2-share-menu [data-nv2-share-act="save-md"]')?.click()`);
+  const mdSaveModalShown = await waitFor("#export-save-modal", 2500);
+  await evalJs(`document.getElementById("export-modal-cancel-btn")?.click()`);
+  await sleep(60);
+
+  await fetch(`${baseUrl}/__probe/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      note1Private: true,
+      note1SensitiveReasons: "passport",
+    }),
+  });
+  await evalJs(`document.getElementById("nv2-private-btn")?.click()`);
+  await waitFor("#nv2-private-chip", 2000);
+  await evalJs(`document.getElementById("nv2-share-btn")?.click()`);
+  await sleep(60);
+  await evalJs(`document.querySelector('#nv2-share-menu [data-nv2-share-act="save-zip"]')?.click()`);
+  const privModalShown = await waitFor("#nv2-export-confirm-modal", 2000);
+  const privModalText = await evalJs(`document.getElementById("nv2-export-confirm-modal")?.textContent || ""`);
+  const exportCallsBeforeConfirm = (await (await fetch(`${baseUrl}/__probe/notes-calls`)).json()).exportCalls.length;
+  await evalJs(`document.getElementById("nv2-export-confirm-btn")?.click()`);
+  const zipSaveModalShown = await waitFor("#export-save-modal", 2500);
+  await evalJs(`document.getElementById("export-modal-cancel-btn")?.click()`);
+  await sleep(60);
+
+  // Flag-off hides native Share... item cleanly
+  await evalJs(`localStorage.setItem("notes.share_sheet", "false")`);
+  await fetch(`${baseUrl}/__probe/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ note1Private: false, note1SensitiveReasons: "" }),
+  });
+  await evalJs(`document.getElementById("nv2-private-btn")?.click()`);
+  await sleep(80);
+  await evalJs(`document.getElementById("nv2-share-btn")?.click()`);
+  await sleep(60);
+  const flagOffActs = await evalJs(`Array.from(document.querySelectorAll("#nv2-share-menu.is-open [data-nv2-share-act]")).map((b) => b.getAttribute("data-nv2-share-act"))`);
+  await evalJs(`localStorage.removeItem("notes.share_sheet")`);
+  await evalJs(`document.getElementById("nv2-share-btn")?.click()`);
+
+  const exportCallsFinal = (await (await fetch(`${baseUrl}/__probe/notes-calls`)).json()).exportCalls;
+  const m6Ok = Boolean(
+    shareMenuActs.includes("save-md") &&
+      shareMenuActs.includes("save-zip") &&
+      shareMenuActs.includes("copy-md") &&
+      shareMenuActs.includes("native-share") &&
+      mdSaveModalShown &&
+      privModalShown &&
+      privModalText.includes("This note is private. The exported file is not encrypted") &&
+      privModalText.includes("passport numbers") &&
+      exportCallsBeforeConfirm === 1 &&
+      zipSaveModalShown &&
+      exportCallsFinal.length === 2 &&
+      exportCallsFinal[0]?.fmt === "md" &&
+      exportCallsFinal[1]?.fmt === "zip" &&
+      exportCallsFinal[1]?.confirmed_private === true &&
+      !flagOffActs.includes("native-share")
+  );
 
   // Test load-failure fallback once on desktop-1200 light
   let fallbackCheck = { tested: false, ok: true };
@@ -3907,6 +4503,7 @@ async function runNotesEditorProbe({ baseUrl, client, vp, theme }) {
       m3Ok &&
       m4Ok &&
       m5Ok &&
+      m6Ok &&
       fallbackCheck.ok &&
       cspViolations.length === 0 &&
       probeErrors.length === 0
@@ -3969,9 +4566,326 @@ async function runNotesEditorProbe({ baseUrl, client, vp, theme }) {
         cdpTypingP95,
       },
     },
+    m6: {
+      ok: m6Ok,
+      shareMenuActs,
+      mdSaveModalShown,
+      privModalShown,
+      zipSaveModalShown,
+      exportCallsFinal,
+      flagOffActs,
+    },
     fallbackCheck,
     cspViolations,
     probeErrors,
+  };
+}
+
+async function runNewsProbe({ baseUrl, client, vp, theme }) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const evalJs = async (expression) => {
+    const res = await client.send("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.text || res.exceptionDetails.exception?.description || "Runtime exception");
+    }
+    return res.result?.value;
+  };
+  const waitFor = async (sel, timeoutMs = 4000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const ok = await evalJs(`Boolean(document.querySelector(${JSON.stringify(sel)}))`);
+      if (ok) return true;
+      await sleep(40);
+    }
+    return false;
+  };
+  const sendKey = async (key, code, vk, text) => {
+    const down = { type: "keyDown", key, code, windowsVirtualKeyCode: vk };
+    if (text !== undefined) down.text = text;
+    await client.send("Input.dispatchKeyEvent", down);
+    await client.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk });
+    await sleep(60);
+  };
+
+  await client.reloadAndWait(true);
+  await waitFor(".shell", 4000);
+  await sleep(180);
+
+  await evalJs(`document.querySelector('#region-rail [data-conv-id="sys-news"]')?.click()`);
+  const tabsReady = await waitFor('[data-news-lane-tab="stories"]', 4000);
+  if (!tabsReady) throw new Error("News view tabs did not render");
+  await evalJs(`document.querySelector('[data-news-lane-tab="stories"]')?.click()`);
+  await waitFor('[data-news-cluster="c1"]', 4000);
+  await sleep(160);
+
+  const laneMeta = await evalJs(`(() => {
+    const tabs = Array.from(document.querySelectorAll('[data-news-lane-tab]')).map((el) => ({
+      id: el.getAttribute('data-news-lane-tab'),
+      label: (el.textContent || '').trim(),
+    }));
+    const hasReaderOverlay = Boolean(document.querySelector('.reader-card'));
+    const items = Array.from(document.querySelectorAll('[data-news-cluster]'));
+    return {
+      tabIds: tabs.map((t) => t.id),
+      trackedLabel: tabs.find((t) => t.id === 'tracked')?.label || '',
+      hasPerspectivesTab: Boolean(document.querySelector('[data-news-lane-tab="perspectives"]')),
+      hasReaderOverlay,
+      topCount: items.length,
+      allInitiallyCollapsed: items.length >= 2 && items.every((el) => el.getAttribute('data-open') === 'false'),
+    };
+  })()`);
+
+  // Expand first Top story by click, then test keyboard ArrowDown / ArrowUp / Enter toggle
+  await evalJs(`document.querySelector('[data-news-top-toggle="c1"]')?.click()`);
+  await waitFor('[data-news-cluster="c1"][data-open="true"] [data-news-read-full="c1"]', 2000);
+  const afterClickExpand = await evalJs(`(() => {
+    const item = document.querySelector('[data-news-cluster="c1"]');
+    const head = document.querySelector('[data-news-top-toggle="c1"]');
+    const txt = item?.textContent || '';
+    return {
+      open: item?.getAttribute('data-open') === 'true',
+      ariaExpanded: head?.getAttribute('aria-expanded') === 'true',
+      noOutOfTen: !/\\/10\\b/.test(txt),
+      noFamilyWord: !/famil(?:y|ies)/i.test(txt),
+    };
+  })()`);
+
+  await evalJs(`document.querySelector('[data-news-top-toggle="c1"]')?.focus()`);
+  await sendKey("ArrowDown", "ArrowDown", 40);
+  const arrowDownId = await evalJs(`document.activeElement?.getAttribute('data-news-top-toggle') || ''`);
+  await sendKey("ArrowUp", "ArrowUp", 38);
+  const arrowUpId = await evalJs(`document.activeElement?.getAttribute('data-news-top-toggle') || ''`);
+  await sendKey("Enter", "Enter", 13, "\r");
+  await sleep(80);
+  const collapsedByEnter = await evalJs(`document.querySelector('[data-news-cluster="c1"]')?.getAttribute('data-open') === 'false'`);
+  await sendKey(" ", "Space", 32, " ");
+  await waitFor('[data-news-cluster="c1"][data-open="true"]', 1500);
+  const expandedBySpace = await evalJs(`document.querySelector('[data-news-cluster="c1"]')?.getAttribute('data-open') === 'true'`);
+
+  // Read the full story in Top stories
+  await evalJs(`document.querySelector('[data-news-read-full="c1"]')?.click()`);
+  const topArtLoaded = await waitFor('[data-news-cluster="c1"] .art[data-art-kind="article"]', 3000);
+  const topArticleCheck = await evalJs(`(() => {
+    const art = document.querySelector('[data-news-cluster="c1"] .art');
+    const toggle = document.querySelector('[data-news-cluster="c1"] [data-art-sources-toggle]');
+    const list = document.querySelector('[data-news-cluster="c1"] .art-sources-list');
+    const txt = art?.textContent || '';
+    return {
+      rendered: Boolean(art),
+      noOutOfTen: !/\\/10\\b/.test(txt),
+      noFamilyWord: !/famil(?:y|ies)/i.test(txt),
+      sourcesCollapsedByDefault: Boolean(list && list.hasAttribute('hidden') && toggle?.getAttribute('aria-expanded') === 'false'),
+    };
+  })()`);
+
+  // Switch Top story article -> Timeline -> Article
+  await evalJs(`document.querySelector('[data-art-view-key="c:c1"][data-art-mode="timeline"]')?.click()`);
+  const topTimelineOk = await waitFor('[data-news-cluster="c1"] .art[data-art-kind="timeline"]', 1500);
+  await evalJs(`document.querySelector('[data-art-view-key="c:c1"][data-art-mode="article"]')?.click()`);
+  await waitFor('[data-news-cluster="c1"] .art[data-art-kind="article"]', 1500);
+
+  // Focus ref [1] pop-over, press Read here -> expands Sources inline and shows body text
+  await evalJs(`(() => {
+    const refBtn = document.querySelector('[data-news-cluster="c1"] [data-art-ref]');
+    refBtn?.focus();
+  })()`);
+  await sleep(60);
+  const refPopCheck = await evalJs(`(() => {
+    const refBtn = document.querySelector('[data-news-cluster="c1"] [data-art-ref]');
+    const pop = refBtn?.parentElement?.querySelector('.art-ref-pop');
+    const readHere = pop?.querySelector('[data-art-read-here]');
+    const popVisible = pop ? getComputedStyle(pop).display !== 'none' : false;
+    return { hasPop: Boolean(pop), hasReadHere: Boolean(readHere), popVisible };
+  })()`);
+  await evalJs(`document.querySelector('[data-news-cluster="c1"] .art-ref-pop [data-art-read-here]')?.click()`);
+  const topInlineSourceOk = await waitFor('[data-news-cluster="c1"] .art-source-body', 1500);
+  const topSourceExpandedCheck = await evalJs(`(() => {
+    const toggle = document.querySelector('[data-news-cluster="c1"] [data-art-sources-toggle]');
+    const list = document.querySelector('[data-news-cluster="c1"] .art-sources-list');
+    const bodyText = document.querySelector('[data-news-cluster="c1"] .art-source-body')?.textContent || '';
+    return {
+      expanded: Boolean(list && !list.hasAttribute('hidden') && toggle?.getAttribute('aria-expanded') === 'true'),
+      hasBody: bodyText.includes('Six European grid operators approved'),
+    };
+  })()`);
+
+  // M3: Toggle Perspectives sub-view open & closed from Top stories
+  await evalJs(`document.querySelector('[data-news-cluster="c1"] [data-art-open-persp="c:c1"]')?.click()`);
+  const topPerspLoaded = await waitFor('[data-news-cluster="c1"] .art-persp[data-art-persp-v2="true"]', 3000);
+  const topPerspCheck = await evalJs(`(() => {
+    const p = document.querySelector('[data-news-cluster="c1"] .art-persp');
+    const btn = document.querySelector('[data-news-cluster="c1"] [data-art-open-persp="c:c1"]');
+    return {
+      open: Boolean(p),
+      btnExpanded: btn?.getAttribute('aria-expanded') === 'true',
+      btnLabel: (btn?.textContent || '').trim(),
+      hasCovBar: Boolean(p?.querySelectorAll('.art-persp-bar-seg')?.length >= 2),
+      hasAgreed: Boolean(p?.querySelectorAll('.art-persp-agree li')?.length >= 1),
+      framingCount: p?.querySelectorAll('.art-persp-frame')?.length || 0,
+      hasQuotes: Boolean(p?.querySelectorAll('.art-persp-heads li q')?.length >= 2),
+      hasBlindspot: Boolean(p?.querySelector('.art-persp-blind p')?.textContent?.trim()),
+      noCardsOrGrid: !document.querySelector('.persp-grid, .persp-card'),
+    };
+  })()`);
+  await evalJs(`document.querySelector('[data-news-cluster="c1"] [data-art-open-persp="c:c1"]')?.click()`);
+  await sleep(60);
+  const topPerspClosed = await evalJs(`!document.querySelector('[data-news-cluster="c1"] .art-persp') && document.querySelector('[data-news-cluster="c1"] [data-art-open-persp="c:c1"]')?.getAttribute('aria-expanded') === 'false'`);
+
+  // Switch to Pinned lane
+  await evalJs(`document.querySelector('[data-news-lane-tab="tracked"]')?.click()`);
+  const pinnedListReady = await waitFor('[data-tracked-story-id="ts1"]', 3000);
+  await evalJs(`document.querySelector('[data-news-tracked-toggle="ts1"]')?.click()`);
+  const pinnedArtLoaded = await waitFor('[data-tracked-story-id="ts1"] .art[data-art-kind="article"]', 3000);
+  const pinnedArticleCheck = await evalJs(`(() => {
+    const card = document.querySelector('[data-tracked-story-id="ts1"]');
+    const art = card?.querySelector('.art');
+    const list = card?.querySelector('.art-sources-list');
+    const unread = card?.querySelector('.art-acc-meta .badge');
+    const txt = card?.textContent || '';
+    return {
+      rendered: Boolean(art),
+      unreadCleared: !unread,
+      noOutOfTen: !/\\/10\\b/.test(txt),
+      noFamilyWord: !/famil(?:y|ies)/i.test(txt),
+      sourcesCollapsedByDefault: Boolean(list && list.hasAttribute('hidden')),
+    };
+  })()`);
+
+  // Pinned article -> Timeline -> Article + Read here inline
+  await evalJs(`document.querySelector('[data-art-view-key="s:ts1"][data-art-mode="timeline"]')?.click()`);
+  const pinnedTimelineOk = await waitFor('[data-tracked-story-id="ts1"] .art[data-art-kind="timeline"]', 1500);
+  await evalJs(`document.querySelector('[data-art-view-key="s:ts1"][data-art-mode="article"]')?.click()`);
+  await waitFor('[data-tracked-story-id="ts1"] .art[data-art-kind="article"]', 1500);
+  await evalJs(`document.querySelector('[data-tracked-story-id="ts1"] [data-art-sources-toggle]')?.click()`);
+  await waitFor('[data-tracked-story-id="ts1"] .art-source-row [data-art-read-here]', 1500);
+  await evalJs(`document.querySelector('[data-tracked-story-id="ts1"] .art-source-row [data-art-read-here]')?.click()`);
+  const pinnedInlineBodyOk = await waitFor('[data-tracked-story-id="ts1"] .art-source-body', 1500);
+  const pinnedBodyText = await evalJs(`document.querySelector('[data-tracked-story-id="ts1"] .art-source-body')?.textContent || ''`);
+
+  // M3: Toggle Perspectives sub-view open & closed from Pinned
+  await evalJs(`document.querySelector('[data-tracked-story-id="ts1"] [data-art-open-persp="s:ts1"]')?.click()`);
+  const pinnedPerspLoaded = await waitFor('[data-tracked-story-id="ts1"] .art-persp[data-art-persp-v2="true"]', 3000);
+  const pinnedPerspCheck = await evalJs(`(() => {
+    const p = document.querySelector('[data-tracked-story-id="ts1"] .art-persp');
+    const btn = document.querySelector('[data-tracked-story-id="ts1"] [data-art-open-persp="s:ts1"]');
+    return {
+      open: Boolean(p),
+      btnExpanded: btn?.getAttribute('aria-expanded') === 'true',
+      hasCovBar: Boolean(p?.querySelectorAll('.art-persp-bar-seg')?.length >= 2),
+      hasAgreed: Boolean(p?.querySelectorAll('.art-persp-agree li')?.length >= 1),
+      framingCount: p?.querySelectorAll('.art-persp-frame')?.length || 0,
+      noCardsOrGrid: !document.querySelector('.persp-grid, .persp-card'),
+    };
+  })()`);
+  await evalJs(`document.querySelector('[data-tracked-story-id="ts1"] [data-art-open-persp="s:ts1"]')?.click()`);
+  await sleep(60);
+  const pinnedPerspClosed = await evalJs(`!document.querySelector('[data-tracked-story-id="ts1"] .art-persp') && document.querySelector('[data-tracked-story-id="ts1"] [data-art-open-persp="s:ts1"]')?.getAttribute('aria-expanded') === 'false'`);
+
+  // M3: Chat entry "perspectives on <topic>" redirects to News Top stories with matched cluster + Perspectives sub-view open
+  await evalJs(`document.querySelector('#region-rail .conv-row[data-conv-id="conv-1"]')?.click()`);
+  const chatInputReady = await waitFor('#chat-composer-input', 2500);
+  await evalJs(`(() => {
+    const inp = document.getElementById('chat-composer-input');
+    if (inp) {
+      inp.value = 'perspectives on North Sea';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    document.getElementById('chat-send-btn')?.click();
+  })()`);
+  const chatRedirectLoaded = await waitFor('[data-news-cluster="c1"][data-open="true"] .art-persp[data-art-persp-v2="true"]', 4000);
+  const chatPerspRedirectOk = await evalJs(`Boolean(document.querySelector('[data-news-lane-tab="stories"].on') && document.querySelector('[data-news-cluster="c1"] .art-persp'))`);
+
+  const overflowAfter = await evalJs(`({
+    overflowX: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+    hasReaderOverlay: Boolean(document.querySelector('.reader-card')),
+    errors: window.__probeErrors || [],
+  })`);
+
+  const ok = Boolean(
+    tabsReady &&
+    laneMeta?.tabIds?.length === 2 &&
+    laneMeta?.tabIds?.includes('stories') &&
+    laneMeta?.tabIds?.includes('tracked') &&
+    laneMeta?.trackedLabel?.startsWith('Pinned') &&
+    !laneMeta?.hasPerspectivesTab &&
+    !laneMeta?.hasReaderOverlay &&
+    laneMeta?.allInitiallyCollapsed &&
+    afterClickExpand?.open &&
+    afterClickExpand?.ariaExpanded &&
+    afterClickExpand?.noOutOfTen &&
+    afterClickExpand?.noFamilyWord &&
+    arrowDownId === 'c2' &&
+    arrowUpId === 'c1' &&
+    collapsedByEnter &&
+    expandedBySpace &&
+    topArtLoaded &&
+    topArticleCheck?.rendered &&
+    topArticleCheck?.noOutOfTen &&
+    topArticleCheck?.noFamilyWord &&
+    topArticleCheck?.sourcesCollapsedByDefault &&
+    topTimelineOk &&
+    refPopCheck?.hasPop &&
+    refPopCheck?.hasReadHere &&
+    topInlineSourceOk &&
+    topSourceExpandedCheck?.expanded &&
+    topSourceExpandedCheck?.hasBody &&
+    pinnedListReady &&
+    pinnedArtLoaded &&
+    pinnedArticleCheck?.rendered &&
+    pinnedArticleCheck?.unreadCleared &&
+    pinnedArticleCheck?.noOutOfTen &&
+    pinnedArticleCheck?.noFamilyWord &&
+    pinnedArticleCheck?.sourcesCollapsedByDefault &&
+    pinnedTimelineOk &&
+    pinnedInlineBodyOk &&
+    pinnedBodyText.includes('Approved by six European transmission operators') &&
+    topPerspLoaded &&
+    topPerspCheck?.open &&
+    topPerspCheck?.btnExpanded &&
+    topPerspCheck?.btnLabel === 'Hide perspectives' &&
+    topPerspCheck?.hasCovBar &&
+    topPerspCheck?.hasAgreed &&
+    topPerspCheck?.framingCount >= 2 &&
+    topPerspCheck?.hasQuotes &&
+    topPerspCheck?.hasBlindspot &&
+    topPerspCheck?.noCardsOrGrid &&
+    topPerspClosed &&
+    pinnedPerspLoaded &&
+    pinnedPerspCheck?.open &&
+    pinnedPerspCheck?.btnExpanded &&
+    pinnedPerspCheck?.hasCovBar &&
+    pinnedPerspCheck?.hasAgreed &&
+    pinnedPerspCheck?.framingCount >= 2 &&
+    pinnedPerspCheck?.noCardsOrGrid &&
+    pinnedPerspClosed &&
+    chatInputReady &&
+    chatRedirectLoaded &&
+    chatPerspRedirectOk &&
+    overflowAfter?.overflowX <= 0 &&
+    !overflowAfter?.hasReaderOverlay &&
+    (overflowAfter?.errors?.length ?? 1) === 0
+  );
+
+  return {
+    ok,
+    viewport: vp.name,
+    theme,
+    laneMeta,
+    afterClickExpand,
+    keyboard: { arrowDownId, arrowUpId, collapsedByEnter, expandedBySpace },
+    topArticleCheck,
+    topTimelineOk,
+    refPopCheck,
+    topSourceExpandedCheck,
+    pinnedArticleCheck,
+    pinnedTimelineOk,
+    pinnedInlineBodyOk,
+    topPerspCheck,
+    topPerspClosed,
+    pinnedPerspCheck,
+    pinnedPerspClosed,
+    chatPerspRedirectOk,
+    overflowAfter,
   };
 }
 

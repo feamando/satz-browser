@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Satz News Article Options</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Besley:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column inside the Satz News frame; option switcher above, accordion list below. */
+:root {
+  --ground: #e6e6ea; --solid: #f8f8fa; --ink: #1a1a20; --muted: #5a5a66; --faint: #8c8c98;
+  --line: rgba(20,20,30,.09); --field: rgba(20,20,30,.05);
+  --accent: #4d4173; --accent-ink: #fffefe; --accent-soft: rgba(77,65,115,.1); --lilac: #b8afd0;
+  --good: #2f8a5b; --warn: #a86f14;
+  --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Besley", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  --measure: 66ch;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --ground: #0b0b0e; --solid: #151519; --ink: #ececf0; --muted: #a2a2ad; --faint: #6c6c78;
+  --line: rgba(255,255,255,.08); --field: rgba(255,255,255,.06);
+  --accent: #5a4a8a; --accent-ink: #f6f4fb; --accent-soft: rgba(157,144,196,.14); --lilac: #9d90c4;
+  --good: #5fc28d; --warn: #e0a94a; color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --ground: #0b0b0e; --solid: #151519; --ink: #ececf0; --muted: #a2a2ad; --faint: #6c6c78;
+  --line: rgba(255,255,255,.08); --field: rgba(255,255,255,.06);
+  --accent: #5a4a8a; --accent-ink: #f6f4fb; --accent-soft: rgba(157,144,196,.14); --lilac: #9d90c4;
+  --good: #5fc28d; --warn: #e0a94a; color-scheme: dark; }
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 15px/1.55 var(--font-ui);
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+.wrap { max-width: 980px; margin: 0 auto; padding-block: 28px 64px; display: grid; gap: 22px; }
+h1, h2, h3 { text-wrap: balance; }
+.eyebrow { font: 500 11px/1 var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--faint); }
+.intro h1 { font: 600 30px/1.15 var(--font-display); margin: 6px 0 8px; }
+.intro p { margin: 0; color: var(--muted); max-width: 72ch; }
+.sample-note { font-size: 13px; color: var(--faint); }
+
+.switcher { display: flex; flex-wrap: wrap; gap: 6px; padding: 5px; background: var(--field); border-radius: 12px; width: fit-content; max-width: 100%; }
+.switcher button { font: 500 13px/1 var(--font-ui); color: var(--muted); background: transparent; border: 0; border-radius: 8px; padding: 9px 13px; cursor: pointer; }
+.switcher button[aria-pressed="true"] { background: var(--solid); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+.switcher button:focus-visible, .story-head:focus-visible, .btn:focus-visible, sup a:focus-visible { outline: 2px solid var(--lilac); outline-offset: 2px; }
+.option-blurb { margin: -10px 0 0; color: var(--muted); font-size: 14px; max-width: 72ch; }
+
+/* The News surface */
+.news { background: var(--solid); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+.news-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; padding: 18px 22px; border-bottom: 1px solid var(--line); }
+.news-top h2 { margin: 0; font: 600 22px/1.2 var(--font-display); }
+.news-top .meta { font-size: 13px; color: var(--muted); }
+.tabs { display: flex; gap: 4px; }
+.tabs span { font-size: 13px; padding: 6px 10px; border-radius: 8px; color: var(--muted); }
+.tabs span.on { background: var(--accent-soft); color: var(--ink); }
+
+.story { border-bottom: 1px solid var(--line); }
+.story:last-child { border-bottom: 0; }
+.story-head { width: 100%; display: grid; grid-template-columns: 64px 1fr auto; gap: 14px; align-items: center; text-align: left; background: none; border: 0; color: inherit; padding: 14px 22px; cursor: pointer; font: inherit; }
+.story-head:hover { background: var(--field); }
+.thumb { width: 64px; height: 48px; border-radius: 8px; background: linear-gradient(135deg, var(--lilac), var(--accent)); opacity: .55; }
+.story-head .t { font: 600 16px/1.3 var(--font-ui); display: block; }
+.story-head .m { font: 400 12px/1.4 var(--font-mono); color: var(--faint); display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; }
+.badge-new { font: 500 11px/1 var(--font-mono); color: var(--accent-ink); background: var(--accent); border-radius: 6px; padding: 4px 6px; }
+.chev { color: var(--faint); transition: transform .2s ease; }
+.story[data-open="true"] .chev { transform: rotate(180deg); }
+.story-body { padding: 4px 22px 26px; }
+@media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
+
+/* Article (option A) */
+.article { max-width: var(--measure); margin: 0 auto; }
+.article h3.headline { font: 600 28px/1.18 var(--font-display); margin: 10px 0 10px; }
+.dek { font-size: 17px; line-height: 1.5; color: var(--muted); margin: 0 0 14px; }
+.byline { display: flex; flex-wrap: wrap; gap: 6px 14px; font: 400 12px/1.4 var(--font-mono); color: var(--faint); padding-bottom: 14px; border-bottom: 1px solid var(--line); margin-bottom: 18px; }
+.byline .live { color: var(--good); }
+.article p { font-size: 16.5px; line-height: 1.7; margin: 0 0 14px; }
+.article .lede::first-line { font-weight: 600; }
+.article h4 { font: 600 13px/1 var(--font-ui); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 24px 0 10px; display: flex; align-items: baseline; gap: 10px; }
+.article h4 time { font: 400 12px/1 var(--font-mono); letter-spacing: 0; text-transform: none; color: var(--faint); }
+.callout { border: 1px solid var(--line); background: var(--field); border-radius: 12px; padding: 14px 16px; margin: 18px 0; }
+.callout h5 { margin: 0 0 6px; font: 600 14px/1.3 var(--font-ui); }
+.callout p { font-size: 15px; margin: 0; }
+sup.ref { font: 500 10.5px/0 var(--font-mono); margin-left: 1px; position: relative; }
+sup.ref a { color: var(--accent); text-decoration: none; padding: 0 1px; border-radius: 3px; }
+:root:not([data-theme="light"]) sup.ref a { color: var(--lilac); }
+sup.ref .pop { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); width: 260px; padding: 10px 12px; background: var(--solid); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 30px -10px rgba(0,0,0,.35); font: 400 12.5px/1.45 var(--font-ui); text-align: left; z-index: 5; visibility: hidden; opacity: 0; transition: opacity .12s ease; }
+sup.ref .pop b { display: block; font: 500 11px/1.3 var(--font-mono); color: var(--faint); margin-bottom: 3px; }
+sup.ref:hover .pop, sup.ref:focus-within .pop { visibility: visible; opacity: 1; }
+.sources { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--line); }
+.sources ol { margin: 8px 0 0; padding-left: 22px; display: grid; gap: 6px; font-size: 13.5px; color: var(--muted); }
+.sources ol li::marker { font-family: var(--font-mono); color: var(--faint); }
+.sources .dom { font-family: var(--font-mono); font-size: 12px; color: var(--faint); }
+
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 0; }
+.btn { font: 500 13px/1 var(--font-ui); border: 1px solid var(--line); background: var(--field); color: var(--ink); border-radius: 9px; padding: 9px 12px; cursor: pointer; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+
+/* Briefing (option B) */
+.brief { max-width: var(--measure); margin: 0 auto; display: grid; gap: 14px; }
+.brief h3 { font: 600 24px/1.2 var(--font-display); margin: 10px 0 0; }
+.brief-row { display: grid; grid-template-columns: 150px 1fr; gap: 6px 18px; padding-top: 12px; border-top: 1px solid var(--line); }
+.brief-row h5 { margin: 0; font: 600 13px/1.4 var(--font-ui); color: var(--muted); }
+.brief-row p { margin: 0; font-size: 15.5px; line-height: 1.6; }
+.chip { font: 500 11px/1 var(--font-mono); color: var(--muted); background: var(--field); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; margin-left: 4px; white-space: nowrap; }
+@media (max-width: 560px) { .brief-row { grid-template-columns: 1fr; } }
+
+/* Timeline (option C) */
+.timeline { max-width: var(--measure); margin: 0 auto; }
+.timeline h3 { font: 600 24px/1.2 var(--font-display); margin: 10px 0 8px; }
+.timeline .summary { font-size: 16px; line-height: 1.65; color: var(--ink); margin: 0 0 16px; }
+.tl { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.tl li { display: grid; grid-template-columns: 74px 1fr; gap: 14px; padding: 12px 0; border-top: 1px solid var(--line); }
+.tl time { font: 500 12px/1.6 var(--font-mono); color: var(--faint); }
+.tl p { margin: 0; font-size: 15.5px; line-height: 1.6; }
+.tl .src { display: block; margin-top: 4px; font: 400 12px/1.4 var(--font-mono); color: var(--faint); }
+
+/* Top stories (accordion list with inline briefing) */
+.tops { max-width: 760px; margin: 0 auto; }
+.top-item { border-top: 1px solid var(--line); }
+.top-item:first-child { border-top: 0; }
+.top-head { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: baseline; text-align: left; background: none; border: 0; color: inherit; font: inherit; padding: 14px 4px; cursor: pointer; }
+.top-head:hover { background: var(--field); }
+.top-head:focus-visible { outline: 2px solid var(--lilac); outline-offset: 2px; }
+.top-head .t { font: 600 18px/1.3 var(--font-display); display: block; text-wrap: balance; }
+.top-head .s { display: block; margin-top: 4px; font-size: 14px; color: var(--muted); }
+.top-head .m { font: 400 11.5px/1.4 var(--font-mono); color: var(--faint); white-space: nowrap; }
+.top-item[data-open="true"] .top-head .s { display: none; }
+.top-body { padding: 0 4px 18px; }
+.top-body p { margin: 0 0 10px; font-size: 16px; line-height: 1.65; }
+.top-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 6px; font-size: 13px; color: var(--faint); }
+.top-foot a { color: var(--accent); text-decoration: none; font-weight: 500; }
+:root:not([data-theme="light"]) .top-foot a { color: var(--lilac); }
+.top-foot .srcs { font-family: var(--font-mono); font-size: 12px; }
+
+/* Perspectives sub-view: unboxed, coverage first (Ground News-style framing split, no political bias ratings) */
+.persp { max-width: var(--measure); margin: 26px auto 0; padding-top: 18px; border-top: 1px solid var(--line); }
+.persp-head h4 { margin: 0; font: 600 21px/1.25 var(--font-display); }
+.persp-head p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+.cov { margin: 16px 0 6px; }
+.cov-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--field); }
+.cov-bar span { display: block; height: 100%; }
+.cov-bar .f1, .cov-key .f1 i { background: var(--accent); }
+.cov-bar .f2, .cov-key .f2 i { background: var(--lilac); }
+.cov-bar .f3, .cov-key .f3 i { background: var(--faint); }
+.cov-key { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+.cov-key span { display: inline-flex; align-items: center; gap: 6px; }
+.cov-key i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.cov-key b { font: 500 12px/1 var(--font-mono); color: var(--ink); }
+.agree { margin: 18px 0 4px; }
+.agree h5, .frame h5, .blind h5 { margin: 0 0 6px; font: 600 12px/1.3 var(--font-ui); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.agree ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 15.5px; line-height: 1.6; }
+.frame { padding-top: 16px; margin-top: 16px; border-top: 1px solid var(--line); }
+.frame h5 { display: flex; align-items: center; gap: 8px; }
+.frame h5 i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.frame h5 .share { font: 400 12px/1 var(--font-mono); letter-spacing: 0; text-transform: none; color: var(--faint); margin-left: auto; }
+.frame p { margin: 0 0 8px; font-size: 15.5px; line-height: 1.65; }
+.heads { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 6px; }
+.heads li { font-size: 14px; line-height: 1.45; }
+.heads q { font-style: italic; }
+.heads .dom { font: 400 11.5px/1 var(--font-mono); color: var(--faint); margin-left: 6px; }
+.blind { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.blind p { margin: 0; font-size: 14.5px; color: var(--muted); }
+
+.reco { background: var(--solid); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; }
+.reco h2 { margin: 0 0 8px; font: 600 18px/1.3 var(--font-display); }
+.reco ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; max-width: 80ch; }
+@media (max-width: 560px) { .story-head { grid-template-columns: 48px 1fr auto; padding-inline: 14px; } .thumb { width: 48px; height: 40px; } .story-body { padding-inline: 14px; } .article h3.headline { font-size: 23px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="intro">
+    <span class="eyebrow">Satz 0.7.14 · v0.50 · design options</span>
+    <h1>Pinned stories as readable articles</h1>
+    <p>One pinned story, rendered four ways. The list is an accordion: click a story to expand it in place, click again to collapse. "See perspectives" opens inside the story, so the separate Perspectives tab can go.</p>
+    <p class="sample-note">Sample text paraphrased from the pinned "US strike on Cuba" story in the screenshot; layout only.</p>
+  </header>
+
+  <div class="switcher" role="group" aria-label="Rendering option">
+    <button type="button" id="opt-article" data-opt="article" aria-pressed="true">A · Article</button>
+    <button type="button" id="opt-brief" data-opt="brief" aria-pressed="false">B · Briefing</button>
+    <button type="button" id="opt-timeline" data-opt="timeline" aria-pressed="false">C · Live timeline</button>
+    <button type="button" id="opt-today" data-opt="today" aria-pressed="false">Top stories</button>
+  </div>
+  <p class="option-blurb" id="opt-blurb"></p>
+
+  <div class="news">
+    <div class="news-top">
+      <h2>Satz News</h2>
+      <div class="tabs"><span id="tab-top">Top stories</span><span class="on" id="tab-pinned">Pinned</span></div>
+      <span class="meta" id="news-meta">3 pinned · synced 27m ago</span>
+    </div>
+    <div id="tops-view" class="story-body" hidden></div>
+
+    <article class="story" data-open="true">
+      <button class="story-head" type="button" id="story-cuba" aria-expanded="true" aria-controls="body-cuba">
+        <span class="thumb" aria-hidden="true"></span>
+        <span><span class="t">US military strike on Cuba</span>
+          <span class="m"><span class="badge-new">18 new</span><span>24 updates</span><span>9 sources</span><span>updated 50m ago</span></span></span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div class="story-body" id="body-cuba">
+        <div id="render"></div>
+        <div class="actions" id="story-actions">
+          <button type="button" class="btn primary" id="btn-persp" aria-expanded="false">See perspectives</button>
+          <button type="button" class="btn">Unpin</button>
+          <button type="button" class="btn">Open sources</button>
+        </div>
+        <div class="persp" id="persp" hidden>
+          <div class="persp-head">
+            <span class="eyebrow">Perspectives</span>
+            <h4>How 9 sources frame the strike</h4>
+            <p>Grouped by the framing each source leads with, not by political leaning.</p>
+          </div>
+          <div class="cov" aria-label="Coverage by framing">
+            <div class="cov-bar"><span class="f1" style="width:22%"></span><span class="f2" style="width:45%"></span><span class="f3" style="width:33%"></span></div>
+            <div class="cov-key">
+              <span class="f1"><i></i>Security operation <b>2 sources</b></span>
+              <span class="f2"><i></i>Constitutional overreach <b>4 sources</b></span>
+              <span class="f3"><i></i>Regional escalation <b>3 sources</b></span>
+            </div>
+          </div>
+          <div class="agree">
+            <h5>What every source agrees on</h5>
+            <ul>
+              <li>The US struck drone and missile facilities in Cuba.</li>
+              <li>Congress did not vote to authorize the strike beforehand.</li>
+              <li>The strike follows a year of sanctions and public warnings.</li>
+            </ul>
+          </div>
+          <div class="frame">
+            <h5><i style="background:var(--lilac)"></i>Constitutional overreach <span class="share">45% of coverage</span></h5>
+            <p>The largest group leads with Washington, not Havana: lawmakers from both parties call the strike unprovoked, and the story is about who may order military action. The weapons sites are background.</p>
+            <ul class="heads">
+              <li><q>Democratic and Republican lawmakers condemn 'unprovoked' US airstrikes on Cuba</q><span class="dom">theguardian.com · 1h</span></li>
+              <li><q>Lawmakers warned military action without approval would be unconstitutional</q><span class="dom">Source 8 · earlier</span></li>
+            </ul>
+          </div>
+          <div class="frame">
+            <h5><i style="background:var(--faint)"></i>Regional escalation <span class="share">33%</span></h5>
+            <p>These sources centre the reaction abroad: Cuba's president calls the attack unjustified and allies describe the situation as tense and volatile.</p>
+            <ul class="heads">
+              <li><q>Cuba's president accuses US of 'unjustified' attack as world leaders condemn strike</q><span class="dom">theguardian.com · 1h</span></li>
+              <li><q>Situation in Cuba is tense and volatile</q><span class="dom">Government of Canada · 2h</span></li>
+            </ul>
+          </div>
+          <div class="frame">
+            <h5><i style="background:var(--accent)"></i>Security operation <span class="share">22%</span></h5>
+            <p>The smallest group follows the White House framing: a precision strike to remove offensive weapons after months of pressure.</p>
+            <ul class="heads">
+              <li><q>Why the United States attacked Cuba after months of pressure</q><span class="dom">euronews.com · 50m</span></li>
+            </ul>
+          </div>
+          <div class="blind">
+            <h5>Blindspot</h5>
+            <p>No Latin American outlets in your sources cover this yet; every source is North American or European.</p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <article class="story" data-open="false">
+      <button class="story-head" type="button" id="story-chips" aria-expanded="false" aria-controls="body-chips">
+        <span class="thumb" aria-hidden="true"></span>
+        <span><span class="t">Export limits on advanced AI chips</span>
+          <span class="m"><span>11 updates</span><span>6 sources</span><span>updated 3h ago</span></span></span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div class="story-body" id="body-chips" hidden><p class="sample-note">Collapsed sample row: expanding shows the same article layout for this story.</p></div>
+    </article>
+
+    <article class="story" data-open="false">
+      <button class="story-head" type="button" id="story-games" aria-expanded="false" aria-controls="body-games">
+        <span class="thumb" aria-hidden="true"></span>
+        <span><span class="t">Game studio layoffs across Europe</span>
+          <span class="m"><span>7 updates</span><span>5 sources</span><span>updated yesterday</span></span></span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div class="story-body" id="body-games" hidden><p class="sample-note">Collapsed sample row.</p></div>
+    </article>
+  </div>
+
+  <section class="reco">
+    <h2>Recommendation</h2>
+    <ul>
+      <li><b>A · Article</b> as the default for a pinned story: one consolidated article, newest developments first, every claim tied to a numbered source you can hover or tap.</li>
+      <li><b>B · Briefing</b> for an expanded top story in the list, where a short read is the point.</li>
+      <li><b>C · Live timeline</b> as a view toggle inside A for fast-moving stories, not a separate surface.</li>
+      <li>Perspectives open inside the story: a coverage bar by framing, what every source agrees on, each framing as readable text with real headlines, and a blindspot note. No boxes, no separate tab.</li>
+      <li>Sources stay secondary everywhere: small inline references, one quiet source line in lists, the full list only at the end of an article.</li>
+      <li>The same article renderer serves chat answers and perspectives, so all generated text shares one typography and one citation style.</li>
+    </ul>
+  </section>
+</div>
+
+<template id="tpl-article">
+  <div class="article">
+    <span class="eyebrow">Pinned story · consolidated from 9 sources</span>
+    <h3 class="headline">US strikes Cuban military sites, drawing bipartisan criticism at home</h3>
+    <p class="dek">The White House called it a precision strike on drone and missile facilities. Lawmakers from both parties say it lacked congressional authorization.</p>
+    <div class="byline"><span class="live">● Developing</span><span>Updated 50m ago</span><span>24 updates</span><span>Newest first</span></div>
+    <p class="lede">President Trump said the US military struck drone and missile facilities in Cuba, describing a targeted operation to remove offensive weapons after months of sanctions and warnings.<sup class="ref"><a href="#s5">5</a><span class="pop"><b>White House statement · 2h ago</b>Announcement of a "precision strike" on drone and missile sites.</span></sup></p>
+    <h4>Latest <time>50m ago</time></h4>
+    <p>Analysis of the run-up points to a year of escalating pressure since January 2025: tighter sanctions and repeated talk of military options before the strike.<sup class="ref"><a href="#s1">1</a><span class="pop"><b>euronews.com · 50m ago</b>Why the United States attacked Cuba after months of pressure.</span></sup></p>
+    <h4>Reaction in Washington <time>1h ago</time></h4>
+    <p>Democratic and Republican lawmakers condemned the attack as unprovoked and said Congress had not authorized it.<sup class="ref"><a href="#s2">2</a><span class="pop"><b>theguardian.com · 1h ago</b>Democratic and Republican lawmakers condemn "unprovoked" US airstrikes on Cuba.</span></sup> Some had warned earlier that military action without approval would be unconstitutional.<sup class="ref"><a href="#s8">8</a><span class="pop"><b>Source 8 · earlier</b>Lawmakers opposed military action before the strike.</span></sup></p>
+    <h4>Reaction abroad <time>1h ago</time></h4>
+    <p>Cuba's president called the strike unjustified as world leaders condemned it,<sup class="ref"><a href="#s3">3</a><span class="pop"><b>theguardian.com · 1h ago</b>Cuba's president accuses US of "unjustified" attack.</span></sup> and Canada described the situation as tense and volatile.<sup class="ref"><a href="#s4">4</a><span class="pop"><b>Canadian government statement · 2h ago</b>Situation "tense and volatile".</span></sup></p>
+    <div class="callout"><h5>Where sources disagree</h5><p>Whether the strike was lawful without Congress, and whether its aim is defensive disarmament or wider pressure on Havana's government.<sup class="ref"><a href="#s2">2</a><span class="pop"><b>theguardian.com</b>Legality questioned.</span></sup><sup class="ref"><a href="#s7">7</a><span class="pop"><b>Source 7</b>Motives debated.</span></sup></p></div>
+    <div class="sources" id="sources">
+      <span class="eyebrow">Sources</span>
+      <ol>
+        <li id="s1">Why the United States attacked Cuba after months of pressure <span class="dom">euronews.com · 50m</span></li>
+        <li id="s2">Lawmakers condemn "unprovoked" US airstrikes on Cuba <span class="dom">theguardian.com · 1h</span></li>
+        <li id="s3">Cuba's president accuses US of "unjustified" attack <span class="dom">theguardian.com · 1h</span></li>
+        <li id="s4">Statement on the situation in Cuba <span class="dom">Government of Canada · 2h</span></li>
+        <li id="s5">Announcement of the strike <span class="dom">White House · 2h</span></li>
+      </ol>
+    </div>
+  </div>
+</template>
+
+<template id="tpl-brief">
+  <div class="brief">
+    <span class="eyebrow">Briefing · 9 sources</span>
+    <h3>US strikes Cuban military sites</h3>
+    <div class="brief-row"><h5>What happened</h5><p>The US struck drone and missile facilities in Cuba; the White House called it a precision strike.<span class="chip">White House</span></p></div>
+    <div class="brief-row"><h5>Why it matters</h5><p>It follows a year of sanctions and warnings and is the first US military action against Cuba in decades.<span class="chip">euronews</span></p></div>
+    <div class="brief-row"><h5>What's disputed</h5><p>Lawmakers from both parties say it lacked congressional authorization; motives are contested.<span class="chip">Guardian</span><span class="chip">+2</span></p></div>
+    <div class="brief-row"><h5>What to watch</h5><p>Havana's response and allied reactions, which Canada called tense and volatile.<span class="chip">Canada</span><span class="chip">Guardian</span></p></div>
+  </div>
+</template>
+
+<template id="tpl-timeline">
+  <div class="timeline">
+    <span class="eyebrow">Live timeline · newest first</span>
+    <h3>US strikes Cuban military sites</h3>
+    <p class="summary">A precision strike on drone and missile sites has drawn condemnation from Havana, allies and US lawmakers of both parties, who say Congress never authorized it.</p>
+    <ol class="tl">
+      <li><time>50m ago</time><p>Analysis traces the strike to a year of escalating sanctions and threats.<span class="src">euronews.com</span></p></li>
+      <li><time>1h ago</time><p>Lawmakers from both parties condemn the strike as unprovoked and unauthorized.<span class="src">theguardian.com</span></p></li>
+      <li><time>1h ago</time><p>Cuba's president calls the attack unjustified; world leaders condemn it.<span class="src">theguardian.com</span></p></li>
+      <li><time>2h ago</time><p>Canada calls the situation tense and volatile.<span class="src">Government of Canada</span></p></li>
+      <li><time>2h ago</time><p>White House announces a precision strike on drone and missile facilities.<span class="src">White House</span></p></li>
+    </ol>
+  </div>
+</template>
+
+<template id="tpl-today">
+  <div class="tops">
+    <div class="top-item" data-open="true">
+      <button class="top-head" type="button" aria-expanded="true">
+        <span><span class="t">US strikes Cuban military sites, drawing criticism at home</span><span class="s">Lawmakers from both parties say the strike lacked congressional approval.</span></span>
+        <span class="m">9 sources · 50m</span>
+      </button>
+      <div class="top-body">
+        <p>The US struck drone and missile facilities in Cuba after a year of sanctions and warnings. Lawmakers from both parties called it unprovoked and unauthorized, Cuba's president called it unjustified, and Canada described the situation as tense and volatile.</p>
+        <div class="top-foot"><a href="#" data-demo="article">Read the full story</a><a href="#" data-demo="persp">See perspectives</a><span class="srcs">euronews · Guardian · +7</span></div>
+      </div>
+    </div>
+    <div class="top-item" data-open="false">
+      <button class="top-head" type="button" aria-expanded="false">
+        <span><span class="t">Chipmakers brace for wider export limits on AI hardware</span><span class="s">New rules would cover more accelerator models and more destinations.</span></span>
+        <span class="m">6 sources · 3h</span>
+      </button>
+      <div class="top-body" hidden><p>Sample collapsed story: expanding shows a three-sentence summary with the same footer.</p></div>
+    </div>
+    <div class="top-item" data-open="false">
+      <button class="top-head" type="button" aria-expanded="false">
+        <span><span class="t">European game studios announce another round of layoffs</span><span class="s">Three studios cut staff this week as publishers trim release slates.</span></span>
+        <span class="m">5 sources · 1d</span>
+      </button>
+      <div class="top-body" hidden><p>Sample collapsed story.</p></div>
+    </div>
+  </div>
+</template>
+
+<script>
+(function () {
+  const blurbs = {
+    article: "One consolidated article per pinned story: a lede, sections newest first, numbered references inline (hover or focus for the source), disagreements called out, sources listed at the end.",
+    brief: "Four fixed questions with short answers and source chips. Fast to scan; good for an expanded top story.",
+    timeline: "A two-line summary, then dated updates newest first. Suits fast-moving stories as a toggle inside the article.",
+    today: "Top stories as an accordion: click a headline to expand a short summary in place, click again to collapse. Sources stay in one quiet line; the full story and perspectives are one click away."
+  };
+  const render = document.getElementById("render");
+  const blurb = document.getElementById("opt-blurb");
+  function show(opt) {
+    document.querySelectorAll(".switcher button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.opt === opt)));
+    const tops = opt === "today";
+    document.querySelectorAll(".news .story").forEach((el) => { el.hidden = tops; });
+    document.getElementById("tops-view").hidden = !tops;
+    document.getElementById("tab-top").classList.toggle("on", tops);
+    document.getElementById("tab-pinned").classList.toggle("on", !tops);
+    document.getElementById("news-meta").textContent = tops ? "Top stories · synced 27m ago" : "3 pinned · synced 27m ago";
+    if (tops) {
+      const host = document.getElementById("tops-view");
+      host.replaceChildren(document.getElementById("tpl-today").content.cloneNode(true));
+      bindTops(host);
+    } else {
+      render.replaceChildren(document.getElementById("tpl-" + opt).content.cloneNode(true));
+    }
+    blurb.textContent = blurbs[opt];
+    document.getElementById("persp").hidden = true;
+    document.getElementById("btn-persp").setAttribute("aria-expanded", "false");
+    try { localStorage.setItem("satz-demo-opt", opt); } catch (e) {}
+  }
+  document.querySelectorAll(".switcher button").forEach((b) => b.addEventListener("click", () => show(b.dataset.opt)));
+  document.querySelectorAll(".story-head").forEach((head) => head.addEventListener("click", () => {
+    const story = head.closest(".story");
+    const open = story.dataset.open !== "true";
+    story.dataset.open = String(open);
+    head.setAttribute("aria-expanded", String(open));
+    document.getElementById(head.getAttribute("aria-controls")).hidden = !open;
+  }));
+  function bindTops(host) {
+    host.querySelectorAll(".top-head").forEach((head) => head.addEventListener("click", () => {
+      const item = head.closest(".top-item");
+      const open = item.dataset.open !== "true";
+      item.dataset.open = String(open);
+      head.setAttribute("aria-expanded", String(open));
+      item.querySelector(".top-body").hidden = !open;
+    }));
+    host.querySelectorAll("[data-demo]").forEach((a) => a.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      show("article");
+      if (a.dataset.demo === "persp") document.getElementById("btn-persp").click();
+    }));
+  }
+  const pbtn = document.getElementById("btn-persp");
+  pbtn.addEventListener("click", () => {
+    const p = document.getElementById("persp");
+    p.hidden = !p.hidden;
+    pbtn.setAttribute("aria-expanded", String(!p.hidden));
+    pbtn.textContent = p.hidden ? "See perspectives" : "Hide perspectives";
+  });
+  let saved = "article";
+  try { saved = localStorage.getItem("satz-demo-opt") || "article"; } catch (e) {}
+  show(["article", "brief", "timeline", "today"].includes(saved) ? saved : "article");
+})();
+</script>
+
+</body>
+</html>

@@ -70,6 +70,7 @@ Status `shipped` means the step is registered in `src/onboarding_steps.ts` and r
 | Profile pictures (v0.43) | `ob.profile.create`, `ob.profile.import` | covered |
 | Browser search capture (v0.44) | `ob.privacy` | covered (agent search row, stated engine) |
 | Unlock animation, streamed steps (v0.45) | `ob.profile.create` | covered (no new step: create keeps its busy state through hydration; the first lock-screen unlock shows the disc and rows) |
+| News articles, inline perspectives, note export, stop (v0.50) | `ob.tour` | covered (`onboard.tour_news_body` updated; Perspectives runs inside stories) |
 
 ## 4. Rules for onboarding changes
 - Every step after `ob.profile.create` is skippable and has a default that is safe to keep.

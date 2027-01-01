@@ -876,7 +876,15 @@ class TestSatzNewsEngine(unittest.TestCase):
         self.assertEqual(s_updated["update_count"], 2)
         self.assertEqual(s_updated["unread_updates"], 1)
         self.assertGreaterEqual(s_updated["independent_families"], 2)
-        self.assertIn("New update", s_updated["summary_overview"])
+        self.assertTrue(bool(str(s_updated.get("summary_overview") or "").strip()))
+        art_res = self.rt.news.synthesize_story_article(story_id=sid, allow_llm=False)
+        self.assertTrue(art_res["ok"])
+        art_doc = art_res["article"]
+        self.assertEqual(art_doc["kind"], "article")
+        self.assertGreaterEqual(len(art_doc["sections"]), 2)
+        art_domains = {r["domain"] for r in art_doc["refs"]}
+        self.assertIn("bbc.com", art_domains)
+        self.assertIn("dw.com", art_domains)
         self.assertEqual(self.rt.news.get_status()["unread_story_updates"], 1)
         self.assertTrue(any(u["article_id"] == aid2 and u["is_new"] for u in s_updated["updates"]))
 

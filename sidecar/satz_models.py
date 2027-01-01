@@ -800,7 +800,9 @@ class SatzSidecarRuntime:
         self.gemma_infer_lock = threading.Lock()
         self.tasks_lock = threading.RLock()
         self.web_lock = threading.RLock()
+        self.active_turns_lock = threading.Lock()
         self.tasks: dict[str, dict[str, Any]] = {}
+        self.active_turns: dict[str, threading.Event] = {}
 
         self.passwords = ProfilePasswordManager(self.legacy_store_path.parent)
         self.store_path = self.passwords.get_profile_store_path()
@@ -7621,6 +7623,28 @@ class SatzSidecarRuntime:
         merged = f"{ctx}\n\n# PINNED NOTES IN CHAT CONTEXT:\n{extra}".strip() if ctx else extra
         return merged[: max(max_chars, len(ctx) + 1600)], b_sources
 
+    def register_active_turn(
+        self,
+        turn_id: str = "",
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[str, threading.Event]:
+        tid = str(turn_id or "").strip() or secrets.token_hex(16)
+        ev = cancel_event if cancel_event is not None else threading.Event()
+        with self.active_turns_lock:
+            self.active_turns[tid] = ev
+        return tid, ev
+
+    def cancel_active_turn(self, turn_id: str) -> bool:
+        tid = str(turn_id or "").strip()
+        if not tid:
+            return False
+        with self.active_turns_lock:
+            ev = self.active_turns.get(tid)
+        if ev is None:
+            return False
+        ev.set()
+        return True
+
     def stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -7641,180 +7665,225 @@ class SatzSidecarRuntime:
         in_tab_panel: bool = False,
         ephemeral: bool = False,
         no_personalization: bool = False,
+        turn_id: str = "",
+        cancel_event: threading.Event | None = None,
     ):
         """Generator yielding SSE dicts: {'delta': ...} then {'done': True, 'source_ids': [...], 'ms': ...}."""
-        t_wrap = time.perf_counter()
-        raw_user_msg = ""
-        for m in reversed(messages or []):
-            if isinstance(m, dict) and m.get("role") == "user":
-                raw_user_msg = str(m.get("content") or "").strip()
-                break
-        capture_ctx: dict[str, Any] = {}
-        delta_chunks: list[str] = []
-        done_ev: dict[str, Any] = {}
-        err_msg = ""
-        # v0.46 E2: an empty final answer is never `ok` (one retry on the next effort tier, then a
-        # visible error); a stalled turn ends cleanly; a client disconnect never records `ok`.
-        from satz_chat_guard import (
-            CLIENT_DISCONNECT_CODE,
-            EMPTY_ANSWER_CODE,
-            EMPTY_ANSWER_ERROR,
-            STALLED_CODE,
-            STALLED_ERROR,
-            STALLED_MARKER,
-            chat_stall_seconds,
-            is_empty_answer,
-            iter_with_stall_guard,
-            next_effort_tier,
-        )
+        reg_fn = getattr(self, "register_active_turn", None)
+        if callable(reg_fn):
+            eff_turn_id, cancel_ev = reg_fn(turn_id=turn_id, cancel_event=cancel_event)
+        else:
+            eff_turn_id = str(turn_id or "").strip() or secrets.token_hex(16)
+            cancel_ev = cancel_event if cancel_event is not None else threading.Event()
 
-        turn_status = ""
-        turn_err_code = ""
-        attempt_effort = effort_override
-        stall_s = float(getattr(self, "chat_stall_s", 0.0) or 0.0) or chat_stall_seconds(effort_override)
-        try:
-            for attempt in range(2):
-                attempt_ctx: dict[str, Any] = {}
-                capture_ctx, delta_chunks, done_ev = attempt_ctx, [], {}
-                stalled = False
-
-                def _make_impl(_eff: str = attempt_effort, _ctx: dict[str, Any] = attempt_ctx):
-                    return self._stream_chat_impl(
-                        messages,
-                        sources,
-                        web_enabled=web_enabled,
-                        conversation_summary=conversation_summary,
-                        mail_enabled=mail_enabled,
-                        model_id=model_id,
-                        conversation_id=conversation_id,
-                        images=images,
-                        open_tabs=open_tabs,
-                        user_overrode_model=user_overrode_model,
-                        origin=origin,
-                        staged_files=staged_files,
-                        drives_enabled=drives_enabled,
-                        effort_override=_eff,
-                        min_effort=min_effort,
-                        in_tab_panel=in_tab_panel,
-                        ephemeral=ephemeral,
-                        no_personalization=no_personalization,
-                        _eval_ctx=_ctx,
-                    )
-
-                for ev in iter_with_stall_guard(_make_impl, stall_s=stall_s):
-                    if isinstance(ev, dict):
-                        if ev.get(STALLED_MARKER):
-                            stalled = True
-                            break
-                        if ev.get("replace_text") is not None:
-                            delta_chunks = [str(ev.get("replace_text") or "")]
-                        elif ev.get("delta"):
-                            delta_chunks.append(str(ev.get("delta") or ""))
-                        if ev.get("done"):
-                            done_ev = ev
-                            continue  # held back until the answer is known to be non-empty
-                    yield ev
-                attempt_done = done_ev
-                answer_txt = str(attempt_done.get("annotated_text") or "").strip() or "".join(delta_chunks).strip()
-                if stalled:
-                    turn_status = "empty" if not answer_txt else "error"
-                    turn_err_code = STALLED_CODE
-                    done_ev = {
-                        **attempt_done,
-                        "done": True,
-                        "source_ids": list(attempt_done.get("source_ids") or []),
-                        "error": STALLED_ERROR,
-                        "error_code": STALLED_CODE,
-                        "ms": round((time.perf_counter() - t_wrap) * 1000.0, 1),
-                    }
-                    yield done_ev
+        def _drive():
+            t_wrap = time.perf_counter()
+            raw_user_msg = ""
+            for m in reversed(messages or []):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    raw_user_msg = str(m.get("content") or "").strip()
                     break
-                if not attempt_done or attempt_done.get("error") or not is_empty_answer(answer_txt, attempt_done):
-                    if attempt_done:
-                        yield attempt_done
-                    break
-                r_info0 = attempt_done.get("routing_info") if isinstance(attempt_done.get("routing_info"), dict) else {}
-                if attempt == 0:
-                    attempt_effort = next_effort_tier(str(r_info0.get("effort_level") or attempt_effort or "low"))
-                    yield {"status": f"no answer; retrying at {attempt_effort} effort...", "phase": "retry"}
-                    continue
-                turn_status = "empty"
-                turn_err_code = EMPTY_ANSWER_CODE
-                done_ev = {**attempt_done, "error": EMPTY_ANSWER_ERROR, "error_code": EMPTY_ANSWER_CODE}
-                yield done_ev
-        except GeneratorExit:
-            # Client went away mid-stream (BrokenPipe in the server): never record this turn as ok.
-            turn_err_code = turn_err_code or CLIENT_DISCONNECT_CODE
-            raise
-        except Exception as exc:
-            err_msg = str(exc)
-            raise
-        finally:
-            req_txt = str(capture_ctx.get("user_request") or raw_user_msg or "")
-            if req_txt or delta_chunks or done_ev or err_msg:
-                resp_txt = str(done_ev.get("annotated_text") or "").strip() or "".join(delta_chunks).strip()
-                eff_model = str(done_ev.get("effective_model") or capture_ctx.get("model_id") or model_id or "")
-                r_info = done_ev.get("routing_info") if isinstance(done_ev.get("routing_info"), dict) else {}
-                eff_effort = str(r_info.get("effort_level") or capture_ctx.get("effort_level") or effort_override or "")
-                tool_calls = capture_ctx.get("tool_calls") or [
-                    {"name": str(t)} for t in (done_ev.get("tools_used") or []) if t
-                ]
-                sources_meta = capture_ctx.get("sources_meta") or [
-                    {
-                        "id": str(s.get("id") or ""),
-                        "url": str(s.get("url") or ""),
-                        "title": str(s.get("title") or ""),
-                        "domain": str(s.get("domain") or ""),
-                    }
-                    for s in (sources or [])[:12]
-                    if isinstance(s, dict)
-                ]
-                messages_meta = capture_ctx.get("messages_meta") or {
-                    "history_turns": len(messages or []),
-                    "has_summary": bool(conversation_summary),
-                    "web_enabled": bool(done_ev.get("effective_web", web_enabled)),
-                    "mail_enabled": bool(done_ev.get("effective_mail", mail_enabled)),
-                    "drives_enabled": bool(drives_enabled),
-                    "citations_ok": done_ev.get("citations_ok"),
-                    "citations_flagged": done_ev.get("citations_flagged"),
-                }
-                latency_val = (
-                    float(done_ev["ms"])
-                    if done_ev.get("ms") is not None
-                    else (time.perf_counter() - t_wrap) * 1000.0
-                )
-                err_val = err_msg or turn_err_code or str(done_ev.get("error") or "")
-                if not turn_status and turn_err_code and not resp_txt:
-                    turn_status = "empty"
-                self.record_eval_exchange(
-                    user_request=req_txt,
-                    model_response=resp_txt,
-                    model_id=eff_model,
-                    effort_level=eff_effort,
-                    origin=str(origin or "chat"),
-                    exchange_kind="chat",
-                    conversation_id=str(conversation_id or ""),
-                    messages_meta=messages_meta,
-                    tool_calls=tool_calls,
-                    sources_meta=sources_meta,
-                    context_snippets=capture_ctx.get("context_snippets"),
-                    status=turn_status or ("error" if err_val else "ok"),
-                    error_code=err_val,
-                    latency_ms=latency_val,
-                )
-                if turn_err_code:
-                    tel = getattr(self, "telemetry", None)
-                    if tel is not None:
-                        try:
-                            tel.record(
-                                "chat",
-                                "turn_outcome",
-                                ok=False,
-                                error_code=turn_err_code,
-                                metrics={"status": turn_status or "error", "model": eff_model[:80], "effort": eff_effort[:16]},
+            capture_ctx: dict[str, Any] = {}
+            delta_chunks: list[str] = []
+            done_ev: dict[str, Any] = {}
+            err_msg = ""
+            # v0.46 E2: an empty final answer is never `ok` (one retry on the next effort tier, then a
+            # visible error); a stalled turn ends cleanly; a client disconnect never records `ok`.
+            from satz_chat_guard import (
+                CLIENT_DISCONNECT_CODE,
+                EMPTY_ANSWER_CODE,
+                EMPTY_ANSWER_ERROR,
+                STALLED_CODE,
+                STALLED_ERROR,
+                STALLED_MARKER,
+                chat_stall_seconds,
+                is_empty_answer,
+                iter_with_stall_guard,
+                next_effort_tier,
+            )
+
+            turn_status = ""
+            turn_err_code = ""
+            attempt_effort = effort_override
+            stall_s = float(getattr(self, "chat_stall_s", 0.0) or 0.0) or chat_stall_seconds(effort_override)
+            try:
+                for attempt in range(2):
+                    attempt_ctx: dict[str, Any] = {}
+                    capture_ctx, delta_chunks, done_ev = attempt_ctx, [], {}
+                    stalled = False
+
+                    def _make_impl(_eff: str = attempt_effort, _ctx: dict[str, Any] = attempt_ctx):
+                        return self._stream_chat_impl(
+                            messages,
+                            sources,
+                            web_enabled=web_enabled,
+                            conversation_summary=conversation_summary,
+                            mail_enabled=mail_enabled,
+                            model_id=model_id,
+                            conversation_id=conversation_id,
+                            images=images,
+                            open_tabs=open_tabs,
+                            user_overrode_model=user_overrode_model,
+                            origin=origin,
+                            staged_files=staged_files,
+                            drives_enabled=drives_enabled,
+                            effort_override=_eff,
+                            min_effort=min_effort,
+                            in_tab_panel=in_tab_panel,
+                            ephemeral=ephemeral,
+                            no_personalization=no_personalization,
+                            cancel_event=cancel_ev,
+                            _eval_ctx=_ctx,
+                        )
+
+                    for ev in iter_with_stall_guard(_make_impl, stall_s=stall_s, cancel_event=cancel_ev):
+                        if isinstance(ev, dict):
+                            if ev.get(STALLED_MARKER):
+                                stalled = True
+                                break
+                            if ev.get("replace_text") is not None:
+                                delta_chunks = [str(ev.get("replace_text") or "")]
+                            elif ev.get("delta"):
+                                delta_chunks.append(str(ev.get("delta") or ""))
+                            if ev.get("done"):
+                                done_ev = ev
+                                continue  # held back until the answer is known to be non-empty
+                        yield ev
+                    attempt_done = done_ev
+                    answer_txt = str(attempt_done.get("annotated_text") or "").strip() or "".join(delta_chunks).strip()
+                    stopped = bool(attempt_done.get("stopped") or cancel_ev.is_set())
+                    if stopped:
+                        turn_status = "stopped"
+                        if attempt_done:
+                            attempt_done = dict(attempt_done)
+                            attempt_done["stopped"] = True
+                            attempt_done.setdefault(
+                                "answer",
+                                str(attempt_done.get("annotated_text") or "".join(delta_chunks)),
                             )
-                        except Exception:
-                            pass
+                            done_ev = attempt_done
+                            yield done_ev
+                        else:
+                            partial_out = "".join(delta_chunks)
+                            done_ev = {
+                                "done": True,
+                                "stopped": True,
+                                "answer": partial_out,
+                                "annotated_text": partial_out,
+                                "source_ids": [],
+                                "tasks": [],
+                                "ms": round((time.perf_counter() - t_wrap) * 1000.0, 1),
+                            }
+                            yield done_ev
+                        break
+                    if stalled:
+                        turn_status = "empty" if not answer_txt else "error"
+                        turn_err_code = STALLED_CODE
+                        done_ev = {
+                            **attempt_done,
+                            "done": True,
+                            "source_ids": list(attempt_done.get("source_ids") or []),
+                            "error": STALLED_ERROR,
+                            "error_code": STALLED_CODE,
+                            "ms": round((time.perf_counter() - t_wrap) * 1000.0, 1),
+                        }
+                        yield done_ev
+                        break
+                    if not attempt_done or attempt_done.get("error") or not is_empty_answer(answer_txt, attempt_done):
+                        if attempt_done:
+                            yield attempt_done
+                        break
+                    r_info0 = attempt_done.get("routing_info") if isinstance(attempt_done.get("routing_info"), dict) else {}
+                    if attempt == 0:
+                        attempt_effort = next_effort_tier(str(r_info0.get("effort_level") or attempt_effort or "low"))
+                        yield {"status": f"no answer; retrying at {attempt_effort} effort...", "phase": "retry"}
+                        continue
+                    turn_status = "empty"
+                    turn_err_code = EMPTY_ANSWER_CODE
+                    done_ev = {**attempt_done, "error": EMPTY_ANSWER_ERROR, "error_code": EMPTY_ANSWER_CODE}
+                    yield done_ev
+            except GeneratorExit:
+                # Client went away mid-stream (BrokenPipe in the server): set cancel event & never record ok.
+                cancel_ev.set()
+                turn_err_code = turn_err_code or CLIENT_DISCONNECT_CODE
+                raise
+            except Exception as exc:
+                err_msg = str(exc)
+                raise
+            finally:
+                turns_lock = getattr(self, "active_turns_lock", None)
+                turns_map = getattr(self, "active_turns", None)
+                if turns_lock is not None and isinstance(turns_map, dict):
+                    with turns_lock:
+                        if turns_map.get(eff_turn_id) is cancel_ev:
+                            turns_map.pop(eff_turn_id, None)
+                req_txt = str(capture_ctx.get("user_request") or raw_user_msg or "")
+                if req_txt or delta_chunks or done_ev or err_msg or turn_status:
+                    resp_txt = str(done_ev.get("annotated_text") or "").strip() or "".join(delta_chunks).strip()
+                    eff_model = str(done_ev.get("effective_model") or capture_ctx.get("model_id") or model_id or "")
+                    r_info = done_ev.get("routing_info") if isinstance(done_ev.get("routing_info"), dict) else {}
+                    eff_effort = str(r_info.get("effort_level") or capture_ctx.get("effort_level") or effort_override or "")
+                    tool_calls = capture_ctx.get("tool_calls") or [
+                        {"name": str(t)} for t in (done_ev.get("tools_used") or []) if t
+                    ]
+                    sources_meta = capture_ctx.get("sources_meta") or [
+                        {
+                            "id": str(s.get("id") or ""),
+                            "url": str(s.get("url") or ""),
+                            "title": str(s.get("title") or ""),
+                            "domain": str(s.get("domain") or ""),
+                        }
+                        for s in (sources or [])[:12]
+                        if isinstance(s, dict)
+                    ]
+                    messages_meta = capture_ctx.get("messages_meta") or {
+                        "history_turns": len(messages or []),
+                        "has_summary": bool(conversation_summary),
+                        "web_enabled": bool(done_ev.get("effective_web", web_enabled)),
+                        "mail_enabled": bool(done_ev.get("effective_mail", mail_enabled)),
+                        "drives_enabled": bool(drives_enabled),
+                        "citations_ok": done_ev.get("citations_ok"),
+                        "citations_flagged": done_ev.get("citations_flagged"),
+                    }
+                    latency_val = (
+                        float(done_ev["ms"])
+                        if done_ev.get("ms") is not None
+                        else (time.perf_counter() - t_wrap) * 1000.0
+                    )
+                    err_val = err_msg or turn_err_code or str(done_ev.get("error") or "")
+                    if not turn_status and turn_err_code and not resp_txt:
+                        turn_status = "empty"
+                    self.record_eval_exchange(
+                        user_request=req_txt,
+                        model_response=resp_txt,
+                        model_id=eff_model,
+                        effort_level=eff_effort,
+                        origin=str(origin or "chat"),
+                        exchange_kind="chat",
+                        conversation_id=str(conversation_id or ""),
+                        messages_meta=messages_meta,
+                        tool_calls=tool_calls,
+                        sources_meta=sources_meta,
+                        context_snippets=capture_ctx.get("context_snippets"),
+                        status=turn_status or ("error" if err_val else "ok"),
+                        error_code=err_val,
+                        latency_ms=latency_val,
+                    )
+                    if turn_err_code:
+                        tel = getattr(self, "telemetry", None)
+                        if tel is not None:
+                            try:
+                                tel.record(
+                                    "chat",
+                                    "turn_outcome",
+                                    ok=False,
+                                    error_code=turn_err_code,
+                                    metrics={"status": turn_status or "error", "model": eff_model[:80], "effort": eff_effort[:16]},
+                                )
+                            except Exception:
+                                pass
+
+        return _drive()
 
     def _stream_chat_impl(
         self,
@@ -7836,11 +7905,18 @@ class SatzSidecarRuntime:
         in_tab_panel: bool = False,
         ephemeral: bool = False,
         no_personalization: bool = False,
+        cancel_event: threading.Event | None = None,
         _eval_ctx: dict[str, Any] | None = None,
     ):
         """Internal SSE generator implementation for `/chat`."""
         from src.planck3.candidates import main_entity
         from src.planck3.web import domain_of
+
+        def _is_cancelled() -> bool:
+            return bool(cancel_event is not None and cancel_event.is_set())
+
+        with self.tasks_lock:
+            pre_task_ids = set(self.tasks.keys())
 
         t0 = time.perf_counter()
         if not (model_id or "").strip():
@@ -8615,8 +8691,13 @@ class SatzSidecarRuntime:
                     conversation_origin=norm_origin or "chat",
                     ephemeral=bool(ephemeral),
                     no_personalization=bool(no_personalization),
+                    cancel_event=cancel_event,
                 )
-                search_res = local_web_harness.execute_web_search(search_q, max_results=4)
+                search_res = (
+                    local_web_harness.execute_web_search(search_q, max_results=4)
+                    if not _is_cancelled()
+                    else {"results": []}
+                )
                 local_web_backends.extend(getattr(local_web_harness, "search_backends_used", None) or [])
                 if local_web_harness.search_rewrites:
                     local_web_rewrites.extend(local_web_harness.search_rewrites)
@@ -8781,6 +8862,7 @@ class SatzSidecarRuntime:
             fence_nonce=turn_fence_nonce,
             ephemeral=bool(ephemeral),
             no_personalization=bool(no_personalization),
+            cancel_event=cancel_event,
         )
         session_harness.active_model_id = str(model_id or "")  # v0.7.11 E4: Settings fallback names the real model
 
@@ -9215,7 +9297,7 @@ class SatzSidecarRuntime:
                 re.IGNORECASE,
             )
         )
-        if local_settings_skip or planck_handled or mail_summary_handled:
+        if _is_cancelled() or local_settings_skip or planck_handled or mail_summary_handled:
             pass
         elif cloud_parsed is not None:
             prov_id, prov_slug = cloud_parsed
@@ -9332,7 +9414,7 @@ class SatzSidecarRuntime:
                     emitted_len = len(note)
                     in_brain_tag = True
                     settings_cloud_fallback_handled = True
-                elif self.gemma_model is not None:
+                elif self.gemma_model is not None and not _is_cancelled():
                     model_id = "gemma-4-e4b"
                     yield {
                         "status": "cloud model unavailable; switching to local gemma-4-e4b...",
@@ -9365,7 +9447,7 @@ class SatzSidecarRuntime:
             if not settings_cloud_fallback_handled:
                 if session_harness.prepared_tasks:
                     prepared_tasks.extend(session_harness.prepared_tasks)
-                elif allow_unsub_fallback:
+                elif allow_unsub_fallback and not _is_cancelled():
                     prep_unsub = self.prepare_mail_unsubscribe_task(
                         conversation_id=conversation_id or "default",
                         target_query=str(unsub_intent.get("target_query") or ""),
@@ -9402,6 +9484,19 @@ class SatzSidecarRuntime:
                             else {}
                         ),
                     }
+                if _is_cancelled() and cloud_pending and not stopped_for_brain_tag:
+                    pending_b_pos = cloud_pending.lower().find("<brain_store")
+                    pending_flush = cloud_pending[:pending_b_pos] if pending_b_pos != -1 else cloud_pending
+                    cloud_pending = ""
+                    if pending_flush:
+                        if not streaming_phase_sent:
+                            yield {"status": "streaming response tokens...", "phase": "streaming"}
+                            streaming_phase_sent = True
+                        yield {"delta": pending_flush}
+                        emitted_text_parts.append(pending_flush)
+                        emitted_len += len(pending_flush)
+                    if not full_raw:
+                        full_raw = "".join(emitted_text_parts)
                 fence_or_tag = re.search(
                     r"(?:```(?:xml|json|html)?\s*)?<brain_store\b",
                     full_raw,
@@ -9480,49 +9575,58 @@ class SatzSidecarRuntime:
 
                 lt = threading.Thread(target=_load_worker, daemon=True)
                 lt.start()
-                while not load_done.wait(timeout=5.0):
-                    yield {"phase": "heartbeat"}
-                if load_err:
+                last_load_hb = time.perf_counter()
+                while not load_done.wait(timeout=0.25):
+                    if _is_cancelled():
+                        break
+                    now_hb = time.perf_counter()
+                    if now_hb - last_load_hb >= 5.0:
+                        last_load_hb = now_hb
+                        yield {"phase": "heartbeat"}
+                if load_done.is_set() and load_err:
                     raise load_err[0]
-            tok, model = (
-                self.ensure_gemma(effective_local_model_id)
-                if is_real_ensure
-                else self.ensure_gemma()
-            )
+            if not _is_cancelled():
+                tok, model = (
+                    self.ensure_gemma(effective_local_model_id)
+                    if is_real_ensure
+                    else self.ensure_gemma()
+                )
 
-            img_note = f", {len(active_images)} image(s)" if active_images else ""
-            yield {
-                "status": f"running {effective_local_model_id} prefill over {len(used_source_ids)} source(s) ({len(context_str):,} chars{img_note})...",
-                "phase": "generating",
-            }
+                img_note = f", {len(active_images)} image(s)" if active_images else ""
+                yield {
+                    "status": f"running {effective_local_model_id} prefill over {len(used_source_ids)} source(s) ({len(context_str):,} chars{img_note})...",
+                    "phase": "generating",
+                }
 
-            for ev in stream_local_gemma_chat(
-                session_harness,
-                tok=tok,
-                model=model,
-                gemma_infer_lock=self.gemma_infer_lock,
-                chat_msgs=chat_msgs,
-                allow_web_tools=bool(should_run_web),
-                allow_actor_tools=True,
-                active_images=active_images or None,
-                gemma_processor=self.gemma_processor,
-                gemma_dir=target_llm_dir,
-                brain_sources=brain_sources,
-            ):
-                if "__full_raw" in ev:
-                    full_raw = str(ev["__full_raw"] or "")
-                    emitted_len = int(ev.get("__emitted_len") or 0)
-                    in_brain_tag = bool(ev.get("__in_brain_tag", True))
-                else:
-                    if "delta" in ev and first_delta_ts <= 0.0:
-                        ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
-                        first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
-                    yield ev
+                for ev in stream_local_gemma_chat(
+                    session_harness,
+                    tok=tok,
+                    model=model,
+                    gemma_infer_lock=self.gemma_infer_lock,
+                    chat_msgs=chat_msgs,
+                    allow_web_tools=bool(should_run_web),
+                    allow_actor_tools=True,
+                    active_images=active_images or None,
+                    gemma_processor=self.gemma_processor,
+                    gemma_dir=target_llm_dir,
+                    brain_sources=brain_sources,
+                    cancel_event=cancel_event,
+                ):
+                    if "__full_raw" in ev:
+                        full_raw = str(ev["__full_raw"] or "")
+                        emitted_len = int(ev.get("__emitted_len") or 0)
+                        in_brain_tag = bool(ev.get("__in_brain_tag", True))
+                    else:
+                        if "delta" in ev and first_delta_ts <= 0.0:
+                            ft_h = float(getattr(session_harness, "first_token_ts", 0.0) or 0.0)
+                            first_delta_ts = ft_h if ft_h > 0.0 else time.perf_counter()
+                        yield ev
 
-            if session_harness.prepared_tasks:
-                prepared_tasks.extend(session_harness.prepared_tasks)
+                if session_harness.prepared_tasks:
+                    prepared_tasks.extend(session_harness.prepared_tasks)
 
         # Flush any remaining text and execute any <brain_store> directives
+        stopped_by_cancel = _is_cancelled()
         t_post_start = time.perf_counter()
         primary_url = str(hydrated_sources[0].get("url") or "") if hydrated_sources else ""
         turn_sources_for_brain = (
@@ -9531,22 +9635,30 @@ class SatzSidecarRuntime:
             + [s for s in (getattr(session_harness, "hydrated_sources", None) or []) if isinstance(s, dict)]
         )
         untrusted_in_turn = self.brain.has_untrusted_sources(turn_sources_for_brain)
-        cleaned_final, stored_entities, proposals = self.brain.extract_and_execute_brain_directives(
-            full_raw,
-            source_url=primary_url,
-            user_msg=user_msg,
-            sources=turn_sources_for_brain,
-            has_untrusted_source=untrusted_in_turn,
-            max_direct=1,
-        )
+        if stopped_by_cancel:
+            from satz_web_harness import strip_local_tool_markup
 
-        if not in_brain_tag and len(full_raw) > emitted_len:
+            cleaned_raw = strip_local_tool_markup(full_raw)
+            b_idx = cleaned_raw.lower().find("<brain_store")
+            cleaned_final = (cleaned_raw[:b_idx] if b_idx != -1 else cleaned_raw).strip()
+            stored_entities, proposals = [], []
+        else:
+            cleaned_final, stored_entities, proposals = self.brain.extract_and_execute_brain_directives(
+                full_raw,
+                source_url=primary_url,
+                user_msg=user_msg,
+                sources=turn_sources_for_brain,
+                has_untrusted_source=untrusted_in_turn,
+                max_direct=1,
+            )
+
+        if not stopped_by_cancel and not in_brain_tag and len(full_raw) > emitted_len:
             tail = full_raw[emitted_len:]
             if tail:
                 yield {"delta": tail}
 
         # Guarantee fulfillment if user explicitly asked to store/save/remember something
-        if not self.pause_learning and not is_any_settings_origin and not proposals:
+        if not stopped_by_cancel and not self.pause_learning and not is_any_settings_origin and not proposals:
             stored_entities = self.brain.ensure_explicit_store_fulfilled(
                 user_msg=user_msg,
                 assistant_msg=cleaned_final,
@@ -9575,7 +9687,7 @@ class SatzSidecarRuntime:
 
         # Deterministic fallback for Settings & News Settings turns if a model emitted zero tool calls or no cards
         pre_fb_trace_cnt = len(getattr(session_harness, "tool_trace", None) or [])
-        if is_any_settings_origin and (not getattr(session_harness, "ui_cards", None) or pre_fb_trace_cnt == 0):
+        if not stopped_by_cancel and is_any_settings_origin and (not getattr(session_harness, "ui_cards", None) or pre_fb_trace_cnt == 0):
             try:
                 if is_news_settings_origin:
                     from satz_tools.fallback import maybe_fallback_news_settings_cards
@@ -9651,7 +9763,7 @@ class SatzSidecarRuntime:
                     emitted_len += len(cleaned_final)
 
         # v0.7.11 claimed-card guard: the reply says a card/button is shown but the turn emitted no ui_cards.
-        if is_any_settings_origin and not getattr(session_harness, "ui_cards", None):
+        if not stopped_by_cancel and is_any_settings_origin and not getattr(session_harness, "ui_cards", None):
             try:
                 from satz_tools.claimed_card_guard import apply_claimed_card_guard
 
@@ -9675,7 +9787,7 @@ class SatzSidecarRuntime:
                 self.record_error("settings_claimed_card_guard", guard_exc)
 
         # v0.7.11 (E5): a reply claiming every model role changed is checked against the saved roles.
-        if is_settings_origin and not is_news_settings_origin:
+        if not stopped_by_cancel and is_settings_origin and not is_news_settings_origin:
             try:
                 from satz_tools.claimed_card_guard import apply_roles_claim_guard
 
@@ -9690,7 +9802,8 @@ class SatzSidecarRuntime:
                 self.record_error("settings_roles_claim_guard", roles_exc)
 
         if (
-            not is_any_settings_origin
+            not stopped_by_cancel
+            and not is_any_settings_origin
             and not getattr(session_harness, "tool_trace", None)
             and re.search(
                 r"\b(?:change|set|switch|update|use)\b.{0,55}\b(?:model|models|chat\s+model|reading\s+model|reader\s+model|news\s+planner|news\s+reader|news\s+analyzer)\b",
@@ -9708,7 +9821,7 @@ class SatzSidecarRuntime:
             emitted_len += len(guard_note)
 
         # Ensure gated Actor unsubscribe task is prepared when requested by user (covers local Gemma too)
-        if allow_unsub_fallback and not prepared_tasks:
+        if not stopped_by_cancel and allow_unsub_fallback and not prepared_tasks:
             prep_unsub = self.prepare_mail_unsubscribe_task(
                 conversation_id=conversation_id or "default",
                 target_query=str(unsub_intent.get("target_query") or ""),
@@ -9718,7 +9831,7 @@ class SatzSidecarRuntime:
             )
             if isinstance(prep_unsub.get("task"), dict):
                 prepared_tasks.append(prep_unsub["task"])
-        if allow_unsub_fallback and prepared_tasks:
+        if not stopped_by_cancel and allow_unsub_fallback and prepared_tasks:
             t0_card = prepared_tasks[0]
             gate_st = next((st for st in (t0_card.get("steps") or []) if st.get("kind") == "send_gate"), None)
             gate_desc = str((gate_st or {}).get("action_summary") or t0_card.get("goal") or "Unsubscribe")
@@ -9900,7 +10013,8 @@ class SatzSidecarRuntime:
                         )
                     ]
                     if (
-                        missing_previews
+                        not stopped_by_cancel
+                        and missing_previews
                         and not getattr(self, "_closed", False)
                         and bool(getattr(getattr(getattr(self, "web", None), "cache", None), "online", False))
                         and getattr(self, "_preview_executor", None) is not None
@@ -9946,7 +10060,7 @@ class SatzSidecarRuntime:
                 )
             )
             eff_window_days = parse_summary_window_days(user_msg)
-            if is_summary_turn and getattr(self, "mail", None) is not None and self.passwords.unlocked:
+            if is_summary_turn and not stopped_by_cancel and getattr(self, "mail", None) is not None and self.passwords.unlocked:
                 computed_sum = build_mail_summary(
                     self.mail,
                     query=user_msg,
@@ -10038,7 +10152,8 @@ class SatzSidecarRuntime:
 
         existing_arts = list(getattr(session_harness, "chat_artifacts", None) or [])
         if (
-            not is_non_artifact_origin
+            not stopped_by_cancel
+            and not is_non_artifact_origin
             and not existing_arts
             and intent_analysis is not None
             and intent_analysis.get("intent") == "comparison"
@@ -10076,7 +10191,8 @@ class SatzSidecarRuntime:
             except Exception:
                 pass
         if (
-            not is_non_artifact_origin
+            not stopped_by_cancel
+            and not is_non_artifact_origin
             and not existing_arts
             and any(str(hs.get("url") or "").startswith(("http://", "https://")) for hs in hydrated_sources)
         ):
@@ -10220,8 +10336,56 @@ class SatzSidecarRuntime:
             )
         except Exception:
             pass
+        if stopped_by_cancel:
+            seen_turn_tids: set[str] = set()
+            cancelled_tasks_out: list[dict[str, Any]] = []
+            with self.tasks_lock:
+                turn_conv = str(conversation_id or "default")
+                for tid, live_t in self.tasks.items():
+                    if tid not in pre_task_ids and str(live_t.get("conversation_id") or "") == turn_conv and live_t.get("status") == "waiting_confirm":
+                        for st in live_t.get("steps") or []:
+                            if st.get("status") == "waiting_confirm":
+                                st["status"] = "cancelled"
+                                st["_consumed"] = True
+                                st["confirm_token"] = ""
+                        live_t["status"] = "cancelled"
+                        seen_turn_tids.add(tid)
+                        cancelled_tasks_out.append(self._public_task(live_t))
+                for pt in prepared_tasks:
+                    pt_id = str(pt.get("id") or "")
+                    if pt_id and pt_id in seen_turn_tids:
+                        continue
+                    live_pt = self.tasks.get(pt_id) if pt_id else None
+                    if live_pt is not None:
+                        if live_pt.get("status") == "waiting_confirm":
+                            for st in live_pt.get("steps") or []:
+                                if st.get("status") == "waiting_confirm":
+                                    st["status"] = "cancelled"
+                                    st["_consumed"] = True
+                                    st["confirm_token"] = ""
+                            live_pt["status"] = "cancelled"
+                        if pt_id:
+                            seen_turn_tids.add(pt_id)
+                        cancelled_tasks_out.append(self._public_task(live_pt))
+                    else:
+                        pt_copy = dict(pt)
+                        if pt_copy.get("status") == "waiting_confirm":
+                            pt_copy["status"] = "cancelled"
+                            pt_steps = []
+                            for st in pt_copy.get("steps") or []:
+                                st_c = dict(st) if isinstance(st, dict) else st
+                                if isinstance(st_c, dict) and st_c.get("status") == "waiting_confirm":
+                                    st_c["status"] = "cancelled"
+                                    st_c["_consumed"] = True
+                                    st_c["confirm_token"] = ""
+                                pt_steps.append(st_c)
+                            pt_copy["steps"] = pt_steps
+                        cancelled_tasks_out.append(pt_copy)
+            prepared_tasks = cancelled_tasks_out
+
         done_payload: dict[str, Any] = {
             "done": True,
+            **({"stopped": True, "answer": cite_res["annotated_text"]} if stopped_by_cancel else {}),
             "source_ids": used_source_ids,
             "brain_sources": brain_sources,
             "ms": ms,
@@ -15234,6 +15398,26 @@ def make_sidecar_server(
             if route_path == "/news/followed_stories":
                 inc_u = query_params.get("include_updates", "1") not in ("0", "false")
                 return self._json(runtime.news.list_followed_stories(include_updates=inc_u))
+            if route_path == "/news/story/article":
+                if getattr(runtime, "passwords", None) is not None and not runtime.passwords.unlocked:
+                    return self._json({"ok": False, "error": "Profile is locked."}, 403)
+                sid = str(query_params.get("story_id") or "").strip()
+                cid = str(query_params.get("cluster_id") or "").strip()
+                force = query_params.get("force", "0") in ("1", "true")
+                try:
+                    res = runtime.news.synthesize_story_article(
+                        story_id=sid or None,
+                        cluster_id=cid or None,
+                        force=force,
+                        allow_llm=True,
+                    )
+                    if sid and res.get("ok"):
+                        runtime.news.mark_followed_story_read(sid)
+                    return self._json(res)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
             if route_path == "/news/settings/onboard":
                 from satz_tools.news_settings import build_news_settings_onboarding_payload
 
@@ -15860,6 +16044,49 @@ def make_sidecar_server(
                     return self._json(runtime.notes.undo_delete(ids))
                 except PermissionError as pe:
                     return self._json({"ok": False, "error": str(pe)}, 403)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if post_route == "/notes/v2/export":
+                from satz_notes import NoteExportConfirmRequired, NoteExportTooLargeError
+
+                try:
+                    runtime.passwords.touch_activity()
+                    nid = str(data.get("note_id") or data.get("id") or data.get("slug") or "").strip()
+                    fmt = str(data.get("fmt") or "md").strip().lower()
+                    include_fm = bool(data.get("include_frontmatter", True))
+                    confirmed_priv = bool(data.get("confirmed_private", False))
+                    res = runtime.notes.export_note(
+                        nid,
+                        fmt=fmt,
+                        include_frontmatter=include_fm,
+                        confirmed_private=confirmed_priv,
+                    )
+                    return self._json(res)
+                except PermissionError as pe:
+                    return self._json({"ok": False, "error": str(pe)}, 403)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except NoteExportConfirmRequired as ce:
+                    return self._json(
+                        {
+                            "ok": False,
+                            "error": "confirm_required",
+                            "confirm_required": True,
+                            "private": ce.private,
+                            "sensitive_reasons": ce.sensitive_reasons,
+                        },
+                        409,
+                    )
+                except NoteExportTooLargeError as le:
+                    return self._json(
+                        {
+                            "ok": False,
+                            "error": "too_large",
+                            "message": str(le),
+                        },
+                        413,
+                    )
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
@@ -17809,6 +18036,84 @@ def make_sidecar_server(
                 )
                 return self._json({**sync_res, **runtime.news.list_followed_stories()})
 
+            if post_route == "/news/story/perspectives":
+                if getattr(runtime, "passwords", None) is not None and not runtime.passwords.unlocked:
+                    return self._json({"ok": False, "error": "Profile is locked."}, 403)
+                sid = str(data.get("story_id") or "").strip()
+                cid = str(data.get("cluster_id") or "").strip()
+                force = bool(data.get("force", False))
+                try:
+                    prep = runtime.news._prepare_story_perspectives_inputs(
+                        story_id=sid or None,
+                        cluster_id=cid or None,
+                    )
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except ValueError as ve:
+                    return self._json({"ok": False, "error": str(ve)}, 400)
+                if hasattr(runtime, "behavior") and runtime.behavior is not None:
+                    runtime.behavior.log_event("news_perspectives", query=prep.get("headline") or cid or sid)
+                want_stream = data.get("stream") is not False
+                if not want_stream:
+                    try:
+                        final_ev = {"ok": False}
+                        for event in runtime.news.stream_story_perspectives(
+                            story_id=sid or None,
+                            cluster_id=cid or None,
+                            force=force,
+                            allow_llm=True,
+                            prepared=prep,
+                        ):
+                            if event.get("done"):
+                                final_ev = event
+                        return self._json(final_ev)
+                    except Exception as e:
+                        runtime.record_error("news_story_perspectives", e)
+                        return self._json({"ok": False, "error": str(e)}, 500)
+
+                self.send_response(200)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    for event in runtime.news.stream_story_perspectives(
+                        story_id=sid or None,
+                        cluster_id=cid or None,
+                        force=force,
+                        allow_llm=True,
+                        prepared=prep,
+                    ):
+                        line = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                        self.wfile.write(line.encode("utf-8"))
+                        self.wfile.flush()
+                except Exception as e:
+                    runtime.record_error("news_story_perspectives", e)
+                    err_payload = {"ok": False, "error": str(e), "done": True}
+                    err_line = f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                    self.wfile.write(err_line.encode("utf-8"))
+                    self.wfile.flush()
+                return
+
+            if post_route == "/news/story/article/refresh":
+                if getattr(runtime, "passwords", None) is not None and not runtime.passwords.unlocked:
+                    return self._json({"ok": False, "error": "Profile is locked."}, 403)
+                sid = str(data.get("story_id") or "").strip()
+                cid = str(data.get("cluster_id") or "").strip()
+                try:
+                    res = runtime.news.synthesize_story_article(
+                        story_id=sid or None,
+                        cluster_id=cid or None,
+                        force=True,
+                        allow_llm=True,
+                    )
+                    return self._json(res)
+                except KeyError as ke:
+                    return self._json({"ok": False, "error": str(ke)}, 404)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
             if self.path == "/news/save_to_brain":
                 cid = str(data.get("cluster_id") or "")
                 try:
@@ -18323,6 +18628,12 @@ def make_sidecar_server(
                     dismissed = dismiss_source_domain(runtime.store.db, cid, dom)
                 return self._json({"ok": True, "dismissed_domains": dismissed})
 
+            if self.path == "/chat/cancel":
+                tid = str(data.get("turn_id") or "").strip()
+                cancel_fn = getattr(runtime, "cancel_active_turn", None)
+                found = bool(cancel_fn(tid)) if (callable(cancel_fn) and tid) else False
+                return self._json({"ok": True, "found": found})
+
             if self.path == "/chat":
                 runtime.passwords.touch_activity()
                 messages = data.get("messages") or []
@@ -18333,6 +18644,7 @@ def make_sidecar_server(
                 conversation_summary = str(data.get("summary") or "")
                 model_id = str(data.get("model") or "planck3 (web)")
                 conversation_id = str(data.get("conversation_id") or "")
+                turn_id = str(data.get("turn_id") or "").strip()
                 top_images = data.get("images") or None
                 open_tabs = data.get("open_tabs") if isinstance(data.get("open_tabs"), list) else None
                 in_tab_panel = bool(data.get("in_tab_panel", False))
@@ -18372,6 +18684,7 @@ def make_sidecar_server(
                         in_tab_panel=in_tab_panel,
                         ephemeral=ephemeral_req,
                         no_personalization=no_pers_req,
+                        turn_id=turn_id,
                     )
                     for event in chat_events:
                         line = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"

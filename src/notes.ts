@@ -9,6 +9,8 @@ import {
 import { state } from "./state";
 import type { NoteDetail, NoteTranscriptSegment } from "./types";
 
+export type NoteExportAction = "save-md" | "save-zip" | "copy-md" | "native-share";
+
 export interface NotesViewActions {
   onRefreshNotes: (preserveSelection?: boolean) => Promise<void>;
   onCreateManualNote: () => Promise<void>;
@@ -18,6 +20,12 @@ export interface NotesViewActions {
   onClipActivePageToNote?: (noteId: string) => void;
   onSelectNote: (noteId: string) => Promise<void>;
   onDeleteNote: (noteId: string) => Promise<void>;
+  onExportNote?: (opts: {
+    note: NoteDetail;
+    action: NoteExportAction;
+    confirmedPrivate?: boolean;
+    anchor?: { x: number; y: number; w: number; h: number };
+  }) => Promise<void>;
   onDraftFollowUpEmail: (note: NoteDetail) => void;
   onOpenSourceUrl: (url: string, title: string) => void;
   onUnlockProfile?: (profileId: string, pin: string) => void | Promise<void>;

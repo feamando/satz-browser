@@ -766,6 +766,7 @@ components:
   - .msg-bot
   - .msg-meta
   - .msg-text
+  - .is-raw
   - .inline-page-link
   - .link-host
   - .mail-body
@@ -1033,7 +1034,6 @@ components:
   - .story-foot
   - .pills
   - .low
-  - .reader
   - .news-brand-lockup
   - .news-brand-sub
   - .news-view
@@ -1045,11 +1045,9 @@ components:
   - .expanded
   - .news-card-list
   - .persp-list
-  - .reader-body
   - .persp-card
   - .persp-bullets
   - .persp-pills
-  - .reader-card
   - .news-src-checks
   - .news-src-rss-row
   - .news-onboard-banner
@@ -1070,24 +1068,52 @@ components:
   - .ns-trust-readout
   - .ns-trust-slider
   - .ns-add-feed-form
-  - .persp-shell
-  - .persp-topics-bar
-  - .persp-chips-row
-  - .persp-chips-label
-  - .persp-thread-scroll
-  - .persp-composer
-  - .persp-input-row
-  - .tracked-story-card
-  - .tracked-story-head
-  - .tracked-overview
-  - .tracked-overview-body
-  - .tracked-timeline
-  - .tracked-update-row
   - .is-new
-  - .tracked-update-meta
-  - .tracked-update-title
-  - .tracked-update-snip
-  - .tracked-update-acts
+  - .is-active
+  - .short
+  - .art-acc-list
+  - .art-acc-item
+  - .art-acc-head
+  - .art-acc-head-main
+  - .art-acc-title
+  - .art-acc-dek
+  - .art-acc-meta
+  - .art-acc-body
+  - .art-acc-summary
+  - .art-acc-foot
+  - .art-acc-foot-acts
+  - .art-acc-srcs
+  - .art-acc-toolbar
+  - .art-mode-seg
+  - .art-acc-menu-anchor
+  - .art-acc-menu
+  - .art-skeleton
+  - .art-skel-label
+  - .art-skel-line
+  - .art-error-row
+  - .art-persp-host
+  - .art-persp
+  - .art-persp-head
+  - .art-persp-sub
+  - .art-persp-status
+  - .art-persp-cov
+  - .art-persp-bar
+  - .art-persp-bar-seg
+  - .art-persp-f1
+  - .art-persp-f2
+  - .art-persp-f3
+  - .art-persp-f4
+  - .art-persp-key
+  - .art-persp-key-item
+  - .art-persp-dot
+  - .art-persp-count
+  - .art-persp-agree
+  - .art-persp-frame
+  - .art-persp-share
+  - .art-persp-heads
+  - .art-persp-dom
+  - .art-persp-blind
+  - .art-persp-err
   - .news-filter-bar
   - .news-chat-stories
   - .chat-news-stories
@@ -1488,6 +1514,8 @@ components:
   - .nv2-save-pill.is-err
   - .nv2-ext-banner
   - .nv2-editor-acts
+  - .nv2-share-wrap
+  - .nv2-export-reasons
   - .nv2-rec-strip
   - .nv2-title-input
   - .nv2-body-input
@@ -2197,3 +2225,49 @@ components:
     label: Time range select, Pages / Searches and requests / Recently closed checkboxes, live counts from clear_preview
   - name: forget_site
     label: Forget this site confirm that removes every URL, visit and query on the eTLD+1
+- id: organism.article
+  layer: organism
+  classes:
+  - .art
+  - .art-rtl
+  - .art-eyebrow
+  - .art-headline
+  - .art-dek
+  - .art-byline
+  - .art-status-live
+  - .art-status-settled
+  - .art-lede
+  - .art-section
+  - .art-callout
+  - .art-ref
+  - .art-ref-pop
+  - .art-ref-meta
+  - .art-ref-title
+  - .art-ref-acts
+  - .art-ref-act
+  - .art-sources
+  - .art-sources-toggle
+  - .art-sources-list
+  - .art-source-row
+  - .art-source-main
+  - .art-source-meta
+  - .art-source-acts
+  - .art-source-body
+  - .art-brief
+  - .art-brief-row
+  - .art-timeline
+  - .art-tl
+  - .art-tl-src
+  prototype: dev/plans/v0.50-news-articles-and-polish/demo/news-article-rendering.html#render
+  owner: news
+  status: v2-done
+  states:
+  - name: article
+    label: Consolidated article with headline, dek, byline, lede, sections, disagreements callout, inline ref pop-overs, and collapsed sources
+  - name: briefing
+    label: Two-column question-and-answer briefing rendered from the same ArticleDoc
+  - name: timeline
+    label: Dated newest-first timeline rendered from the same ArticleDoc
+  - name: sources-expanded
+    label: Sources list expanded with inline Read here body preview
+

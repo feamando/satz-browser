@@ -23,6 +23,8 @@ import {
   syncLockoutFromProfile,
 } from "./lock_screen";
 import { t } from "./i18n";
+import { normalizeRestoredNewsLane, normalizeRestoredTabId } from "./news_article";
+export { normalizeRestoredNewsLane, normalizeRestoredTabId };
 import { capturePendingNoteSave, type PendingNoteSaveSnapshot, updateNotesSaveStatusPill } from "./notes_v2";
 import { pruneProfileAvatarCacheOnLock } from "./profile_avatar";
 import { clearPendingCreatePhotos } from "./profile_photo_ui";
@@ -296,7 +298,7 @@ export function captureSessionSnapshotIfUnlocked(profileIdOverride?: string | nu
     showKnowledgeView: state.showKnowledgeView,
     showBrainView: state.showBrainView,
     settingsAccordionOpen: { ...state.settingsAccordionOpen },
-    newsLane: state.newsActiveLane,
+    newsLane: normalizeRestoredNewsLane(state.newsActiveLane),
     mailSelection: {
       accountId: state.mailActiveAccountId,
       lane: state.mailActiveLane,
@@ -700,12 +702,12 @@ export async function exitLockedState(profileId: string | null): Promise<void> {
     state.showKnowledgeView = snap.showKnowledgeView;
     state.showBrainView = snap.showBrainView;
     state.settingsAccordionOpen = { ...snap.settingsAccordionOpen };
-    state.newsActiveLane = snap.newsLane;
+    state.newsActiveLane = normalizeRestoredNewsLane(snap.newsLane);
     state.mailActiveAccountId = snap.mailSelection.accountId;
     state.mailActiveLane = snap.mailSelection.lane;
     state.mailSelectedRowIdx = snap.mailSelection.selectedRowIdx;
     state.notesSelectedId = snap.notesSelectedId;
-    state.activeTabId = snap.activeTabId;
+    state.activeTabId = normalizeRestoredTabId(snap.activeTabId);
     state.compareMode = snap.compareMode;
     state.compareTabIds = [...snap.compareTabIds];
     state.chatPinToBottom = snap.chatPinToBottom;

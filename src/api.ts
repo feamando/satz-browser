@@ -85,6 +85,7 @@ import type {
   NoteBlock,
   NoteCaptureItem,
   NoteDetail,
+  NoteExportResult,
   NoteKind,
   NoteLinkCard,
   NoteMode,
@@ -1776,6 +1777,37 @@ export async function saveExportedFileViaTauri(params: {
   }
 }
 
+export interface ShareFileNativeResult {
+  ok: boolean;
+  status: string;
+  unsupported: boolean;
+  path?: string | null;
+  error?: string | null;
+}
+
+export async function shareFileViaTauri(params: {
+  filename: string;
+  dataB64: string;
+  anchor?: { x: number; y: number; w: number; h: number };
+}): Promise<{ available: boolean; result?: ShareFileNativeResult; error?: string }> {
+  const hasTauri =
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>);
+  if (!hasTauri) {
+    return { available: false };
+  }
+  try {
+    const result = await invoke<ShareFileNativeResult>("share_file_native", {
+      filename: params.filename,
+      dataB64: params.dataB64,
+      anchor: params.anchor ?? null,
+    });
+    return { available: true, result };
+  } catch (e) {
+    return { available: true, error: String(e) };
+  }
+}
+
 export async function sidecarSaveExportToDownloads(params: {
   filename: string;
   contentB64: string;
@@ -2749,7 +2781,7 @@ export async function sidecarStreamChat(
   origin?: ConversationOrigin,
   stagedFiles?: StagedSettingsFile[],
   drives?: boolean,
-  effortOpts?: { effortOverride?: string; minEffort?: string; noPersonalization?: boolean },
+  effortOpts?: { effortOverride?: string; minEffort?: string; noPersonalization?: boolean; turnId?: string },
   onArtifacts?: (artifacts: import("./chat_artifacts/types").ChatArtifact[]) => void,
   inTabPanel = false,
   onClientTabCommands?: (cmds: ClientTabCommand[]) => void,
@@ -2783,6 +2815,7 @@ export async function sidecarStreamChat(
   error?: string;
   error_code?: string;
   stalled?: boolean;
+  stopped?: boolean;
   aborted?: boolean;
 }> {
   let res: Response;
@@ -2799,6 +2832,7 @@ export async function sidecarStreamChat(
         drives: Boolean(drives),
         summary: summary ?? "",
         conversation_id: conversationId ?? "",
+        ...(effortOpts?.turnId ? { turn_id: effortOpts.turnId } : {}),
         user_overrode_model: Boolean(userOverrodeModel),
         open_tabs: openTabs ?? [],
         in_tab_panel: Boolean(inTabPanel),
@@ -2851,6 +2885,7 @@ export async function sidecarStreamChat(
   let clientTabCommands: ClientTabCommand[] | undefined;
   let streamError: string | undefined;
   let streamErrorCode: string | undefined;
+  let streamStopped = false;
 
   type ChatSseEvent = {
     delta?: string;
@@ -2859,6 +2894,8 @@ export async function sidecarStreamChat(
     error?: string;
     error_code?: string;
     done?: boolean;
+    stopped?: boolean;
+    answer?: string;
     source_ids?: string[];
     cited_sources?: CitedSourcePreview[];
     brain_sources?: BrainCitationItem[];
@@ -2926,6 +2963,9 @@ export async function sidecarStreamChat(
         onDelta(payload.delta);
       }
       if (payload.done) {
+        if (payload.stopped) {
+          streamStopped = true;
+        }
         finalSourceIds = payload.source_ids ?? [];
         citedSources = payload.cited_sources;
         if (payload.brain_sources) {
@@ -2935,7 +2975,12 @@ export async function sidecarStreamChat(
         citationCheck = payload.citation_check;
         citationsOk = payload.citations_ok;
         citationsFlagged = payload.citations_flagged;
-        annotatedText = payload.annotated_text;
+        annotatedText =
+          payload.annotated_text !== undefined
+            ? payload.annotated_text
+            : payload.answer !== undefined
+              ? String(payload.answer)
+              : annotatedText;
         if (payload.source_stats) {
           sourceStats = payload.source_stats;
         }
@@ -3021,8 +3066,24 @@ export async function sidecarStreamChat(
     error: streamError,
     error_code: streamErrorCode,
     stalled,
+    stopped: streamStopped || undefined,
     aborted,
   };
+}
+
+export async function sidecarCancelChat(turnId: string): Promise<{ ok: boolean; found: boolean }> {
+  try {
+    const res = await sidecarFetch("/chat/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ turn_id: turnId }),
+    });
+    if (!res.ok) return { ok: false, found: false };
+    const data = (await res.json()) as { ok?: boolean; found?: boolean };
+    return { ok: Boolean(data.ok), found: Boolean(data.found) };
+  } catch {
+    return { ok: false, found: false };
+  }
 }
 
 export async function sidecarGetMailAccounts(): Promise<{
@@ -4966,6 +5027,142 @@ export async function sidecarRefreshFollowedStories(
     return await res.json();
   } catch (e) {
     return { ok: false, stories: [], error: String(e) };
+  }
+}
+
+export async function sidecarFetchStoryArticle(opts: {
+  storyId?: string;
+  clusterId?: string;
+  force?: boolean;
+}): Promise<{
+  ok: boolean;
+  article?: import("./news_article").ArticleDoc;
+  cached?: boolean;
+  stale?: boolean;
+  model?: string;
+  error?: string;
+}> {
+  try {
+    const qs = new URLSearchParams();
+    if (opts.storyId) qs.set("story_id", opts.storyId);
+    if (opts.clusterId) qs.set("cluster_id", opts.clusterId);
+    if (opts.force) qs.set("force", "1");
+    const res = await sidecarFetch(`/news/story/article?${qs.toString()}`);
+    const body = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (!res.ok) {
+      return { ok: false, error: body?.error || `HTTP ${res.status}` };
+    }
+    return body;
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarRefreshStoryArticle(opts: {
+  storyId?: string;
+  clusterId?: string;
+}): Promise<{
+  ok: boolean;
+  article?: import("./news_article").ArticleDoc;
+  cached?: boolean;
+  stale?: boolean;
+  model?: string;
+  error?: string;
+}> {
+  try {
+    const res = await sidecarFetch("/news/story/article/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        story_id: opts.storyId ?? "",
+        cluster_id: opts.clusterId ?? "",
+      }),
+    });
+    const body = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (!res.ok) {
+      return { ok: false, error: body?.error || `HTTP ${res.status}` };
+    }
+    return body;
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarStreamStoryPerspectives(
+  opts: {
+    storyId?: string;
+    clusterId?: string;
+    force?: boolean;
+    signal?: AbortSignal;
+    stallTimeoutMs?: number;
+  },
+  callbacks?: {
+    onStatus?: (status: string, phase?: string) => void;
+  }
+): Promise<{
+  ok: boolean;
+  perspectives?: import("./types").StoryPerspectivesV2;
+  error?: string;
+  aborted?: boolean;
+}> {
+  const stallTimeoutMs = opts.stallTimeoutMs ?? 45000;
+  try {
+    const res = await sidecarFetch("/news/story/perspectives", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        story_id: opts.storyId ?? "",
+        cluster_id: opts.clusterId ?? "",
+        force: Boolean(opts.force),
+      }),
+      signal: opts.signal,
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      return { ok: false, error: String(errBody?.error || `HTTP ${res.status}`) };
+    }
+    const ctype = (res.headers.get("content-type") || "").toLowerCase();
+    if (ctype.includes("application/json")) {
+      const body = (await res.json().catch(() => ({ ok: false }))) as Record<string, unknown>;
+      if (body.ok && Array.isArray(body.framings)) {
+        return { ok: true, perspectives: body as unknown as import("./types").StoryPerspectivesV2 };
+      }
+      return { ok: false, error: String(body.error || "Invalid perspectives response") };
+    }
+
+    let finalData: import("./types").StoryPerspectivesV2 | undefined;
+    let ok = false;
+    let streamError: string | undefined;
+
+    const { stalled, aborted, streamError: stallErr } = await consumeSseStream<Record<string, unknown>>(
+      res,
+      stallTimeoutMs,
+      (payload) => {
+        if (payload.phase === "heartbeat") return;
+        if (typeof payload.status === "string" && payload.status) {
+          callbacks?.onStatus?.(payload.status, typeof payload.phase === "string" ? payload.phase : undefined);
+        }
+        if (typeof payload.error === "string" && payload.error) {
+          streamError = payload.error;
+        }
+        if (payload.done) {
+          ok = Boolean(payload.ok);
+          if (ok && Array.isArray(payload.framings)) {
+            finalData = payload as unknown as import("./types").StoryPerspectivesV2;
+          }
+        }
+      },
+      opts.signal
+    );
+
+    if (aborted) return { ok: false, aborted: true, error: "Aborted" };
+    if (stalled) return { ok: false, error: stallErr || "Perspectives request timed out." };
+    if (!ok || !finalData || streamError) {
+      return { ok: false, error: streamError || "Failed to load perspectives." };
+    }
+    return { ok: true, perspectives: finalData };
+  } catch (e) {
+    return { ok: false, error: String(e) };
   }
 }
 
@@ -7692,6 +7889,38 @@ export async function sidecarRestoreNoteVersion(
       body: JSON.stringify({ note_id: noteId, version_id: versionId }),
     });
     return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function sidecarExportNoteV2(params: {
+  note_id: string;
+  fmt?: "md" | "zip";
+  include_frontmatter?: boolean;
+  confirmed_private?: boolean;
+}): Promise<NoteExportResult> {
+  try {
+    const res = await sidecarFetch(
+      "/notes/v2/export",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          note_id: params.note_id,
+          fmt: params.fmt ?? "md",
+          include_frontmatter: params.include_frontmatter ?? true,
+          confirmed_private: params.confirmed_private ?? false,
+        }),
+      },
+      25000
+    );
+    const data = (await res.json()) as NoteExportResult;
+    return {
+      ...data,
+      ok: Boolean(res.ok && data.ok),
+      status: res.status,
+    };
   } catch (e) {
     return { ok: false, error: String(e) };
   }

@@ -1019,9 +1019,6 @@ export function renderTabStrip(actions: TabStripActions): void {
         <span>${escapeHtml(t("top.news_tracked"))}</span>
         ${newsTrackedCount > 0 ? `<span class="count">${newsTrackedCount}</span>` : ""}
       </button>
-      <button type="button" class="tab tab-pinned ${!state.compareMode && state.activeTabId ==="news-lane:perspectives" ? "active on" : ""}" aria-selected="${!state.compareMode && state.activeTabId === "news-lane:perspectives" ? "true" : "false"}" data-news-lane-tab="perspectives" title="${escapeHtml(t("top.news_perspectives_title"))}">
-        <span>${escapeHtml(t("top.news_perspectives"))}</span>
-      </button>
       <button type="button" class="tab tab-pinned" data-open-news-settings="news-settings-manual" title="${escapeHtml(t("top.news_settings_title"))}">
         ${icon("settings", "ico-sm")}
         <span>${escapeHtml(t("top.news_settings"))}</span>

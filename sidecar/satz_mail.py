@@ -908,6 +908,74 @@ class _UnsubLinkHTMLParser(HTMLParser):
             self._text_chunks.append(clean)
 
 
+def _extract_safe_email_links_from_html(raw_html: str, limit: int = 50) -> list[dict[str, str]]:
+    """Extracts up to `limit` http(s)/mailto links cleanly from stored message HTML."""
+    txt = str(raw_html or "")
+    if not txt.strip():
+        return []
+    parser = _UnsubLinkHTMLParser()
+    try:
+        parser.feed(txt[:MAX_MAIL_REGEX_CHARS])
+        parser.close()
+    except Exception:
+        pass
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for a in parser.anchors:
+        raw_href = re.sub(r"[\x00-\x20]+", "", str(a.get("href") or "")).strip()
+        if not raw_href:
+            continue
+        try:
+            parsed = urllib.parse.urlsplit(raw_href)
+        except Exception:
+            continue
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https", "mailto"):
+            continue
+        if scheme in ("http", "https") and not parsed.netloc:
+            continue
+        if scheme == "mailto" and not (parsed.path or raw_href[7:].strip()):
+            continue
+        label = re.sub(r"\s+", " ", str(a.get("text") or a.get("meta") or "")).strip()[:200]
+        key = (label.lower(), raw_href)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"text": label, "href": raw_href})
+        if len(out) >= limit:
+            break
+    return out
+
+
+_PRE_LINK_RE = re.compile(
+    r"(https?://[^\s<>\"')\]}]+|mailto:[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
+)
+
+
+def _linkify_pre_text_html(raw_text: str) -> str:
+    """HTML-escapes plain text and wraps bare https?:// and mailto: URLs for <pre> rendering."""
+    txt = str(raw_text or "")
+    if not txt:
+        return ""
+    chunks: list[str] = []
+    last = 0
+    for m in _PRE_LINK_RE.finditer(txt):
+        start, end = m.span()
+        val = m.group(0)
+        trail = ""
+        if val.lower().startswith(("http://", "https://")):
+            while len(val) > 8 and val[-1] in ".,;:!?)":
+                trail = val[-1] + trail
+                val = val[:-1]
+        chunks.append(html_lib.escape(txt[last:start]))
+        esc_href = html_lib.escape(val, quote=True)
+        chunks.append(f'<a href="{esc_href}" rel="noopener noreferrer">{html_lib.escape(val)}</a>{html_lib.escape(trail)}')
+        last = end
+    chunks.append(html_lib.escape(txt[last:]))
+    return "".join(chunks)
+
+
 def _score_unsubscribe_candidate(url: str, label: str, pre_context: str, pos_ratio: float) -> int:
     u_low = _cap_mail_text(url, 4096).lower()
     lbl_full = re.sub(r"\s+", " ", _cap_mail_text(label, 2048).strip())
@@ -3156,7 +3224,8 @@ class SatzMailManager:
                     ctype.startswith(("application/", "image/", "audio/", "video/"))
                     or disp in ("attachment", "inline")
                 )
-                if disp == "attachment" or fname or is_binary_part:
+                is_named_inline_html = ctype == "text/html" and disp in ("", "inline")
+                if disp == "attachment" or (fname and not is_named_inline_html) or is_binary_part:
                     payload_bytes = part.get_payload(decode=True) or b""
                     if payload_bytes:
                         ext_guess = (
@@ -3170,6 +3239,7 @@ class SatzMailManager:
                             if ("jpeg" in ctype or "jpg" in ctype)
                             else ".bin"
                         )
+                        cid_hdr = str(part.get("Content-ID") or "").strip().strip("<>")
                         attachment_rows.append(
                             {
                                 "part_id": str(part_idx),
@@ -3177,6 +3247,8 @@ class SatzMailManager:
                                 "mime": ctype,
                                 "size": len(payload_bytes),
                                 "bytes": payload_bytes,
+                                "_disp": disp,
+                                "_cid": cid_hdr,
                             }
                         )
                     continue
@@ -3208,6 +3280,21 @@ class SatzMailManager:
                 plain_parts.append(content_str)
 
         full_html = "\n".join(h for h in html_parts if h).strip()
+        if attachment_rows and full_html:
+            filtered_atts: list[dict[str, Any]] = []
+            for att in attachment_rows:
+                cid_val = str(att.get("_cid") or "").strip()
+                is_cid_inline_img = (
+                    att.get("_disp") == "inline"
+                    and str(att.get("mime") or "").startswith("image/")
+                    and bool(cid_val)
+                    and bool(re.search(r"cid:" + re.escape(cid_val), full_html, re.IGNORECASE))
+                )
+                if not is_cid_inline_img:
+                    filtered_atts.append({k: v for k, v in att.items() if not k.startswith("_")})
+            attachment_rows = filtered_atts
+        else:
+            attachment_rows = [{k: v for k, v in att.items() if not k.startswith("_")} for att in attachment_rows]
         body_text = "\n\n".join(p.strip() for p in plain_parts if p and p.strip())
         if not body_text and full_html:
             # Prefer SGS extract_main_text, falling back to tag stripping (Section 4.5.1)
@@ -4191,6 +4278,15 @@ class SatzMailManager:
         except Exception:
             unsub_info = {"ok": False, "available": False, "methods": []}
 
+        detail_links: list[dict[str, str]] = []
+        html_file = self._current_mail_html_dir() / f"{message_id}.html"
+        if html_file.exists():
+            try:
+                raw_stored_html = html_file.read_text(encoding="utf-8", errors="replace")
+                detail_links = _extract_safe_email_links_from_html(raw_stored_html, limit=50)
+            except Exception:
+                detail_links = []
+
         return {
             "ok": True,
             "message": {
@@ -4203,6 +4299,7 @@ class SatzMailManager:
                 "extracts": extracts,
                 "action": action_info,
                 "attachments": attachments,
+                "links": detail_links,
                 "allow_remote_images": allow_remote,
                 "recent_with_sender": recent_with_sender,
                 "sender_card": sender_card,
@@ -4270,12 +4367,12 @@ class SatzMailManager:
             clean_body = sanitize_email_html(raw_html, allow_remote_images=allow_remote)
             visible_check = strip_html_tags(clean_body).replace("\ufffc", "").strip()
             if len(visible_check) < 8 and body_text.strip():
-                escaped_txt = html_lib.escape(body_text.replace("\ufffc", "").strip())
-                clean_body = f"<pre>{escaped_txt}</pre>\n{clean_body}"
+                linkified_txt = _linkify_pre_text_html(body_text.replace("\ufffc", "").strip())
+                clean_body = f"<pre>{linkified_txt}</pre>\n{clean_body}"
             final_html = f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">{base_style}</head><body>{clean_body}</body></html>"
         else:
-            escaped_txt = html_lib.escape((body_text or "").replace("\ufffc", "").strip() or "(empty message)")
-            final_html = f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">{base_style}</head><body><pre>{escaped_txt}</pre></body></html>"
+            linkified_txt = _linkify_pre_text_html((body_text or "").replace("\ufffc", "").strip() or "(empty message)")
+            final_html = f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">{base_style}</head><body><pre>{linkified_txt}</pre></body></html>"
 
         translated_html = ""
         tr_source_lang = ""
@@ -4293,8 +4390,8 @@ class SatzMailManager:
                     clean_tr = sanitize_email_html(raw_tr_html, allow_remote_images=allow_remote)
                     translated_html = f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">{base_style}</head><body>{clean_tr}</body></html>"
                 elif tr_row["new_text_tr"]:
-                    escaped_tr = html_lib.escape(str(tr_row["new_text_tr"]).strip())
-                    translated_html = f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">{base_style}</head><body><pre>{escaped_tr}</pre></body></html>"
+                    linkified_tr = _linkify_pre_text_html(str(tr_row["new_text_tr"]).strip())
+                    translated_html = f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">{base_style}</head><body><pre>{linkified_tr}</pre></body></html>"
 
         return {
             "ok": True,

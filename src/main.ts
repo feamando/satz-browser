@@ -116,6 +116,7 @@ import {
   apiSetSourceInContext,
   apiUpdateMessageExtras,
   saveExportedFileViaTauri,
+  shareFileViaTauri,
   sidecarSaveExportToDownloads,
   sidecarAcceptBrainProposal,
   sidecarAcceptSkillProposal,
@@ -160,6 +161,7 @@ import {
   sidecarFetchGoogleOAuthStatus,
   sidecarFetchHealth,
   sidecarFetchKnowledge,
+  sidecarFetchNewsStories,
   sidecarFetchRoutingPolicy,
   sidecarFetchTelemetrySummary,
   sidecarGetAutolockSettings,
@@ -213,6 +215,7 @@ import {
   sidecarRevealLoginSecret,
   sidecarUpdateLogin,
   sidecarFetchNewsSettingsOnboard,
+  sidecarFetchStoryArticle,
   sidecarManageNewsFeed,
   sidecarManageNewsTopic,
   sidecarMineSkillProposals,
@@ -222,11 +225,11 @@ import {
   sidecarSearchHfModels,
   sidecarStartHfDownload,
   sidecarStreamNewsChat,
-  sidecarStreamNewsPerspectives,
   sidecarOverrideI18n,
   sidecarPrepareUnsubscribeTask,
   sidecarRecordDomainRecipe,
   sidecarRecordHarnessSignal,
+  sidecarRecordTelemetryEvent,
   sidecarRefreshGoogleOAuth,
   sidecarRefreshNews,
   sidecarRejectBrainProposal,
@@ -255,6 +258,7 @@ import {
   sidecarStageSettingsFile,
   sidecarStartGoogleOAuthLogin,
   sidecarStopTask,
+  sidecarCancelChat,
   sidecarStreamChat,
   sidecarSummarizeConversation,
   sidecarSwitchI18nLanguage,
@@ -283,6 +287,7 @@ import {
   sidecarUpsertProviderCategory,
   apiAudioStopCapture,
   sidecarBulkNotesAction,
+  sidecarExportNoteV2,
   sidecarGetNoteDetailV2,
   sidecarSaveNoteV2,
 } from "./api";
@@ -310,8 +315,8 @@ import {
   updateStreamingStatus,
 } from "./chat";
 import { pushDrivesNavHistory, renderDrivesView } from "./drives";
-import { refreshNotesWorkspace, renderNotesView } from "./notes";
-import { destroyNotesBodyEditorIfActive, notesEditorApi } from "./notes_v2";
+import { refreshNotesWorkspace, renderNotesView, type NoteExportAction } from "./notes";
+import { destroyNotesBodyEditorIfActive, flushPendingNoteSaveV2, notesEditorApi } from "./notes_v2";
 import { bindKeyboardShortcuts, shouldActivateOnClick } from "./keys";
 import { closeFindBar, findStep, isFindBarOpen, openFindBar, syncFindBarAfterRender } from "./find_bar";
 import {
@@ -344,6 +349,7 @@ import {
   renderMailComposeModalOverlay,
   renderMailLaneView,
   resetComposeOutboxTrackers,
+  resolveMailBodySource,
   sidecarGetMailMessage,
   sidecarGetMailMessageHtml,
   sidecarHideMailMessage,
@@ -358,7 +364,9 @@ import {
   refreshNewsState,
   renderNewsLaneView,
   renderNewsSettingsManualView,
+  triggerLoadStoryPerspectives,
 } from "./news";
+import { parsePerspectivesTopicPrompt } from "./news_article";
 import {
   pickRecommendedCloudModel,
   renderOnboardingOverlay,
@@ -560,16 +568,28 @@ function scheduleSidecarPoll(delayMs: number): void {
   }, delayMs);
 }
 
+interface ActiveChatTurnHandle {
+  turnId: string;
+  abortCtrl: AbortController;
+  userStopped: boolean;
+  fallbackTimerId: number | null;
+}
+
+const activeChatTurns = new Map<string, ActiveChatTurnHandle>();
+
 function startStreamingProgress(
   convId: string,
   model: LocalModelId,
   initialStatus: string,
   phase: string,
-  userPrompt: string
+  userPrompt: string,
+  turnId?: string
 ): void {
   state.lastPromptByConv[convId] = userPrompt;
   state.streamsByConv[convId] = {
     convId,
+    turnId,
+    cancelling: false,
     model,
     text: "",
     status: initialStatus,
@@ -586,7 +606,48 @@ function startStreamingProgress(
   renderRailRegion();
 }
 
+function stopStreamingTurn(convId?: string): void {
+  const cid = convId ?? state.activeDetail?.conversation.id ?? "";
+  if (!cid) return;
+  const streamState = state.streamsByConv[cid];
+  const handle = activeChatTurns.get(cid);
+  if (!streamState && !handle) return;
+  if (streamState) {
+    if (streamState.cancelling) return;
+    streamState.cancelling = true;
+  }
+  updateStreamingStatus(cid, t("chat.stop_generating"), "stopping");
+  const turnId = handle?.turnId || streamState?.turnId || "";
+  if (handle) {
+    handle.userStopped = true;
+    if (handle.fallbackTimerId === null) {
+      handle.fallbackTimerId = window.setTimeout(() => {
+        handle.fallbackTimerId = null;
+        try {
+          handle.abortCtrl.abort();
+        } catch {
+          // Ignore already-aborted controller
+        }
+      }, 1500);
+    }
+  }
+  if (turnId) {
+    void sidecarCancelChat(turnId);
+  } else if (handle) {
+    try {
+      handle.abortCtrl.abort();
+    } catch {
+      // Ignore already-aborted controller
+    }
+  }
+}
+
 function stopStreamingProgress(convId: string): string {
+  const handle = activeChatTurns.get(convId);
+  if (handle?.fallbackTimerId !== null && handle?.fallbackTimerId !== undefined) {
+    window.clearTimeout(handle.fallbackTimerId);
+    handle.fallbackTimerId = null;
+  }
   const streamedText = state.streamsByConv[convId]?.text ?? "";
   delete state.streamsByConv[convId];
   if (!hasAnyActiveStream() && streamingTimerId !== null) {
@@ -2104,6 +2165,145 @@ async function saveExportedFileToDisk(opts: {
     ...opts,
     allowAnchorDownload: true,
   });
+}
+
+function noteExportSizeBucket(bytes: number): string {
+  if (bytes < 10 * 1024) return "<10KB";
+  if (bytes < 1024 * 1024) return "10KB-1MB";
+  if (bytes < 10 * 1024 * 1024) return "1MB-10MB";
+  return ">10MB";
+}
+
+function emitNoteExportTelemetry(params: {
+  fmt: "md" | "zip";
+  bytes: number;
+  isPrivate: boolean;
+  outcome: "saved" | "copied" | "shared" | "cancelled" | "unsupported" | "error";
+}): void {
+  void sidecarRecordTelemetryEvent({
+    subsystem: "notes",
+    event_name: "notes.export",
+    ok: params.outcome !== "error" && params.outcome !== "unsupported",
+    error_code: params.outcome === "error" || params.outcome === "unsupported" ? params.outcome : "",
+    metrics: {
+      fmt: params.fmt,
+      size_bucket: noteExportSizeBucket(params.bytes),
+      private: Boolean(params.isPrivate),
+      outcome: params.outcome,
+    },
+  });
+}
+
+async function handleExportNoteAction(opts: {
+  note: import("./types").NoteDetail;
+  action: NoteExportAction;
+  confirmedPrivate?: boolean;
+  anchor?: { x: number; y: number; w: number; h: number };
+}): Promise<void> {
+  const { note, action, confirmedPrivate, anchor } = opts;
+  const fmt: "md" | "zip" =
+    action === "save-zip" || (action === "native-share" && (note.assets?.length ?? 0) > 0)
+      ? "zip"
+      : "md";
+  const isPrivLocal = Boolean(note.private || String(note.sensitive_reasons || "").trim());
+
+  await flushPendingNoteSaveV2();
+  const res = await sidecarExportNoteV2({
+    note_id: note.note_id,
+    fmt,
+    include_frontmatter: true,
+    confirmed_private: Boolean(confirmedPrivate),
+  });
+
+  if (res.status === 409 || res.confirm_required || res.error === "confirm_required") {
+    state.notesExportConfirm = {
+      action,
+      noteId: note.note_id,
+      privateFlag: Boolean(res.private ?? note.private),
+      reasons: String(res.sensitive_reasons ?? note.sensitive_reasons ?? ""),
+      anchor,
+    };
+    renderViewportRegion();
+    return;
+  }
+
+  if (!res.ok || !res.data_b64) {
+    const msg =
+      res.status === 413 || res.error === "too_large"
+        ? t("notes.export.too_large_toast")
+        : res.message || res.error || t("notes.status_error");
+    showAppToast(msg, "danger");
+    emitNoteExportTelemetry({ fmt, bytes: 0, isPrivate: isPrivLocal, outcome: "error" });
+    return;
+  }
+
+  const rawBytes = decodeBase64ToBytes(res.data_b64);
+  const filename = res.filename || (fmt === "zip" ? "note.zip" : "note.md");
+  const isPrivFinal = Boolean(res.private ?? isPrivLocal);
+  const hasImgWarn = Boolean(res.warnings && res.warnings.length > 0);
+
+  if (action === "copy-md") {
+    try {
+      const mdText = new TextDecoder().decode(rawBytes);
+      await navigator.clipboard.writeText(mdText);
+      showAppToast(
+        hasImgWarn
+          ? `${t("notes.export.copied_toast")} (${t("notes.export.images_warning")})`
+          : t("notes.export.copied_toast"),
+        "info"
+      );
+      emitNoteExportTelemetry({ fmt, bytes: rawBytes.length, isPrivate: isPrivFinal, outcome: "copied" });
+    } catch (err) {
+      showAppToast(String(err || t("notes.status_error")), "danger");
+      emitNoteExportTelemetry({ fmt, bytes: rawBytes.length, isPrivate: isPrivFinal, outcome: "error" });
+    }
+    return;
+  }
+
+  if (action === "native-share") {
+    const shareRes = await shareFileViaTauri({
+      filename,
+      dataB64: res.data_b64,
+      anchor,
+    });
+    if (shareRes.available) {
+      if (shareRes.result?.unsupported) {
+        showAppToast(t("notes.export.unsupported_toast"), "info");
+        emitNoteExportTelemetry({ fmt, bytes: rawBytes.length, isPrivate: isPrivFinal, outcome: "unsupported" });
+        return;
+      }
+      if (shareRes.result?.ok) {
+        showAppToast(t("notes.export.shared_toast"), "info");
+        emitNoteExportTelemetry({ fmt, bytes: rawBytes.length, isPrivate: isPrivFinal, outcome: "shared" });
+        return;
+      }
+      showAppToast(shareRes.error || shareRes.result?.error || t("notes.status_error"), "danger");
+      emitNoteExportTelemetry({ fmt, bytes: rawBytes.length, isPrivate: isPrivFinal, outcome: "error" });
+      return;
+    }
+  }
+
+  const outcome = await saveExportedFileToDisk({
+    filename,
+    filterName: fmt === "zip" ? "ZIP Archive" : "Markdown",
+    extension: fmt,
+    mimeType: res.mime || (fmt === "zip" ? "application/zip" : "text/markdown"),
+    contentB64: res.data_b64,
+    bytes: rawBytes,
+  });
+  if (outcome.status === "saved") {
+    const savedMsg = t("notes.export.saved_toast", { filename: outcome.filename || filename });
+    showAppToast(
+      hasImgWarn ? `${savedMsg} (${t("notes.export.images_warning")})` : savedMsg,
+      "info"
+    );
+    emitNoteExportTelemetry({ fmt, bytes: rawBytes.length, isPrivate: isPrivFinal, outcome: "saved" });
+  } else if (outcome.status === "cancelled") {
+    emitNoteExportTelemetry({ fmt, bytes: rawBytes.length, isPrivate: isPrivFinal, outcome: "cancelled" });
+  } else {
+    showAppToast(outcome.error || t("notes.status_error"), "danger");
+    emitNoteExportTelemetry({ fmt, bytes: rawBytes.length, isPrivate: isPrivFinal, outcome: "error" });
+  }
 }
 
 async function openTrustCheckpointDialog(
@@ -4459,6 +4659,18 @@ async function initApp(): Promise<void> {
       if (state.compareMode) {
         state.compareMode = false;
         renderWorkspaceRegions();
+        return;
+      }
+      const activeConvId = state.activeDetail?.conversation.id ?? "";
+      if (activeConvId && isConvStreaming(activeConvId)) {
+        const ae = document.activeElement as HTMLElement | null;
+        const inComposerOrChat =
+          !ae ||
+          ae === document.body ||
+          Boolean(ae.closest("#chat-composer-box, #region-chat, #region-agent"));
+        if (inComposerOrChat) {
+          stopStreamingTurn(activeConvId);
+        }
       }
     },
   });
@@ -7087,6 +7299,14 @@ function getNotesViewActions() {
         showAppToast(res.error || t("notes.status_error"), "danger");
       }
     },
+    onExportNote: async (opts: {
+      note: import("./types").NoteDetail;
+      action: NoteExportAction;
+      confirmedPrivate?: boolean;
+      anchor?: { x: number; y: number; w: number; h: number };
+    }) => {
+      await handleExportNoteAction(opts);
+    },
     onDraftFollowUpEmail: (note: { title: string; summary: string; action_items: Array<{ text: string; done: boolean }> }) => {
       const openTasks = (note.action_items ?? []).filter((a) => !a.done && a.text.trim());
       const parts: string[] = [];
@@ -7654,205 +7874,141 @@ async function openChatNewsReader(
   ) {
     state.newsStories = [matchedCluster, ...state.newsStories];
   }
-  state.newsReaderArticleId = articleId;
-  state.newsReaderShowOriginal = false;
+  const targetCluster =
+    state.newsStories.find(
+      (s) =>
+        (clusterId && s.cluster_id === clusterId) ||
+        s.articles.some((a) => a.article_id === articleId)
+    ) ?? matchedCluster;
+  const targetCid = targetCluster?.cluster_id || clusterId || "";
+  if (targetCid) {
+    state.newsExpandedClusterIds.add(targetCid);
+    state.newsClusterShowArticle[targetCid] = true;
+    const key = `c:${targetCid}`;
+    state.newsSourcesExpanded[key] = true;
+    if (articleId) {
+      if (!state.newsExpandedSourceIds[key]) {
+        state.newsExpandedSourceIds[key] = new Set<string>();
+      }
+      state.newsExpandedSourceIds[key].add(`a${articleId}`);
+    }
+    if (!state.newsClusterArticles[targetCid]?.article && !state.newsClusterArticles[targetCid]?.loading) {
+      state.newsClusterArticles[targetCid] = { loading: true };
+      renderAllRegions();
+      const res = await sidecarFetchStoryArticle({ clusterId: targetCid });
+      state.newsClusterArticles[targetCid] = res.ok && res.article
+        ? { loading: false, article: res.article, cached: res.cached, stale: res.stale }
+        : { loading: false, error: res.error || t("main.err_news_query") };
+      if (articleId && res.ok && res.article) {
+        const matchedRef = res.article.refs.find((r) => r.article_id === articleId || r.id === `a${articleId}`);
+        if (matchedRef) {
+          state.newsExpandedSourceIds[key].add(matchedRef.id);
+        }
+      }
+    }
+  }
   renderAllRegions();
 }
 
-async function openNewsHome(lane: NewsLane = "stories"): Promise<void> {
-  const newsConv =
-    state.conversations.find((c) => c.origin === "news") ??
-    (await apiEnsureNewsConversation());
-  state.newsActiveLane = lane;
-  await selectConversation(newsConv.id, { targetTabId: `news-lane:${lane}` });
-  await refreshNewsState(lane);
-  renderAllRegions();
-}
-
-async function handleSendPerspectivesTopic(
+async function openTopicPerspectivesInNews(
   topic: string,
   clusterId?: string,
   followedStoryId?: string
 ): Promise<void> {
-  const cleanTopic = topic.trim();
-  if (!cleanTopic || state.newsPerspectivesStream) return;
-
-  state.newsActiveLane = "perspectives";
-  state.activeTabId = "news-lane:perspectives";
-
-  const pConv =
-    state.conversations.find((c) => c.origin === "news_perspectives") ??
-    (await apiEnsureNewsPerspectivesConversation());
-  const pConvId = pConv.id;
-  state.lastPromptByConv[pConvId] = cleanTopic;
-
-  await apiAddMessage(pConvId, "user", cleanTopic, null, JSON.stringify([]));
-  state.newsPerspectivesDetail = await apiGetConversation(pConvId);
-  state.newsPerspectivesStream = {
-    convId: pConvId,
-    model: state.selectedModel,
-    text: "",
-    status: t("main.stream_web_search"),
-    phase: "collecting",
-    startedAt: Date.now(),
-    steps: [],
-    lastUserPrompt: cleanTopic,
-  };
-  renderViewportRegion();
-
-  let lastPaint = 0;
-  const paintThrottled = (force = false) => {
-    const now = Date.now();
-    if (force || now - lastPaint >= 75) {
-      lastPaint = now;
-      renderViewportRegion();
+  if (followedStoryId) {
+    await openNewsHome("tracked");
+    const hasStory = state.newsFollowedStories.some((s) => s.story_id === followedStoryId);
+    if (hasStory) {
+      state.newsExpandedStoryIds.add(followedStoryId);
+      const key = `s:${followedStoryId}`;
+      state.newsPerspectivesOpenKey = key;
+      triggerLoadStoryPerspectives(key);
+    } else {
+      state.newsPerspectivesOpenKey = null;
+      state.newsStatusMessage = t("news.persp_no_matching_story");
+      showAppToast(t("news.persp_no_matching_story"));
     }
-  };
-
-  const perspAbortCtrl = new AbortController();
-  const unregisterPerspStream = registerActiveStreamController(pConvId, perspAbortCtrl);
-  try {
-    const history = (state.newsPerspectivesDetail?.messages ?? [])
-      .slice(-6)
-      .map((m) => ({ role: m.role, content: m.content }));
-    const res = await sidecarStreamNewsPerspectives(
-      cleanTopic,
-      {
-        onStatus: (status, phase) => {
-          if (state.newsPerspectivesStream) {
-            state.newsPerspectivesStream.status = status;
-            state.newsPerspectivesStream.phase = phase || "streaming";
-            paintThrottled(false);
-          }
-        },
-        onReplaceText: (txt) => {
-          if (state.newsPerspectivesStream) {
-            state.newsPerspectivesStream.text = txt;
-            paintThrottled(true);
-          }
-        },
-        onDelta: (delta) => {
-          if (state.newsPerspectivesStream) {
-            state.newsPerspectivesStream.text += delta;
-            paintThrottled(false);
-          }
-        },
-        onSourceStats: (stats) => {
-          for (const st of stats) {
-            state.sourceStats[st.id] = st;
-          }
-        },
-      },
-      {
-        clusterId,
-        followedStoryId,
-        roles: state.modelConfig?.roles,
-        messages: history,
-        signal: perspAbortCtrl.signal,
-      }
-    );
-
-    const streamedText = state.newsPerspectivesStream?.text ?? "";
-    state.newsPerspectivesStream = null;
-
-    if (res.aborted) {
-      const stopMarker = t("lock.stream_stopped");
-      const stoppedText = streamedText.trim()
-        ? `${streamedText.trimEnd()}\n\n${stopMarker}`
-        : stopMarker;
-      await apiAddMessage(
-        pConvId,
-        "assistant",
-        stoppedText,
-        state.selectedModel,
-        JSON.stringify([])
-      );
-      state.newsPerspectivesDetail = await apiGetConversation(pConvId);
-      renderViewportRegion();
-      return;
-    }
-
-    let finalText = res.ok
-      ? res.annotated_text || res.answer || streamedText
-      : `${t("common.error_prefix")} ${res.error || t("main.err_news_query")}`;
-
-    if (
-      res.ok &&
-      res.blind_spots &&
-      res.blind_spots.length > 0 &&
-      !finalText.toLowerCase().includes("blind spot")
-    ) {
-      finalText += `\n\n**${t("news.persp_blind_spots")}**\n${res.blind_spots.map((b) => `- ${b}`).join("\n")}`;
-    }
-    if (
-      res.ok &&
-      res.system_counterfactual &&
-      !finalText.toLowerCase().includes("counterfactual")
-    ) {
-      finalText += `\n\n**${t("news.persp_counterfactual")}**: ${res.system_counterfactual}`;
-    }
-
-    const extrasObj = {
-      cited_sources: res.sources ?? [],
-      findings: res.findings ?? [],
-      answer_meta: res.answer_meta ?? undefined,
-    };
-    const savedMsg = await apiAddMessage(
-      pConvId,
-      "assistant",
-      finalText,
-      res.model || state.selectedModel,
-      JSON.stringify((res.sources ?? []).map((s) => s.url)),
-      null,
-      null,
-      null,
-      JSON.stringify(extrasObj)
-    );
-    if (res.sources && res.sources.length > 0) {
-      state.messageCitedSources[savedMsg.id] = res.sources;
-    }
-    if (res.findings && res.findings.length > 0) {
-      state.messageFindings[savedMsg.id] = res.findings;
-    }
-    if (res.answer_meta) {
-      state.messageAnswerMeta[savedMsg.id] = res.answer_meta;
-    }
-    state.newsPerspectivesDetail = await apiGetConversation(pConvId);
-    renderViewportRegion();
-  } catch (err) {
-    const partial = state.newsPerspectivesStream?.text ?? "";
-    state.newsPerspectivesStream = null;
-    if (
-      perspAbortCtrl.signal.aborted ||
-      (err instanceof Error && err.name === "AbortError")
-    ) {
-      const stopMarker = t("lock.stream_stopped");
-      const stoppedText = partial.trim()
-        ? `${partial.trimEnd()}\n\n${stopMarker}`
-        : stopMarker;
-      await apiAddMessage(
-        pConvId,
-        "assistant",
-        stoppedText,
-        state.selectedModel,
-        JSON.stringify([])
-      );
-      state.newsPerspectivesDetail = await apiGetConversation(pConvId);
-      renderViewportRegion();
-      return;
-    }
-    await apiAddMessage(
-      pConvId,
-      "assistant",
-      `${t("common.error_prefix")} ${String(err)}`,
-      state.selectedModel,
-      JSON.stringify([])
-    );
-    state.newsPerspectivesDetail = await apiGetConversation(pConvId);
-    renderViewportRegion();
-  } finally {
-    unregisterPerspStream();
+    renderAllRegions();
+    return;
   }
+
+  await openNewsHome("stories");
+  const cleanTopic = topic.trim();
+  const qLow = cleanTopic.toLowerCase();
+  const stopWords = new Set(["the", "and", "for", "with", "about", "from", "this", "that", "current", "news", "latest", "story", "stories"]);
+  const tokens = qLow
+    .split(/[^a-z0-9]+/i)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && !stopWords.has(w));
+
+  const scoreCluster = (s: (typeof state.newsStories)[number]): number => {
+    const hay = [
+      s.headline,
+      s.summary_md,
+      ...(s.topic_tags ?? []),
+      ...(s.articles ?? []).flatMap((a) => [a.title, a.snippet ?? ""]),
+    ]
+      .join(" ")
+      .toLowerCase();
+    let score = qLow && hay.includes(qLow) ? 50 : 0;
+    for (const tok of tokens) {
+      if (hay.includes(tok)) score += 10;
+    }
+    return score;
+  };
+
+  let matched = clusterId ? state.newsStories.find((s) => s.cluster_id === clusterId) : undefined;
+  if (!matched) {
+    let bestScore = 0;
+    for (const cl of state.newsStories) {
+      const sc = scoreCluster(cl);
+      if (sc > bestScore) {
+        bestScore = sc;
+        matched = cl;
+      }
+    }
+  }
+  if (!matched && cleanTopic) {
+    const topicRes = await sidecarFetchNewsStories("stories", cleanTopic);
+    const candidates = topicRes?.stories ?? [];
+    if (candidates.length > 0) {
+      let bestScore = 0;
+      for (const cl of candidates) {
+        const sc = scoreCluster(cl);
+        if (sc > bestScore) {
+          bestScore = sc;
+          matched = cl;
+        }
+      }
+      if (!matched) matched = candidates[0];
+      if (matched && !state.newsStories.some((s) => s.cluster_id === matched!.cluster_id)) {
+        state.newsStories = [matched, ...state.newsStories];
+      }
+    }
+  }
+
+  if (matched) {
+    const key = `c:${matched.cluster_id}`;
+    state.newsExpandedClusterIds.add(matched.cluster_id);
+    state.newsPerspectivesOpenKey = key;
+    triggerLoadStoryPerspectives(key);
+  } else {
+    state.newsPerspectivesOpenKey = null;
+    state.newsStatusMessage = t("news.persp_no_matching_story");
+    showAppToast(t("news.persp_no_matching_story"));
+  }
+  renderAllRegions();
+}
+
+async function openNewsHome(lane: NewsLane = "stories"): Promise<void> {
+  const safeLane: NewsLane = lane === "tracked" ? "tracked" : "stories";
+  const newsConv =
+    state.conversations.find((c) => c.origin === "news") ??
+    (await apiEnsureNewsConversation());
+  state.newsActiveLane = safeLane;
+  await selectConversation(newsConv.id, { targetTabId: `news-lane:${safeLane}` });
+  await refreshNewsState(safeLane);
+  renderAllRegions();
 }
 
 let hfDownloadPollTimer: number | null = null;
@@ -8025,13 +8181,11 @@ function renderTabStripRegion(): void {
       }
       if (tabId.startsWith("news-lane:")) {
         const rawLane = tabId.slice(10);
-        const nLane: NewsLane =
-          rawLane === "perspectives"
-            ? "perspectives"
-            : rawLane === "tracked"
-              ? "tracked"
-              : "stories";
+        const nLane: NewsLane = rawLane === "tracked" ? "tracked" : "stories";
         state.newsActiveLane = nLane;
+        if (rawLane === "perspectives") {
+          state.activeTabId = "news-lane:stories";
+        }
         void (async () => {
           await refreshNewsState(nLane);
           renderWorkspaceRegions();
@@ -9287,22 +9441,6 @@ function renderViewportRegionInner(): void {
       state.newsStoriesFilterQuery = "";
       void openNewsHome("stories");
     },
-    onSendPerspectivesTopic: async (
-      topic: string,
-      clusterId?: string,
-      followedStoryId?: string
-    ) => {
-      await handleSendPerspectivesTopic(topic, clusterId, followedStoryId);
-    },
-    perspChatActions: {
-      ...getChatActions(),
-      onSendMessage: (txt: string) => {
-        void handleSendPerspectivesTopic(txt);
-      },
-      onRetryMessage: (txt: string) => {
-        void handleSendPerspectivesTopic(txt);
-      },
-    },
     ...getInlineProfileGateHandlers(),
     onRefreshShell: () => {
       renderAllRegions();
@@ -9550,13 +9688,14 @@ function renderSiteTabViewport(viewport: HTMLElement): void {
     const mid = tab.url.replace("satzmail://message/", "").split("/")[0].trim();
     const cachedDetail = state.mailMessageDetails[mid];
     const cachedHtml = state.mailMessageHtml[mid];
-    if ((!cachedDetail || !cachedHtml) && mid) {
+    const hasCachedHtml = Boolean(cachedHtml?.html?.trim());
+    if ((!cachedDetail || !hasCachedHtml) && mid) {
       void (async () => {
         const [res, htmlRes] = await Promise.all([
           cachedDetail
             ? Promise.resolve(cachedDetail)
             : sidecarGetMailMessage(mid),
-          cachedHtml
+          hasCachedHtml
             ? Promise.resolve({ ok: true, ...cachedHtml })
             : sidecarGetMailMessageHtml(mid),
         ]);
@@ -9565,7 +9704,7 @@ function renderSiteTabViewport(viewport: HTMLElement): void {
           state.mailMessageDetails[mid] = res;
           changed = true;
         }
-        if (htmlRes.ok && htmlRes.html && !state.mailMessageHtml[mid]) {
+        if (htmlRes.ok && htmlRes.html && htmlRes.html.trim() && !state.mailMessageHtml[mid]?.html?.trim()) {
           state.mailMessageHtml[mid] = {
             html: htmlRes.html,
             csp:
@@ -9599,13 +9738,22 @@ function renderSiteTabViewport(viewport: HTMLElement): void {
       !showOrig && cachedHtml?.translated_html
         ? cachedHtml.translated_html
         : cachedHtml?.html;
+    const bodySource = resolveMailBodySource({
+      showOriginal: showOrig,
+      hasTranslatedHtml: Boolean(cachedHtml?.translated_html),
+      hasHtml: Boolean(cachedHtml?.html),
+    });
+    const msgLinks = Array.isArray(msgObj.links)
+      ? (msgObj.links as Array<{ text: string; href: string }>)
+      : undefined;
     const defaultCsp =
       "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:";
     const effectiveCsp = cachedHtml?.csp || defaultCsp;
     const srcdocWithCsp = buildMailIframeSrcdoc(
       effectiveHtml,
       effectivePlain,
-      effectiveCsp
+      effectiveCsp,
+      msgLinks
     );
 
     viewport.innerHTML = `
@@ -9619,6 +9767,7 @@ function renderSiteTabViewport(viewport: HTMLElement): void {
                   class="email-frame"
                   sandbox="allow-same-origin"
                   referrerpolicy="no-referrer"
+                  data-body-source="${escapeHtml(bodySource)}"
                   srcdoc="${escapeHtml(srcdocWithCsp)}"
                 ></iframe>`
               : `loading ${escapeHtml(tab.url)}...`
@@ -9924,6 +10073,9 @@ function getChatActions() {
       stagedFiles?: StagedSettingsFile[]
     ) => {
       void handleSendChatMessage(text, images, { stagedFiles });
+    },
+    onStopStreaming: (convId?: string) => {
+      stopStreamingTurn(convId);
     },
     onStageConfigFiles: async (files: File[], convId: string) => {
       const MAX_BYTES = 512 * 1024;
@@ -10561,12 +10713,7 @@ function getChatActions() {
       })();
     },
     onOpenNewsLane: (lane: string) => {
-      const nl: NewsLane =
-        lane === "perspectives"
-          ? "perspectives"
-          : lane === "tracked"
-            ? "tracked"
-            : "stories";
+      const nl: NewsLane = lane === "tracked" ? "tracked" : "stories";
       if (nl === "stories") state.newsStoriesFilterQuery = "";
       state.newsActiveLane = nl;
       state.activeTabId = `news-lane:${nl}`;
@@ -11028,9 +11175,7 @@ function getChatActions() {
       );
     },
     onOpenTopicPerspectives: async (topic: string, clusterId?: string, followedStoryId?: string) => {
-      // v0.22 N5: jump straight into `news-lane:perspectives` for this topic / followed story.
-      await openNewsHome("perspectives");
-      await handleSendPerspectivesTopic(topic, clusterId, followedStoryId);
+      await openTopicPerspectivesInNews(topic, clusterId, followedStoryId);
     },
     onNewsSettingsToggleFeed: async (
       _msgId: string,
@@ -11723,7 +11868,7 @@ async function selectConversation(
           state.mailActiveLane = lane;
         }
       }
-      state.activeTabId = opts.targetTabId;
+      state.activeTabId = opts.targetTabId === "news-lane:perspectives" ? "news-lane:stories" : opts.targetTabId;
       syncDefaultAgentRailForActiveView();
     } else if (detail.conversation.origin === "mail") {
       state.mailActiveLane = "inbox";
@@ -12228,6 +12373,11 @@ async function handleExecuteCommandRoute(
 
   if (route.kind === "search_news") {
     const q = (route.query ?? "").trim();
+    const perspTopic = parsePerspectivesTopicPrompt(raw) ?? parsePerspectivesTopicPrompt(q);
+    if (perspTopic) {
+      await openTopicPerspectivesInNews(perspTopic);
+      return;
+    }
     if (q) {
       void sidecarLogBehaviorEvent({
         event_type: "typed_search",
@@ -13390,6 +13540,14 @@ async function handleSendChatMessage(
     }
   }
 
+  if (!hasImages && !isSettingsConv) {
+    const perspTopic = parsePerspectivesTopicPrompt(effectiveUserText);
+    if (perspTopic) {
+      await openTopicPerspectivesInNews(perspTopic);
+      return;
+    }
+  }
+
   if (!hasImages && !isSettingsConv && workDetail && detectMailComposeIntent(effectiveUserText, useMailContext)) {
     const replyMid = resolveReplyMessageIdFromPrompt(effectiveUserText, workDetail);
     await createInlineComposeInChat(
@@ -13427,6 +13585,11 @@ async function handleSendChatMessage(
     return;
   }
 
+  const turnId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `turn-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+
   startStreamingProgress(
     convId,
     chosenModel,
@@ -13438,7 +13601,8 @@ async function handleSendChatMessage(
           ? t("main.stream_opening_tab", { domain: extractDomain(navUrl) })
           : t("main.stream_capturing"),
     "capturing",
-    text
+    text,
+    turnId
   );
   if (state.activeDetail?.conversation.id === convId) {
     renderViewportRegion();
@@ -13446,6 +13610,13 @@ async function handleSendChatMessage(
 
   const streamAbortCtrl = new AbortController();
   const unregisterStream = registerActiveStreamController(convId, streamAbortCtrl);
+  const turnHandle: ActiveChatTurnHandle = {
+    turnId,
+    abortCtrl: streamAbortCtrl,
+    userStopped: false,
+    fallbackTimerId: null,
+  };
+  activeChatTurns.set(convId, turnHandle);
   try {
     if (navTabId && navUrl) {
       updateStreamingStatus(
@@ -13530,7 +13701,7 @@ async function handleSendChatMessage(
       );
       const streamedNewsSoFar = stopStreamingProgress(convId);
       if (res.aborted) {
-        const stopMarker = t("lock.stream_stopped");
+        const stopMarker = turnHandle.userStopped ? t("chat.stopped_by_user") : t("lock.stream_stopped");
         const stoppedText = streamedNewsSoFar.trim()
           ? `${streamedNewsSoFar.trimEnd()}\n\n${stopMarker}`
           : stopMarker;
@@ -13602,7 +13773,7 @@ async function handleSendChatMessage(
       const result = await sidecarRunAnswer(promptForModel, convId, streamAbortCtrl.signal);
       const partialAnswer = stopStreamingProgress(convId);
       if (result.aborted) {
-        const stopMarker = t("lock.stream_stopped");
+        const stopMarker = turnHandle.userStopped ? t("chat.stopped_by_user") : t("lock.stream_stopped");
         const stoppedText = partialAnswer.trim()
           ? `${partialAnswer.trimEnd()}\n\n${stopMarker}`
           : stopMarker;
@@ -13819,6 +13990,7 @@ async function handleSendChatMessage(
         effortOverride: sendOpts?.effortOverride,
         minEffort: sendOpts?.minEffort,
         noPersonalization: sendOpts?.noPersonalization,
+        turnId,
       },
       (artifacts) => {
         updateStreamingArtifacts(convId, artifacts);
@@ -13830,19 +14002,86 @@ async function handleSendChatMessage(
       streamAbortCtrl.signal
     );
 
-    if (streamRes.aborted) {
+    if (streamRes.stopped || streamRes.aborted) {
+      const liveStreamArtifacts = state.streamsByConv[convId]?.artifacts;
       const streamedSoFar = stopStreamingProgress(convId);
-      const stopMarker = t("lock.stream_stopped");
-      const stoppedText = streamedSoFar.trim()
-        ? `${streamedSoFar.trimEnd()}\n\n${stopMarker}`
+      const isUserStop = Boolean(streamRes.stopped || turnHandle.userStopped);
+      const stopMarker = isUserStop ? t("chat.stopped_by_user") : t("lock.stream_stopped");
+      if (streamRes.tasks && streamRes.tasks.length > 0) {
+        const existingTasks = state.conversationTasks[convId] ?? [];
+        const merged = [...existingTasks];
+        for (const nt of streamRes.tasks) {
+          const idx = merged.findIndex((x) => x.id === nt.id);
+          if (idx >= 0) merged[idx] = nt;
+          else merged.push(nt);
+        }
+        setConversationTasksAndNotify(convId, merged);
+      }
+      if (streamRes.source_stats) {
+        for (const st of streamRes.source_stats) {
+          state.sourceStats[st.id] = st;
+        }
+      }
+      const partialBase = (streamRes.annotated_text || streamedSoFar).trimEnd();
+      const stoppedText = partialBase
+        ? `${partialBase}\n\n${stopMarker}`
         : stopMarker;
+      const stopExtras: Record<string, unknown> = {};
+      if (streamRes.cited_sources && streamRes.cited_sources.length > 0) {
+        stopExtras.cited_sources = streamRes.cited_sources;
+      }
+      if (streamRes.findings && streamRes.findings.length > 0) {
+        stopExtras.findings = streamRes.findings;
+      }
+      if (streamRes.brain_sources && streamRes.brain_sources.length > 0) {
+        stopExtras.brain_sources = streamRes.brain_sources;
+      }
+      if (streamRes.email_cards && streamRes.email_cards.length > 0) {
+        stopExtras.email_cards = streamRes.email_cards;
+      }
+      if (streamRes.result_shape) {
+        stopExtras.result_shape = streamRes.result_shape;
+      }
+      const keptArtifacts =
+        streamRes.chat_artifacts && streamRes.chat_artifacts.length > 0
+          ? streamRes.chat_artifacts
+          : liveStreamArtifacts && liveStreamArtifacts.length > 0
+            ? liveStreamArtifacts
+            : undefined;
+      if (keptArtifacts) {
+        stopExtras.chat_artifacts = keptArtifacts;
+      }
+      const stopExtrasJson =
+        Object.keys(stopExtras).length > 0 ? JSON.stringify(stopExtras) : null;
       const savedMsg = await apiAddMessage(
         convId,
         "assistant",
         stoppedText,
         streamRes.effective_model || chosenModel,
-        JSON.stringify(streamRes.source_ids ?? [])
+        JSON.stringify(streamRes.source_ids ?? []),
+        typeof streamRes.citations_ok === "number" ? streamRes.citations_ok : null,
+        typeof streamRes.citations_flagged === "number" ? streamRes.citations_flagged : null,
+        streamRes.citation_check ? JSON.stringify(streamRes.citation_check) : null,
+        stopExtrasJson
       );
+      if (streamRes.findings && streamRes.findings.length > 0) {
+        state.messageFindings[savedMsg.id] = streamRes.findings;
+      }
+      if (streamRes.brain_sources && streamRes.brain_sources.length > 0) {
+        state.messageBrainSources[savedMsg.id] = streamRes.brain_sources;
+      }
+      if (streamRes.email_cards && streamRes.email_cards.length > 0) {
+        state.messageEmailCards[savedMsg.id] = streamRes.email_cards;
+      }
+      if (streamRes.result_shape) {
+        state.messageResultShape[savedMsg.id] = streamRes.result_shape;
+      }
+      if (streamRes.cited_sources && streamRes.cited_sources.length > 0) {
+        state.messageCitedSources[savedMsg.id] = streamRes.cited_sources;
+      }
+      if (keptArtifacts) {
+        state.messageArtifacts[savedMsg.id] = keptArtifacts;
+      }
       await refreshCompletedConversation(convId, savedMsg.id);
       return;
     }
@@ -14088,22 +14327,35 @@ async function handleSendChatMessage(
       })();
     }
   } catch (err) {
+    const liveStreamArtifacts = state.streamsByConv[convId]?.artifacts;
     const partial = stopStreamingProgress(convId);
     if (
+      turnHandle.userStopped ||
       streamAbortCtrl.signal.aborted ||
       (err instanceof Error && err.name === "AbortError")
     ) {
-      const stopMarker = t("lock.stream_stopped");
+      const stopMarker = turnHandle.userStopped ? t("chat.stopped_by_user") : t("lock.stream_stopped");
       const stoppedText = partial.trim()
         ? `${partial.trimEnd()}\n\n${stopMarker}`
         : stopMarker;
+      const abortExtrasJson =
+        liveStreamArtifacts && liveStreamArtifacts.length > 0
+          ? JSON.stringify({ chat_artifacts: liveStreamArtifacts })
+          : null;
       const savedMsg = await apiAddMessage(
         convId,
         "assistant",
         stoppedText,
         chosenModel,
-        JSON.stringify([])
+        JSON.stringify([]),
+        null,
+        null,
+        null,
+        abortExtrasJson
       );
+      if (liveStreamArtifacts && liveStreamArtifacts.length > 0) {
+        state.messageArtifacts[savedMsg.id] = liveStreamArtifacts;
+      }
       await refreshCompletedConversation(convId, savedMsg.id);
       return;
     }
@@ -14117,6 +14369,13 @@ async function handleSendChatMessage(
     );
     await refreshCompletedConversation(convId);
   } finally {
+    if (turnHandle.fallbackTimerId !== null) {
+      window.clearTimeout(turnHandle.fallbackTimerId);
+      turnHandle.fallbackTimerId = null;
+    }
+    if (activeChatTurns.get(convId) === turnHandle) {
+      activeChatTurns.delete(convId);
+    }
     unregisterStream();
   }
 }

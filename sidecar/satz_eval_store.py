@@ -512,10 +512,10 @@ class EvalExchangeStore:
 
         ex_id = f"ex-{uuid.uuid4().hex[:16]}"
         now_ts = float(ts_utc if ts_utc is not None else time.time())
-        # v0.46 E2: `empty` (no final answer) is its own status and never collapses to `ok`.
+        # v0.46 E2 / v0.50 M7: `empty` and `stopped` preserve their own statuses rather than collapsing to `ok`.
         raw_status = str(status or "").strip().lower()
-        if raw_status == "empty":
-            norm_status = "empty"
+        if raw_status in ("empty", "stopped"):
+            norm_status = raw_status
         else:
             norm_status = "error" if raw_status == "error" or clean_err else "ok"
         lat_val = round(float(latency_ms), 2) if latency_ms is not None else None

@@ -10,7 +10,7 @@ export type ConversationOrigin =
   | "news_perspectives";
 export type ConversationStatus = "active" | "archived";
 export type TabKind = "site" | "mail" | "compose";
-export type NewsLane = "stories" | "tracked" | "perspectives";
+export type NewsLane = "stories" | "tracked";
 export type SettingsLane =
   | "profiles"
   | "passwords"
@@ -558,6 +558,7 @@ export interface NewsFollowedStoryUpdate {
   title_tr?: string | null;
   snippet: string;
   snippet_tr?: string | null;
+  body_text?: string;
   translated_text?: string | null;
   translation_source_lang?: string | null;
   translation_target_lang?: string | null;
@@ -624,6 +625,49 @@ export interface NewsPerspectiveMatrix {
   privacy_disclosure: string;
   cached?: boolean;
   error?: string;
+}
+
+export interface StoryPerspectiveHeadline {
+  ref_id: string;
+  title: string;
+  domain: string;
+  ago: string;
+  url?: string;
+  article_id?: string;
+}
+
+export interface StoryPerspectiveFraming {
+  id: string;
+  label: string;
+  summary: string;
+  source_ref_ids: string[];
+  headline_ref_ids: string[];
+  headlines: StoryPerspectiveHeadline[];
+  share: number;
+  color_slot: number;
+}
+
+export interface StoryPerspectivesV2 {
+  v: 2;
+  story_id?: string;
+  cluster_id?: string;
+  headline: string;
+  source_count: number;
+  framings: StoryPerspectiveFraming[];
+  agreed: string[];
+  blindspot: string;
+  refs: Array<{
+    id: string;
+    n: number;
+    title: string;
+    domain: string;
+    ago: string;
+    url?: string;
+    article_id?: string;
+  }>;
+  model?: string;
+  updates_hash?: string;
+  cached?: boolean;
 }
 
 export interface NewsSourceFeedItem {
@@ -1809,6 +1853,8 @@ export interface WatchItem {
 
 export interface ConvStreamState {
   convId: string;
+  turnId?: string;
+  cancelling?: boolean;
   model: LocalModelId;
   text: string;
   status: string;
@@ -2535,6 +2581,22 @@ export interface NoteDetail extends NoteSummary {
   captures?: NoteCaptureItem[];
   versions?: NoteVersionItem[];
   wiki_links?: string[];
+}
+
+export interface NoteExportResult {
+  ok: boolean;
+  filename?: string;
+  mime?: string;
+  data_b64?: string;
+  warnings?: string[];
+  bytes?: number;
+  asset_count?: number;
+  private?: boolean;
+  confirm_required?: boolean;
+  sensitive_reasons?: string;
+  error?: string;
+  message?: string;
+  status?: number;
 }
 
 export interface NotesListResponse {

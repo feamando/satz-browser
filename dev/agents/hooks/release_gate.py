@@ -98,6 +98,7 @@ def main() -> int:
     _run([sys.executable, "scripts/settings_chat_coverage_check.py"], "Settings chat coverage map (surfaces, tools, cards, intents, evals)")
     _run(["node", "scripts/shop_capture_check.mjs"], "Shop capture JS fixture check")
     _run(["node", "scripts/chat_artifacts_check.mjs"], "Chat artifacts JS fixture check")
+    _run(["node", "scripts/news_article_check.mjs"], "News article & perspectives JS fixture check")
     _run(["node", "scripts/chat_results_check.mjs"], "Chat results JS fixture check")
     _run(["node", "scripts/unlock_panel_check.mjs"], "Unlock panel and device unlock status check")
 
@@ -119,7 +120,11 @@ def main() -> int:
                 "sidecar.test_device_unlock_card",
                 "sidecar.test_history",
                 "sidecar.test_web_harness",
+                "sidecar.test_chat_turn_guard",
+                "sidecar.test_chat_stop",
                 "sidecar.test_satz_news",
+                "sidecar.test_news_story_article",
+                "sidecar.test_news_perspectives_v2",
                 "sidecar.test_telemetry",
                 "sidecar.test_eval_logs",
                 "sidecar.test_translation",
@@ -135,6 +140,7 @@ def main() -> int:
                 "sidecar.test_notes_v2_search",
                 "sidecar.test_notes_v2_assist",
                 "sidecar.test_notes_v2_brain",
+                "sidecar.test_notes_export",
                 "sidecar.test_mail_summary",
                 "sidecar.test_mail_news_search",
                 "sidecar.test_contacts",

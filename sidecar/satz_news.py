@@ -1153,7 +1153,11 @@ class SatzNewsEngine:
                 brain_slug TEXT,
                 brain_synced_at REAL DEFAULT 0.0,
                 is_read INTEGER NOT NULL DEFAULT 0,
-                is_hidden INTEGER NOT NULL DEFAULT 0
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                article_json TEXT,
+                article_model TEXT,
+                article_updates_hash TEXT,
+                article_generated_at REAL DEFAULT 0.0
             );
 
             CREATE TABLE IF NOT EXISTS satz_news_topics (
@@ -1194,7 +1198,11 @@ class SatzNewsEngine:
                 status TEXT NOT NULL DEFAULT 'active',
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
-                last_synthesized_at REAL NOT NULL DEFAULT 0.0
+                last_synthesized_at REAL NOT NULL DEFAULT 0.0,
+                article_json TEXT,
+                article_model TEXT,
+                article_updates_hash TEXT,
+                article_generated_at REAL DEFAULT 0.0
             );
 
             CREATE TABLE IF NOT EXISTS satz_news_followed_story_updates (
@@ -1265,6 +1273,28 @@ class SatzNewsEngine:
             db_conn.execute("ALTER TABLE satz_news_clusters ADD COLUMN brain_slug TEXT")
         if "brain_synced_at" not in cl_cols:
             db_conn.execute("ALTER TABLE satz_news_clusters ADD COLUMN brain_synced_at REAL DEFAULT 0.0")
+        if "article_json" not in cl_cols:
+            db_conn.execute("ALTER TABLE satz_news_clusters ADD COLUMN article_json TEXT")
+        if "article_model" not in cl_cols:
+            db_conn.execute("ALTER TABLE satz_news_clusters ADD COLUMN article_model TEXT")
+        if "article_updates_hash" not in cl_cols:
+            db_conn.execute("ALTER TABLE satz_news_clusters ADD COLUMN article_updates_hash TEXT")
+        if "article_generated_at" not in cl_cols:
+            db_conn.execute("ALTER TABLE satz_news_clusters ADD COLUMN article_generated_at REAL DEFAULT 0.0")
+
+        fs_cols = {
+            r[1] for r in db_conn.execute("PRAGMA table_info('satz_news_followed_stories')").fetchall()
+        }
+        if "article_json" not in fs_cols:
+            db_conn.execute("ALTER TABLE satz_news_followed_stories ADD COLUMN article_json TEXT")
+        if "article_model" not in fs_cols:
+            db_conn.execute("ALTER TABLE satz_news_followed_stories ADD COLUMN article_model TEXT")
+        if "article_updates_hash" not in fs_cols:
+            db_conn.execute("ALTER TABLE satz_news_followed_stories ADD COLUMN article_updates_hash TEXT")
+        if "article_generated_at" not in fs_cols:
+            db_conn.execute("ALTER TABLE satz_news_followed_stories ADD COLUMN article_generated_at REAL DEFAULT 0.0")
+        if "perspectives_json" not in fs_cols:
+            db_conn.execute("ALTER TABLE satz_news_followed_stories ADD COLUMN perspectives_json TEXT")
         if "updated_at" not in feed_cols:
             db_conn.execute("ALTER TABLE satz_news_feeds ADD COLUMN updated_at REAL NOT NULL DEFAULT 0.0")
         topic_cols = {
@@ -8382,11 +8412,10 @@ class SatzNewsEngine:
             )
             for idx_u, u in enumerate(latest_first[:4], 1):
                 ts_u = _utc_iso_from_ts(float(u.get("published_at") or time.time()))
-                tag = "New update" if u.get("is_new") else "Development"
                 u_t = str(u.get("title_tr") or u.get("title") or "")
                 u_s = str(u.get("snippet_tr") or u.get("snippet") or "")[:180]
                 lines.append(
-                    f"- **{tag} ({ts_u}, {u['domain']} · {float(u['trust_effective']):.1f}/10) [{idx_u}]:** {u_t}"
+                    f"- **Update ({ts_u}, {u['domain']} · {float(u['trust_effective']):.1f}/10) [{idx_u}]:** {u_t}"
                     + (f" — {u_s}" if u_s else "")
                 )
 
@@ -8968,6 +8997,12 @@ class SatzNewsEngine:
                 )
                 self.runtime.store.db.commit()
 
+            if synthesize_new and allow_llm_in_bg and sr["article_json"]:
+                try:
+                    self.synthesize_story_article(story_id=sid, allow_llm=True)
+                except Exception:
+                    pass
+
         return {
             "ok": True,
             "stories_checked": len(story_rows),
@@ -8995,12 +9030,14 @@ class SatzNewsEngine:
                 urows = self.runtime.store.db.execute(
                     f"""
                     SELECT u.*,
+                           COALESCE(a.body_text, u.snippet, '') AS body_text,
                            COALESCE(nt.title_tr, '') AS title_tr,
                            COALESCE(nt.snippet_tr, '') AS snippet_tr,
                            COALESCE(nt.body_tr, '') AS body_tr,
                            COALESCE(nt.source_lang, '') AS tr_source_lang,
                            COALESCE(nt.target_lang, '') AS tr_target_lang
                     FROM satz_news_followed_story_updates u
+                    LEFT JOIN satz_news_articles a ON a.article_id = u.article_id
                     LEFT JOIN satz_news_translations nt ON nt.article_id = u.article_id AND nt.target_lang = ?
                     WHERE u.story_id IN ({ph})
                     ORDER BY u.published_at DESC
@@ -9019,6 +9056,7 @@ class SatzNewsEngine:
                             "title_tr": ur["title_tr"] or None,
                             "snippet": ur["snippet"] or "",
                             "snippet_tr": ur["snippet_tr"] or None,
+                            "body_text": str(ur["body_text"] or "")[:8000],
                             "translated_text": ur["body_tr"] or ur["snippet_tr"] or None,
                             "translation_source_lang": ur["tr_source_lang"] or None,
                             "translation_target_lang": ur["tr_target_lang"] or None,
@@ -9063,3 +9101,1325 @@ class SatzNewsEngine:
                 }
             )
         return {"ok": True, "stories": stories_out}
+
+    @staticmethod
+    def _format_rel_age_short(ts_val: float, now_ts: float | None = None) -> str:
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        if not ts_val or ts_val <= 0:
+            return "earlier"
+        diff = max(0, int(ref_now - float(ts_val)))
+        if diff < 60:
+            return "now"
+        if diff < 3600:
+            return f"{diff // 60}m ago"
+        if diff < 86400:
+            return f"{diff // 3600}h ago"
+        return f"{diff // 86400}d ago"
+
+    @staticmethod
+    def _extract_first_json_object(raw_text: str) -> dict[str, Any] | None:
+        txt = str(raw_text or "").strip()
+        if not txt:
+            return None
+        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
+        try:
+            parsed = json.loads(txt)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        start = txt.find("{")
+        while start != -1:
+            depth = 0
+            in_str = False
+            esc = False
+            for idx in range(start, len(txt)):
+                ch = txt[idx]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        cand = txt[start : idx + 1]
+                        try:
+                            parsed = json.loads(cand)
+                            if isinstance(parsed, dict):
+                                return parsed
+                        except Exception:
+                            break
+            start = txt.find("{", start + 1)
+        return None
+
+    def _resolve_story_article_model(self) -> str | None:
+        cfg = self.runtime.get_model_management_config()
+        roles = cfg.get("roles") or {}
+        is_mocked = "_complete_role_prompt" in getattr(self.runtime, "__dict__", {})
+        lm = getattr(self.runtime, "local_models", None)
+        has_local_fn = getattr(lm, "has_ready_local_llm", None)
+        for role_name in ("news_analyzer", "news_reader", "chat"):
+            cand = str(roles.get(role_name) or "").strip()
+            if not cand or cand in _NON_GENERATIVE_NEWS_MODELS or cand == "heuristic":
+                continue
+            local_ok = bool(callable(has_local_fn) and has_local_fn(cand))
+            if ":" in cand or getattr(self.runtime, "gemma_model", None) is not None or local_ok or is_mocked:
+                return cand
+        return None
+
+    @staticmethod
+    def _clean_article_plain(raw: Any, limit: int) -> str:
+        s = re.sub(r"\s+", " ", str(raw or "")).strip()
+        s = s.replace("\u2014", " - ").replace("\u2013", "-")
+        s = re.sub(r"^#{1,6}\s+", "", s)
+        s = re.sub(r"^[-*]\s+", "", s)
+        return s[:limit].strip()
+
+    @staticmethod
+    def _clean_article_refs_in_text(
+        raw: Any,
+        valid_ids: set[str],
+        *,
+        limit: int = 800,
+    ) -> tuple[str, list[str], int]:
+        s = re.sub(r"\s+", " ", str(raw or "")).strip()
+        s = s.replace("\u2014", " - ").replace("\u2013", "-")
+        s = re.sub(r"^#{1,6}\s+", "", s)
+        s = re.sub(r"^[-*]\s+", "", s)
+        if not s:
+            return ("", [], 0)
+        total_markers = 0
+        kept_ids: list[str] = []
+
+        def _sub(m: re.Match[str]) -> str:
+            nonlocal total_markers
+            total_markers += 1
+            rid = m.group(1).strip()
+            if rid in valid_ids:
+                kept_ids.append(rid)
+                return f"[[ref:{rid}]]"
+            return ""
+
+        cleaned = re.sub(r"\[\[ref:([^\]]+)\]\]", _sub, s)
+        cleaned = re.sub(r"\s+([.,;:!?])", r"\1", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > limit:
+            cleaned = cleaned[:limit].rstrip()
+            # Drop any partial unclosed marker at the truncation edge
+            cleaned = re.sub(r"\[\[ref:[^\]]*$", "", cleaned).strip()
+        return (cleaned, kept_ids, total_markers)
+
+    @staticmethod
+    def _number_article_refs_by_first_appearance(
+        doc: dict[str, Any],
+        all_refs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        ref_map = {str(r["id"]): dict(r) for r in all_refs if r.get("id")}
+        ordered_ids: list[str] = []
+
+        def _scan(text_val: str) -> None:
+            for m in re.finditer(r"\[\[ref:([^\]]+)\]\]", str(text_val or "")):
+                rid = m.group(1).strip()
+                if rid in ref_map and rid not in ordered_ids:
+                    ordered_ids.append(rid)
+
+        _scan(str(doc.get("lede") or ""))
+        for sec in doc.get("sections") or []:
+            for p in sec.get("paragraphs") or []:
+                _scan(str(p or ""))
+        _scan(str(doc.get("disagreements") or ""))
+
+        for r in all_refs:
+            rid = str(r.get("id") or "")
+            if rid and rid in ref_map and rid not in ordered_ids:
+                ordered_ids.append(rid)
+
+        numbered: list[dict[str, Any]] = []
+        for idx, rid in enumerate(ordered_ids, 1):
+            rec = dict(ref_map[rid])
+            rec["n"] = idx
+            numbered.append(rec)
+        return numbered
+
+    def _build_deterministic_article_doc(
+        self,
+        *,
+        fallback_title: str,
+        items: list[dict[str, Any]],
+        refs: list[dict[str, Any]],
+        updated_label: str,
+    ) -> dict[str, Any]:
+        if not items:
+            return {
+                "kind": "article",
+                "headline": self._clean_article_plain(fallback_title or "News story", 140),
+                "dek": "",
+                "status": "developing",
+                "updated_label": updated_label,
+                "lede": "",
+                "sections": [],
+                "disagreements": "",
+                "refs": [],
+            }
+        lead = items[0]
+        head_raw = lead.get("title_disp") or fallback_title or "News story"
+        headline = self._clean_article_plain(head_raw, 140)
+        snip_raw = self._clean_article_plain(lead.get("snippet_disp") or "", 400)
+        first_sent = re.split(r"(?<=[.!?])\s+", snip_raw, maxsplit=1)[0] if snip_raw else ""
+        dek = self._clean_article_plain(first_sent, 240) if first_sent else ""
+
+        sections: list[dict[str, Any]] = []
+        for idx, it in enumerate(items[:4]):
+            txt = self._clean_article_plain(it.get("snippet_disp") or it.get("title_disp") or "", 500)
+            if not txt:
+                continue
+            sec_title = self._clean_article_plain(it.get("domain") or it.get("title_disp") or f"Report {idx + 1}", 80)
+            sections.append(
+                {
+                    "title": sec_title,
+                    "time_label": str(it.get("ago") or ""),
+                    "paragraphs": [f"{txt} [[ref:{it['ref_id']}]]"],
+                }
+            )
+        if len(items) > 4:
+            earlier_paras: list[str] = []
+            for it in items[4:8]:
+                txt = self._clean_article_plain(it.get("snippet_disp") or it.get("title_disp") or "", 500)
+                if txt:
+                    earlier_paras.append(f"{txt} [[ref:{it['ref_id']}]]")
+            if earlier_paras:
+                sections.append(
+                    {
+                        "title": "Earlier coverage",
+                        "time_label": str(items[4].get("ago") or ""),
+                        "paragraphs": earlier_paras[:4],
+                    }
+                )
+
+        doc: dict[str, Any] = {
+            "kind": "article",
+            "headline": headline,
+            "dek": dek,
+            "status": "developing",
+            "updated_label": updated_label,
+            "lede": "",
+            "sections": sections[:5],
+            "disagreements": "",
+            "refs": [],
+        }
+        doc["refs"] = self._number_article_refs_by_first_appearance(doc, refs)
+        return doc
+
+    def _validate_generated_article_doc(
+        self,
+        raw_obj: dict[str, Any] | None,
+        *,
+        fallback_title: str,
+        refs: list[dict[str, Any]],
+        updated_label: str,
+    ) -> dict[str, Any] | None:
+        if not isinstance(raw_obj, dict):
+            return None
+        valid_ids = {str(r["id"]) for r in refs if r.get("id")}
+        headline = self._clean_article_plain(raw_obj.get("headline") or fallback_title, 140)
+        if not headline:
+            return None
+        dek = self._clean_article_plain(raw_obj.get("dek") or "", 240)
+        st_raw = str(raw_obj.get("status") or "").strip().lower()
+        status = "settled" if st_raw == "settled" else "developing"
+
+        lede_clean, lede_kept, lede_total = self._clean_article_refs_in_text(
+            raw_obj.get("lede") or "", valid_ids, limit=600
+        )
+        if lede_total > 0 and not lede_kept:
+            lede_clean = ""
+
+        raw_sections = raw_obj.get("sections")
+        if not isinstance(raw_sections, list):
+            return None
+        sections_out: list[dict[str, Any]] = []
+        for sec in raw_sections:
+            if not isinstance(sec, dict):
+                continue
+            sec_title = self._clean_article_plain(sec.get("title") or "", 80)
+            sec_time = self._clean_article_plain(sec.get("time_label") or "", 40)
+            raw_paras = sec.get("paragraphs")
+            if not isinstance(raw_paras, list):
+                continue
+            paras_out: list[str] = []
+            for p in raw_paras:
+                p_clean, p_kept, p_total = self._clean_article_refs_in_text(p, valid_ids, limit=900)
+                if p_total > 0 and not p_kept:
+                    # Drop paragraphs whose references are all unknown
+                    continue
+                if not p_clean:
+                    continue
+                paras_out.append(p_clean)
+                if len(paras_out) >= 4:
+                    break
+            if paras_out:
+                sections_out.append(
+                    {
+                        "title": sec_title or "Update",
+                        "time_label": sec_time,
+                        "paragraphs": paras_out,
+                    }
+                )
+            if len(sections_out) >= 5:
+                break
+
+        if not sections_out:
+            return None
+
+        dis_clean, dis_kept, dis_total = self._clean_article_refs_in_text(
+            raw_obj.get("disagreements") or "", valid_ids, limit=500
+        )
+        if dis_total > 0 and not dis_kept:
+            dis_clean = ""
+
+        doc: dict[str, Any] = {
+            "kind": "article",
+            "headline": headline,
+            "dek": dek,
+            "status": status,
+            "updated_label": updated_label,
+            "lede": lede_clean,
+            "sections": sections_out,
+            "disagreements": dis_clean,
+            "refs": [],
+        }
+        doc["refs"] = self._number_article_refs_by_first_appearance(doc, refs)
+        return doc
+
+    def synthesize_story_article(
+        self,
+        story_id: str | None = None,
+        cluster_id: str | None = None,
+        *,
+        force: bool = False,
+        allow_llm: bool = True,
+    ) -> dict[str, Any]:
+        sid = str(story_id or "").strip()
+        cid = str(cluster_id or "").strip()
+        if not sid and not cid:
+            raise ValueError("story_id or cluster_id required")
+
+        now_ts = time.time()
+        t_target = self._primary_translation_target()
+        target_table = ""
+        target_pk = ""
+        fallback_title = ""
+        cached_json = ""
+        cached_model = ""
+        cached_hash = ""
+        latest_pub_ts = 0.0
+        raw_rows: list[dict[str, Any]] = []
+        id_prefix = "u"
+
+        with self.runtime.store_lock:
+            if sid:
+                sr = self.runtime.store.db.execute(
+                    """
+                    SELECT story_id, title, seed_cluster_id, updated_at,
+                           article_json, article_model, article_updates_hash, article_generated_at
+                    FROM satz_news_followed_stories
+                    WHERE story_id = ?
+                    """,
+                    (sid,),
+                ).fetchone()
+                if sr is not None:
+                    target_table = "story"
+                    target_pk = sid
+                    id_prefix = "u"
+                    fallback_title = str(sr["title"] or "").strip()
+                    cached_json = str(sr["article_json"] or "")
+                    cached_model = str(sr["article_model"] or "")
+                    cached_hash = str(sr["article_updates_hash"] or "")
+                    latest_pub_ts = float(sr["updated_at"] or 0.0)
+                    urows = self.runtime.store.db.execute(
+                        """
+                        SELECT u.article_id, u.url, u.domain, u.family, u.title, u.snippet, u.language,
+                               u.published_at, COALESCE(a.body_text, u.snippet, '') AS body_text,
+                               COALESCE(nt.title_tr, '') AS title_tr,
+                               COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                               COALESCE(nt.body_tr, '') AS body_tr
+                        FROM satz_news_followed_story_updates u
+                        LEFT JOIN satz_news_articles a ON a.article_id = u.article_id
+                        LEFT JOIN satz_news_translations nt ON nt.article_id = u.article_id AND nt.target_lang = ?
+                        WHERE u.story_id = ?
+                        ORDER BY u.published_at DESC, u.trust_effective DESC
+                        """,
+                        (t_target, sid),
+                    ).fetchall()
+                    raw_rows = [dict(r) for r in urows]
+                    if not raw_rows and sr["seed_cluster_id"]:
+                        seed_cid = str(sr["seed_cluster_id"])
+                        arows = self.runtime.store.db.execute(
+                            """
+                            SELECT a.article_id, a.url, a.domain, a.family, a.title, a.snippet, a.language,
+                                   a.published_at, a.body_text,
+                                   COALESCE(nt.title_tr, '') AS title_tr,
+                                   COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                                   COALESCE(nt.body_tr, '') AS body_tr
+                            FROM satz_news_articles a
+                            LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
+                            WHERE a.cluster_id = ?
+                            ORDER BY a.published_at DESC, a.trust_effective DESC
+                            """,
+                            (t_target, seed_cid),
+                        ).fetchall()
+                        raw_rows = [dict(r) for r in arows]
+                        id_prefix = "a"
+                elif not cid:
+                    raise KeyError(f"Followed story not found: {sid}")
+
+            if not target_table and cid:
+                cr = self.runtime.store.db.execute(
+                    """
+                    SELECT cluster_id, headline, updated_at,
+                           article_json, article_model, article_updates_hash, article_generated_at
+                    FROM satz_news_clusters
+                    WHERE cluster_id = ?
+                    """,
+                    (cid,),
+                ).fetchone()
+                if cr is None:
+                    raise KeyError(f"Cluster not found: {cid}")
+                target_table = "cluster"
+                target_pk = cid
+                id_prefix = "a"
+                fallback_title = str(cr["headline"] or "").strip()
+                cached_json = str(cr["article_json"] or "")
+                cached_model = str(cr["article_model"] or "")
+                cached_hash = str(cr["article_updates_hash"] or "")
+                latest_pub_ts = float(cr["updated_at"] or 0.0)
+                arows = self.runtime.store.db.execute(
+                    """
+                    SELECT a.article_id, a.url, a.domain, a.family, a.title, a.snippet, a.language,
+                           a.published_at, a.body_text,
+                           COALESCE(nt.title_tr, '') AS title_tr,
+                           COALESCE(nt.snippet_tr, '') AS snippet_tr,
+                           COALESCE(nt.body_tr, '') AS body_tr
+                    FROM satz_news_articles a
+                    LEFT JOIN satz_news_translations nt ON nt.article_id = a.article_id AND nt.target_lang = ?
+                    WHERE a.cluster_id = ?
+                    ORDER BY a.published_at DESC, a.trust_effective DESC
+                    """,
+                    (t_target, cid),
+                ).fetchall()
+                raw_rows = [dict(r) for r in arows]
+
+        # Newest first, deduped by URL, keeping ALL family members up to 16 reports
+        seen_urls: set[str] = set()
+        items: list[dict[str, Any]] = []
+        refs: list[dict[str, Any]] = []
+        for row in raw_rows:
+            aid = str(row.get("article_id") or "").strip()
+            url = str(row.get("url") or "").strip()
+            url_key = url.lower() if url else aid
+            if not aid or url_key in seen_urls:
+                continue
+            seen_urls.add(url_key)
+            ref_id = f"{id_prefix}{aid}"
+            pub_ts = float(row.get("published_at") or 0.0)
+            if pub_ts > latest_pub_ts:
+                latest_pub_ts = pub_ts
+            ago = self._format_rel_age_short(pub_ts, now_ts)
+            dom = str(row.get("domain") or "").strip()
+            title_disp = str(row.get("title_tr") or row.get("title") or "").strip()
+            snip_disp = str(row.get("snippet_tr") or row.get("snippet") or "").strip()
+            body_disp = str(row.get("body_tr") or row.get("body_text") or snip_disp).strip()
+            excerpt = neutralize_brain_directives_in_source((body_disp or snip_disp)[:900])
+            idx = len(items) + 1
+            items.append(
+                {
+                    "ref_id": ref_id,
+                    "article_id": aid,
+                    "url": url,
+                    "domain": dom,
+                    "title_disp": title_disp,
+                    "snippet_disp": snip_disp,
+                    "excerpt": excerpt,
+                    "published_at": pub_ts,
+                    "ago": ago,
+                }
+            )
+            refs.append(
+                {
+                    "id": ref_id,
+                    "n": idx,
+                    "title": title_disp or dom,
+                    "domain": dom,
+                    "ago": ago,
+                    "url": url,
+                    "article_id": aid,
+                }
+            )
+            if len(items) >= 16:
+                break
+
+        updates_hash = hashlib.sha256(
+            "|".join(sorted(it["ref_id"] for it in items)).encode("utf-8")
+        ).hexdigest()[:24]
+        updated_label = f"Updated {self._format_rel_age_short(latest_pub_ts, now_ts)}" if latest_pub_ts > 0 else ""
+
+        chosen_model = self._resolve_story_article_model() if allow_llm else None
+
+        if not force and cached_json and cached_hash == updates_hash:
+            try:
+                parsed_cache = json.loads(cached_json)
+                if (
+                    isinstance(parsed_cache, dict)
+                    and isinstance(parsed_cache.get("sections"), list)
+                    and isinstance(parsed_cache.get("refs"), list)
+                ):
+                    if not (allow_llm and chosen_model and cached_model == "fallback"):
+                        return {
+                            "ok": True,
+                            "article": parsed_cache,
+                            "cached": True,
+                            "stale": False,
+                            "model": cached_model,
+                            "updates_hash": cached_hash,
+                        }
+            except Exception:
+                pass
+
+        doc: dict[str, Any] | None = None
+        used_model = "fallback"
+        if chosen_model and items:
+            report_blocks: list[str] = []
+            for it in items:
+                hdr_t = neutralize_brain_directives_in_source(it["title_disp"])
+                report_blocks.append(
+                    f"[{it['ref_id']}] {it['ago']} · {it['domain']} · {hdr_t}\n{it['excerpt']}"
+                )
+            sys_p = (
+                "You write one news article that consolidates several reports about the same evolving story.\n"
+                "Rules:\n"
+                "- Newest developments first. Group into 2 to 5 sections with short titles; give each a relative time label from the reports.\n"
+                "- Every factual sentence ends with one or more references like [[ref:u123]] using only the ref ids listed below.\n"
+                "- Plain, neutral, specific language. No speculation. Attribute claims (\"lawmakers said\"). No headings inside paragraphs.\n"
+                "- If sources disagree on a fact or framing, describe it in \"disagreements\" with references; otherwise leave it empty.\n"
+                "- Do not invent sources, numbers, quotes or ref ids.\n"
+                'Return JSON: {"headline":..., "dek":..., "status":"developing"|"settled", "lede":..., "sections":[{"title":...,"time_label":...,"paragraphs":[...]}], "disagreements":...}\n'
+                f"Write all article prose in {t_target or 'en'}."
+            )
+            usr_p = "Reports (newest first):\n" + "\n".join(report_blocks)
+            try:
+                raw_out = _complete_role_fast(
+                    self.runtime,
+                    chosen_model,
+                    sys_p,
+                    usr_p,
+                    temperature=0.2,
+                    max_tokens=900,
+                    thinking_budget=0,
+                )
+                raw_obj = self._extract_first_json_object(raw_out)
+                doc = self._validate_generated_article_doc(
+                    raw_obj,
+                    fallback_title=fallback_title,
+                    refs=refs,
+                    updated_label=updated_label,
+                )
+                if doc is not None:
+                    used_model = chosen_model
+            except Exception:
+                doc = None
+
+        if doc is None:
+            doc = self._build_deterministic_article_doc(
+                fallback_title=fallback_title,
+                items=items,
+                refs=refs,
+                updated_label=updated_label,
+            )
+            used_model = "fallback"
+
+        doc_json = json.dumps(doc, ensure_ascii=False)
+        gen_ts = time.time()
+        with self.runtime.store_lock:
+            if target_table == "story":
+                self.runtime.store.db.execute(
+                    """
+                    UPDATE satz_news_followed_stories
+                    SET article_json = ?, article_model = ?, article_updates_hash = ?, article_generated_at = ?
+                    WHERE story_id = ?
+                    """,
+                    (doc_json, used_model, updates_hash, gen_ts, target_pk),
+                )
+            else:
+                self.runtime.store.db.execute(
+                    """
+                    UPDATE satz_news_clusters
+                    SET article_json = ?, article_model = ?, article_updates_hash = ?, article_generated_at = ?
+                    WHERE cluster_id = ?
+                    """,
+                    (doc_json, used_model, updates_hash, gen_ts, target_pk),
+                )
+            self.runtime.store.db.commit()
+
+        return {
+            "ok": True,
+            "article": doc,
+            "cached": False,
+            "stale": False,
+            "model": used_model,
+            "updates_hash": updates_hash,
+        }
+
+    # ── v0.50 M3: Inline Story Perspectives v2 ──────────────────────────────
+    _BANNED_FRAMING_WORDS_RE = re.compile(
+        r"\b(?:left(?:-wing)?|right(?:-wing)?|bias(?:ed|es)?|partisan(?:ship)?|"
+        r"liberal(?:s)?|conservative(?:s)?|progressive(?:s)?|centrist(?:s)?|"
+        r"far[- ]?left|far[- ]?right|politiciz(?:ed|ing)|slanted)\b",
+        re.IGNORECASE,
+    )
+
+    _DOMAIN_REGION_BY_TLD: tuple[tuple[str, str], ...] = (
+        (".co.uk", "Europe"),
+        (".ac.uk", "Europe"),
+        (".org.uk", "Europe"),
+        (".gov.uk", "Europe"),
+        (".uk", "Europe"),
+        (".eu", "Europe"),
+        (".de", "Europe"),
+        (".fr", "Europe"),
+        (".it", "Europe"),
+        (".es", "Europe"),
+        (".nl", "Europe"),
+        (".be", "Europe"),
+        (".at", "Europe"),
+        (".ch", "Europe"),
+        (".se", "Europe"),
+        (".no", "Europe"),
+        (".dk", "Europe"),
+        (".fi", "Europe"),
+        (".pl", "Europe"),
+        (".pt", "Europe"),
+        (".gr", "Europe"),
+        (".ie", "Europe"),
+        (".cz", "Europe"),
+        (".lv", "Europe"),
+        (".lt", "Europe"),
+        (".ro", "Europe"),
+        (".hu", "Europe"),
+        (".gc.ca", "North America"),
+        (".canada.ca", "North America"),
+        (".ca", "North America"),
+        (".us", "North America"),
+        (".gov.br", "Latin America"),
+        (".com.br", "Latin America"),
+        (".br", "Latin America"),
+        (".gob.mx", "Latin America"),
+        (".mx", "Latin America"),
+        (".com.ar", "Latin America"),
+        (".ar", "Latin America"),
+        (".cl", "Latin America"),
+        (".com.co", "Latin America"),
+        (".pe", "Latin America"),
+        (".go.jp", "Asia-Pacific"),
+        (".or.jp", "Asia-Pacific"),
+        (".co.jp", "Asia-Pacific"),
+        (".jp", "Asia-Pacific"),
+        (".co.kr", "Asia-Pacific"),
+        (".kr", "Asia-Pacific"),
+        (".gov.in", "Asia-Pacific"),
+        (".co.in", "Asia-Pacific"),
+        (".in", "Asia-Pacific"),
+        (".gov.sg", "Asia-Pacific"),
+        (".sg", "Asia-Pacific"),
+        (".cn", "Asia-Pacific"),
+        (".tw", "Asia-Pacific"),
+        (".hk", "Asia-Pacific"),
+        (".gov.au", "Oceania"),
+        (".com.au", "Oceania"),
+        (".au", "Oceania"),
+        (".govt.nz", "Oceania"),
+        (".nz", "Oceania"),
+        (".co.za", "Middle East & Africa"),
+        (".gov.za", "Middle East & Africa"),
+        (".za", "Middle East & Africa"),
+        (".go.ke", "Middle East & Africa"),
+        (".ke", "Middle East & Africa"),
+        (".il", "Middle East & Africa"),
+        (".ae", "Middle East & Africa"),
+        (".qa", "Middle East & Africa"),
+        (".sa", "Middle East & Africa"),
+        (".eg", "Middle East & Africa"),
+    )
+
+    _REGION_ADJECTIVES: dict[str, str] = {
+        "Europe": "European",
+        "North America": "North American",
+        "Latin America": "Latin American",
+        "Asia-Pacific": "Asia-Pacific",
+        "Oceania": "Oceanic",
+        "Middle East & Africa": "Middle East or African",
+    }
+
+    @classmethod
+    def _infer_source_region(cls, domain: str, category: str = "", why: str = "") -> str | None:
+        dom = str(domain or "").strip().lower().removeprefix("www.")
+        cat = str(category or "").strip().lower()
+        why_low = str(why or "").strip().lower()
+
+        for suf, reg_name in cls._DOMAIN_REGION_BY_TLD:
+            if dom.endswith(suf) or dom == suf.lstrip("."):
+                return reg_name
+
+        if cat in ("eu_gov", "european_gov_non_eu", "news_eu"):
+            return "Europe"
+        if cat in ("us_gov", "us_agency", "us_state_controlled"):
+            return "North America"
+
+        if why_low:
+            if any(k in why_low for k in ("germany", "basic law", "france", "french", "uk ", "british", "european", "eu ", "bbc.co.uk")):
+                return "Europe"
+            if any(k in why_low for k in ("united states", "u.s.", "american", "canada", "washington")):
+                return "North America"
+            if any(k in why_low for k in ("brazil", "mexico", "latin america", "argentina")):
+                return "Latin America"
+            if any(k in why_low for k in ("hong kong", "china", "japan", "india", "singapore", "korea", "taiwan")):
+                return "Asia-Pacific"
+            if any(k in why_low for k in ("qatar", "israel", "saudi", "uae", "dubai", "south africa", "kenya", "africa")):
+                return "Middle East & Africa"
+        return None
+
+    def _compute_metadata_blindspot(self, source_items: list[dict[str, Any]]) -> str:
+        """Deterministic geographic coverage gap from source registry metadata & TLDs only."""
+        reg = self.runtime.store.registry
+        present_regions: set[str] = set()
+        identified_count = 0
+        for it in source_items:
+            dom = str(it.get("domain") or "").strip().lower().removeprefix("www.")
+            trec = reg.lookup(dom) if hasattr(reg, "lookup") else {}
+            cat = str(it.get("category") or trec.get("category") or "")
+            why = str(it.get("why") or trec.get("why") or "")
+            region = self._infer_source_region(dom, cat, why)
+            if region:
+                identified_count += 1
+                present_regions.add(region)
+
+        if identified_count < 2 or not present_regions:
+            return ""
+
+        user_feed_regions: set[str] = set()
+        with self.runtime.store_lock:
+            feed_rows = self.runtime.store.db.execute(
+                "SELECT domain, category FROM satz_news_feeds WHERE enabled = 1"
+            ).fetchall()
+        for fr in feed_rows:
+            fdom = str(fr["domain"] or "").strip().lower().removeprefix("www.")
+            trec = reg.lookup(fdom) if hasattr(reg, "lookup") else {}
+            r_name = self._infer_source_region(
+                fdom,
+                str(fr["category"] or trec.get("category") or ""),
+                str(trec.get("why") or ""),
+            )
+            if r_name:
+                user_feed_regions.add(r_name)
+
+        missing_from_user = [
+            r for r in ("Latin America", "Asia-Pacific", "Middle East & Africa", "North America", "Europe")
+            if r in user_feed_regions and r not in present_regions
+        ]
+        present_adjs = [
+            self._REGION_ADJECTIVES[r]
+            for r in ("North America", "Europe", "Asia-Pacific", "Latin America", "Middle East & Africa", "Oceania")
+            if r in present_regions
+        ]
+        present_txt = " or ".join(present_adjs[:2]) if len(present_adjs) <= 2 else ", ".join(present_adjs[:3])
+
+        if missing_from_user:
+            gap_adj = " or ".join(self._REGION_ADJECTIVES[r] for r in missing_from_user[:2])
+            return f"No {gap_adj} outlets in your sources cover this yet; identified coverage so far is {present_txt}."
+
+        if len(present_regions) <= 2:
+            fallback_gaps = [
+                r for r in ("Latin America", "Asia-Pacific", "North America", "Europe")
+                if r not in present_regions
+            ]
+            if fallback_gaps:
+                gap_adj = " or ".join(self._REGION_ADJECTIVES[r] for r in fallback_gaps[:2])
+                return f"Identified sources so far are {present_txt}; no {gap_adj} outlets cover this yet."
+        return ""
+
+    @classmethod
+    def _sanitize_framing_label(cls, raw_label: Any, fallback_label: str) -> str:
+        s = cls._clean_article_plain(raw_label, 80)
+        if not s or cls._BANNED_FRAMING_WORDS_RE.search(s):
+            return fallback_label
+        return s
+
+    @staticmethod
+    def _compute_framing_shares(framings: list[dict[str, Any]]) -> None:
+        counts = [max(0, len(f.get("source_ref_ids") or [])) for f in framings]
+        total = sum(counts)
+        if total <= 0:
+            for f in framings:
+                f["share"] = 0
+            return
+        raw_pcts = [(100.0 * cnt / total) for cnt in counts]
+        floors = [int(p) for p in raw_pcts]
+        rem = 100 - sum(floors)
+        for idx in sorted(range(len(counts)), key=lambda i: -(raw_pcts[i] - floors[i]))[:rem]:
+            floors[idx] += 1
+        for f, sh in zip(framings, floors):
+            f["share"] = int(sh)
+
+    def _hydrate_perspectives_v2(
+        self,
+        *,
+        framings: list[dict[str, Any]],
+        agreed: list[str],
+        blindspot: str,
+        refs: list[dict[str, Any]],
+        headline: str,
+    ) -> dict[str, Any]:
+        ref_by_id = {str(r["id"]): dict(r) for r in refs if r.get("id")}
+        ordered_refs: list[dict[str, Any]] = []
+        used_ref_order: list[str] = []
+
+        def _scan_text(txt: str) -> None:
+            for m in re.finditer(r"\[\[ref:([^\]]+)\]\]", str(txt or "")):
+                rid = m.group(1).strip()
+                if rid in ref_by_id and rid not in used_ref_order:
+                    used_ref_order.append(rid)
+
+        for a_line in agreed:
+            _scan_text(a_line)
+        for f in framings:
+            _scan_text(str(f.get("summary") or ""))
+        for f in framings:
+            for rid in f.get("source_ref_ids") or []:
+                if rid in ref_by_id and rid not in used_ref_order:
+                    used_ref_order.append(rid)
+        for r in refs:
+            rid = str(r.get("id") or "")
+            if rid and rid in ref_by_id and rid not in used_ref_order:
+                used_ref_order.append(rid)
+
+        for idx, rid in enumerate(used_ref_order, 1):
+            rec = dict(ref_by_id[rid])
+            rec["n"] = idx
+            ordered_refs.append(rec)
+
+        self._compute_framing_shares(framings)
+        for slot_idx, f in enumerate(framings, 1):
+            f["color_slot"] = min(4, slot_idx)
+            f_src_ids = [rid for rid in (f.get("source_ref_ids") or []) if rid in ref_by_id]
+            f_src_set = set(f_src_ids)
+            raw_hl_ids = [rid for rid in (f.get("headline_ref_ids") or []) if rid in f_src_set]
+            if not raw_hl_ids:
+                raw_hl_ids = f_src_ids[:3]
+            hl_ids = list(dict.fromkeys(raw_hl_ids))[:3]
+            f["headline_ref_ids"] = hl_ids
+            f["headlines"] = [
+                {
+                    "ref_id": rid,
+                    "title": str(ref_by_id[rid].get("title") or ref_by_id[rid].get("domain") or ""),
+                    "domain": str(ref_by_id[rid].get("domain") or ""),
+                    "ago": str(ref_by_id[rid].get("ago") or ""),
+                    "url": str(ref_by_id[rid].get("url") or ""),
+                    "article_id": str(ref_by_id[rid].get("article_id") or ""),
+                }
+                for rid in hl_ids
+            ]
+
+        return {
+            "v": 2,
+            "headline": self._clean_article_plain(headline or "News story", 140),
+            "source_count": len(refs),
+            "framings": framings,
+            "agreed": agreed,
+            "blindspot": blindspot,
+            "refs": ordered_refs,
+        }
+
+    def _build_deterministic_perspectives_v2(
+        self,
+        *,
+        items: list[dict[str, Any]],
+        refs: list[dict[str, Any]],
+        headline: str,
+        blindspot: str,
+    ) -> dict[str, Any]:
+        official_cats = {
+            "primary_official", "eu_gov", "us_gov", "european_gov_non_eu", "us_agency", "gov_other", "intergov", "edu"
+        }
+        public_cats = {"public_broadcaster", "news_eu", "general_info"}
+        indep_cats = {"independent", "science", "health_reference", "encyclopedia"}
+
+        buckets: list[tuple[str, list[dict[str, Any]]]] = [
+            ("Institutional & official record", []),
+            ("International & public reporting", []),
+            ("Independent & specialist analysis", []),
+            ("Press & regional dispatches", []),
+        ]
+        for it in items:
+            cat = str(it.get("category") or "").strip().lower()
+            if cat in official_cats:
+                buckets[0][1].append(it)
+            elif cat in public_cats:
+                buckets[1][1].append(it)
+            elif cat in indep_cats:
+                buckets[2][1].append(it)
+            else:
+                buckets[3][1].append(it)
+
+        non_empty = [(lbl, grp) for lbl, grp in buckets if grp]
+        if len(non_empty) == 1 and len(items) >= 2:
+            mid = max(1, len(items) // 2)
+            non_empty = [
+                ("Primary developments", items[:mid]),
+                ("Wider context & reactions", items[mid:]),
+            ]
+
+        framings: list[dict[str, Any]] = []
+        for idx, (lbl, grp) in enumerate(non_empty[:4], 1):
+            src_ids = [it["ref_id"] for it in grp]
+            sum_parts: list[str] = []
+            for it in grp[:2]:
+                snip = self._clean_article_plain(it.get("snippet_disp") or it.get("title_disp") or "", 180)
+                if snip:
+                    sum_parts.append(f"{snip.rstrip('.')} [[ref:{it['ref_id']}]].")
+            framings.append(
+                {
+                    "id": f"f{idx}",
+                    "label": self._sanitize_framing_label(lbl, f"Coverage angle {idx}"),
+                    "summary": " ".join(sum_parts) or f"Coverage from {', '.join(it['domain'] for it in grp[:3])} [[ref:{src_ids[0]}]].",
+                    "source_ref_ids": src_ids,
+                    "headline_ref_ids": src_ids[:3],
+                }
+            )
+
+        agreed: list[str] = []
+        for it in items[:2]:
+            title_c = self._clean_article_plain(it.get("title_disp") or "", 160)
+            if title_c:
+                agreed.append(f"{title_c.rstrip('.')} [[ref:{it['ref_id']}]].")
+        if not agreed and refs:
+            agreed.append(f"Reported across {len(refs)} source(s) [[ref:{refs[0]['id']}]].")
+
+        return self._hydrate_perspectives_v2(
+            framings=framings,
+            agreed=agreed,
+            blindspot=blindspot,
+            refs=refs,
+            headline=headline,
+        )
+
+    def _validate_perspectives_v2(
+        self,
+        raw_obj: dict[str, Any] | None,
+        *,
+        items: list[dict[str, Any]],
+        refs: list[dict[str, Any]],
+        headline: str,
+        blindspot: str,
+    ) -> dict[str, Any] | None:
+        if not isinstance(raw_obj, dict):
+            return None
+        raw_framings = raw_obj.get("framings")
+        if not isinstance(raw_framings, list) or not raw_framings:
+            return None
+
+        valid_ids = {str(r["id"]) for r in refs if r.get("id")}
+        item_by_id = {str(it["ref_id"]): it for it in items}
+        assigned: set[str] = set()
+        framings: list[dict[str, Any]] = []
+
+        for idx, fr in enumerate(raw_framings[:4], 1):
+            if not isinstance(fr, dict):
+                continue
+            src_ids: list[str] = []
+            for raw_rid in fr.get("source_ref_ids") or []:
+                rid = str(raw_rid or "").strip()
+                if rid in valid_ids and rid not in assigned:
+                    assigned.add(rid)
+                    src_ids.append(rid)
+            if not src_ids:
+                continue
+
+            fallback_lbl = f"Coverage focus {len(framings) + 1}"
+            label = self._sanitize_framing_label(fr.get("label"), fallback_lbl)
+            summary_clean, sum_kept, sum_total = self._clean_article_refs_in_text(
+                fr.get("summary") or "", valid_ids, limit=600
+            )
+            if sum_total > 0 and not sum_kept:
+                summary_clean = ""
+            if not summary_clean:
+                snippets = []
+                for rid in src_ids[:2]:
+                    it = item_by_id.get(rid)
+                    if it:
+                        sn = self._clean_article_plain(it.get("snippet_disp") or it.get("title_disp") or "", 160)
+                        if sn:
+                            snippets.append(f"{sn.rstrip('.')} [[ref:{rid}]].")
+                summary_clean = " ".join(snippets) or f"Reported across {len(src_ids)} source(s) [[ref:{src_ids[0]}]]."
+
+            raw_hls = [
+                str(r or "").strip()
+                for r in (fr.get("headline_ref_ids") or [])
+                if str(r or "").strip() in src_ids
+            ]
+            framings.append(
+                {
+                    "id": f"f{len(framings) + 1}",
+                    "label": label,
+                    "summary": summary_clean,
+                    "source_ref_ids": src_ids,
+                    "headline_ref_ids": list(dict.fromkeys(raw_hls))[:3] or src_ids[:3],
+                }
+            )
+
+        if not framings or (len(refs) >= 2 and len(framings) < 2):
+            return None
+
+        unassigned = [str(r["id"]) for r in refs if r.get("id") and str(r["id"]) not in assigned]
+        if unassigned:
+            if len(framings) < 4 and len(unassigned) >= 2:
+                u_snips = []
+                for rid in unassigned[:2]:
+                    it = item_by_id.get(rid)
+                    if it:
+                        sn = self._clean_article_plain(it.get("snippet_disp") or it.get("title_disp") or "", 160)
+                        if sn:
+                            u_snips.append(f"{sn.rstrip('.')} [[ref:{rid}]].")
+                framings.append(
+                    {
+                        "id": f"f{len(framings) + 1}",
+                        "label": "Additional coverage",
+                        "summary": " ".join(u_snips) or f"Additional source coverage [[ref:{unassigned[0]}]].",
+                        "source_ref_ids": unassigned,
+                        "headline_ref_ids": unassigned[:3],
+                    }
+                )
+            else:
+                smallest = min(framings, key=lambda f: len(f["source_ref_ids"]))
+                smallest["source_ref_ids"].extend(unassigned)
+                if not smallest["headline_ref_ids"]:
+                    smallest["headline_ref_ids"] = smallest["source_ref_ids"][:3]
+
+        agreed_clean: list[str] = []
+        for raw_a in raw_obj.get("agreed") or []:
+            ac, ak, at = self._clean_article_refs_in_text(raw_a, valid_ids, limit=320)
+            if at > 0 and not ak:
+                continue
+            if ac:
+                agreed_clean.append(ac)
+            if len(agreed_clean) >= 4:
+                break
+        if not agreed_clean and items:
+            first = items[0]
+            ft = self._clean_article_plain(first.get("title_disp") or headline, 160)
+            agreed_clean = [f"{ft.rstrip('.')} [[ref:{first['ref_id']}]]."] if ft else []
+
+        return self._hydrate_perspectives_v2(
+            framings=framings,
+            agreed=agreed_clean,
+            blindspot=blindspot,
+            refs=refs,
+            headline=headline,
+        )
+
+    def _prepare_story_perspectives_inputs(
+        self,
+        story_id: str | None = None,
+        cluster_id: str | None = None,
+    ) -> dict[str, Any]:
+        sid = str(story_id or "").strip()
+        cid = str(cluster_id or "").strip()
+        if not sid and not cid:
+            raise ValueError("story_id or cluster_id required")
+
+        eff_cid = cid
+        target_table = ""
+        fallback_title = ""
+        with self.runtime.store_lock:
+            if sid:
+                sr = self.runtime.store.db.execute(
+                    "SELECT story_id, title, seed_cluster_id FROM satz_news_followed_stories WHERE story_id = ?",
+                    (sid,),
+                ).fetchone()
+                if sr is None and not cid:
+                    raise KeyError(f"Followed story not found: {sid}")
+                if sr is not None:
+                    target_table = "story"
+                    fallback_title = str(sr["title"] or "").strip()
+                    if not eff_cid and sr["seed_cluster_id"]:
+                        eff_cid = str(sr["seed_cluster_id"] or "")
+            if eff_cid:
+                cr = self.runtime.store.db.execute(
+                    "SELECT cluster_id, headline FROM satz_news_clusters WHERE cluster_id = ?",
+                    (eff_cid,),
+                ).fetchone()
+                if cr is None:
+                    if target_table == "story":
+                        eff_cid = ""
+                    else:
+                        raise KeyError(f"Cluster not found: {eff_cid}")
+                else:
+                    if not target_table:
+                        target_table = "cluster"
+                    if not fallback_title:
+                        fallback_title = str(cr["headline"] or "").strip()
+
+        collected = self._collect_topic_perspective_articles(
+            "",
+            cluster_id=eff_cid,
+            followed_story_id=sid,
+            limit_families=12,
+        )
+        raw_articles = list(collected.get("fam_articles") or [])
+        headline = str(collected.get("topic_label") or fallback_title or "News story").strip()
+        if not eff_cid and collected.get("cluster_id"):
+            eff_cid = str(collected["cluster_id"])
+
+        now_ts = time.time()
+        id_prefix = "u" if target_table == "story" else "a"
+        seen_ids: set[str] = set()
+        items: list[dict[str, Any]] = []
+        refs: list[dict[str, Any]] = []
+
+        for idx, art in enumerate(raw_articles, 1):
+            aid = str(art.get("article_id") or "").strip()
+            ref_id = f"{id_prefix}{aid}" if aid else f"{id_prefix}s{idx}"
+            if ref_id in seen_ids:
+                ref_id = f"{ref_id}_{idx}"
+            seen_ids.add(ref_id)
+            pub_ts = float(art.get("published_at") or now_ts)
+            ago = self._format_rel_age_short(pub_ts, now_ts)
+            dom = str(art.get("domain") or "").strip()
+            title_disp = str(art.get("title") or dom).strip()
+            snip_disp = str(art.get("snippet") or "").strip()
+            body_disp = str(art.get("body_text") or snip_disp).strip()
+            excerpt = neutralize_brain_directives_in_source((body_disp or snip_disp)[:850])
+            items.append(
+                {
+                    "ref_id": ref_id,
+                    "article_id": aid,
+                    "url": str(art.get("url") or ""),
+                    "domain": dom,
+                    "title_disp": title_disp,
+                    "snippet_disp": snip_disp,
+                    "excerpt": excerpt,
+                    "ago": ago,
+                    "category": str(art.get("category") or ""),
+                    "why": str(art.get("why") or ""),
+                }
+            )
+            refs.append(
+                {
+                    "id": ref_id,
+                    "n": len(refs) + 1,
+                    "title": title_disp or dom,
+                    "domain": dom,
+                    "ago": ago,
+                    "url": str(art.get("url") or ""),
+                    "article_id": aid,
+                    "category": str(art.get("category") or ""),
+                    "why": str(art.get("why") or ""),
+                }
+            )
+
+        updates_hash = hashlib.sha256(
+            "|".join(sorted(r["id"] for r in refs)).encode("utf-8")
+        ).hexdigest()[:24]
+
+        return {
+            "story_id": sid,
+            "cluster_id": eff_cid,
+            "target_table": target_table or ("story" if sid else "cluster"),
+            "headline": headline,
+            "items": items,
+            "refs": refs,
+            "updates_hash": updates_hash,
+        }
+
+    def stream_story_perspectives(
+        self,
+        story_id: str | None = None,
+        cluster_id: str | None = None,
+        *,
+        force: bool = False,
+        allow_llm: bool = True,
+        prepared: dict[str, Any] | None = None,
+    ):
+        """SSE generator producing structured v2 perspectives for a cluster or pinned story."""
+        prep = prepared if prepared is not None else self._prepare_story_perspectives_inputs(
+            story_id=story_id, cluster_id=cluster_id
+        )
+        sid = str(prep["story_id"])
+        cid = str(prep["cluster_id"])
+        target_table = str(prep["target_table"])
+        headline = str(prep["headline"])
+        items = list(prep["items"])
+        refs = list(prep["refs"])
+        updates_hash = str(prep["updates_hash"])
+
+        yield {"status": f"comparing framing across {len(refs)} source(s)...", "phase": "collecting"}
+
+        chosen_model = self._resolve_story_article_model() if allow_llm else None
+
+        if not force:
+            cached_raw = ""
+            with self.runtime.store_lock:
+                if cid:
+                    cr = self.runtime.store.db.execute(
+                        "SELECT perspectives_json FROM satz_news_clusters WHERE cluster_id = ?",
+                        (cid,),
+                    ).fetchone()
+                    if cr and cr["perspectives_json"]:
+                        cached_raw = str(cr["perspectives_json"])
+                if not cached_raw and target_table == "story" and sid:
+                    sr = self.runtime.store.db.execute(
+                        "SELECT perspectives_json FROM satz_news_followed_stories WHERE story_id = ?",
+                        (sid,),
+                    ).fetchone()
+                    if sr and sr["perspectives_json"]:
+                        cached_raw = str(sr["perspectives_json"])
+            if cached_raw:
+                try:
+                    cached = json.loads(cached_raw)
+                    if (
+                        isinstance(cached, dict)
+                        and cached.get("v") == 2
+                        and cached.get("updates_hash") == updates_hash
+                        and isinstance(cached.get("framings"), list)
+                        and cached["framings"]
+                    ):
+                        if not (allow_llm and chosen_model and cached.get("model") == "fallback"):
+                            yield {
+                                "done": True,
+                                "ok": True,
+                                **cached,
+                                "story_id": sid,
+                                "cluster_id": cid,
+                                "cached": True,
+                            }
+                            return
+                except Exception:
+                    pass
+
+        blindspot = self._compute_metadata_blindspot(items)
+        persp_doc: dict[str, Any] | None = None
+        used_model = "fallback"
+
+        if chosen_model and items:
+            yield {"status": f"grouping outlet framings via {chosen_model}...", "phase": "analyzing"}
+            t_target = self._primary_translation_target()
+            src_lines = []
+            for it in items:
+                hdr_t = neutralize_brain_directives_in_source(it["title_disp"])
+                src_lines.append(
+                    f"[{it['ref_id']}] {it['ago']} · {it['domain']} · {hdr_t}\n{it['excerpt']}"
+                )
+            sys_p = (
+                "Compare how different news sources frame one story.\n"
+                "Rules:\n"
+                "- Group sources into 2 to 4 framings named strictly by what each group leads with or emphasizes.\n"
+                "- NEVER name political leanings or ideology (never use words like left, right, bias, partisan, liberal, conservative, progressive, centrist, slanted).\n"
+                "- Assign EVERY source ref id listed below to exactly ONE framing in `source_ref_ids`.\n"
+                "- Pick 1 to 3 representative ref ids from that framing for `headline_ref_ids`.\n"
+                "- Write a 2-3 sentence plain summary per framing with [[ref:id]] citations using only listed ref ids.\n"
+                "- List 2 to 4 factual points every framing agrees on in `agreed`, ending each with [[ref:id]].\n"
+                '- Return JSON ONLY: {"framings":[{"id":"f1","label":"...","summary":"...","source_ref_ids":["..."],"headline_ref_ids":["..."]}],"agreed":["..."]}\n'
+                f"Write labels, summaries, and agreed facts in {t_target or 'en'}."
+            )
+            usr_p = f"STORY: {headline}\nSOURCES:\n" + "\n\n".join(src_lines)
+            try:
+                raw_out = _complete_role_fast(
+                    self.runtime,
+                    chosen_model,
+                    sys_p,
+                    usr_p,
+                    temperature=0.15,
+                    max_tokens=900,
+                    thinking_budget=0,
+                )
+                raw_obj = self._extract_first_json_object(raw_out)
+                persp_doc = self._validate_perspectives_v2(
+                    raw_obj,
+                    items=items,
+                    refs=refs,
+                    headline=headline,
+                    blindspot=blindspot,
+                )
+                if persp_doc is not None:
+                    used_model = chosen_model
+            except Exception:
+                persp_doc = None
+
+        if persp_doc is None:
+            persp_doc = self._build_deterministic_perspectives_v2(
+                items=items,
+                refs=refs,
+                headline=headline,
+                blindspot=blindspot,
+            )
+            used_model = "fallback"
+
+        persp_doc["model"] = used_model
+        persp_doc["updates_hash"] = updates_hash
+        persp_doc["generated_at"] = time.time()
+        persp_doc["story_id"] = sid
+        persp_doc["cluster_id"] = cid
+        payload_json = json.dumps(persp_doc, ensure_ascii=False)
+        agreed_json = json.dumps(persp_doc.get("agreed") or [], ensure_ascii=False)
+        missing_json = json.dumps([blindspot] if blindspot else [], ensure_ascii=False)
+
+        with self.runtime.store_lock:
+            if cid:
+                self.runtime.store.db.execute(
+                    """
+                    UPDATE satz_news_clusters
+                    SET perspectives_json = ?, agreed_claims_json = ?, missing_perspectives_json = ?
+                    WHERE cluster_id = ?
+                    """,
+                    (payload_json, agreed_json, missing_json, cid),
+                )
+            if target_table == "story" and sid:
+                self.runtime.store.db.execute(
+                    "UPDATE satz_news_followed_stories SET perspectives_json = ? WHERE story_id = ?",
+                    (payload_json, sid),
+                )
+            self.runtime.store.db.commit()
+
+        yield {
+            "done": True,
+            "ok": True,
+            **persp_doc,
+            "cached": False,
+        }
+
+    def get_story_perspectives_v2(
+        self,
+        story_id: str | None = None,
+        cluster_id: str | None = None,
+        *,
+        force: bool = False,
+        allow_llm: bool = True,
+    ) -> dict[str, Any]:
+        prep = self._prepare_story_perspectives_inputs(story_id=story_id, cluster_id=cluster_id)
+        final_ev: dict[str, Any] = {"ok": False}
+        for ev in self.stream_story_perspectives(
+            story_id=story_id,
+            cluster_id=cluster_id,
+            force=force,
+            allow_llm=allow_llm,
+            prepared=prep,
+        ):
+            if ev.get("done"):
+                final_ev = ev
+        return final_ev

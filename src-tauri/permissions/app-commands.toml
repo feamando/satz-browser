@@ -57,6 +57,7 @@ commands.allow = [
   "get_db_path",
   "get_audio_state",
   "save_exported_file",
+  "share_file_native",
   "copy_secret_to_clipboard",
   "pick_password_import_csv_file",
   "read_notes_drop_asset",

@@ -25,6 +25,7 @@ import {
   formatClockSecs,
   formatRelativeTime,
   getNotesEditorMode,
+  isNotesShareSheetEnabled,
   isNotesWysiwygEnabled,
   MOD_LABEL,
   setNotesEditorMode,
@@ -39,7 +40,7 @@ import type {
   NoteSearchHit,
   NoteTranscriptSegment,
 } from "./types";
-import type { NotesViewActions } from "./notes";
+import type { NoteExportAction, NotesViewActions } from "./notes";
 
 export interface NotesV2Deps {
   notesAssetUrlCache: Map<string, string>;
@@ -119,6 +120,46 @@ export function capturePendingNoteSave(): PendingNoteSaveSnapshot | null {
     kind: captured?.kind ?? active?.kind ?? "note",
     schema_version: 2,
   };
+}
+
+export async function flushPendingNoteSaveV2(): Promise<void> {
+  const snap = capturePendingNoteSave();
+  if (!snap) return;
+  const res = await sidecarSaveNoteV2(snap);
+  if (res.ok && res.note && state.notesActiveDetail?.note_id === res.note.note_id) {
+    state.notesActiveDetail = res.note;
+  }
+}
+
+const SENSITIVE_REASON_KEY_MAP: Record<string, Parameters<typeof t>[0]> = {
+  passport: "notes.export.reason_passport",
+  national_id: "notes.export.reason_national_id",
+  tax_id: "notes.export.reason_tax_id",
+  iban: "notes.export.reason_iban",
+  payment_card: "notes.export.reason_payment_card",
+  secret: "notes.export.reason_secret",
+  password: "notes.export.reason_password",
+  mrz: "notes.export.reason_mrz",
+  health: "notes.export.reason_health",
+  banking: "notes.export.reason_banking",
+  legal: "notes.export.reason_legal",
+};
+
+function formatSensitiveReasonWords(raw: string): string {
+  const parts = String(raw || "")
+    .split(",")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const code of parts) {
+    const label = t(SENSITIVE_REASON_KEY_MAP[code] || "notes.export.reason_default");
+    if (!seen.has(label)) {
+      seen.add(label);
+      out.push(label);
+    }
+  }
+  return out.join(", ");
 }
 let v2EditorLoading = false;
 let v2EditorLoadFailed = false;
@@ -1016,6 +1057,30 @@ export function renderNotesV2View(
               : ""
           }
           <div class="nv2-editor-acts">
+            <div class="nv2-share-wrap">
+              <button
+                id="nv2-share-btn"
+                type="button"
+                class="btn btn--secondary btn--s"
+                aria-haspopup="menu"
+                aria-expanded="${state.notesShareMenuOpen ? "true" : "false"}"
+                aria-label="${escapeHtml(t("notes.export.share_aria"))}"
+              >${icon("share", "ico-sm")}<span>${escapeHtml(t("notes.export.share_btn"))}</span></button>
+              <div id="nv2-share-menu" class="menu ${state.notesShareMenuOpen ? "is-open" : ""}" role="menu">
+                <button type="button" class="menu-item" role="menuitem" data-nv2-share-act="save-md">${escapeHtml(t("notes.export.save_md"))}</button>
+                ${
+                  (detail.assets ?? []).length > 0
+                    ? `<button type="button" class="menu-item" role="menuitem" data-nv2-share-act="save-zip">${escapeHtml(t("notes.export.save_zip"))}</button>`
+                    : ""
+                }
+                <button type="button" class="menu-item" role="menuitem" data-nv2-share-act="copy-md">${escapeHtml(t("notes.export.copy_md"))}</button>
+                ${
+                  isNotesShareSheetEnabled()
+                    ? `<button type="button" class="menu-item" role="menuitem" data-nv2-share-act="native-share">${escapeHtml(t("notes.export.native_share"))}</button>`
+                    : ""
+                }
+              </div>
+            </div>
             <button id="nv2-private-btn" type="button" class="btn btn--secondary btn--s ${detail.private ? "btn--primary" : ""}" aria-pressed="${detail.private ? "true" : "false"}">${escapeHtml(
               detail.private ? t("notes.private_on") : t("notes.make_private")
             )}</button>
@@ -1139,6 +1204,32 @@ export function renderNotesV2View(
       </div>
     `
     : "";
+
+  const expConf = state.notesExportConfirm;
+  const exportConfirmModalHtml =
+    expConf && detail && expConf.noteId === detail.note_id
+      ? `
+      <div class="modal-backdrop" id="nv2-export-confirm-modal">
+        <div class="card nv2-cloud-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("notes.export.private_confirm_title"))}">
+          <strong>${escapeHtml(t("notes.export.private_confirm_title"))}</strong>
+          <div>${escapeHtml(t("notes.export.private_confirm_body"))}</div>
+          ${
+            expConf.reasons.trim()
+              ? `<div class="nv2-export-reasons muted">${escapeHtml(
+                  t("notes.export.sensitive_reasons_line", {
+                    reasons: formatSensitiveReasonWords(expConf.reasons),
+                  })
+                )}</div>`
+              : ""
+          }
+          <div class="nv2-editor-acts">
+            <button id="nv2-export-cancel-btn" type="button" class="btn btn--ghost btn--s">${escapeHtml(t("common.cancel"))}</button>
+            <button id="nv2-export-confirm-btn" type="button" class="btn btn--primary btn--s">${escapeHtml(t("notes.export.confirm_go"))}</button>
+          </div>
+        </div>
+      </div>
+    `
+      : "";
 
   const phoneCls =
     state.notesPhonePane === "library" ? "is-phone-library" : "is-phone-editor";
@@ -1272,6 +1363,7 @@ export function renderNotesV2View(
         : ""
     }
     ${cloudModalHtml}
+    ${exportConfirmModalHtml}
   `;
 
   bindNotesV2Events(container, actions, deps);
@@ -1760,8 +1852,9 @@ function bindNotesV2Events(
     renderNotesV2View(container, actions, deps);
   });
   container.addEventListener("click", () => {
-    if (state.notesRecMenuOpen) {
+    if (state.notesRecMenuOpen || state.notesShareMenuOpen) {
       state.notesRecMenuOpen = false;
+      state.notesShareMenuOpen = false;
       renderNotesV2View(container, actions, deps);
     }
   });
@@ -2025,6 +2118,64 @@ function bindNotesV2Events(
   if (!detail) return;
 
   // Editor metadata actions
+  container.querySelector("#nv2-share-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    state.notesRecMenuOpen = false;
+    state.notesShareMenuOpen = !state.notesShareMenuOpen;
+    renderNotesV2View(container, actions, deps);
+  });
+  container.querySelectorAll("[data-nv2-share-act]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const act = (btn as HTMLElement).getAttribute("data-nv2-share-act") as NoteExportAction | null;
+      if (!act) return;
+      const shareBtnEl = container.querySelector("#nv2-share-btn") as HTMLElement | null;
+      const r = shareBtnEl?.getBoundingClientRect();
+      const anchor = r ? { x: r.left, y: r.top, w: r.width, h: r.height } : undefined;
+      state.notesShareMenuOpen = false;
+      const reasons = String(detail.sensitive_reasons || "");
+      if (detail.private || reasons.trim()) {
+        state.notesExportConfirm = {
+          action: act,
+          noteId: detail.note_id,
+          privateFlag: Boolean(detail.private),
+          reasons,
+          anchor,
+        };
+        renderNotesV2View(container, actions, deps);
+        return;
+      }
+      renderNotesV2View(container, actions, deps);
+      void actions.onExportNote?.({
+        note: detail,
+        action: act,
+        confirmedPrivate: false,
+        anchor,
+      });
+    });
+  });
+  container.querySelector("#nv2-export-cancel-btn")?.addEventListener("click", () => {
+    state.notesExportConfirm = null;
+    renderNotesV2View(container, actions, deps);
+  });
+  container.querySelector("#nv2-export-confirm-modal")?.addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) {
+      state.notesExportConfirm = null;
+      renderNotesV2View(container, actions, deps);
+    }
+  });
+  container.querySelector("#nv2-export-confirm-btn")?.addEventListener("click", () => {
+    const req = state.notesExportConfirm;
+    if (!req) return;
+    state.notesExportConfirm = null;
+    renderNotesV2View(container, actions, deps);
+    void actions.onExportNote?.({
+      note: detail,
+      action: req.action,
+      confirmedPrivate: true,
+      anchor: req.anchor,
+    });
+  });
   container.querySelector("#notes-pin-btn")?.addEventListener("click", () => {
     void sidecarSaveNoteV2({ note_id: detail.note_id, pinned: !detail.pinned }).then((res) => {
       if (res.ok && res.note) {

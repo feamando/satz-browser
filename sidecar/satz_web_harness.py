@@ -1988,8 +1988,11 @@ class WebSearchSessionHarness:
         fence_nonce: str = "",
         ephemeral: bool = False,
         no_personalization: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.runtime = runtime
+        self.cancel_event = cancel_event
+        self.streamed_text_chunks: list[str] = []
         self.turn_fence_nonce: str = re.sub(r"[^A-Za-z0-9_-]", "", str(fence_nonce or "")) or secrets.token_hex(8)
         self.ephemeral = bool(ephemeral)
         self.no_personalization = bool(no_personalization)
@@ -2295,6 +2298,12 @@ class WebSearchSessionHarness:
             "error": summary_txt,
         }
 
+    def is_cancelled(self) -> bool:
+        return bool(self.cancel_event is not None and self.cancel_event.is_set())
+
+    def partial_emitted_text(self) -> str:
+        return "".join(getattr(self, "streamed_text_chunks", None) or []).replace("\u2014", "-").strip()
+
     def _emit_status(self, msg: str, phase: str = "web_search") -> None:
         if self.status_cb:
             try:
@@ -2303,6 +2312,11 @@ class WebSearchSessionHarness:
                 pass
 
     def _emit_delta(self, text: str) -> None:
+        if self.is_cancelled():
+            return
+        if text:
+            with self._state_lock:
+                self.streamed_text_chunks.append(text)
         if text and self.delta_cb:
             try:
                 self.delta_cb(text)
@@ -5525,6 +5539,8 @@ class WebSearchSessionHarness:
         return res
 
     def _dispatch_tool_call_inner(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.is_cancelled():
+            return {"ok": False, "cancelled": True, "error": "Generation cancelled by user."}
         declared_round = getattr(self, "_round_declared_tools", None)
         if declared_round is not None and name not in declared_round:
             tel = getattr(self.runtime, "telemetry", None)
@@ -5739,6 +5755,8 @@ class WebSearchSessionHarness:
     ) -> list[dict[str, Any]]:
         if not calls:
             return []
+        if self.is_cancelled():
+            return [{"ok": False, "cancelled": True, "error": "Generation cancelled by user."} for _ in calls]
         t_tool0 = time.perf_counter()
         prev_round_tools = getattr(self, "_round_declared_tools", None)
         if declared_tools is not None:
@@ -5917,6 +5935,9 @@ class WebSearchSessionHarness:
                 accumulated_parts.append({"text": "".join(text_buf)})
                 text_buf.clear()
 
+        if self.is_cancelled():
+            return {"candidates": [{"content": {"role": "model", "parts": []}}]}
+
         with client.stream(
             "POST",
             url_base_stream,
@@ -5940,6 +5961,12 @@ class WebSearchSessionHarness:
                 return raw_obj
 
             for line in resp.iter_lines():
+                if self.is_cancelled():
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    break
                 if not line:
                     continue
                 s = line.strip()
@@ -5987,6 +6014,9 @@ class WebSearchSessionHarness:
         blocks_by_idx: dict[int, dict[str, Any]] = {}
         input_buf_by_idx: dict[int, list[str]] = {}
 
+        if self.is_cancelled():
+            return {"content": []}
+
         with client.stream(
             "POST",
             url,
@@ -6008,6 +6038,12 @@ class WebSearchSessionHarness:
                 return raw_obj
 
             for line in resp.iter_lines():
+                if self.is_cancelled():
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    break
                 if not line:
                     continue
                 s = line.strip()
@@ -6072,6 +6108,9 @@ class WebSearchSessionHarness:
         tc_by_idx: dict[int, dict[str, Any]] = {}
         last_finish_reason = ""
 
+        if self.is_cancelled():
+            return {"choices": [{"message": {"role": "assistant", "content": ""}}]}
+
         with client.stream(
             "POST",
             url,
@@ -6094,6 +6133,12 @@ class WebSearchSessionHarness:
                 return raw_obj
 
             for line in resp.iter_lines():
+                if self.is_cancelled():
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    break
                 if not line:
                     continue
                 s = line.strip()
@@ -6336,8 +6381,11 @@ class WebSearchSessionHarness:
             if max_tool_rounds is not None
             else MAX_CLOUD_TOOL_ROUNDS
         )
+        accumulated_round_text: list[str] = []
 
         for _round in range(1 if disable_tools else eff_max_rounds + 1):
+            if self.is_cancelled():
+                return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
             is_final_forced = disable_tools or (_round >= eff_max_rounds)
             use_tools_now = tools_enabled_here and not is_final_forced
             round_effort = _round_effort_level(
@@ -6355,6 +6403,8 @@ class WebSearchSessionHarness:
             tried_429 = 0
             log_scope = "gemini_fallback" if allow_model_fallback else "gemini_chat"
             for idx_s, try_slug in enumerate(slugs_to_try):
+                if self.is_cancelled():
+                    return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
                 next_slug = slugs_to_try[idx_s + 1] if (idx_s + 1) < len(slugs_to_try) else None
                 cur_think_mode, cur_min_level = self._gemini_thinking_cap_for_slug(try_slug)
                 while True:
@@ -6455,7 +6505,13 @@ class WebSearchSessionHarness:
                                 raw = None
                                 break
                             if not _using_patched_urlopen():
-                                time.sleep(min(2.0, max(0.8, ra)))
+                                wait_s = min(2.0, max(0.8, ra))
+                                if self.cancel_event is not None:
+                                    self.cancel_event.wait(wait_s)
+                                else:
+                                    time.sleep(wait_s)
+                                if self.is_cancelled():
+                                    return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
                             break
 
                         if he.code in (400, 404, 500, 503):
@@ -6478,8 +6534,21 @@ class WebSearchSessionHarness:
                         break
                 if raw is not None:
                     break
+                if self.is_cancelled():
+                    return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
                 if tried_429 and (not next_slug or (not _using_patched_urlopen() and tried_429 >= 2)):
                     break
+
+            if self.is_cancelled():
+                cand_txt_stop = ""
+                if raw is not None:
+                    c0_parts = (((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                    cand_txt_stop = "".join(
+                        str(p.get("text") or "")
+                        for p in c0_parts
+                        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                    ).strip()
+                return self.partial_emitted_text() or cand_txt_stop or "".join(accumulated_round_text).strip()
 
             if raw is None:
                 if len(slugs_to_try) <= 1 and last_err is not None:
@@ -6493,9 +6562,18 @@ class WebSearchSessionHarness:
                 raise RuntimeError(f"Gemini ({active_slug}) returned no candidates: {raw}")
             cand_content = cands[0].get("content") or {}
             parts = cand_content.get("parts") or []
+            round_text_pieces = [
+                str(p.get("text") or "")
+                for p in parts
+                if isinstance(p, dict) and p.get("text") and not p.get("thought")
+            ]
+            if round_text_pieces:
+                accumulated_round_text.append("".join(round_text_pieces))
             fn_calls = [p["functionCall"] for p in parts if isinstance(p, dict) and p.get("functionCall")]
 
             if fn_calls and not is_final_forced:
+                if self.is_cancelled():
+                    return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
                 # Preserve exact model `content` dict so Gemini 2.5+/3+/4 `thoughtSignature` stays intact!
                 contents.append(cand_content)
                 call_pairs = [
@@ -6633,7 +6711,11 @@ class WebSearchSessionHarness:
                 "https://api.anthropic.com/v1/messages", cur_payload, headers, timeout=req_timeout
             )
 
+        accumulated_round_text: list[str] = []
+
         for _round in range(1 if disable_tools else eff_max_rounds + 1):
+            if self.is_cancelled():
+                return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
             is_final_forced = disable_tools or (_round >= eff_max_rounds)
             use_tools_now = tools_enabled_here and not is_final_forced
             round_effort = _round_effort_level(
@@ -6720,6 +6802,13 @@ class WebSearchSessionHarness:
 
             self.llm_rounds += 1
             blocks = raw.get("content") or []
+            round_text_pieces = [
+                str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+            ]
+            if round_text_pieces:
+                accumulated_round_text.append("".join(round_text_pieces))
+            if self.is_cancelled():
+                return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
             tool_uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
             if tool_uses and not is_final_forced:
                 anth_msgs.append({"role": "assistant", "content": blocks})
@@ -6857,8 +6946,11 @@ class WebSearchSessionHarness:
         is_oa_reasoning = provider_id == "openai" and low_slug.startswith(("o1", "o3", "o4", "gpt-5"))
 
         collected_tool_notes: list[str] = []
+        accumulated_round_text: list[str] = []
 
         for _round in range(1 if disable_tools else eff_max_rounds + 1):
+            if self.is_cancelled():
+                return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
             is_final_forced = disable_tools or (_round >= eff_max_rounds)
             use_tools_now = tools_enabled_here and not is_final_forced
             round_effort = _round_effort_level(
@@ -6966,9 +7058,16 @@ class WebSearchSessionHarness:
             self.llm_rounds += 1
             choices = raw.get("choices") or []
             if not choices:
+                if self.is_cancelled():
+                    return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
                 raise RuntimeError(f"{provider_id} returned no choices: {raw}")
             c0 = choices[0] if isinstance(choices[0], dict) else {}
             msg = c0.get("message") or {}
+            round_txt = extract_openai_text_content(msg.get("content")).strip()
+            if round_txt:
+                accumulated_round_text.append(round_txt)
+            if self.is_cancelled():
+                return self.partial_emitted_text() or "".join(accumulated_round_text).strip()
             t_calls = msg.get("tool_calls") or []
             if t_calls and not is_final_forced:
                 oa_msgs.append(
@@ -7087,6 +7186,9 @@ class WebSearchSessionHarness:
             raise RuntimeError(f"Unsupported cloud model identifier: {model_id}")
         self.is_cloud_session = True
         self.active_model_id = str(model_id or "")
+        self.streamed_text_chunks = []
+        if self.is_cancelled():
+            return ""
         provider_id, slug = parsed
         api_key, _ = self.runtime._resolve_provider_api_key(provider_id)
         if not api_key:
@@ -7240,11 +7342,16 @@ def stream_cloud_chat(
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
 
+    poll_timeout = 0.25 if getattr(harness, "cancel_event", None) is not None else 5.0
+    last_hb_ts = time.perf_counter()
     while True:
         try:
-            item = ev_q.get(timeout=5.0)
+            item = ev_q.get(timeout=poll_timeout)
         except queue.Empty:
-            yield {"phase": "heartbeat"}
+            now_hb = time.perf_counter()
+            if now_hb - last_hb_ts >= 5.0:
+                last_hb_ts = now_hb
+                yield {"phase": "heartbeat"}
             continue
         if item.get("__done"):
             break
@@ -7275,6 +7382,7 @@ def stream_local_gemma_chat(
     gemma_dir: Any = None,
     max_rounds: int = MAX_LOCAL_TOOL_ROUNDS,
     brain_sources: list[dict[str, Any]] | None = None,
+    cancel_event: threading.Event | None = None,
 ):
     """
     Runs local `gemma-4-e4b` with a bounded multi-step `<tool_call>` / `<read_source>` ReAct loop.
@@ -7288,6 +7396,14 @@ def stream_local_gemma_chat(
     except Exception:
         StoppingCriteria = None
         StoppingCriteriaList = None
+
+    eff_cancel = cancel_event if cancel_event is not None else getattr(harness, "cancel_event", None)
+    if StoppingCriteria is None:
+        class _FallbackStoppingCriteria:
+            pass
+        StoppingCriteria = _FallbackStoppingCriteria  # type: ignore[assignment,misc]
+    if StoppingCriteriaList is None:
+        StoppingCriteriaList = list  # type: ignore[assignment]
 
     active_spec = harness._active_tools_spec(
         allow_web_tools,
@@ -7314,6 +7430,8 @@ def stream_local_gemma_chat(
     emitted_tab_update = False
 
     for local_round in range(max_rounds):
+        if eff_cancel is not None and eff_cancel.is_set():
+            break
         is_final_round = local_round >= (max_rounds - 1)
         if active_images and local_round == 0:
             proc = gemma_processor
@@ -7385,10 +7503,16 @@ def stream_local_gemma_chat(
             max_new_tokens=1024,
             do_sample=False,
         )
+        criteria_items: list[Any] = []
+        if eff_cancel is not None:
+            class _CancelStop(StoppingCriteria):
+                def __call__(self, input_ids, scores, **kwargs):
+                    return bool(eff_cancel.is_set())
+
+            criteria_items.append(_CancelStop())
+
         if (
             not is_final_round
-            and StoppingCriteria is not None
-            and StoppingCriteriaList is not None
             and inputs.get("input_ids") is not None
             and hasattr(tok, "decode")
         ):
@@ -7411,7 +7535,10 @@ def stream_local_gemma_chat(
                     except Exception:
                         return False
 
-            gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_ToolTagStop()])
+            criteria_items.append(_ToolTagStop())
+
+        if criteria_items:
+            gen_kwargs["stopping_criteria"] = StoppingCriteriaList(criteria_items)
 
         gen_errors: list[str] = []
         chunk_queue: queue.Queue[str | None] = queue.Queue()
@@ -7443,12 +7570,19 @@ def stream_local_gemma_chat(
         round_raw = ""
         round_emitted = 0
         in_suppressed_tag = False
+        poll_timeout = 0.25 if eff_cancel is not None else 5.0
+        last_hb_ts = time.perf_counter()
 
         while True:
             try:
-                chunk = chunk_queue.get(timeout=5.0)
+                chunk = chunk_queue.get(timeout=poll_timeout)
             except queue.Empty:
-                yield {"phase": "heartbeat"}
+                if eff_cancel is not None and eff_cancel.is_set() and not gen_thread.is_alive() and not pump_thread.is_alive():
+                    break
+                now_hb = time.perf_counter()
+                if now_hb - last_hb_ts >= 5.0:
+                    last_hb_ts = now_hb
+                    yield {"phase": "heartbeat"}
                 continue
             if chunk is None:
                 break
@@ -7498,6 +7632,24 @@ def stream_local_gemma_chat(
         if gen_errors:
             raise RuntimeError(gen_errors[0])
         harness.llm_rounds = int(getattr(harness, "llm_rounds", 0) or 0) + 1
+
+        if eff_cancel is not None and eff_cancel.is_set():
+            clean_cancel_round = strip_local_tool_markup(round_raw)
+            brain_pos_cancel = clean_cancel_round.lower().find("<brain_store")
+            visible_cancel_end = brain_pos_cancel if brain_pos_cancel != -1 else len(clean_cancel_round)
+            if visible_cancel_end > round_emitted:
+                tail_delta = clean_cancel_round[round_emitted:visible_cancel_end]
+                if tail_delta:
+                    if not first_token_seen:
+                        yield {"status": "streaming response tokens...", "phase": "streaming"}
+                    already_emitted_total += tail_delta
+                    yield {"delta": tail_delta}
+            yield {
+                "__full_raw": already_emitted_total or clean_cancel_round[:visible_cancel_end],
+                "__emitted_len": len(already_emitted_total),
+                "__in_brain_tag": True,
+            }
+            return
 
         tool_calls, parse_errors = parse_local_tool_calls_detailed(round_raw)
         if (tool_calls or parse_errors) and not is_final_round:

@@ -2,6 +2,10 @@
 
 All notable milestone releases and pipeline changes for `satz-browser`. Historical milestone logs remain preserved in `NOTES_v0.3.md` through `NOTES_v0.23.md`.
 
+## [0.7.14] - 2027-01-01
+### Changed
+- Consolidated News story articles and unboxed inline Perspectives (`v0.50`, see [`NOTES_v0.50.md`](NOTES_v0.50.md)): structured `ArticleDoc` renderer, Top stories and Pinned accordions without scores or family counts, chat answer block formatting, clickable Mail HTML/plain fallback links, safe `.md`/`.zip` note export with native macOS/Windows share sheet, and cooperative Stop generation for local and cloud turns.
+
 ## [0.7.13] - 2026-12-29
 ### Changed
 - Brain graph store (v0.48): local SQLite graph with typed relationships, history and saved search vectors, migrated automatically once at unlock with backup and rollback; notes no longer slow after unlock; private and sensitive notes (passport, ID, IBAN, card, password) never linked or sent to cloud models; Private toggle for notes and Brain entries; Brain diagnostics in Settings and bug reports.

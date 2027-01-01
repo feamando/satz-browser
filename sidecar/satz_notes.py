@@ -13,7 +13,9 @@ Canonical storage:
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import math
 import re
@@ -21,14 +23,16 @@ import shutil
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from satz_notes_assets import NotesAssetsManager, is_safe_note_id
+from satz_notes_assets import NotesAssetsManager, _sanitize_unicode_filename, is_safe_note_id
 from satz_notes_assist import NotesAssistManager
 from satz_notes_capture import NotesCaptureManager
 from satz_notes_links import NotesLinksManager
@@ -43,6 +47,58 @@ _SPEAKER_SEG_RE = re.compile(
 _INLINE_TAG_RE = re.compile(r"(?<![\w/&])#([A-Za-z][A-Za-z0-9_-]{0,47})\b")
 _WIKI_LINK_RE = re.compile(r"\[\[([^\[\]\n]+?)\]\]")
 _DIVIDER_RE = re.compile(r"^\s*(?:---|\*\*\*|___)\s*$")
+MAX_NOTE_EXPORT_ZIP_BYTES = 64 * 1024 * 1024
+MAX_EXPORT_STEM_LEN = 80
+_SATZ_HTML_COMMENT_RE = re.compile(r"<!--\s*/?satz:[\s\S]*?-->")
+
+
+class NoteExportConfirmRequired(Exception):
+    """Raised when exporting a private or sensitive note without explicit confirmation."""
+
+    def __init__(self, *, private: bool, sensitive_reasons: str) -> None:
+        super().__init__("confirm_required")
+        self.private = bool(private)
+        self.sensitive_reasons = str(sensitive_reasons or "")
+
+
+class NoteExportTooLargeError(ValueError):
+    """Raised when a zipped note export exceeds MAX_NOTE_EXPORT_ZIP_BYTES."""
+
+
+def _sanitize_export_stem(raw_title: Any, max_len: int = MAX_EXPORT_STEM_LEN) -> str:
+    """Produces a cross-platform safe filename stem from a note title, at most max_len chars."""
+    raw = unicodedata.normalize("NFC", str(raw_title or "Untitled Note"))
+    cleaned = "".join(
+        "_" if (ch in '/\\:*?"<>|\x00' or unicodedata.category(ch)[0] == "C") else ch
+        for ch in raw
+    )
+    cleaned = cleaned.replace("..", "_")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._")
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = "Untitled Note"
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" ._")
+    return cleaned or "Untitled Note"
+
+
+def _strip_satz_comments(text: str) -> str:
+    stripped = _SATZ_HTML_COMMENT_RE.sub("", str(text or ""))
+    return re.sub(r"\n{3,}", "\n\n", stripped).strip()
+
+
+def _unique_zip_image_name(raw_name: str, used_names: set[str]) -> str:
+    safe_base = _sanitize_unicode_filename(raw_name or "asset", fallback_ext="")
+    safe_base = safe_base.replace("..", "_")
+    cand = safe_base
+    if cand in used_names:
+        stem = Path(safe_base).stem or "asset"
+        suf = Path(safe_base).suffix
+        idx = 2
+        while f"{stem}_{idx}{suf}" in used_names:
+            idx += 1
+        cand = f"{stem}_{idx}{suf}"
+    used_names.add(cand)
+    return cand
 _ACTION_META_RE = re.compile(r"<!--\s*satz:action\s+(\{.*?\})\s*-->")
 _LINK_META_RE = re.compile(r"^\s*<!--\s*satz:link\s+(\{.*\})\s*-->\s*$")
 _ASSET_META_RE = re.compile(r"^\s*<!--\s*satz:asset\s+(\{.*\})\s*-->\s*$")
@@ -1027,6 +1083,8 @@ def render_note_markdown(note: dict[str, Any]) -> str:
             lines.extend(["", "## Summary", summary, "<!-- /satz:summary -->"])
 
         for blk in blocks:
+            if blk.get("type") == "transcript":
+                continue
             blk_lines = _render_single_block_md(blk, md_rel_path=md_rel_path)
             if blk_lines:
                 lines.append("")
@@ -1041,7 +1099,15 @@ def render_note_markdown(note: dict[str, Any]) -> str:
                 suffix = f" <!-- satz:action {json.dumps({'due': due}, ensure_ascii=False)} -->" if due else ""
                 lines.append(f"- [{mark}] {ai['text']}{suffix}")
 
-        if transcript and not has_transcript_block:
+        if has_transcript_block:
+            for blk in blocks:
+                if blk.get("type") != "transcript":
+                    continue
+                blk_lines = _render_single_block_md(blk, md_rel_path=md_rel_path)
+                if blk_lines:
+                    lines.append("")
+                    lines.extend(blk_lines)
+        elif transcript:
             lines.extend(["", "## Transcript"])
             for seg in transcript:
                 ts_lbl = str(seg.get("ts_label") or format_ts_label(float(seg.get("ts_secs") or 0.0)))
@@ -2596,6 +2662,272 @@ class NotesManager:
                 except Exception:
                     pass
             return True
+
+    def export_note(
+        self,
+        note_id_or_slug: str,
+        *,
+        fmt: str = "md",
+        include_frontmatter: bool = True,
+        confirmed_private: bool = False,
+    ) -> dict[str, Any]:
+        """Exports a single note as clean Markdown (.md) or Markdown + assets archive (.zip)."""
+        brain_dir = self._require_unlocked()
+        norm_fmt = str(fmt or "md").strip().lower()
+        if norm_fmt not in ("md", "zip"):
+            raise ValueError(f"Unsupported export format: {fmt}")
+
+        detail = self.get_note_detail(note_id_or_slug)
+        if not detail:
+            raise KeyError(f"Note not found: {note_id_or_slug}")
+
+        is_priv = note_is_sensitive(detail)
+        if is_priv and not confirmed_private:
+            raise NoteExportConfirmRequired(
+                private=bool(detail.get("private")),
+                sensitive_reasons=str(detail.get("sensitive_reasons") or ""),
+            )
+
+        title = str(detail.get("title") or "Untitled Note").strip() or "Untitled Note"
+        stem = _sanitize_export_stem(title)
+        md_rel_path = str(detail.get("md_rel_path") or "")
+        tags = list(detail.get("tags") or [])
+        created_iso = str(detail.get("created_iso") or _utc_iso(float(detail.get("created_at") or time.time())))
+        updated_iso = str(detail.get("updated_iso") or _utc_iso(float(detail.get("updated_at") or time.time())))
+        source_url = str(detail.get("source_url") or "").strip()
+
+        warnings: list[str] = []
+        warned_missing_images = False
+        assets_root = (brain_dir / "Notes" / "assets").resolve()
+        used_zip_names: set[str] = set()
+        asset_entries: list[tuple[str, bytes]] = []
+        exported_rel_paths: set[str] = set()
+        total_asset_bytes = 0
+
+        def add_image_warning() -> None:
+            nonlocal warned_missing_images
+            if not warned_missing_images:
+                warned_missing_images = True
+                warnings.append("Images are not included; use Save with images")
+
+        def resolve_asset_href(raw_rel: str, orig_name: str, mime: str) -> str:
+            nonlocal total_asset_bytes
+            norm_rel = _normalize_asset_rel_path(raw_rel)
+            exported_rel_paths.add(norm_rel)
+            orig_rel = _render_asset_rel_for_md(norm_rel, md_rel_path)
+            if norm_fmt == "md":
+                if mime.startswith("image/") or norm_rel:
+                    add_image_warning()
+                return orig_rel
+            try:
+                abs_path = self._resolve_note_path(brain_dir, norm_rel)
+                if abs_path == assets_root or not abs_path.is_relative_to(assets_root):
+                    raise ValueError(f"Asset outside assets directory: {norm_rel}")
+                if not abs_path.is_file():
+                    warnings.append(f"Missing attachment skipped: {Path(norm_rel).name}")
+                    return orig_rel
+                raw_bytes = abs_path.read_bytes()
+            except ValueError as exc:
+                warnings.append(f"Attachment skipped ({exc})")
+                return orig_rel
+            total_asset_bytes += len(raw_bytes)
+            if total_asset_bytes > MAX_NOTE_EXPORT_ZIP_BYTES:
+                raise NoteExportTooLargeError("too_large")
+            safe_name = _unique_zip_image_name(orig_name or abs_path.name, used_zip_names)
+            arc_path = f"images/{safe_name}"
+            asset_entries.append((arc_path, raw_bytes))
+            return arc_path
+
+        body_sections: list[str] = []
+        blocks = detail.get("blocks") if isinstance(detail.get("blocks"), list) else []
+        schema_version = int(detail.get("schema_version") or 1)
+        summary = _strip_satz_comments(str(detail.get("summary") or ""))
+        action_items = normalize_action_items(detail.get("action_items"))
+        transcript = normalize_transcript_segments(detail.get("transcript"))
+        notes_body = _strip_satz_comments(str(detail.get("notes_body") or ""))
+
+        if schema_version >= 2 and blocks:
+            body_sections.append(f"# {title}")
+            has_summary_blk = any(b.get("type") == "summary" for b in blocks)
+            has_transcript_blk = any(b.get("type") == "transcript" for b in blocks)
+            rendered_actions: set[str] = set()
+            action_lines: list[str] = []
+
+            if summary and not has_summary_blk:
+                body_sections.append(f"## Summary\n\n{summary}")
+
+            for blk in blocks:
+                btype = str(blk.get("type") or "").strip().lower()
+                if btype == "summary":
+                    txt = _strip_satz_comments(str(blk.get("text") or ""))
+                    if txt:
+                        body_sections.append(f"## Summary\n\n{txt}")
+                elif btype == "text":
+                    txt = _strip_satz_comments(str(blk.get("text") or ""))
+                    if txt:
+                        body_sections.append(txt)
+                elif btype == "table":
+                    md = _strip_satz_comments(str(blk.get("markdown") or ""))
+                    if md:
+                        body_sections.append(md)
+                elif btype == "divider":
+                    body_sections.append("---")
+                elif btype == "action_item":
+                    txt = _strip_satz_comments(str(blk.get("text") or ""))
+                    if txt:
+                        rendered_actions.add(txt.lower())
+                        mark = "x" if blk.get("done") else " "
+                        due = str(blk.get("due") or "").strip()
+                        due_suffix = f" (due {due})" if due else ""
+                        action_lines.append(f"- [{mark}] {txt}{due_suffix}")
+                elif btype == "link":
+                    url = str(blk.get("url") or "").strip()
+                    if url:
+                        ltitle = _strip_satz_comments(str(blk.get("title") or url)) or url
+                        body_sections.append(f"[{ltitle}]({url})")
+                elif btype == "capture":
+                    quote = _strip_satz_comments(str(blk.get("quote") or ""))
+                    src_u = str(blk.get("source_url") or "").strip()
+                    src_t = _strip_satz_comments(str(blk.get("source_title") or src_u or "Source"))
+                    q_lines = [f"> {ln}" for ln in (quote.splitlines() or []) if ln.strip() or len(quote.splitlines()) > 1]
+                    if src_u:
+                        q_lines.append(f"> Source: [{src_t}]({src_u})")
+                    if q_lines:
+                        body_sections.append("\n".join(q_lines))
+                elif btype == "generated":
+                    cnt = _strip_satz_comments(str(blk.get("content") or ""))
+                    if cnt:
+                        body_sections.append(cnt)
+                elif btype == "asset":
+                    rel_p = str(blk.get("rel_path") or "")
+                    if rel_p:
+                        mime_val = str(blk.get("mime") or "application/octet-stream")
+                        alt_val = _strip_satz_comments(
+                            str(blk.get("alt") or blk.get("original_name") or Path(rel_p).name)
+                        ) or "attachment"
+                        href = resolve_asset_href(rel_p, str(blk.get("original_name") or ""), mime_val)
+                        if mime_val.startswith("image/"):
+                            body_sections.append(f"![{alt_val}]({href})")
+                        else:
+                            body_sections.append(f"[{alt_val}]({href})")
+
+            extra_actions = [ai for ai in action_items if ai["text"].lower() not in rendered_actions]
+            for ai in extra_actions:
+                mark = "x" if ai.get("done") else " "
+                due = str(ai.get("due") or "").strip()
+                due_suffix = f" (due {due})" if due else ""
+                action_lines.append(f"- [{mark}] {_strip_satz_comments(ai['text'])}{due_suffix}")
+            if action_lines:
+                body_sections.append("## Action Items\n\n" + "\n".join(action_lines))
+
+            if has_transcript_blk:
+                for blk in blocks:
+                    if blk.get("type") != "transcript":
+                        continue
+                    segs = normalize_transcript_segments(blk.get("segments"))
+                    if segs:
+                        t_lines = ["## Transcript"]
+                        for seg in segs:
+                            ts_lbl = str(seg.get("ts_label") or format_ts_label(float(seg.get("ts_secs") or 0.0)))
+                            spk = str(seg.get("speaker") or "You").strip() or "You"
+                            txt = _strip_satz_comments(str(seg.get("text") or ""))
+                            if txt:
+                                t_lines.append(f"- **[{ts_lbl} \u00b7 {spk}]** {txt}")
+                        if len(t_lines) > 1:
+                            body_sections.append("\n".join(t_lines))
+            elif transcript:
+                t_lines = ["## Transcript"]
+                for seg in transcript:
+                    ts_lbl = str(seg.get("ts_label") or format_ts_label(float(seg.get("ts_secs") or 0.0)))
+                    spk = str(seg.get("speaker") or "You").strip() or "You"
+                    txt = _strip_satz_comments(str(seg.get("text") or ""))
+                    if txt:
+                        t_lines.append(f"- **[{ts_lbl} \u00b7 {spk}]** {txt}")
+                if len(t_lines) > 1:
+                    body_sections.append("\n".join(t_lines))
+        else:
+            body_sections.append(f"# {title}")
+            if summary:
+                body_sections.append(f"## Summary\n\n{summary}")
+            if action_items:
+                a_lines = ["## Action Items"]
+                for ai in action_items:
+                    mark = "x" if ai.get("done") else " "
+                    a_lines.append(f"- [{mark}] {_strip_satz_comments(ai['text'])}")
+                body_sections.append("\n".join(a_lines))
+            if notes_body:
+                body_sections.append(notes_body)
+            if transcript:
+                t_lines = ["## Transcript"]
+                for seg in transcript:
+                    ts_lbl = str(seg.get("ts_label") or format_ts_label(float(seg.get("ts_secs") or 0.0)))
+                    spk = str(seg.get("speaker") or "You").strip() or "You"
+                    txt = _strip_satz_comments(str(seg.get("text") or ""))
+                    if txt:
+                        t_lines.append(f"- **[{ts_lbl} \u00b7 {spk}]** {txt}")
+                if len(t_lines) > 1:
+                    body_sections.append("\n".join(t_lines))
+
+        # Include any DB-attached assets that were not already present in blocks
+        for ast in (detail.get("assets") or []):
+            rel_p = _normalize_asset_rel_path(str(ast.get("rel_path") or ""))
+            if not rel_p or rel_p in exported_rel_paths:
+                continue
+            mime_val = str(ast.get("mime") or "application/octet-stream")
+            alt_val = _strip_satz_comments(
+                str(ast.get("alt") or ast.get("original_name") or Path(rel_p).name)
+            ) or "attachment"
+            href = resolve_asset_href(rel_p, str(ast.get("original_name") or ""), mime_val)
+            if mime_val.startswith("image/"):
+                body_sections.append(f"![{alt_val}]({href})")
+            else:
+                body_sections.append(f"[{alt_val}]({href})")
+
+        body_md = _strip_satz_comments("\n\n".join(s for s in body_sections if s.strip()))
+
+        if include_frontmatter:
+            fm: dict[str, Any] = {
+                "title": title,
+                "tags": tags,
+                "created": created_iso,
+                "updated": updated_iso,
+            }
+            if source_url:
+                fm["source_url"] = source_url
+            fm_yaml = yaml.safe_dump(fm, sort_keys=False, allow_unicode=True, default_flow_style=False).strip()
+            md_text = f"---\n{fm_yaml}\n---\n\n{body_md}\n"
+        else:
+            md_text = f"{body_md}\n"
+
+        md_bytes = md_text.encode("utf-8")
+        if norm_fmt == "zip":
+            if len(md_bytes) + total_asset_bytes > MAX_NOTE_EXPORT_ZIP_BYTES:
+                raise NoteExportTooLargeError("too_large")
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(f"{stem}.md", md_bytes)
+                for arc_path, raw_bytes in asset_entries:
+                    zf.writestr(arc_path, raw_bytes)
+            raw_out = buf.getvalue()
+            if len(raw_out) > MAX_NOTE_EXPORT_ZIP_BYTES:
+                raise NoteExportTooLargeError("too_large")
+            out_filename = f"{stem}.zip"
+            out_mime = "application/zip"
+        else:
+            raw_out = md_bytes
+            out_filename = f"{stem}.md"
+            out_mime = "text/markdown; charset=utf-8"
+
+        return {
+            "ok": True,
+            "filename": out_filename,
+            "mime": out_mime,
+            "data_b64": base64.b64encode(raw_out).decode("ascii"),
+            "warnings": warnings,
+            "bytes": len(raw_out),
+            "asset_count": len(asset_entries),
+            "private": bool(is_priv),
+        }
 
     def _row_to_summary(self, row_d: dict[str, Any], *, snippet: str = "", score: float = 0.0) -> dict[str, Any]:
         try:

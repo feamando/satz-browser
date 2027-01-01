@@ -996,6 +996,123 @@ class TestEmailSanitizerAndPipelineBudget(unittest.TestCase):
         self.assertNotIn("\r", str(sent_msg["References"]))
         self.assertNotIn("\n", str(sent_msg["References"]))
 
+    def test_m5_workday_like_mime_named_html_inline_cid_links_and_pre_linkify(self) -> None:
+        from email.mime.image import MIMEImage
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.application import MIMEApplication
+        from email.mime.text import MIMEText
+
+        with self.rt.mail.db_lock:
+            conn = self.rt.mail._ensure_connection()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO accounts(
+                    id, label, email, protocol, in_host, in_port, in_security,
+                    smtp_host, smtp_port, smtp_security, vault_prefix, sync_days
+                ) VALUES ('acct-wd', 'Work', 'emp@org.example', 'imap', 'imap.org.example', 993, 'ssl', 'smtp.org.example', 587, 'starttls', 'v_wd', 30)
+                """
+            )
+            conn.commit()
+
+        root = MIMEMultipart("related")
+        alt = MIMEMultipart("alternative")
+        plain = MIMEText(
+            "Hello Employee,\n\nPlease Approve Request in the portal.\n\nSupport: https://support.portal.example/help",
+            "plain",
+            "utf-8",
+        )
+        # M5 2d: text/html carrying name= and Content-Disposition: inline (Workday pattern) MUST stay body HTML
+        html_part = MIMEText(
+            '<html><body><img src="cid:wd-logo-1"><p>Please <a href="https://portal.example/approve">Approve Request</a> '
+            'or <a href="https://portal.example/history">View Audit Log</a> and '
+            '<a href="javascript:alert(1)">Bad Link</a>.</p></body></html>',
+            "html",
+            "utf-8",
+        )
+        html_part.add_header("Content-Type", "text/html", charset="utf-8", name="workday-body.html")
+        html_part.add_header("Content-Disposition", "inline", filename="workday-body.html")
+        alt.attach(plain)
+        alt.attach(html_part)
+        root.attach(alt)
+
+        # Inline cid: image referenced in HTML must be excluded from user attachments list
+        cid_img = MIMEImage(b"\x89PNG\r\n\x1a\n", _subtype="png", name="logo.png")
+        cid_img.add_header("Content-ID", "<wd-logo-1>")
+        cid_img.add_header("Content-Disposition", "inline", filename="logo.png")
+        root.attach(cid_img)
+
+        # Real attachment MUST stay an attachment (including explicit attachment HTML or PDF)
+        real_att = MIMEApplication(b"%PDF-1.4\n", _subtype="pdf")
+        real_att.add_header("Content-Disposition", "attachment", filename="statement.pdf")
+        root.attach(real_att)
+        att_html = MIMEText("<p>Archived copy</p>", "html", "utf-8")
+        att_html.add_header("Content-Disposition", "attachment", filename="archived-copy.html")
+        root.attach(att_html)
+
+        root["Message-ID"] = "<wd-synth-1@portal.example>"
+        root["From"] = "Workday Notify <noreply@portal.example>"
+        root["To"] = "emp@org.example"
+        root["Subject"] = "Task awaiting action"
+
+        mid = self.rt.mail._store_parsed_raw_email(
+            account_id="acct-wd",
+            folder_name="INBOX",
+            role="inbox",
+            uid=901,
+            pop_uidl="uidl-901",
+            raw_bytes=root.as_bytes(),
+            seen=0,
+            answered=0,
+            flagged=0,
+        )
+        self.assertIsNotNone(mid)
+
+        det = self.rt.mail.get_message_detail(str(mid), fetch_remote=False)
+        self.assertTrue(det["ok"])
+        msg_d = det["message"]
+        self.assertEqual(int(msg_d["has_html"]), 1)
+
+        # Inline named text/html was treated as body (not attachment), cid logo excluded, real PDF + attached html kept
+        att_names = [a["filename"] for a in msg_d["attachments"]]
+        self.assertIn("statement.pdf", att_names)
+        self.assertIn("archived-copy.html", att_names)
+        self.assertNotIn("workday-body.html", att_names)
+        self.assertNotIn("logo.png", att_names)
+
+        # Extracted safe links preserved on detail
+        links = msg_d["links"]
+        hrefs = [lk["href"] for lk in links]
+        self.assertIn("https://portal.example/approve", hrefs)
+        self.assertIn("https://portal.example/history", hrefs)
+        self.assertFalse(any("javascript:" in h.lower() for h in hrefs))
+
+        # <pre> branch in get_sanitized_message_html linkifies bare URLs and mailto safely (no stored HTML case)
+        plain_msg = MIMEText(
+            "Visit https://docs.portal.example/guide?a=1&b=2 or write mailto:help@portal.example for <script>x</script>",
+            "plain",
+            "utf-8",
+        )
+        plain_msg["Message-ID"] = "<wd-plain-1@portal.example>"
+        plain_msg["From"] = "Ops <ops@portal.example>"
+        plain_msg["To"] = "emp@org.example"
+        plain_msg["Subject"] = "Plain link test"
+        mid_plain = self.rt.mail._store_parsed_raw_email(
+            account_id="acct-wd",
+            folder_name="INBOX",
+            role="inbox",
+            uid=902,
+            pop_uidl="uidl-902",
+            raw_bytes=plain_msg.as_bytes(),
+            seen=0,
+            answered=0,
+            flagged=0,
+        )
+        self.assertIsNotNone(mid_plain)
+        pre_res = self.rt.mail.get_sanitized_message_html(str(mid_plain))
+        self.assertTrue(pre_res["ok"])
+        self.assertIn('<a href="https://docs.portal.example/guide?a=1&amp;b=2" rel="noopener noreferrer">https://docs.portal.example/guide?a=1&amp;b=2</a>', pre_res["html"])
+        self.assertIn('<a href="mailto:help@portal.example" rel="noopener noreferrer">mailto:help@portal.example</a>', pre_res["html"])
+        self.assertNotIn("<script>", pre_res["html"])
 
 
 if __name__ == "__main__":

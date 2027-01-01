@@ -19,14 +19,15 @@ try {
       consumeRecentEmailLinkOpen,
       normalizeEmailLinkUrl,
       renderEmailAccordionHtml,
+      resolveMailBodySource,
     } from ${JSON.stringify(path.join(ROOT, "src/mail.ts"))};
     export { renderNewsStoryCardHtml } from ${JSON.stringify(path.join(ROOT, "src/news.ts"))};
-    export { bindChatThreadEvents, bindDeviceUnlockCardEvents, bindSettingsSectionLinkEvents, buildHoverPopoverPayload, formatCitationsInText, renderMessageBlock, renderTaskCardBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
+    export { bindChatThreadEvents, bindDeviceUnlockCardEvents, bindSettingsSectionLinkEvents, buildHoverPopoverPayload, formatCitationsInText, renderAnswerBlocks, renderMessageBlock, renderTaskCardBlock } from ${JSON.stringify(path.join(ROOT, "src/chat.ts"))};
     export { refreshDeviceAuth } from ${JSON.stringify(path.join(ROOT, "src/device_unlock.ts"))};
     export { isNewTabModClick, shouldActivateOnClick } from ${JSON.stringify(path.join(ROOT, "src/keys.ts"))};
     export { renderBigBarHtml } from ${JSON.stringify(path.join(ROOT, "src/start.ts"))};
     export { renderSiteFaviconHtml } from ${JSON.stringify(path.join(ROOT, "src/favicon.ts"))};
-    export { getFaviconDisplaySrc, isEffectiveWebEnabledForConv, resolveLearnedRouteForPrompt, setChatArtifactsEnabled, state } from ${JSON.stringify(path.join(ROOT, "src/state.ts"))};
+    export { getFaviconDisplaySrc, isEffectiveWebEnabledForConv, resolveLearnedRouteForPrompt, setChatAnswerBlocksEnabled, setChatArtifactsEnabled, state } from ${JSON.stringify(path.join(ROOT, "src/state.ts"))};
     export { EN_CATALOG } from ${JSON.stringify(path.join(ROOT, "src/i18n/catalog.ts"))};
   `;
   const bundleOut = path.join(tmpDir, "bundle.mjs");
@@ -50,6 +51,7 @@ try {
     consumeRecentEmailLinkOpen,
     normalizeEmailLinkUrl,
     renderEmailAccordionHtml,
+    resolveMailBodySource,
     renderNewsStoryCardHtml,
     bindChatThreadEvents,
     bindDeviceUnlockCardEvents,
@@ -57,6 +59,7 @@ try {
     refreshDeviceAuth,
     buildHoverPopoverPayload,
     formatCitationsInText,
+    renderAnswerBlocks,
     renderMessageBlock,
     renderTaskCardBlock,
     isNewTabModClick,
@@ -66,6 +69,7 @@ try {
     isEffectiveWebEnabledForConv,
     renderSiteFaviconHtml,
     resolveLearnedRouteForPrompt,
+    setChatAnswerBlocksEnabled,
     setChatArtifactsEnabled,
     state,
     EN_CATALOG,
@@ -790,10 +794,11 @@ try {
     globalThis.window = prevWin;
   }
 
-  // 10. Email response template in chat: CSS pre-wrap inside .asst-body + structured head/body separation + XSS guard
+  // 10. Email response template in chat: CSS block typography + pre-wrap only for code/pre/raw/streaming + structured head/body separation + XSS guard
   assert.ok(
-    /\.msg-bot\s+\.msg-text\s*\{[^}]*white-space:\s*pre-wrap/.test(componentsCss),
-    ".msg-bot .msg-text must match nested .asst-body > .msg-text and keep white-space: pre-wrap"
+    /\.msg-bot\s+\.msg-text\s*\{[^}]*white-space:\s*normal/.test(componentsCss) &&
+      /\.msg-bot\s+\.msg-text\.is-raw[\s\S]*\.msg-bot\s+\.msg-text\s+pre[\s\S]*white-space:\s*pre-wrap/.test(componentsCss),
+    ".msg-bot .msg-text must use white-space: normal and restrict white-space: pre-wrap to code/pre/raw/streaming blocks"
   );
   assert.ok(
     /\.chat-email-head\s*\{[^}]*border-bottom:\s*1px\s+solid\s+var\(--line\)/.test(componentsCss),
@@ -946,6 +951,64 @@ try {
   ]);
   assert.equal(consumeRecentEmailLinkOpen("https://docs.example.org/dna"), true, "Recent click must dedupe fallback native navigation event");
   assert.equal(consumeRecentEmailLinkOpen("https://docs.example.org/dna"), false, "Consumed dedupe entry must clear");
+
+  // 11b. M5 Mail links: data-body-source, plain-fallback anchor text linking, and Links in this email list
+  assert.equal(resolveMailBodySource({ showOriginal: false, hasTranslatedHtml: true, hasHtml: true }), "translated");
+  assert.equal(resolveMailBodySource({ showOriginal: true, hasTranslatedHtml: true, hasHtml: true }), "html");
+  assert.equal(resolveMailBodySource({ showOriginal: false, hasTranslatedHtml: false, hasHtml: false }), "plain");
+
+  const plainWithExtractedLinks = buildMailIframeSrcdoc(
+    undefined,
+    "Please Click here to confirm your time off or check https://calendar.example/2026.",
+    "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:",
+    [
+      { text: "Click here", href: "https://portal.example/action" },
+      { text: "View Policy <script>x()</script>", href: "https://portal.example/policy" },
+      { text: "Bad JS", href: "javascript:alert(1)" },
+    ]
+  );
+  assert.ok(
+    plainWithExtractedLinks.includes('<a href="https://portal.example/action" rel="noopener noreferrer">Click here</a>'),
+    "Plain fallback turns first occurrence of matching anchor text into a clickable link"
+  );
+  assert.ok(
+    plainWithExtractedLinks.includes('<a href="https://calendar.example/2026" rel="noopener noreferrer">https://calendar.example/2026</a>'),
+    "Bare URLs still linkify in plain fallback"
+  );
+  assert.ok(
+    plainWithExtractedLinks.includes("Links in this email") &&
+      plainWithExtractedLinks.includes('<a href="https://portal.example/policy" rel="noopener noreferrer">View Policy &lt;script&gt;x()&lt;/script&gt;</a>'),
+    "Unmatched anchors render escaped inside Links in this email list"
+  );
+  assert.ok(!plainWithExtractedLinks.includes("javascript:"), "Unsafe link schemes filtered out of plain fallback");
+
+  const prevMailHtml = state.mailMessageHtml["m-plain-1"];
+  delete state.mailMessageHtml["m-plain-1"];
+  const accPlainHtml = renderEmailAccordionHtml(
+    [
+      {
+        message_id: "m-plain-1",
+        subject: "Action Notice",
+        from_name: "HR Portal",
+        from_addr: "no-reply@portal.example",
+        body_text: "Open Request Portal to review.",
+        has_html: false,
+      },
+    ],
+    { initiallyExpanded: 1, namespace: "m5-test" }
+  );
+  assert.ok(accPlainHtml.includes('data-body-source="plain"'), "Accordion sets data-body-source=plain when HTML is absent");
+  state.mailMessageHtml["m-plain-1"] = {
+    html: '<p>Open <a href="https://portal.example/req">Request Portal</a></p>',
+    csp: "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:",
+  };
+  const accHtmlMode = renderEmailAccordionHtml(
+    [{ message_id: "m-plain-1", subject: "Action Notice", from_name: "HR Portal", from_addr: "no-reply@portal.example", has_html: true }],
+    { initiallyExpanded: 1, namespace: "m5-test" }
+  );
+  assert.ok(accHtmlMode.includes('data-body-source="html"'), "Accordion sets data-body-source=html when stored HTML exists");
+  if (prevMailHtml) state.mailMessageHtml["m-plain-1"] = prevMailHtml;
+  else delete state.mailMessageHtml["m-plain-1"];
 
   // 12. Grounded-only previews & cache-only non-grounded favicons (P1.5)
   state.activeDetail = {
@@ -1311,7 +1374,64 @@ try {
     }
   }
 
-  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards collapsed+cap=6, inline bold+italic links, escaping, tokens/dashes, default web toggle, collapsed refs, cmd/ctrl+click new tab, email chat template, email iframe links, grounded previews, routing suggestions, mailto confirm card, link/citation order, device unlock card, profile photo + shortcuts cards, settings deep link)");
+  // 20. M4 Chat answer blocks: paragraphs, lists, headings, code blocks, citations, links, tables, flag off fallback
+  {
+    const mdSample = [
+      "## Key Findings",
+      "",
+      "First paragraph citing [1] and [Example](https://example.org/item) with <script>bad()</script>.",
+      "",
+      "- Bullet alpha [1]",
+      "* Bullet beta [B1]",
+      "",
+      "1. First ordered item",
+      "2. Second ordered item",
+      "",
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| Val 1 | Val 2 |",
+      "",
+      "```ts",
+      "const x = 1;",
+      "  const y = 2;",
+      "```",
+    ].join("\n");
+    const renderedMsg = renderMessageBlock(
+      "msg-m4-blocks",
+      "assistant",
+      mdSample,
+      "planck3 (web)",
+      JSON.stringify(["https://example.org/cite1"]),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [{ id: "b1", slug: "topic-b1", name: "Topic B1" }]
+    );
+    assert.ok(renderedMsg.includes("<h4>Key Findings</h4>"), "## heading renders as <h4>");
+    assert.ok(renderedMsg.includes("<p>First paragraph citing "), "Paragraph renders as <p>");
+    assert.ok(renderedMsg.includes('data-citation-idx="1"'), "Citation chip preserved inside <p>");
+    assert.ok(renderedMsg.includes('data-open-tab-url="https://example.org/item"'), "Link button preserved inside <p>");
+    assert.ok(renderedMsg.includes("<ul><li>Bullet alpha "), "Unordered list renders as <ul><li>");
+    assert.ok(renderedMsg.includes('data-brain-cite="B1"'), "Brain citation preserved inside <li>");
+    assert.ok(renderedMsg.includes("<ol><li>First ordered item</li><li>Second ordered item</li></ol>"), "Ordered list renders as <ol>");
+    assert.ok(renderedMsg.includes('<div class="table-wrap"><table class="table">'), "Markdown table preserved");
+    assert.ok(renderedMsg.includes("<pre><code>const x = 1;\n  const y = 2;</code></pre>"), "Code block renders inside <pre><code>");
+    assert.ok(!renderedMsg.includes("<script>"), "XSS payload remains escaped");
+    assert.ok(renderedMsg.includes('<div class="msg-text">'), "Enabled mode does not set .is-raw");
+
+    setChatAnswerBlocksEnabled(false);
+    try {
+      const rawMsg = renderMessageBlock("msg-m4-raw", "assistant", "## Key Findings\n\n- Bullet alpha", "planck3 (web)", "[]");
+      assert.ok(rawMsg.includes('<div class="msg-text is-raw">') && rawMsg.includes("## Key Findings"), "Flag off keeps raw markdown + .is-raw class");
+    } finally {
+      setChatAnswerBlocksEnabled(true);
+    }
+  }
+
+  console.log("chat_results_check: PASS (accordion, sandbox, remote images, mail summary, news cards collapsed+cap=6, inline bold+italic links, escaping, tokens/dashes, default web toggle, collapsed refs, cmd/ctrl+click new tab, email chat template, email iframe links, grounded previews, routing suggestions, mailto confirm card, link/citation order, device unlock card, profile photo + shortcuts cards, settings deep link, answer blocks)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

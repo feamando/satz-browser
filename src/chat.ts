@@ -40,6 +40,7 @@ import {
   getUiThemePref,
   IS_MAC,
   isAppLocked,
+  isChatAnswerBlocksEnabled,
   isChatArtifactsEnabled,
   isConvStreaming,
   isEffectiveWebEnabledForConv,
@@ -1082,6 +1083,7 @@ export interface ChatActions {
     images?: ChatImageAttachment[],
     stagedFiles?: StagedSettingsFile[]
   ) => void;
+  onStopStreaming?: (convId?: string) => void;
   onRetryMessage?: (text: string, images?: ChatImageAttachment[], msgId?: string) => void;
   onRerunNoPersonalization?: (text: string, msgId?: string) => void;
   onClarifyCardChoice?: (
@@ -1489,7 +1491,6 @@ export function renderChatPanel(
           <button class="${ctxActionBtnCls}" type="button" data-chat-suggest="Compare perspectives on current global energy &amp; grid policy news">${escapeHtml(t("chat.sugg_news_persp"))}</button>
           <button class="${ctxActionBtnCls}" type="button" data-news-jump-lane="stories">${escapeHtml(t("chat.sugg_news_stories"))}</button>
           <button class="${ctxActionBtnCls}" type="button" data-news-jump-lane="tracked">${escapeHtml(t("chat.sugg_news_tracked"))}</button>
-          <button class="${ctxActionBtnCls}" type="button" data-news-jump-lane="perspectives">${escapeHtml(t("chat.sugg_news_persp_open"))}</button>
           <button class="${ctxActionBtnCls}" type="button" data-open-news-settings="chat">${escapeHtml(t("chat.sugg_news_settings"))}</button>
         </div>
       `
@@ -1805,11 +1806,10 @@ export function renderChatPanel(
                   id="chat-send-btn"
                   type="button"
                   class="btn btn--primary btn--s send ${isStreamingHere ?"stop" : ""}"
-                  ${isStreamingHere ? "disabled" : ""}
-                  title="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_title"))}"
-                  aria-label="${escapeHtml(isStreamingHere ? t("rail.generating") : t("chat.send_msg_aria"))}"
+                  title="${escapeHtml(isStreamingHere ? t("chat.stop_generating") : t("chat.send_msg_title"))}"
+                  aria-label="${escapeHtml(isStreamingHere ? t("chat.stop_generating") : t("chat.send_msg_aria"))}"
                 >
-                  ${isStreamingHere ? `<span class="stop-sq"></span>` : `${icon("send", "ico-sm")}<span>${escapeHtml(t("common.send"))}</span>`}
+                  ${isStreamingHere ? `<span class="stop-sq"></span><span>${escapeHtml(t("chat.stop"))}</span>` : `${icon("send", "ico-sm")}<span>${escapeHtml(t("common.send"))}</span>`}
                 </button>
               </div>
             </div>
@@ -3216,9 +3216,16 @@ export function renderMessageBlock(
     (trimmed === lockStoppedText ||
       trimmed.endsWith(lockStoppedText) ||
       trimmed.endsWith("Stopped when Satz locked."));
+  const userStoppedText = t("chat.stopped_by_user");
+  const isUserStoppedMsg =
+    role === "assistant" &&
+    (trimmed === userStoppedText ||
+      trimmed.endsWith(`\n${userStoppedText}`) ||
+      trimmed.endsWith("\nStopped"));
+  const isStoppedMsg = isLockStoppedMsg || isUserStoppedMsg;
   const isErrorMsg =
     role === "assistant" &&
-    !isLockStoppedMsg &&
+    !isStoppedMsg &&
     (trimmed === "(no response)" ||
       trimmed.startsWith("[err]") ||
       trimmed.startsWith("[error:") ||
@@ -3228,11 +3235,13 @@ export function renderMessageBlock(
 
   const plainErr = isErrorMsg ? formatPlainErrorMessage(content) : null;
   const debugExpanded = Boolean(state.expandedDebugMessages[msgId]);
-  const formattedBody = plainErr
+  const rawFormattedBody = plainErr
     ? escapeHtml(plainErr.summary)
     : formatCitationsInText(content, sourceIds, citationCheck, brainSources, {
         formatEmailBlocks: role !== "user",
       });
+  const answerBlocksOn = role !== "user" && !plainErr && isChatAnswerBlocksEnabled();
+  const formattedBody = answerBlocksOn ? renderAnswerBlocks(rawFormattedBody) : rawFormattedBody;
 
   if (role === "user") {
     const attached = Array.isArray(images) ? images : [];
@@ -3361,14 +3370,14 @@ export function renderMessageBlock(
     }
   }
   const showFlaggedRecovery =
-    !isErrorMsg && !isLockStoppedMsg && (citationsFlagged ?? 0) > 0 && Boolean(lastPromptHere);
+    !isErrorMsg && !isStoppedMsg && (citationsFlagged ?? 0) > 0 && Boolean(lastPromptHere);
   const retryButtonHtml =
-    isErrorMsg || isLockStoppedMsg || showFlaggedRecovery
+    isErrorMsg || isStoppedMsg || showFlaggedRecovery
       ? `
       <div class="chat-audit-row">
         ${
           lastPromptHere
-            ? `<button type="button" class="btn ${isErrorMsg || isLockStoppedMsg ? "btn--primary" : ""}" data-retry-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("common.retry"))}</button>
+            ? `<button type="button" class="btn ${isErrorMsg || isStoppedMsg ? "btn--primary" : ""}" data-retry-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("common.retry"))}</button>
                ${!isSettingsConv ? `<button type="button" class="btn" data-use-planck-prompt="${escapeHtml(lastPromptHere)}" data-msg-id="${escapeHtml(msgId)}">${escapeHtml(t("chat.use_planck"))}</button>` : ""}`
             : ""
         }
@@ -3761,7 +3770,6 @@ export function renderMessageBlock(
     !isErrorMsg &&
     !isSettingsConv &&
     originNow !== "news_perspectives" &&
-    !state.activeTabId.startsWith("news-lane:perspectives") &&
     msgId !== "mail-triage-overview"
       ? `<button class="menu-item" role="menuitem" type="button" data-watch-msg="${escapeHtml(msgId)}" title="${escapeHtml(t("chat.watch_title"))}">${escapeHtml(t("chat.watch_topic"))}</button>`
       : "";
@@ -3870,7 +3878,7 @@ export function renderMessageBlock(
       <div class="asst-body">
         ${cloudDisclosureHtml}
         ${searchRewritesHtml}
-        ${formattedBody.trim() && !hideSummaryEmptyText ? `<div class="msg-text">${formattedBody}</div>` : ""}
+        ${formattedBody.trim() && !hideSummaryEmptyText ? `<div class="msg-text${answerBlocksOn ? "" : " is-raw"}">${formattedBody}</div>` : ""}
         ${routingSuggestHtml}
         ${answerAuditHtml}
         ${readFooterHtml}
@@ -4354,8 +4362,11 @@ export function renderTaskCardBlock(task: AgentTaskCard): string {
     .join("");
 
   const activeSourceIds = (state.activeDetail?.sources ?? []).map((s) => s.id);
+  const resultBodyHtml = task.result_md
+    ? formatCitationsInText(task.result_md, activeSourceIds)
+    : "";
   const resultHtml = task.result_md
-    ? `<div class="msg-text">${formatCitationsInText(task.result_md, activeSourceIds)}</div>`
+    ? `<div class="msg-text${isChatAnswerBlocksEnabled() ? "" : " is-raw"}">${isChatAnswerBlocksEnabled() ? renderAnswerBlocks(resultBodyHtml) : resultBodyHtml}</div>`
     : "";
 
   const unsubStep = (task.steps ?? []).find(
@@ -4905,6 +4916,140 @@ export function formatCitationsInText(
   return formatStructuredEmailRepliesInHtml(withTables);
 }
 
+function tokenizeBalancedDivBlocks(
+  html: string,
+  classMarker: string,
+  hold: (segment: string) => string
+): string {
+  const openTag = `<div class="${classMarker}">`;
+  let out = "";
+  let pos = 0;
+  while (pos < html.length) {
+    const start = html.indexOf(openTag, pos);
+    if (start === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    out += html.slice(pos, start);
+    let depth = 0;
+    let cursor = start;
+    let end = -1;
+    while (cursor < html.length) {
+      const nextOpen = html.indexOf("<div", cursor);
+      const nextClose = html.indexOf("</div>", cursor);
+      if (nextClose === -1) break;
+      if (nextOpen !== -1 && nextOpen < nextClose) {
+        depth += 1;
+        cursor = nextOpen + 4;
+      } else {
+        depth -= 1;
+        cursor = nextClose + 6;
+        if (depth === 0) {
+          end = cursor;
+          break;
+        }
+      }
+    }
+    if (end === -1) {
+      out += html.slice(start);
+      break;
+    }
+    out += hold(html.slice(start, end));
+    pos = end;
+  }
+  return out;
+}
+
+/** v0.50 M4: Converts formatted assistant HTML into structured block elements (<p>, <ul>, <ol>, <h4>, <pre>) while preserving tables, email cards, links, and citation chips. */
+export function renderAnswerBlocks(formattedHtml: string): string {
+  const input = String(formattedHtml ?? "");
+  if (!input.trim()) return input;
+
+  const heldBlocks: string[] = [];
+  const holdBlock = (segment: string): string => {
+    const idx = heldBlocks.length;
+    heldBlocks.push(segment);
+    return `\n\uE004${idx}\uE005\n`;
+  };
+
+  let work = input.replace(/[\uE004\uE005]/g, "");
+  work = work.replace(/<span>([\s\S]*?)<\/span>/g, "$1");
+  work = work.replace(
+    /```[a-zA-Z0-9_-]*[ \t]*\n([\s\S]*?)```/g,
+    (_m, codeInner: string) => holdBlock(`<pre><code>${codeInner.replace(/\n$/, "")}</code></pre>`)
+  );
+  work = tokenizeBalancedDivBlocks(work, "table-wrap", holdBlock);
+  work = tokenizeBalancedDivBlocks(work, "chat-email-reply", holdBlock);
+
+  const lines = work.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let paraBuf: string[] = [];
+  let listKind: "ul" | "ol" | null = null;
+  let listItems: string[] = [];
+
+  const flushPara = () => {
+    if (paraBuf.length === 0) return;
+    const joined = paraBuf.join(" ").trim();
+    paraBuf = [];
+    if (joined) out.push(`<p>${joined}</p>`);
+  };
+  const flushList = () => {
+    if (!listKind || listItems.length === 0) {
+      listKind = null;
+      listItems = [];
+      return;
+    }
+    out.push(`<${listKind}>${listItems.map((it) => `<li>${it}</li>`).join("")}</${listKind}>`);
+    listKind = null;
+    listItems = [];
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    const tokOnly = trimmed.match(/^\uE004(\d+)\uE005$/);
+    if (tokOnly) {
+      flushPara();
+      flushList();
+      out.push(heldBlocks[Number(tokOnly[1])] ?? "");
+      continue;
+    }
+    const headingMatch = trimmed.match(/^#{2,3}\s+(.+)$/);
+    if (headingMatch) {
+      flushPara();
+      flushList();
+      out.push(`<h4>${headingMatch[1].trim()}</h4>`);
+      continue;
+    }
+    const ulMatch = rawLine.match(/^\s*[-*]\s+(.+)$/);
+    if (ulMatch && !/^---+$/.test(trimmed)) {
+      flushPara();
+      if (listKind && listKind !== "ul") flushList();
+      listKind = "ul";
+      listItems.push(ulMatch[1].trim());
+      continue;
+    }
+    const olMatch = rawLine.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (olMatch) {
+      flushPara();
+      if (listKind && listKind !== "ol") flushList();
+      listKind = "ol";
+      listItems.push(olMatch[1].trim());
+      continue;
+    }
+    flushList();
+    paraBuf.push(trimmed);
+  }
+  flushPara();
+  flushList();
+
+  return out.join("").replace(/\uE004(\d+)\uE005/g, (_m, n) => heldBlocks[Number(n)] ?? "");
+}
+
 /** v0.7.11: Settings deep-link ids and accordion keys allowed from chat cards (letters, digits, dash, underscore). */
 const SETTINGS_LINK_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
@@ -4976,6 +5121,12 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
 
   input?.addEventListener("keydown", (e) => {
     const ke = e as KeyboardEvent;
+    if (ke.key === "Escape" && isConvStreaming(activeConvId)) {
+      ke.preventDefault();
+      ke.stopPropagation();
+      actions.onStopStreaming?.(activeConvId);
+      return;
+    }
     if (ke.key === "Enter" && !ke.shiftKey) {
       ke.preventDefault();
       submit();
@@ -4985,6 +5136,14 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
   const composerBox = container.querySelector(
     "#chat-composer-box"
   ) as HTMLElement | null;
+  composerBox?.addEventListener("keydown", (e) => {
+    const ke = e as KeyboardEvent;
+    if (ke.key === "Escape" && isConvStreaming(activeConvId)) {
+      ke.preventDefault();
+      ke.stopPropagation();
+      actions.onStopStreaming?.(activeConvId);
+    }
+  });
   const fileInput = container.querySelector(
     "#chat-image-file-input"
   ) as HTMLInputElement | null;
@@ -5171,7 +5330,13 @@ function bindChatEvents(container: HTMLElement, actions: ChatActions): void {
     input.addEventListener("input", resizeTa);
   }
 
-  container.querySelector("#chat-send-btn")?.addEventListener("click", submit);
+  container.querySelector("#chat-send-btn")?.addEventListener("click", () => {
+    if (isConvStreaming(activeConvId)) {
+      actions.onStopStreaming?.(activeConvId);
+      return;
+    }
+    submit();
+  });
   container.querySelector("#chat-mic-btn")?.addEventListener("click", () => {
     actions.onToggleVoicePrompt?.();
   });

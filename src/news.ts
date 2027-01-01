@@ -1,10 +1,9 @@
 import {
-  apiEnsureNewsPerspectivesConversation,
-  apiGetConversation,
   sidecarFetchFollowedStories,
   sidecarFetchNewsSources,
   sidecarFetchNewsStories,
   sidecarFetchNewsTopics,
+  sidecarFetchStoryArticle,
   sidecarHideNewsCluster,
   sidecarBulkManageNewsFeeds,
   sidecarManageNewsFeed,
@@ -15,18 +14,28 @@ import {
   sidecarPinFollowedStory,
   sidecarRefreshFollowedStories,
   sidecarRefreshNews,
+  sidecarRefreshStoryArticle,
   sidecarSaveNewsClusterToBrain,
   sidecarSetDomainTrust,
+  sidecarStreamStoryPerspectives,
   sidecarTranslateNewsArticle,
   sidecarUnpinFollowedStory,
 } from "./api";
-import { bindChatThreadEvents, formatCitationsInText, renderMessageBlock, type ChatActions } from "./chat";
+import { type ChatActions } from "./chat";
 import { drawWordmark, fontsReady } from "./design-system/brand";
 import { icon } from "./design-system/icons";
 import { renderDisclosureHtml } from "./design-system/disclosure";
 import { bindFaviconFallbacks, renderSiteFaviconHtml } from "./favicon";
 import { t, tCount } from "./i18n";
 import { shouldActivateOnClick } from "./keys";
+import {
+  renderArticleHtml,
+  renderPerspectivesSubViewHtml,
+  renderTimelineHtml,
+  type ArticleDoc,
+  type ArticleRef,
+  type ArticleSourceBodyState,
+} from "./news_article";
 import {
   escapeHtml,
   formatRelativeTime,
@@ -36,7 +45,7 @@ import {
   state,
   unlockProgressHoldsPrompt,
 } from "./state";
-import type { NewsLane, NewsStoryCluster } from "./types";
+import type { NewsFollowedStory, NewsLane, NewsStoryCluster } from "./types";
 import {
   bindInlineProfileGateEvents,
   renderInlineProfileGateHtml,
@@ -63,12 +72,14 @@ export interface NewsViewActions {
 
 let newsAutoWarmedThisSession = false;
 const expandedStoryFamilyPills = new Set<string>();
+const pendingStoryReads = new Set<string>();
 
 export async function refreshNewsState(
   lane?: NewsLane | "topics" | "sources" | "settings",
   onProgress?: (detail: string, statusLine?: string) => void
 ): Promise<void> {
-  const target = lane ?? state.newsActiveLane ?? "stories";
+  const rawTarget = lane ?? state.newsActiveLane ?? "stories";
+  const target = rawTarget === ("perspectives" as string) ? "stories" : rawTarget;
   onProgress?.(t("profile.detail_news_fetch"), t("profile.status_loading_news"));
   if (target === "stories") {
     const queryFilter = (state.newsStoriesFilterQuery || "").trim();
@@ -97,26 +108,6 @@ export async function refreshNewsState(
     const res = await sidecarFetchFollowedStories(true);
     if (res.ok) {
       state.newsFollowedStories = res.stories;
-    }
-  } else if (target === "perspectives") {
-    const [storiesRes, topicsRes, followedRes] = await Promise.all([
-      sidecarFetchNewsStories("top", "", false, 15),
-      sidecarFetchNewsTopics(),
-      sidecarFetchFollowedStories(false),
-    ]);
-    state.newsPerspectivesStories = storiesRes.stories;
-    if (state.newsStories.length === 0) {
-      state.newsStories = storiesRes.stories;
-    }
-    state.newsTopics = topicsRes.topics;
-    if (followedRes.ok) {
-      state.newsFollowedStories = followedRes.stories;
-    }
-    try {
-      const pConv = await apiEnsureNewsPerspectivesConversation();
-      state.newsPerspectivesDetail = await apiGetConversation(pConv.id);
-    } catch {
-      // Sidecar/Tauri DB might still be warming up
     }
   } else if (target === "topics") {
     const res = await sidecarFetchNewsTopics();
@@ -164,7 +155,7 @@ function renderBandPillHtml(band: string, conf10: number): string {
   const pct = Math.max(0, Math.min(100, Math.round(num * 10)));
   const isLow = band === "low" || band === "sceptical" || band === "contested";
   const tip = `${(band || "low").toUpperCase()} · ${num.toFixed(1)}/10`;
-  return `<span class="conf ${isLow ?"low" : ""}" style="--c:${pct}%" title="${escapeHtml(tip)}"><i></i>${num.toFixed(1)}</span>`;
+  return `<span class="conf ${isLow ? "low" : ""}" style="--c:${pct}%" title="${escapeHtml(tip)}"><i></i>${num.toFixed(1)}</span>`;
 }
 
 export interface RenderNewsStoryCardOptions {
@@ -173,7 +164,7 @@ export interface RenderNewsStoryCardOptions {
   primaryLang?: string;
 }
 
-/** Shared news story cluster card used by both the News lane and News chat results. */
+/** Shared news story cluster card kept for chat news answers (`inChat: true`). */
 export function renderNewsStoryCardHtml(
   s: NewsStoryCluster,
   opts?: RenderNewsStoryCardOptions
@@ -273,14 +264,13 @@ export function renderNewsStoryCardHtml(
   const menuOpen = state.newsStoryMenuId === s.cluster_id;
   const pinnedStoryId = pinnedByCluster.get(s.cluster_id) ?? "";
 
-  // Invariant: no OG images, screenshots, or site iframes in News chat cards.
   const thumbHtml =
     !inChat && s.lead_image
       ? `<img class="story-thumb" src="${escapeHtml(s.lead_image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
       : "";
 
   return `
-    <article class="story ${thumbHtml ?"" : "no-thumb"}" data-news-cluster="${escapeHtml(s.cluster_id)}">
+    <article class="story ${thumbHtml ? "" : "no-thumb"}" data-news-cluster="${escapeHtml(s.cluster_id)}">
       ${thumbHtml}
       <div class="story-c">
         <div class="story-meta">
@@ -298,13 +288,13 @@ export function renderNewsStoryCardHtml(
         ${bulletsHtml}
         ${reasonsHtml}
         <div class="story-foot">
-          <div class="pills ${isExpanded ?"expanded" : ""}">
+          <div class="pills ${isExpanded ? "expanded" : ""}">
             ${famHtml}${moreFamsPill}
           </div>
           <div class="acts">
             ${
               !inChat && leadArt
-                ? `<button type="button" class="link" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
+                ? `<button type="button" class="link" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.read_here"))}</button>`
                 : ""
             }
             ${
@@ -314,7 +304,7 @@ export function renderNewsStoryCardHtml(
             }
             ${
               inChat && leadArt
-                ? `<button type="button" class="btn btn--ghost btn--s" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.open_reader"))}</button>`
+                ? `<button type="button" class="btn btn--ghost btn--s" data-news-open-reader="${escapeHtml(leadArt.article_id)}">${escapeHtml(t("news.read_here"))}</button>`
                 : ""
             }
             ${
@@ -329,7 +319,7 @@ export function renderNewsStoryCardHtml(
             ${secondActionHtml}
             <button
               type="button"
-              class="btn btn--ghost btn--s ${pinnedStoryId ?"on" : ""}"
+              class="btn btn--ghost btn--s ${pinnedStoryId ? "on" : ""}"
               data-news-pin-story="${escapeHtml(s.cluster_id)}"
               data-news-pinned-id="${escapeHtml(pinnedStoryId)}"
             >${icon("pin", "ico-sm")}<span>${escapeHtml(
@@ -374,16 +364,290 @@ export function renderNewsStoryCardHtml(
   `;
 }
 
-function renderStoryCardsHtml(
-  stories: NewsStoryCluster[],
-  _lane: "stories"
-): string {
-  const pinnedByCluster = new Map<string, string>();
-  for (const fs of state.newsFollowedStories) {
-    if (fs.seed_cluster_id) {
-      pinnedByCluster.set(fs.seed_cluster_id, fs.story_id);
+function cleanClusterSummaryLine(raw: string): string {
+  return raw
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*•]\s+/, "")
+    .replace(/\*\*/g, "")
+    .replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractClusterProseSummary(s: NewsStoryCluster, showOrig: boolean): string {
+  const rawMd = !showOrig && s.translated_summary_md ? s.translated_summary_md : s.summary_md;
+  const cleanedLines = String(rawMd || "")
+    .split("\n")
+    .map(cleanClusterSummaryLine)
+    .filter(Boolean);
+  if (cleanedLines.length > 0) {
+    return cleanedLines.slice(0, 3).join(" ");
+  }
+  const lead = s.articles?.[0];
+  const snip = cleanClusterSummaryLine(
+    String((!showOrig && lead?.translated_text ? lead.translated_text : lead?.snippet) || "")
+  );
+  if (!snip) return "";
+  const sentences = snip.split(/(?<=[.!?])\s+/).filter(Boolean);
+  return sentences.slice(0, 2).join(" ");
+}
+
+function extractClusterDek(s: NewsStoryCluster, showOrig: boolean): string {
+  const summary = extractClusterProseSummary(s, showOrig);
+  if (!summary) return "";
+  const first = summary.split(/(?<=[.!?])\s+/)[0] || summary;
+  return first.length > 140 ? `${first.slice(0, 137)}...` : first;
+}
+
+function formatQuietDomainsSummary(domains: readonly string[]): string {
+  const clean: string[] = [];
+  for (const raw of domains) {
+    const d = String(raw || "").trim();
+    if (d && !clean.includes(d)) clean.push(d);
+  }
+  if (clean.length === 0) return "";
+  if (clean.length <= 2) return clean.join(" · ");
+  return `${clean[0]} · ${clean[1]} · +${clean.length - 2}`;
+}
+
+function buildSourceBodyMapForRefs(refs: readonly ArticleRef[]): Record<string, ArticleSourceBodyState> {
+  const primaryLang = state.contentTranslationConfig?.primary_language || "en";
+  const allClusterArts = state.newsStories.flatMap((s) => s.articles ?? []);
+  const allUpdates = state.newsFollowedStories.flatMap((fs) => fs.updates ?? []);
+  const map: Record<string, ArticleSourceBodyState> = {};
+
+  for (const ref of refs) {
+    const aid = String(ref.article_id || "").trim();
+    const url = String(ref.url || "").trim();
+    const art = aid
+      ? allClusterArts.find((a) => a.article_id === aid)
+      : url
+        ? allClusterArts.find((a) => a.url === url)
+        : undefined;
+    if (art) {
+      const hasTr = Boolean(art.translated_text || art.snippet_tr);
+      const rawBody = (art.body_text || art.snippet || "").trim();
+      map[ref.id] = {
+        text: hasTr ? (art.translated_text || art.snippet_tr || rawBody) : rawBody,
+        translated: hasTr,
+        lang: art.language,
+        primaryLang,
+      };
+      continue;
+    }
+    const upd = aid
+      ? allUpdates.find((u) => u.article_id === aid)
+      : url
+        ? allUpdates.find((u) => u.url === url)
+        : undefined;
+    if (upd) {
+      const hasTr = Boolean(upd.translated_text || upd.snippet_tr);
+      const rawBody = (upd.body_text || upd.snippet || "").trim();
+      map[ref.id] = {
+        text: hasTr ? (upd.translated_text || upd.snippet_tr || rawBody) : rawBody,
+        translated: hasTr,
+        lang: upd.language,
+        primaryLang,
+      };
     }
   }
+  return map;
+}
+
+function renderArticleSkeletonHtml(): string {
+  return `
+    <div class="art-skeleton" aria-busy="true">
+      <div class="art-skel-label">${escapeHtml(t("news.writing_full_story"))}</div>
+      <div class="art-skel-line"></div>
+      <div class="art-skel-line"></div>
+      <div class="art-skel-line short"></div>
+    </div>
+  `;
+}
+
+function renderPerspectivesSubViewHostHtml(key: string, includeSources: boolean): string {
+  const cache = state.newsPerspectivesCache[key];
+  let innerHtml = "";
+  if (cache?.error) {
+    innerHtml = `
+      <div class="art-persp-err">
+        <span>${escapeHtml(cache.error)}</span>
+        <button type="button" class="btn btn--s" data-news-retry-persp="${escapeHtml(key)}">${escapeHtml(t("common.retry"))}</button>
+      </div>
+    `;
+  } else if (cache?.data) {
+    const refs = cache.data.refs ?? [];
+    innerHtml = renderPerspectivesSubViewHtml(cache.data, {
+      sourcesExpanded: Boolean(state.newsSourcesExpanded[key]),
+      expandedSourceIds: state.newsExpandedSourceIds[key],
+      sourceBodies: buildSourceBodyMapForRefs(refs),
+      instanceId: `p-${key}`,
+      includeSources,
+    });
+  } else {
+    innerHtml = `
+      <div class="art-persp-head">
+        <span class="art-eyebrow">${escapeHtml(t("top.news_perspectives"))}</span>
+        <p class="art-persp-status">${escapeHtml(cache?.status || t("news.perspectives_subview_loading"))}</p>
+      </div>
+      <div class="art-skeleton" aria-busy="true">
+        <div class="art-skel-line"></div>
+        <div class="art-skel-line"></div>
+        <div class="art-skel-line short"></div>
+      </div>
+    `;
+  }
+  return `<div class="art-persp-host" data-art-persp-panel="${escapeHtml(key)}">${innerHtml}</div>`;
+}
+
+export function triggerLoadStoryPerspectives(key: string, force = false): void {
+  if (!key) return;
+  const existing = state.newsPerspectivesCache[key];
+  if (!force && (existing?.loading || existing?.data)) {
+    return;
+  }
+  const clusterId = key.startsWith("c:") ? key.slice(2) : undefined;
+  const storyId = key.startsWith("s:") ? key.slice(2) : undefined;
+  if (!clusterId && !storyId) return;
+
+  state.newsPerspectivesCache[key] = {
+    ...existing,
+    loading: true,
+    error: undefined,
+    status: t("news.perspectives_subview_loading"),
+  };
+
+  const reRenderIfVisible = () => {
+    const viewport = document.getElementById("region-viewport");
+    if (
+      viewport &&
+      (state.activeTabId === "news-lane:stories" || state.activeTabId === "news-lane:tracked")
+    ) {
+      renderNewsLaneView(viewport, getActiveNewsActionsFallback());
+    }
+  };
+
+  void (async () => {
+    const res = await sidecarStreamStoryPerspectives(
+      { clusterId, storyId, force },
+      {
+        onStatus: (status) => {
+          const cur = state.newsPerspectivesCache[key];
+          if (cur?.loading) {
+            state.newsPerspectivesCache[key] = { ...cur, status };
+            reRenderIfVisible();
+          }
+        },
+      }
+    );
+    state.newsPerspectivesCache[key] =
+      res.ok && res.perspectives
+        ? { loading: false, data: res.perspectives }
+        : { loading: false, error: res.error || t("news.persp_failed") };
+    reRenderIfVisible();
+  })();
+}
+
+function renderLoadedArticleViewHtml(
+  key: string,
+  doc: ArticleDoc,
+  eyebrowText: string
+): string {
+  const mode = state.newsArticleViewMode[key] === "timeline" ? "timeline" : "article";
+  const sourcesExpanded = Boolean(state.newsSourcesExpanded[key]);
+  const expandedSourceIds = state.newsExpandedSourceIds[key];
+  const sourceBodies = buildSourceBodyMapForRefs(doc.refs ?? []);
+
+  const toolbarHtml = `
+    <div class="art-acc-toolbar">
+      <div class="seg art-mode-seg" role="tablist" aria-label="${escapeHtml(t("news.art_mode_article"))}">
+        <button type="button" class="btn btn--ghost btn--s ${mode === "article" ? "is-active" : ""}" role="tab" aria-selected="${mode === "article" ? "true" : "false"}" data-art-view-key="${escapeHtml(key)}" data-art-mode="article">${escapeHtml(t("news.art_mode_article"))}</button>
+        <button type="button" class="btn btn--ghost btn--s ${mode === "timeline" ? "is-active" : ""}" role="tab" aria-selected="${mode === "timeline" ? "true" : "false"}" data-art-view-key="${escapeHtml(key)}" data-art-mode="timeline">${escapeHtml(t("news.art_mode_timeline"))}</button>
+      </div>
+    </div>
+  `;
+  const renderOpts = {
+    eyebrow: eyebrowText,
+    sourcesExpanded,
+    expandedSourceIds,
+    sourceBodies,
+    instanceId: key,
+  };
+  const body =
+    mode === "timeline"
+      ? renderTimelineHtml(doc, renderOpts)
+      : renderArticleHtml(doc, renderOpts);
+
+  return `<div class="art-instance" data-art-key="${escapeHtml(key)}">${toolbarHtml}${body}</div>`;
+}
+
+function triggerLoadClusterArticle(cid: string, force = false): void {
+  if (!cid) return;
+  if (!force && (state.newsClusterArticles[cid]?.loading || state.newsClusterArticles[cid]?.article)) {
+    return;
+  }
+  state.newsClusterArticles[cid] = {
+    ...state.newsClusterArticles[cid],
+    loading: true,
+    error: undefined,
+  };
+  void (async () => {
+    const res = force
+      ? await sidecarRefreshStoryArticle({ clusterId: cid })
+      : await sidecarFetchStoryArticle({ clusterId: cid });
+    state.newsClusterArticles[cid] =
+      res.ok && res.article
+        ? { loading: false, article: res.article, cached: res.cached, stale: res.stale }
+        : { loading: false, error: res.error || t("main.err_news_query") };
+    const viewport = document.getElementById("region-viewport");
+    if (viewport && state.activeTabId === "news-lane:stories") {
+      renderNewsLaneView(viewport, getActiveNewsActionsFallback());
+    }
+  })();
+}
+
+function triggerLoadFollowedArticle(sid: string, force = false): void {
+  if (!sid) return;
+  if (!force && (state.newsFollowedArticles[sid]?.loading || state.newsFollowedArticles[sid]?.article)) {
+    return;
+  }
+  state.newsFollowedArticles[sid] = {
+    ...state.newsFollowedArticles[sid],
+    loading: true,
+    error: undefined,
+  };
+  void (async () => {
+    const res = force
+      ? await sidecarRefreshStoryArticle({ storyId: sid })
+      : await sidecarFetchStoryArticle({ storyId: sid });
+    state.newsFollowedArticles[sid] =
+      res.ok && res.article
+        ? { loading: false, article: res.article, cached: res.cached, stale: res.stale }
+        : { loading: false, error: res.error || t("main.err_news_query") };
+    if (res.ok) {
+      const target = state.newsFollowedStories.find((s) => s.story_id === sid);
+      if (target) target.unread_updates = 0;
+    }
+    const viewport = document.getElementById("region-viewport");
+    if (viewport && state.activeTabId === "news-lane:tracked") {
+      renderNewsLaneView(viewport, getActiveNewsActionsFallback());
+    }
+  })();
+}
+
+let lastBoundNewsActions: NewsViewActions | null = null;
+function getActiveNewsActionsFallback(): NewsViewActions {
+  return (
+    lastBoundNewsActions ?? {
+      onOpenSiteUrl: () => {},
+      onCompareUrls: async () => {},
+      onAskInNewsChat: async () => {},
+      onRefreshShell: () => {},
+    }
+  );
+}
+
+function renderTopStoriesAccordionHtml(stories: NewsStoryCluster[]): string {
   if (stories.length === 0) {
     return `
       <div class="card">
@@ -397,21 +661,148 @@ function renderStoryCardsHtml(
     `;
   }
 
-  const primaryLang = state.contentTranslationConfig?.primary_language || "en";
+  const pinnedByCluster = new Map<string, string>();
+  for (const fs of state.newsFollowedStories) {
+    if (fs.seed_cluster_id) {
+      pinnedByCluster.set(fs.seed_cluster_id, fs.story_id);
+    }
+  }
 
-  return `<div class="news-story-list">${stories
-    .map((s) =>
-      renderNewsStoryCardHtml(s, {
-        inChat: false,
-        pinnedByCluster,
-        primaryLang,
-      })
-    )
+  return `<div class="art-acc-list" role="region" aria-label="${escapeHtml(t("top.news_stories"))}">${stories
+    .map((s) => {
+      const cid = s.cluster_id;
+      const key = `c:${cid}`;
+      const isOpen = state.newsExpandedClusterIds.has(cid);
+      const showOrig = Boolean(state.newsStoryShowOriginal[cid]);
+      const dispHeadline = !showOrig && s.translated_headline ? s.translated_headline : s.headline;
+      const dekText = extractClusterDek(s, showOrig);
+      const relAge = formatRelativeTime(String(Math.floor(s.updated_at)));
+      const srcList = (s.articles && s.articles.length > 0 ? s.articles.map((a) => a.domain) : (s.families ?? []).map((f) => f.domain));
+      const srcCount = Math.max(srcList.length, (s.families ?? []).length, 1);
+      const metaText = `${tCount("news.art_sources_n", srcCount)} · ${relAge}`;
+      const quietSrcs = formatQuietDomainsSummary(srcList);
+      const pinnedStoryId = pinnedByCluster.get(cid) ?? "";
+      const safeCid = cid.replace(/[^a-zA-Z0-9_-]/g, "_");
+      const bodyId = `news-top-body-${safeCid}`;
+      const headId = `news-top-head-${safeCid}`;
+
+      const showArticle = Boolean(state.newsClusterShowArticle[cid]);
+      const cache = state.newsClusterArticles[cid];
+      const perspOpen = state.newsPerspectivesOpenKey === key;
+      const menuOpen = state.newsStoryMenuId === key;
+
+      let expandedContentHtml = "";
+      if (isOpen) {
+        if (showArticle) {
+          if (cache?.loading) {
+            expandedContentHtml = renderArticleSkeletonHtml();
+          } else if (cache?.error) {
+            expandedContentHtml = `
+              <div class="art-error-row">
+                <span>${escapeHtml(cache.error)}</span>
+                <button type="button" class="btn btn--s" data-news-retry-cluster="${escapeHtml(cid)}">${escapeHtml(t("common.retry"))}</button>
+              </div>
+            `;
+          } else if (cache?.article) {
+            const countLabel = tCount("news.art_sources_n", Math.max(srcCount, cache.article.refs.length));
+            expandedContentHtml = renderLoadedArticleViewHtml(
+              key,
+              cache.article,
+              t("news.cluster_article_eyebrow", { sourcesLabel: countLabel })
+            );
+          } else {
+            expandedContentHtml = renderArticleSkeletonHtml();
+          }
+        } else {
+          const summaryText = extractClusterProseSummary(s, showOrig);
+          expandedContentHtml = summaryText
+            ? `<p class="art-acc-summary">${escapeHtml(summaryText)}</p>`
+            : "";
+        }
+      }
+
+      const menuItemsHtml = [
+        showArticle
+          ? `<button type="button" class="menu-item" data-news-refresh-article-cluster="${escapeHtml(cid)}">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.refresh_article"))}</span></button>`
+          : "",
+        showArticle
+          ? `<button type="button" class="menu-item" data-art-open-all-key="${escapeHtml(key)}">${icon("external", "ico-sm")}<span>${escapeHtml(t("news.open_all_sources"))}</span></button>`
+          : "",
+        showArticle
+          ? `<button type="button" class="menu-item" data-news-show-summary="${escapeHtml(cid)}">${escapeHtml(t("news.show_summary"))}</button>`
+          : "",
+        `<button type="button" class="menu-item" data-news-save-brain="${escapeHtml(cid)}">${escapeHtml(t("common.save"))}</button>`,
+        `<button type="button" class="menu-item" data-news-ask-chat="${escapeHtml(s.headline)}">${icon("chat", "ico-sm")}<span>${escapeHtml(t("news.ask_in_chat"))}</span></button>`,
+        `<button type="button" class="menu-item danger" data-news-hide-cluster="${escapeHtml(cid)}">${icon("trash", "ico-sm")}<span>${escapeHtml(t("news.hide"))}</span></button>`,
+      ]
+        .filter(Boolean)
+        .join("");
+
+      const footHtml = isOpen
+        ? `
+          <div class="art-acc-foot">
+            <div class="art-acc-foot-acts">
+              ${
+                !showArticle
+                  ? `<button type="button" class="btn btn--primary btn--s" data-news-read-full="${escapeHtml(cid)}">${escapeHtml(t("news.read_full_story"))}</button>`
+                  : ""
+              }
+              <button type="button" class="btn ${showArticle ? "btn--primary" : "btn--ghost"} btn--s" data-art-open-persp="${escapeHtml(key)}" aria-expanded="${perspOpen ? "true" : "false"}">${escapeHtml(
+                perspOpen ? t("news.hide_perspectives") : t("news.see_perspectives")
+              )}</button>
+              <button
+                type="button"
+                class="btn btn--ghost btn--s ${pinnedStoryId ? "on" : ""}"
+                data-news-pin-story="${escapeHtml(cid)}"
+                data-news-pinned-id="${escapeHtml(pinnedStoryId)}"
+              >${icon("pin", "ico-sm")}<span>${escapeHtml(
+                pinnedStoryId ? t("news.pinned_story") : t("news.pin_story")
+              )}</span></button>
+              <div class="art-acc-menu-anchor">
+                <button
+                  type="button"
+                  class="ibtn ibtn--s"
+                  data-news-story-menu="${escapeHtml(key)}"
+                  title="${escapeHtml(t("news.more_actions"))}"
+                  aria-expanded="${menuOpen ? "true" : "false"}"
+                >${icon("more", "ico-sm")}</button>
+                ${menuOpen ? `<div class="menu art-acc-menu" role="menu">${menuItemsHtml}</div>` : ""}
+              </div>
+            </div>
+            ${!showArticle && quietSrcs ? `<span class="art-acc-srcs">${escapeHtml(quietSrcs)}</span>` : ""}
+          </div>
+          ${perspOpen ? renderPerspectivesSubViewHostHtml(key, !showArticle) : ""}
+        `
+        : "";
+
+      return `
+        <article class="art-acc-item" data-open="${isOpen ? "true" : "false"}" data-news-cluster="${escapeHtml(cid)}">
+          <button
+            type="button"
+            class="art-acc-head"
+            id="${escapeHtml(headId)}"
+            aria-expanded="${isOpen ? "true" : "false"}"
+            aria-controls="${escapeHtml(bodyId)}"
+            data-news-top-toggle="${escapeHtml(cid)}"
+          >
+            <span class="art-acc-head-main">
+              <span class="art-acc-title">${escapeHtml(dispHeadline)}</span>
+              ${dekText ? `<span class="art-acc-dek">${escapeHtml(dekText)}</span>` : ""}
+            </span>
+            <span class="art-acc-meta">${escapeHtml(metaText)}</span>
+          </button>
+          <div class="art-acc-body" id="${escapeHtml(bodyId)}" data-art-key="${escapeHtml(key)}"${isOpen ? "" : " hidden"}>
+            ${expandedContentHtml}
+            ${footHtml}
+          </div>
+        </article>
+      `;
+    })
     .join("")}</div>`;
 }
 
 function renderTrackedStoriesLaneHtml(): string {
-  const stories = state.newsFollowedStories;
+  const stories: NewsFollowedStory[] = state.newsFollowedStories;
   if (stories.length === 0) {
     return `
       <div class="card inset">
@@ -424,242 +815,99 @@ function renderTrackedStoriesLaneHtml(): string {
     `;
   }
 
-  return `
-    <div class="stories">
-      ${stories
-        .map((st) => {
-          const relAge = formatRelativeTime(String(Math.floor(st.updated_at || st.created_at)));
-          const overviewHtml = formatCitationsInText(
-            st.summary_overview || st.title,
-            st.updates.map((u) => u.url)
-          );
-          const updatesHtml = st.updates
-            .slice(0, 12)
-            .map((u, idx) => {
-              const uAge = formatRelativeTime(String(Math.floor(u.published_at)));
-              const uTitle = u.title_tr || u.title;
-              const uSnip = u.snippet_tr || u.snippet;
-              return `
-                <div class="tracked-update-row ${u.is_new ?"is-new" : ""}">
-                  <div class="tracked-update-meta">
-                    <span class="badge soft">${idx + 1}</span>
-                    ${u.is_new ? `<span class="badge accent">${escapeHtml(t("news.story_new_badge"))}</span>` : ""}
-                    <b>${escapeHtml(u.domain)}</b>
-                    <span>${u.trust_effective.toFixed(1)}/10</span>
-                    <span>${escapeHtml(uAge)}</span>
-                  </div>
-                  <div class="tracked-update-title">${escapeHtml(uTitle)}</div>
-                  ${uSnip ? `<div class="tracked-update-snip">${escapeHtml(uSnip.slice(0, 220))}</div>` : ""}
-                  <div class="tracked-update-acts">
-                    <button type="button" class="link" data-news-open-reader="${escapeHtml(u.article_id)}">${escapeHtml(t("news.open_reader"))}</button>
-                    <button type="button" class="btn btn--ghost btn--s" data-news-open-url="${escapeHtml(u.url)}" data-news-open-title="${escapeHtml(uTitle)}">${escapeHtml(t("news.open_live_tab"))}</button>
-                  </div>
-                </div>
-              `;
-            })
-            .join("");
+  return `<div class="art-acc-list" role="region" aria-label="${escapeHtml(t("top.news_tracked"))}">${stories
+    .map((st) => {
+      const sid = st.story_id;
+      const key = `s:${sid}`;
+      const isOpen = state.newsExpandedStoryIds.has(sid);
+      const relAge = formatRelativeTime(String(Math.floor(st.updated_at || st.created_at)));
+      const updatesLabel = tCount("news.story_updates_n", st.update_count || st.updates.length || 1);
+      const metaText = t("news.pinned_meta", { updatesLabel, age: relAge });
+      const safeSid = sid.replace(/[^a-zA-Z0-9_-]/g, "_");
+      const bodyId = `news-pin-body-${safeSid}`;
+      const headId = `news-pin-head-${safeSid}`;
+      const unreadBadge =
+        st.unread_updates > 0
+          ? `<span class="badge accent">${escapeHtml(tCount("news.story_unread_n", st.unread_updates))}</span>`
+          : "";
 
-          return `
-            <article class="story tracked-story-card" data-tracked-story-id="${escapeHtml(st.story_id)}">
-              <div class="tracked-story-head">
-                ${
-                  st.lead_image
-                    ? `<img class="story-thumb" src="${escapeHtml(st.lead_image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-                    : ""
-                }
-                <div class="story-c">
-                  <div class="story-meta">
-                    ${st.unread_updates > 0 ? `<span class="badge accent">${escapeHtml(tCount("news.story_unread_n", st.unread_updates))}</span>` : ""}
-                    <span>${escapeHtml(tCount("news.story_updates_n", st.update_count))}</span>
-                    <span>${escapeHtml(t("news.fam_age", { count: st.independent_families, age: relAge }))}</span>
-                    ${renderBandPillHtml(st.band, st.confidence10)}
-                  </div>
-                  <h3 class="story-title">${escapeHtml(st.title)}</h3>
-                </div>
-              </div>
+      const cache = state.newsFollowedArticles[sid];
+      const perspOpen = state.newsPerspectivesOpenKey === key;
+      const menuOpen = state.newsStoryMenuId === key;
 
-              <div class="tracked-overview">
-                <div class="label">${escapeHtml(t("news.story_overview_head"))}</div>
-                <div class="tracked-overview-body">${overviewHtml}</div>
-              </div>
-
-              <div class="story-foot">
-                <div class="acts">
-                  <button type="button" class="btn btn--primary btn--s" data-tracked-open-persp="${escapeHtml(st.story_id)}" data-tracked-title="${escapeHtml(st.title)}">${escapeHtml(t("news.story_perspectives_btn"))}</button>
-                  <button type="button" class="btn btn--s" data-tracked-refresh="${escapeHtml(st.story_id)}">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.story_refresh_overview"))}</span></button>
-                  ${
-                    st.unread_updates > 0
-                      ? `<button type="button" class="btn btn--s" data-tracked-read="${escapeHtml(st.story_id)}">${escapeHtml(t("news.story_mark_read"))}</button>`
-                      : ""
-                  }
-                  <button type="button" class="btn btn--ghost btn--s" data-tracked-unpin="${escapeHtml(st.story_id)}">${icon("pin", "ico-sm")}<span>${escapeHtml(t("news.unpin_story"))}</span></button>
-                </div>
-              </div>
-
-              <div class="tracked-timeline">
-                <div class="label">${escapeHtml(t("news.story_timeline_head"))}</div>
-                ${updatesHtml}
-              </div>
-            </article>
+      let expandedContentHtml = "";
+      if (isOpen) {
+        if (cache?.loading || (!cache?.article && !cache?.error)) {
+          expandedContentHtml = renderArticleSkeletonHtml();
+        } else if (cache?.error) {
+          expandedContentHtml = `
+            <div class="art-error-row">
+              <span>${escapeHtml(cache.error)}</span>
+              <button type="button" class="btn btn--s" data-news-retry-story="${escapeHtml(sid)}">${escapeHtml(t("common.retry"))}</button>
+            </div>
           `;
-        })
-        .join("")}
-    </div>
-  `;
-}
-
-function renderPerspectivesLaneHtml(): string {
-  const topics = state.newsTopics;
-  const followed = state.newsFollowedStories;
-  const recentStories =
-    state.newsPerspectivesStories.length > 0
-      ? state.newsPerspectivesStories
-      : state.newsStories;
-  const detail = state.newsPerspectivesDetail;
-  const stream = state.newsPerspectivesStream;
-  const isStreaming = Boolean(stream);
-  const messages = detail?.messages ?? [];
-
-  const topicChipsHtml = topics
-    .slice(0, 10)
-    .map(
-      (tp) =>
-        `<button type="button" class="chip" ${isStreaming ? "disabled" : ""} data-persp-pick-topic="${escapeHtml(tp.name)}">${escapeHtml(tp.name)}</button>`
-    )
-    .join("");
-
-  const followedChipsHtml = followed
-    .slice(0, 8)
-    .map(
-      (fs) =>
-        `<button type="button" class="chip ${fs.unread_updates > 0 ?"accent" : ""}" ${isStreaming ? "disabled" : ""} data-persp-pick-followed="${escapeHtml(fs.story_id)}" data-persp-pick-title="${escapeHtml(fs.title)}">${escapeHtml(fs.title.length > 50 ? `${fs.title.slice(0, 49)}...` : fs.title)}${fs.update_count > 1 ? ` · ${fs.update_count}` : ""}</button>`
-    )
-    .join("");
-
-  const storyChipsHtml = recentStories
-    .slice(0, 5)
-    .map((s) => {
-      const headline = s.translated_headline || s.headline;
-      return `<button type="button" class="chip" ${isStreaming ? "disabled" : ""} data-persp-pick-cluster="${escapeHtml(s.cluster_id)}" data-persp-pick-title="${escapeHtml(headline)}">${escapeHtml(headline.length > 52 ? `${headline.slice(0, 51)}...` : headline)}</button>`;
-    })
-    .join("");
-
-  const messagesHtml = messages
-    .map((m) =>
-      renderMessageBlock(
-        m.id,
-        m.role,
-        m.content,
-        m.model,
-        m.source_ids_json,
-        m.cited_sources ?? state.messageCitedSources[m.id],
-        undefined,
-        m.citation_check,
-        m.citations_ok,
-        m.citations_flagged,
-        m.findings ?? state.messageFindings[m.id],
-        m.brain_sources ?? state.messageBrainSources[m.id],
-        undefined,
-        m.answer_meta ?? state.messageAnswerMeta[m.id],
-        undefined,
-        undefined,
-        undefined,
-        m.ui_cards ?? state.messageUiCards[m.id]
-      )
-    )
-    .join("");
-
-  const streamingHtml = stream
-    ? `
-      <div id="perspectives-stream-row" class="persp-stream-wrap">
-        ${stream.status ? `<div class="msg-status muted">${escapeHtml(stream.status)}</div>` : ""}
-        ${
-          stream.text
-            ? renderMessageBlock(
-                "__persp_stream__",
-                "assistant",
-                stream.text,
-                state.selectedModel,
-                null
-              )
-            : `<div class="msg-bot"><div class="msg-head"><b>${escapeHtml(t("chat.assistant"))}</b> · <span class="badge soft">${escapeHtml(stream.status || t("common.syncing"))}</span></div></div>`
+        } else if (cache?.article) {
+          const srcCountLabel = tCount("news.art_sources_n", Math.max(1, cache.article.refs.length));
+          expandedContentHtml = renderLoadedArticleViewHtml(
+            key,
+            cache.article,
+            t("news.pinned_article_eyebrow", { sourcesLabel: srcCountLabel })
+          );
         }
-      </div>
-    `
-    : "";
+      }
 
-  const emptyStateHtml =
-    messages.length === 0 && !stream
-      ? `
-      <div class="card inset persp-empty">
-        <div class="card-h">
-          <b>${escapeHtml(t("news.persp_empty_title"))}</b>
-        </div>
-        <div class="settings-card-note">${escapeHtml(t("news.persp_empty_sub"))}</div>
-        <div class="ns-chip-list">
-          ${
-            topics.length === 0
-              ? `
-            <button type="button" class="chip" data-persp-pick-topic="European energy policy and grid tariffs">European energy policy</button>
-            <button type="button" class="chip" data-persp-pick-topic="Global AI regulation and chip export rules">AI regulation &amp; chips</button>
-            <button type="button" class="chip" data-persp-pick-topic="ECB and Federal Reserve interest rates">Central bank rates</button>
-          `
-              : ""
-          }
-        </div>
-      </div>
-    `
-      : "";
+      const menuItemsHtml = `
+        <button type="button" class="menu-item" data-news-refresh-article-story="${escapeHtml(sid)}">${icon("reload", "ico-sm")}<span>${escapeHtml(t("news.refresh_article"))}</span></button>
+        <button type="button" class="menu-item" data-art-open-all-key="${escapeHtml(key)}">${icon("external", "ico-sm")}<span>${escapeHtml(t("news.open_all_sources"))}</span></button>
+      `;
 
-  return `
-    <div class="persp-shell">
-      <div class="persp-topics-bar">
-        <div class="persp-chips-row">
-          <span class="persp-chips-label">${escapeHtml(t("news.persp_tracked_topics"))}:</span>
-          ${topicChipsHtml || `<span class="muted">${escapeHtml(t("news.no_topics_yet"))}</span>`}
-          <button type="button" class="btn btn--ghost btn--s end" data-news-open-settings="news-settings-manual">${icon("settings", "ico-sm")}<span>${escapeHtml(t("news.persp_manage_topics"))}</span></button>
-        </div>
-        ${
-          followedChipsHtml
-            ? `<div class="persp-chips-row">
-                <span class="persp-chips-label">${escapeHtml(t("news.persp_followed_stories"))}:</span>
-                ${followedChipsHtml}
-              </div>`
-            : ""
-        }
-        ${
-          storyChipsHtml
-            ? `<div class="persp-chips-row">
-                <span class="persp-chips-label">${escapeHtml(t("news.persp_recent_stories"))}:</span>
-                ${storyChipsHtml}
-              </div>`
-            : ""
-        }
-      </div>
+      const footHtml = isOpen
+        ? `
+          <div class="art-acc-foot">
+            <div class="art-acc-foot-acts">
+              <button type="button" class="btn btn--primary btn--s" data-art-open-persp="${escapeHtml(key)}" aria-expanded="${perspOpen ? "true" : "false"}">${escapeHtml(
+                perspOpen ? t("news.hide_perspectives") : t("news.see_perspectives")
+              )}</button>
+              <button type="button" class="btn btn--ghost btn--s" data-tracked-unpin="${escapeHtml(sid)}">${icon("pin", "ico-sm")}<span>${escapeHtml(t("news.unpin_story"))}</span></button>
+              <div class="art-acc-menu-anchor">
+                <button
+                  type="button"
+                  class="ibtn ibtn--s"
+                  data-news-story-menu="${escapeHtml(key)}"
+                  title="${escapeHtml(t("news.more_actions"))}"
+                  aria-expanded="${menuOpen ? "true" : "false"}"
+                >${icon("more", "ico-sm")}</button>
+                ${menuOpen ? `<div class="menu art-acc-menu" role="menu">${menuItemsHtml}</div>` : ""}
+              </div>
+            </div>
+          </div>
+          ${perspOpen ? renderPerspectivesSubViewHostHtml(key, !cache?.article) : ""}
+        `
+        : "";
 
-      <div class="persp-thread-scroll" id="persp-messages-list">
-        <div class="thread">
-          ${emptyStateHtml}
-          ${messagesHtml}
-          ${streamingHtml}
-        </div>
-      </div>
-
-      <div class="persp-composer">
-        <div class="persp-input-row">
-          <input
-            id="persp-topic-input"
-            type="text"
-            placeholder="${escapeHtml(t("news.persp_topic_ph"))}"
-            ${isStreaming ? "disabled" : ""}
-          />
-          <button id="persp-send-btn" type="button" class="btn btn--primary" ${isStreaming ? "disabled" : ""}>
-            <span>${escapeHtml(t("news.persp_compare_btn"))}</span>
+      return `
+        <article class="art-acc-item" data-open="${isOpen ? "true" : "false"}" data-tracked-story-id="${escapeHtml(sid)}">
+          <button
+            type="button"
+            class="art-acc-head"
+            id="${escapeHtml(headId)}"
+            aria-expanded="${isOpen ? "true" : "false"}"
+            aria-controls="${escapeHtml(bodyId)}"
+            data-news-tracked-toggle="${escapeHtml(sid)}"
+          >
+            <span class="art-acc-head-main">
+              <span class="art-acc-title">${escapeHtml(st.title)}</span>
+            </span>
+            <span class="art-acc-meta">${unreadBadge}<span>${escapeHtml(metaText)}</span></span>
           </button>
-        </div>
-      </div>
-    </div>
-  `;
+          <div class="art-acc-body" id="${escapeHtml(bodyId)}" data-art-key="${escapeHtml(key)}"${isOpen ? "" : " hidden"}>
+            ${expandedContentHtml}
+            ${footHtml}
+          </div>
+        </article>
+      `;
+    })
+    .join("")}</div>`;
 }
 
 function renderTopicsLaneHtml(): string {
@@ -821,7 +1069,7 @@ function renderSourcesLaneHtml(): string {
                       <div class="news-src-rss-row"${topicHint ? ` title="${escapeHtml(topicHint)}"` : ""}>
                         <span class="truncate">RSS (${escapeHtml(f.language)}): ${escapeHtml(f.feed_url)}</span>
                         ${autoBadge}
-                        <span class="badge ${f.enabled && f.last_fetched_at > 0 ?"good" : "soft"}">${escapeHtml(badgeText)}</span>
+                        <span class="badge ${f.enabled && f.last_fetched_at > 0 ? "good" : "soft"}">${escapeHtml(badgeText)}</span>
                         <button type="button" class="btn btn--ghost btn--s" data-news-toggle-feed="${escapeHtml(f.feed_id)}" data-enabled="${f.enabled ? "0" : "1"}">${escapeHtml(f.enabled ? t("news.pause") : t("news.sync"))}</button>
                       </div>`;
                       })
@@ -859,58 +1107,12 @@ function renderSourcesLaneHtml(): string {
   `;
 }
 
-function renderReaderOverlayHtml(): string {
-  const aid = state.newsReaderArticleId;
-  if (!aid) return "";
-  const allArts = [
-    ...state.newsStories.flatMap((s) => s.articles ?? []),
-    ...state.newsPerspectivesStories.flatMap((s) => s.articles ?? []),
-    ...state.newsFollowedStories.flatMap((fs) => fs.updates ?? []),
-  ];
-  const art = allArts.find((a) => a.article_id === aid);
-  if (!art) return "";
-  const artHasTr = Boolean(art.translated_text || art.title_tr || art.snippet_tr);
-  const showingTranslated = artHasTr && !state.newsReaderShowOriginal;
-  const displayTitle = showingTranslated && art.title_tr ? art.title_tr : art.title;
-  const rawBody = "body_text" in art && art.body_text ? art.body_text : art.snippet;
-  const displayText = showingTranslated
-    ? art.translated_text || art.snippet_tr || rawBody || ""
-    : rawBody || t("news.reader_summary_only");
-  const artCategory = "category" in art && art.category ? art.category : art.domain;
-  const artAuthor = "author" in art && art.author ? art.author : "";
-
-  return `
-    <div class="card reader-card">
-      <div class="card-h">
-        <span class="muted">${escapeHtml(t("news.reader_meta", { domain: art.domain, trust: art.trust_effective.toFixed(1), category: artCategory }))}</span>
-        <span class="end">
-          ${
-            artHasTr
-              ? `<button id="news-reader-toggle-orig-btn" type="button" class="btn">${escapeHtml(showingTranslated ? t("news.show_original", { lang: art.language || "?" }) : t("news.show_translation"))}</button>`
-              : `<button type="button" class="btn" data-news-translate="${escapeHtml(art.article_id)}">${icon("translate", "ico-sm")}<span>${escapeHtml(t("news.translate"))}</span></button>`
-          }
-          <button type="button" class="btn btn--primary" data-news-open-url="${escapeHtml(art.url)}" data-news-open-title="${escapeHtml(displayTitle)}">${icon("external", "ico-sm")}<span>${escapeHtml(t("news.open_live_tab"))}</span></button>
-          <button id="news-reader-close-btn" type="button" class="ibtn ibtn--s" title="${escapeHtml(t("news.close_reader"))}">${icon("x", "ico-sm")}</button>
-        </span>
-      </div>
-      <div class="reader">
-        <h1>${escapeHtml(displayTitle)}</h1>
-        ${artAuthor ? `<div class="muted">${escapeHtml(t("news.by_author", { author: artAuthor, age: formatRelativeTime(String(Math.floor(art.published_at))) }))}</div>` : ""}
-        ${art.image_url ? `<img class="attach-img" src="${escapeHtml(art.image_url)}" alt="" referrerpolicy="no-referrer" />` : ""}
-        <div class="reader-body">${escapeHtml(displayText)}</div>
-      </div>
-    </div>
-  `;
-}
-
 function getNewsLaneSubtitle(lane: NewsLane): string {
   switch (lane) {
     case "stories":
       return t("news.sub_stories");
     case "tracked":
       return t("news.sub_tracked");
-    case "perspectives":
-      return t("news.sub_perspectives");
   }
 }
 
@@ -934,8 +1136,8 @@ export function renderNewsLaneView(
   container: HTMLElement,
   actions: NewsViewActions
 ): void {
+  lastBoundNewsActions = actions;
   const prof = state.knowledge.profile;
-  // v0.45: the gate keeps streaming the unlock rows until the hand-off rule fires.
   const isUnlocked = Boolean(prof?.unlocked && prof?.active_profile) && !unlockProgressHoldsPrompt();
   const hasProfiles = (prof?.profiles.length ?? 0) > 0;
   if (!isUnlocked || !hasProfiles) {
@@ -956,20 +1158,29 @@ export function renderNewsLaneView(
     return;
   }
 
-  const lane: NewsLane =
-    state.newsActiveLane === "perspectives"
-      ? "perspectives"
-      : state.newsActiveLane === "tracked"
-        ? "tracked"
-        : "stories";
-  let bodyHtml = "";
-  if (lane === "stories") {
-    bodyHtml = renderStoryCardsHtml(state.newsStories, "stories");
-  } else if (lane === "tracked") {
-    bodyHtml = renderTrackedStoriesLaneHtml();
+  const lane: NewsLane = state.newsActiveLane === "tracked" ? "tracked" : "stories";
+  if (lane === "tracked") {
+    for (const sid of state.newsExpandedStoryIds) {
+      const c = state.newsFollowedArticles[sid];
+      if (!c?.article && !c?.loading && !c?.error) {
+        triggerLoadFollowedArticle(sid);
+      }
+    }
   } else {
-    bodyHtml = renderPerspectivesLaneHtml();
+    for (const cid of state.newsExpandedClusterIds) {
+      if (state.newsClusterShowArticle[cid]) {
+        const c = state.newsClusterArticles[cid];
+        if (!c?.article && !c?.loading && !c?.error) {
+          triggerLoadClusterArticle(cid);
+        }
+      }
+    }
   }
+
+  const bodyHtml =
+    lane === "tracked"
+      ? renderTrackedStoriesLaneHtml()
+      : renderTopStoriesAccordionHtml(state.newsStories);
 
   const onboardBannerHtml =
     lane === "stories" && state.newsTopics.length === 0
@@ -1040,7 +1251,6 @@ export function renderNewsLaneView(
       }
       ${filterBannerHtml}
       ${onboardBannerHtml}
-      ${renderReaderOverlayHtml()}
       ${bodyHtml}
     </div>
   `;
@@ -1053,8 +1263,8 @@ export function renderNewsSettingsManualView(
   container: HTMLElement,
   actions: NewsViewActions
 ): void {
+  lastBoundNewsActions = actions;
   const prof = state.knowledge.profile;
-  // v0.45: the gate keeps streaming the unlock rows until the hand-off rule fires.
   const isUnlocked = Boolean(prof?.unlocked && prof?.active_profile) && !unlockProgressHoldsPrompt();
   const hasProfiles = (prof?.profiles.length ?? 0) > 0;
   if (!isUnlocked || !hasProfiles) {
@@ -1184,7 +1394,6 @@ export function bindNewsStoryCardEvents(
   };
   const allKnownClusters = (): NewsStoryCluster[] => [
     ...state.newsStories,
-    ...state.newsPerspectivesStories,
     ...(opts.getExtraClusters?.() ?? []),
   ];
   const eachTarget = (sel: string, fn: (el: HTMLElement) => void): void => {
@@ -1285,20 +1494,21 @@ export function bindNewsStoryCardEvents(
       const cid = btn.getAttribute("data-news-open-perspectives") ?? "";
       if (!cid) return;
       state.newsStoryMenuId = null;
-      state.newsActiveLane = "perspectives";
-      state.activeTabId = "news-lane:perspectives";
-      state.newsSelectedClusterId = cid;
       const cl = allKnownClusters().find((s) => s.cluster_id === cid);
+      if (cl && !state.newsStories.some((s) => s.cluster_id === cid)) {
+        state.newsStories = [cl, ...state.newsStories];
+      }
+      state.newsExpandedClusterIds.add(cid);
+      state.newsPerspectivesOpenKey = `c:${cid}`;
       const fallbackTitle = (btn.closest(".story")?.querySelector(".story-title")?.textContent ?? "").trim();
       const topicPrompt = cl?.translated_headline || cl?.headline || fallbackTitle;
-      opts.onRefreshShell();
       if (topicPrompt && opts.onSendPerspectivesTopic) {
         void opts.onSendPerspectivesTopic(topicPrompt, cid);
-      } else {
-        void refreshNewsState("perspectives").then(() => {
-          opts.onRefreshShell();
-        });
+        return;
       }
+      state.newsActiveLane = "stories";
+      state.activeTabId = "news-lane:stories";
+      opts.onRefreshShell();
     });
   });
 
@@ -1334,6 +1544,7 @@ export function bindNewsStoryCardEvents(
 
   eachTarget("[data-news-save-brain]", (btn) => {
     btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
       const cid = btn.getAttribute("data-news-save-brain") ?? "";
       if (!cid) return;
       void sidecarSaveNewsClusterToBrain(cid).then((r) => {
@@ -1353,6 +1564,7 @@ export function bindNewsStoryCardEvents(
       state.newsStoryMenuId = null;
       const cid = btn.getAttribute("data-news-hide-cluster") ?? "";
       if (!cid) return;
+      state.newsExpandedClusterIds.delete(cid);
       void sidecarHideNewsCluster(cid).then(async () => {
         await refreshNewsState(opts.refreshLaneOnMutate ?? state.newsActiveLane);
         reRender();
@@ -1378,13 +1590,7 @@ export function bindNewsStoryCardEvents(
       const aid = btn.getAttribute("data-news-open-reader") ?? "";
       if (!aid) return;
       const cid = btn.closest("[data-news-cluster]")?.getAttribute("data-news-cluster") ?? "";
-      if (opts.onOpenNewsReader) {
-        opts.onOpenNewsReader(aid, cid || undefined);
-        return;
-      }
-      state.newsReaderArticleId = aid;
-      state.newsReaderShowOriginal = false;
-      reRender();
+      opts.onOpenNewsReader?.(aid, cid || undefined);
     });
   });
 
@@ -1427,10 +1633,6 @@ export function bindNewsStoryCardEvents(
               }
             }
           }
-          if (!opts.onOpenNewsReader) {
-            state.newsReaderArticleId = aid;
-            state.newsReaderShowOriginal = false;
-          }
           setStatus(t("news.translated_article"), "info");
         } else {
           setStatus(
@@ -1459,6 +1661,232 @@ function bindNewsViewEvents(
     onRerender: reRender,
     onRefreshShell: actions.onRefreshShell,
     skipInChat: true,
+  });
+
+  // Top stories & Pinned accordion expand/collapse + ArrowUp/ArrowDown keyboard focus movement
+  const accHeadButtons = Array.from(container.querySelectorAll(".art-acc-head")) as HTMLButtonElement[];
+  accHeadButtons.forEach((headBtn, idx) => {
+    headBtn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx = (idx + delta + accHeadButtons.length) % accHeadButtons.length;
+        accHeadButtons[nextIdx]?.focus();
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-news-top-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const cid = el.getAttribute("data-news-top-toggle") ?? "";
+      const btnId = el.id;
+      if (!cid) return;
+      state.newsStoryMenuId = null;
+      if (state.newsExpandedClusterIds.has(cid)) {
+        state.newsExpandedClusterIds.delete(cid);
+        if (state.newsPerspectivesOpenKey === `c:${cid}`) {
+          state.newsPerspectivesOpenKey = null;
+        }
+      } else {
+        state.newsExpandedClusterIds.add(cid);
+      }
+      reRender();
+      if (btnId) (container.querySelector(`#${CSS.escape(btnId)}`) as HTMLElement | null)?.focus();
+    });
+  });
+
+  container.querySelectorAll("[data-news-tracked-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const sid = el.getAttribute("data-news-tracked-toggle") ?? "";
+      const btnId = el.id;
+      if (!sid) return;
+      state.newsStoryMenuId = null;
+      if (state.newsExpandedStoryIds.has(sid)) {
+        state.newsExpandedStoryIds.delete(sid);
+        if (state.newsPerspectivesOpenKey === `s:${sid}`) {
+          state.newsPerspectivesOpenKey = null;
+        }
+      } else {
+        state.newsExpandedStoryIds.add(sid);
+        triggerLoadFollowedArticle(sid);
+        if (!pendingStoryReads.has(sid)) {
+          pendingStoryReads.add(sid);
+          const targetStory = state.newsFollowedStories.find((s) => s.story_id === sid);
+          if (targetStory && targetStory.unread_updates > 0) {
+            targetStory.unread_updates = 0;
+            void sidecarMarkFollowedStoryRead(sid).finally(() => pendingStoryReads.delete(sid));
+          } else {
+            pendingStoryReads.delete(sid);
+          }
+        }
+      }
+      reRender();
+      if (btnId) (container.querySelector(`#${CSS.escape(btnId)}`) as HTMLElement | null)?.focus();
+    });
+  });
+
+  container.querySelectorAll("[data-news-read-full]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = (btn as HTMLElement).getAttribute("data-news-read-full") ?? "";
+      if (!cid) return;
+      state.newsExpandedClusterIds.add(cid);
+      state.newsClusterShowArticle[cid] = true;
+      triggerLoadClusterArticle(cid);
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-news-show-summary]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const cid = (btn as HTMLElement).getAttribute("data-news-show-summary") ?? "";
+      if (!cid) return;
+      state.newsClusterShowArticle[cid] = false;
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-news-retry-cluster]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = (btn as HTMLElement).getAttribute("data-news-retry-cluster") ?? "";
+      if (!cid) return;
+      triggerLoadClusterArticle(cid, true);
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-news-retry-story]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sid = (btn as HTMLElement).getAttribute("data-news-retry-story") ?? "";
+      if (!sid) return;
+      triggerLoadFollowedArticle(sid, true);
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-news-refresh-article-cluster]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const cid = (btn as HTMLElement).getAttribute("data-news-refresh-article-cluster") ?? "";
+      if (!cid) return;
+      triggerLoadClusterArticle(cid, true);
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-news-refresh-article-story]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const sid = (btn as HTMLElement).getAttribute("data-news-refresh-article-story") ?? "";
+      if (!sid) return;
+      triggerLoadFollowedArticle(sid, true);
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-art-open-all-key]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.newsStoryMenuId = null;
+      const key = (btn as HTMLElement).getAttribute("data-art-open-all-key") ?? "";
+      const doc = key.startsWith("c:")
+        ? state.newsClusterArticles[key.slice(2)]?.article
+        : key.startsWith("s:")
+          ? state.newsFollowedArticles[key.slice(2)]?.article
+          : undefined;
+      for (const ref of doc?.refs ?? []) {
+        if (ref.url) {
+          actions.onOpenSiteUrl(ref.url, ref.title, false);
+        }
+      }
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-art-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const key = el.getAttribute("data-art-view-key") ?? "";
+      const mode = el.getAttribute("data-art-mode") === "timeline" ? "timeline" : "article";
+      if (!key) return;
+      state.newsArticleViewMode[key] = mode;
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-art-open-persp]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = (btn as HTMLElement).getAttribute("data-art-open-persp") ?? "";
+      if (!key) return;
+      if (state.newsPerspectivesOpenKey === key) {
+        state.newsPerspectivesOpenKey = null;
+      } else {
+        state.newsPerspectivesOpenKey = key;
+        triggerLoadStoryPerspectives(key);
+      }
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-news-retry-persp]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = (btn as HTMLElement).getAttribute("data-news-retry-persp") ?? "";
+      if (!key) return;
+      triggerLoadStoryPerspectives(key, true);
+      reRender();
+    });
+  });
+
+  // Shared .art interactions: toggle Sources list, Read here inline, Open original from ref pop-over/row
+  container.querySelectorAll("[data-art-sources-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = (btn as HTMLElement).closest("[data-art-key]")?.getAttribute("data-art-key") ?? "";
+      if (!key) return;
+      state.newsSourcesExpanded[key] = !state.newsSourcesExpanded[key];
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-art-read-here]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = btn as HTMLElement;
+      const refId = el.getAttribute("data-art-read-here") ?? "";
+      const aid = el.getAttribute("data-art-article-id") ?? "";
+      const key = el.closest("[data-art-key]")?.getAttribute("data-art-key") ?? "";
+      if (!refId || !key) return;
+      const fromRow = Boolean(el.closest(".art-source-row"));
+      state.newsSourcesExpanded[key] = true;
+      if (!state.newsExpandedSourceIds[key]) {
+        state.newsExpandedSourceIds[key] = new Set<string>();
+      }
+      if (fromRow && state.newsExpandedSourceIds[key].has(refId)) {
+        state.newsExpandedSourceIds[key].delete(refId);
+      } else {
+        state.newsExpandedSourceIds[key].add(refId);
+        if (aid) void sidecarMarkNewsArticleRead({ article_id: aid });
+      }
+      reRender();
+    });
+  });
+
+  container.querySelectorAll("[data-art-open-url]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      const el = btn as HTMLElement;
+      const url = el.getAttribute("data-art-open-url") ?? "";
+      const title = el.getAttribute("data-art-open-title") ?? "";
+      if (!url) return;
+      void sidecarMarkNewsArticleRead({ url, title });
+      actions.onOpenSiteUrl(url, title, shouldActivateOnClick(e as MouseEvent));
+    });
+  });
+
+  container.querySelectorAll(".art-ref").forEach((supEl) => {
+    supEl.addEventListener("keydown", (e) => {
+      if ((e as KeyboardEvent).key === "Escape") {
+        (document.activeElement as HTMLElement | null)?.blur?.();
+      }
+    });
   });
 
   container.querySelector("#news-clear-filter-btn")?.addEventListener("click", () => {
@@ -1532,6 +1960,8 @@ function bindNewsViewEvents(
     btn.addEventListener("click", () => {
       const sid = (btn as HTMLElement).getAttribute("data-tracked-unpin") ?? "";
       if (!sid) return;
+      state.newsExpandedStoryIds.delete(sid);
+      delete state.newsFollowedArticles[sid];
       void sidecarUnpinFollowedStory(sid).then(async () => {
         state.newsStatusMessage = t("news.unpinned_story_toast");
         await refreshNewsState("tracked");
@@ -1540,131 +1970,6 @@ function bindNewsViewEvents(
       });
     });
   });
-
-  container.querySelectorAll("[data-tracked-read]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sid = (btn as HTMLElement).getAttribute("data-tracked-read") ?? "";
-      if (!sid) return;
-      void sidecarMarkFollowedStoryRead(sid).then(async () => {
-        await refreshNewsState("tracked");
-        reRender();
-        actions.onRefreshShell();
-      });
-    });
-  });
-
-  container.querySelectorAll("[data-tracked-refresh]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sid = (btn as HTMLElement).getAttribute("data-tracked-refresh") ?? "";
-      if (!sid) return;
-      state.newsLoading = true;
-      reRender();
-      void sidecarRefreshFollowedStories(sid).then((r) => {
-        state.newsLoading = false;
-        if (r.ok) {
-          state.newsFollowedStories = r.stories;
-        }
-        reRender();
-        actions.onRefreshShell();
-      });
-    });
-  });
-
-  container.querySelectorAll("[data-tracked-open-persp]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const el = btn as HTMLElement;
-      const sid = el.getAttribute("data-tracked-open-persp") ?? "";
-      const title = el.getAttribute("data-tracked-title") ?? "";
-      if (!sid) return;
-      state.newsActiveLane = "perspectives";
-      state.activeTabId = "news-lane:perspectives";
-      actions.onRefreshShell();
-      void actions.onSendPerspectivesTopic?.(title, undefined, sid);
-    });
-  });
-
-  container.querySelector("#news-reader-close-btn")?.addEventListener("click", () => {
-    state.newsReaderArticleId = null;
-    reRender();
-  });
-
-  container.querySelector("#news-reader-toggle-orig-btn")?.addEventListener("click", () => {
-    state.newsReaderShowOriginal = !state.newsReaderShowOriginal;
-    reRender();
-  });
-
-  // Chat-based Perspectives events
-  const perspInput = container.querySelector("#persp-topic-input") as HTMLInputElement | null;
-  const submitPerspectivesTopic = () => {
-    const val = (perspInput?.value ?? "").trim();
-    if (!val || state.newsPerspectivesStream) return;
-    if (perspInput) perspInput.value = "";
-    void actions.onSendPerspectivesTopic?.(val);
-  };
-  container.querySelector("#persp-send-btn")?.addEventListener("click", submitPerspectivesTopic);
-  perspInput?.addEventListener("keydown", (e) => {
-    if ((e as KeyboardEvent).key === "Enter" && !(e as KeyboardEvent).shiftKey) {
-      e.preventDefault();
-      submitPerspectivesTopic();
-    }
-  });
-  container.querySelectorAll("[data-persp-pick-topic]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const topic = (btn as HTMLElement).getAttribute("data-persp-pick-topic") ?? "";
-      if (topic && !state.newsPerspectivesStream) {
-        void actions.onSendPerspectivesTopic?.(topic);
-      }
-    });
-  });
-  container.querySelectorAll("[data-persp-pick-cluster]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const el = btn as HTMLElement;
-      const cid = el.getAttribute("data-persp-pick-cluster") ?? "";
-      const title = el.getAttribute("data-persp-pick-title") ?? "";
-      if (title && !state.newsPerspectivesStream) {
-        void actions.onSendPerspectivesTopic?.(title, cid || undefined);
-      }
-    });
-  });
-  container.querySelectorAll("[data-persp-pick-followed]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const el = btn as HTMLElement;
-      const sid = el.getAttribute("data-persp-pick-followed") ?? "";
-      const title = el.getAttribute("data-persp-pick-title") ?? "";
-      if (title && sid && !state.newsPerspectivesStream) {
-        void actions.onSendPerspectivesTopic?.(title, undefined, sid);
-      }
-    });
-  });
-
-  container.querySelectorAll(".tracked-story-card [data-citation-idx]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const el = btn as HTMLElement;
-      const idx = Number(el.getAttribute("data-citation-idx") || "0");
-      const cardEl = el.closest("[data-tracked-story-id]") as HTMLElement | null;
-      const sid = cardEl?.getAttribute("data-tracked-story-id") ?? "";
-      const story = state.newsFollowedStories.find((s) => s.story_id === sid);
-      const upd = idx > 0 ? story?.updates[idx - 1] : undefined;
-      if (upd) {
-        state.newsReaderArticleId = upd.article_id;
-        state.newsReaderShowOriginal = false;
-        reRender();
-      }
-    });
-  });
-
-  const perspScroll = container.querySelector("#persp-messages-list") as HTMLElement | null;
-  if (perspScroll) {
-    perspScroll.scrollTop = perspScroll.scrollHeight;
-  }
-  if (actions.perspChatActions) {
-    bindChatThreadEvents(container, actions.perspChatActions, {
-      onStateChange: reRender,
-      activeConvId: state.newsPerspectivesDetail?.conversation.id ?? "",
-      getSources: () => state.newsPerspectivesDetail?.sources ?? [],
-      getMessages: () => state.newsPerspectivesDetail?.messages ?? [],
-    });
-  }
 
   // Topics events
   const matchFeedsBtn = container.querySelector("#news-match-topic-feeds-btn") as HTMLButtonElement | null;

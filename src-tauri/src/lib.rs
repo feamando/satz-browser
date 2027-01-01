@@ -1841,6 +1841,416 @@ async fn save_exported_file(
     })
 }
 
+const MAX_SHARE_FILE_BYTES: usize = 64 * 1024 * 1024;
+const SHARE_TEMP_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(default)]
+struct ShareAnchorRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Default for ShareAnchorRect {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: 32.0,
+            h: 28.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ShareFileResult {
+    ok: bool,
+    status: String,
+    unsupported: bool,
+    path: Option<String>,
+    error: Option<String>,
+}
+
+fn validate_share_filename(raw_name: &str) -> Result<String, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err("Share filename is required.".to_string());
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err("Share filename contains disallowed path characters.".to_string());
+    }
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(normalize_export_extension)
+        .unwrap_or_default();
+    let stem_raw = if !ext.is_empty() {
+        trimmed
+            .strip_suffix(&format!(".{}", ext))
+            .or_else(|| trimmed.rsplit_once('.').map(|(s, _)| s))
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let mut clean_stem = sanitize_export_filename(stem_raw, "");
+    if clean_stem.chars().count() > 80 {
+        clean_stem = clean_stem.chars().take(80).collect::<String>().trim_end_matches([' ', '.']).to_string();
+    }
+    if clean_stem.is_empty() {
+        clean_stem = "export".to_string();
+    }
+    let final_name = if ext.is_empty() {
+        clean_stem
+    } else {
+        format!("{}.{}", clean_stem, ext)
+    };
+    Ok(final_name)
+}
+
+fn prepare_share_temp_target(
+    share_root: &Path,
+    filename: &str,
+    data_b64: &str,
+) -> Result<(PathBuf, String, Vec<u8>), String> {
+    let clean_name = validate_share_filename(filename)?;
+    let raw_bytes = decode_base64_bytes(data_b64)?;
+    if raw_bytes.is_empty() {
+        return Err("Share payload is empty.".to_string());
+    }
+    if raw_bytes.len() > MAX_SHARE_FILE_BYTES {
+        return Err("Share payload exceeds 64 MiB limit.".to_string());
+    }
+    let rand_dir = format!("sh-{}", &generate_sidecar_token()[..20]);
+    let target_dir = share_root.join(&rand_dir);
+    let dest = target_dir.join(&clean_name);
+    Ok((dest, clean_name, raw_bytes))
+}
+
+fn write_share_temp_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let Some(parent) = dest.parent() else {
+        return Err("Invalid share destination path.".to_string());
+    };
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Could not create share temp folder: {}", e))?;
+    // Write directly and let File close before any OS share target reads it.
+    std::fs::write(dest, bytes).map_err(|e| format!("Could not write share temp file: {}", e))?;
+    Ok(())
+}
+
+fn cleanup_expired_share_temp_dir(share_root: &Path, max_age_secs: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(share_root) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let modified = meta.modified().unwrap_or(now);
+        let age = now.duration_since(modified).unwrap_or_default().as_secs();
+        if age >= max_age_secs {
+            let res = if meta.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            if res.is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn compute_macos_share_anchor_rect(
+    anchor: ShareAnchorRect,
+    view_w: f64,
+    view_h: f64,
+    scale_factor: f64,
+    is_flipped: bool,
+) -> (f64, f64, f64, f64) {
+    let safe_w = if view_w.is_finite() && view_w > 10.0 { view_w } else { 800.0 };
+    let safe_h = if view_h.is_finite() && view_h > 10.0 { view_h } else { 600.0 };
+    let safe_scale = if scale_factor.is_finite() && scale_factor > 0.1 { scale_factor } else { 1.0 };
+
+    // Webview CSS pixels match AppKit points; only normalize if physical pixel coordinates exceed logical bounds.
+    let mut x = if anchor.x.is_finite() { anchor.x } else { safe_w * 0.5 };
+    let mut y = if anchor.y.is_finite() { anchor.y } else { 40.0 };
+    let mut w = if anchor.w.is_finite() && anchor.w > 1.0 { anchor.w } else { 32.0 };
+    let mut h = if anchor.h.is_finite() && anchor.h > 1.0 { anchor.h } else { 28.0 };
+    if (x > safe_w * 1.05 || y > safe_h * 1.05) && safe_scale > 1.05 {
+        x /= safe_scale;
+        y /= safe_scale;
+        w /= safe_scale;
+        h /= safe_scale;
+    }
+    w = w.clamp(8.0, safe_w);
+    h = h.clamp(8.0, safe_h);
+    x = x.clamp(4.0, (safe_w - w - 4.0).max(4.0));
+    let top_y = y.clamp(4.0, (safe_h - h - 4.0).max(4.0));
+    let out_y = if is_flipped {
+        top_y
+    } else {
+        (safe_h - top_y - h).clamp(4.0, (safe_h - h - 4.0).max(4.0))
+    };
+    (x, out_y, w, h)
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn show_macos_share_picker(
+    app: &AppHandle,
+    file_path: &Path,
+    anchor: ShareAnchorRect,
+) -> Result<(), String> {
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::msg_send;
+    use objc2_foundation::{NSPoint, NSRect, NSRectEdge, NSSize, NSString};
+
+    std::thread_local! {
+        static ACTIVE_PICKER: std::cell::RefCell<Option<Retained<AnyObject>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    let Some(win) = app.get_window("main") else {
+        return Err("Main window unavailable for share sheet.".to_string());
+    };
+    let ns_win_ptr = win
+        .ns_window()
+        .map_err(|e| format!("Could not resolve NSWindow: {}", e))?;
+    if ns_win_ptr.is_null() {
+        return Err("NSWindow handle is null.".to_string());
+    }
+    let ns_win: &AnyObject = &*(ns_win_ptr as *const AnyObject);
+    let cv_ptr: *mut AnyObject = msg_send![ns_win, contentView];
+    if cv_ptr.is_null() {
+        return Err("NSWindow contentView unavailable.".to_string());
+    }
+    let cv: &AnyObject = &*cv_ptr;
+    let cv_bounds: NSRect = msg_send![cv, bounds];
+    let scale_factor: f64 = msg_send![ns_win, backingScaleFactor];
+    let is_flipped: bool = msg_send![cv, isFlipped];
+    let (rx, ry, rw, rh) = compute_macos_share_anchor_rect(
+        anchor,
+        cv_bounds.size.width,
+        cv_bounds.size.height,
+        scale_factor,
+        is_flipped,
+    );
+
+    let Some(url_cls) = AnyClass::get(c"NSURL") else {
+        return Err("NSURL class unavailable.".to_string());
+    };
+    let ns_path = NSString::from_str(&file_path.to_string_lossy());
+    let file_url: Option<Retained<AnyObject>> =
+        msg_send![url_cls, fileURLWithPath: &*ns_path];
+    let Some(file_url) = file_url else {
+        return Err("Could not build NSURL for shared file.".to_string());
+    };
+    let Some(arr_cls) = AnyClass::get(c"NSArray") else {
+        return Err("NSArray class unavailable.".to_string());
+    };
+    let items_arr: Option<Retained<AnyObject>> =
+        msg_send![arr_cls, arrayWithObject: &*file_url];
+    let Some(items_arr) = items_arr else {
+        return Err("Could not allocate NSArray for shared items.".to_string());
+    };
+    let Some(picker_cls) = AnyClass::get(c"NSSharingServicePicker") else {
+        return Err("NSSharingServicePicker unavailable.".to_string());
+    };
+    let picker_alloc: Allocated<AnyObject> = msg_send![picker_cls, alloc];
+    let picker: Option<Retained<AnyObject>> =
+        msg_send![picker_alloc, initWithItems: &*items_arr];
+    let Some(picker) = picker else {
+        return Err("Could not initialize NSSharingServicePicker.".to_string());
+    };
+
+    let ns_rect = NSRect::new(NSPoint::new(rx, ry), NSSize::new(rw, rh));
+    let edge = if is_flipped {
+        NSRectEdge::MaxY
+    } else {
+        NSRectEdge::MinY
+    };
+    let _: () = msg_send![&*picker, showRelativeToRect: ns_rect, ofView: cv, preferredEdge: edge];
+    ACTIVE_PICKER.with(|slot| {
+        *slot.borrow_mut() = Some(picker);
+    });
+    Ok(())
+}
+
+#[cfg(windows)]
+unsafe fn show_windows_share_sheet(
+    hwnd_owner: isize,
+    file_path: &Path,
+    display_title: &str,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use windows::core::{Interface, HSTRING};
+    use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
+    use windows::Foundation::TypedEventHandler;
+    use windows::Storage::{IStorageItem, StorageFile};
+    use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+    use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RO_INIT_SINGLETHREADED};
+    use windows::Win32::UI::Shell::IDataTransferManagerInterop;
+    use windows_future::AsyncOperationCompletedHandler;
+
+    static LAST_WIN_SHARE_TOKEN: AtomicI64 = AtomicI64::new(0);
+
+    if hwnd_owner == 0 {
+        return Err("Main window handle unavailable for Share UI.".to_string());
+    }
+    if let Err(err) = RoInitialize(RO_INIT_SINGLETHREADED) {
+        if err.code() != RPC_E_CHANGED_MODE {
+            return Err(format!("WinRT initialization failed: {}", err));
+        }
+    }
+
+    let hwnd = HWND(hwnd_owner as *mut core::ffi::c_void);
+    let interop: IDataTransferManagerInterop = RoGetActivationFactory(&HSTRING::from(
+        "Windows.ApplicationModel.DataTransfer.DataTransferManager",
+    ))
+    .map_err(|e| format!("DataTransferManager interop unavailable: {}", e))?;
+    let dtm: DataTransferManager = interop
+        .GetForWindow(hwnd)
+        .map_err(|e| format!("DataTransferManager::GetForWindow failed: {}", e))?;
+
+    let prev = LAST_WIN_SHARE_TOKEN.swap(0, Ordering::SeqCst);
+    if prev != 0 {
+        let _ = dtm.RemoveDataRequested(prev);
+    }
+
+    let path_for_cb = file_path.to_string_lossy().to_string();
+    let title_for_cb = display_title.to_string();
+    let handler = TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(
+        move |_, args_ref| {
+            let Some(args) = args_ref.as_ref() else {
+                return Ok(());
+            };
+            let request = args.Request()?;
+            let deferral = request.GetDeferral()?;
+            let op = StorageFile::GetFileFromPathAsync(&HSTRING::from(&path_for_cb))?;
+            let title_async = title_for_cb.clone();
+            let req_async = request.clone();
+            let completed = AsyncOperationCompletedHandler::<StorageFile>::new(move |op_ref, _| {
+                let res: windows::core::Result<()> = (|| {
+                    if let Some(op_done) = op_ref.as_ref() {
+                        let file = op_done.GetResults()?;
+                        let item: IStorageItem = Interface::cast(&file)?;
+                        let items = windows_collections::IIterable::<IStorageItem>::from(vec![Some(item)]);
+                        let pkg = req_async.Data()?;
+                        pkg.Properties()?.SetTitle(&HSTRING::from(&title_async))?;
+                        pkg.SetStorageItems(&items, true)?;
+                    }
+                    Ok(())
+                })();
+                if res.is_err() {
+                    let _ = req_async.FailWithDisplayText(&HSTRING::from(
+                        "Could not prepare the exported note file for sharing.",
+                    ));
+                }
+                let _ = deferral.Complete();
+                Ok(())
+            });
+            op.SetCompleted(&completed)?;
+            Ok(())
+        },
+    );
+    let token = dtm
+        .DataRequested(&handler)
+        .map_err(|e| format!("Could not attach DataRequested handler: {}", e))?;
+    LAST_WIN_SHARE_TOKEN.store(token, Ordering::SeqCst);
+    interop
+        .ShowShareUIForWindow(hwnd)
+        .map_err(|e| format!("ShowShareUIForWindow failed: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn share_file_native(
+    app: AppHandle,
+    filename: String,
+    data_b64: String,
+    anchor: Option<ShareAnchorRect>,
+) -> Result<ShareFileResult, String> {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, filename, data_b64, anchor);
+        return Ok(ShareFileResult {
+            ok: false,
+            status: "unsupported".to_string(),
+            unsupported: true,
+            path: None,
+            error: Some("Native share sheet is not available on this OS.".to_string()),
+        });
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let share_root = app
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("satz-browser-cache"))
+            .join("share");
+        let (dest_path, clean_name, raw_bytes) =
+            prepare_share_temp_target(&share_root, &filename, &data_b64)?;
+
+        let write_dest = dest_path.clone();
+        tauri::async_runtime::spawn_blocking(move || write_share_temp_file(&write_dest, &raw_bytes))
+            .await
+            .map_err(|e| format!("Share file write task failed: {}", e))??;
+
+        let dest_for_ui = dest_path.clone();
+        let name_for_ui = clean_name.clone();
+        let anchor_rect = anchor.unwrap_or_default();
+        let app_for_ui = app.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+        app.run_on_main_thread(move || {
+            #[cfg(target_os = "macos")]
+            let res = {
+                let _ = &name_for_ui;
+                unsafe { show_macos_share_picker(&app_for_ui, &dest_for_ui, anchor_rect) }
+            };
+            #[cfg(windows)]
+            let res = {
+                let _ = anchor_rect;
+                let hwnd_owner = app_for_ui
+                    .get_window("main")
+                    .and_then(|w| w.hwnd().ok())
+                    .map(|h| h.0 as isize)
+                    .unwrap_or(0);
+                unsafe { show_windows_share_sheet(hwnd_owner, &dest_for_ui, &name_for_ui) }
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Could not schedule share sheet on UI thread: {}", e))?;
+
+        let ui_res = tauri::async_runtime::spawn_blocking(move || {
+            rx.recv()
+                .map_err(|_| "Share UI dispatch closed unexpectedly.".to_string())?
+        })
+        .await
+        .map_err(|e| format!("Share UI task failed: {}", e))?;
+
+        ui_res?;
+        Ok(ShareFileResult {
+            ok: true,
+            status: "opened".to_string(),
+            unsupported: false,
+            path: Some(dest_path.to_string_lossy().to_string()),
+            error: None,
+        })
+    }
+}
+
 fn should_clear_clipboard_token(initial_token: i64, current_token: i64) -> bool {
     initial_token == current_token
 }
@@ -3655,6 +4065,7 @@ fn app_ipc_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         get_db_path,
         get_audio_state,
         save_exported_file,
+        share_file_native,
         copy_secret_to_clipboard,
         pick_password_import_csv_file,
         read_notes_drop_asset,
@@ -3834,6 +4245,14 @@ pub fn run() {
             });
             app.manage(AudioCaptureState::default());
             app.manage(DropAllowlistState::default());
+            let share_cache_root = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("satz-browser-cache"))
+                .join("share");
+            std::thread::spawn(move || {
+                let _ = cleanup_expired_share_temp_dir(&share_cache_root, SHARE_TEMP_TTL_SECS);
+            });
             let lock_monitor = lock_monitor::LockMonitor::new();
             lock_monitor.start(app.handle().clone());
             lock_monitor.start_os_observers(app.handle().clone());
@@ -4230,6 +4649,52 @@ mod tests {
             sanitize_export_filename("  ...  ", "json"),
             "export.json"
         );
+
+        let share_tmp =
+            std::env::temp_dir().join(format!("satz_share_helper_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&share_tmp);
+        assert!(validate_share_filename("").is_err());
+        assert!(validate_share_filename("../escape.md").is_err());
+        assert!(validate_share_filename("sub/dir.md").is_err());
+        assert!(validate_share_filename("bad\\win.zip").is_err());
+        assert!(validate_share_filename("ok\0null.md").is_err());
+        let ok_name = validate_share_filename("My: Unsafe? Title.md").unwrap();
+        assert_eq!(ok_name, "My_ Unsafe_ Title.md");
+        let long_title = format!("{}.md", "a".repeat(95));
+        let long_clean = validate_share_filename(&long_title).unwrap();
+        assert!(long_clean.ends_with(".md"));
+        assert!(long_clean.len() <= 83);
+        assert!(prepare_share_temp_target(&share_tmp, "note.md", "").is_err());
+        let (dest, cname, bytes) =
+            prepare_share_temp_target(&share_tmp, "Sprint Note.md", "SGVsbG8=").unwrap();
+        assert_eq!(cname, "Sprint Note.md");
+        assert!(dest.starts_with(&share_tmp));
+        assert!(dest.ends_with("Sprint Note.md"));
+        write_share_temp_file(&dest, &bytes).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"Hello");
+        // Newly written file must NOT be cleaned up with a 24h TTL
+        assert_eq!(cleanup_expired_share_temp_dir(&share_tmp, SHARE_TEMP_TTL_SECS), 0);
+        assert!(dest.exists());
+        // With 0s TTL, expired temp folder IS removed cleanly
+        assert_eq!(cleanup_expired_share_temp_dir(&share_tmp, 0), 1);
+        assert!(!dest.exists());
+        let (ax, ay, aw, ah) = compute_macos_share_anchor_rect(
+            ShareAnchorRect {
+                x: 600.0,
+                y: 80.0,
+                w: 72.0,
+                h: 28.0,
+            },
+            1000.0,
+            700.0,
+            2.0,
+            false,
+        );
+        assert!((ax - 600.0).abs() < 0.01);
+        assert!((ay - (700.0 - 80.0 - 28.0)).abs() < 0.01);
+        assert!((aw - 72.0).abs() < 0.01);
+        assert!((ah - 28.0).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(&share_tmp);
         #[cfg(windows)]
         {
             #[cfg(target_pointer_width = "64")]
